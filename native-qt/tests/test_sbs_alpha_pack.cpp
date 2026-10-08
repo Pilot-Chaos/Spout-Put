@@ -21,6 +21,12 @@ class TestSbsAlphaPack : public QObject {
     void testPreservesPremultipliedColourUnchanged();
     void testHonoursSourceStridePadding();
     void testRejectsInvalidInput();
+    void testPackedWidthDoublesOnlyWhenPacking();
+    void testOpaqueSourceProducesFlatWhiteMask();
+    void testDetectsStraightAlphaFromASingleViolation();
+    void testDetectorHonoursSourceStride();
+    void testUnpremultiplyLeavesTransparentPixelsUntouched();
+    void testAlphaHelpersRejectInvalidInput();
 };
 
 namespace {
@@ -149,6 +155,145 @@ void TestSbsAlphaPack::testRejectsInvalidInput() {
     // Buffer smaller than stride * height.
     QVERIFY(!versus::video::packSideBySideAlphaBgra(
         source.data(), 15, 2, 2, 8, packed));
+}
+
+void TestSbsAlphaPack::testPackedWidthDoublesOnlyWhenPacking() {
+    using versus::video::AlphaPacking;
+    using versus::video::packedWidth;
+
+    QCOMPARE(packedWidth(1920, AlphaPacking::None), 1920);
+    QCOMPARE(packedWidth(1920, AlphaPacking::SideBySideHorizontal), 3840);
+    QCOMPARE(packedWidth(1280, AlphaPacking::SideBySideHorizontal), 2560);
+    // A packed width is always even, which NV12 4:2:0 requires, for any
+    // base width - including an odd one.
+    QCOMPARE(packedWidth(1919, AlphaPacking::SideBySideHorizontal) % 2, 0);
+}
+
+void TestSbsAlphaPack::testOpaqueSourceProducesFlatWhiteMask() {
+    // A window/camera source has alpha 255 on every pixel. The mask half must
+    // then be uniformly 255, and the colour half must be untouched.
+    const std::vector<uint8_t> opaque = {1, 2, 3, 255, 4, 5, 6, 255};
+    std::vector<uint8_t> packed;
+    QVERIFY(versus::video::packSideBySideAlphaBgra(
+        opaque.data(), opaque.size(), 2, 1, 8, packed));
+
+    QCOMPARE(byteAt(packed, 2, 0, 4, kRed), 255);
+    QCOMPARE(byteAt(packed, 3, 0, 4, kRed), 255);
+    QCOMPARE(byteAt(packed, 0, 0, 4, kRed), 3);
+    QCOMPARE(byteAt(packed, 0, 0, 4, kAlpha), 255);
+}
+
+void TestSbsAlphaPack::testDetectsStraightAlphaFromASingleViolation() {
+    // Premultiplied alpha cannot produce a colour channel above its own alpha,
+    // so ONE pixel with max(R,G,B) > A proves straight (unassociated) alpha.
+    // Pixel 2 is B=G=R=200 with A=100.
+    const std::vector<uint8_t> oneViolation = {
+        10, 10, 10, 100,    20, 20, 20, 100,
+        200, 200, 200, 100, 30, 30, 30, 100,
+    };
+    QVERIFY(versus::video::isStraightAlphaBgra(
+        oneViolation.data(), oneViolation.size(), 4, 1, 16));
+
+    // A fully premultiplied frame: no channel rises above alpha. The detector
+    // returns false, but that is NOT proof of premultiplication - it means only
+    // that no violation was found.
+    const std::vector<uint8_t> premultiplied = {50, 50, 50, 100, 50, 50, 50, 100};
+    QVERIFY(!versus::video::isStraightAlphaBgra(
+        premultiplied.data(), premultiplied.size(), 2, 1, 8));
+
+    // The measured Warudo background: every pixel is A = 0 with RGB = 0. This
+    // satisfies the premultiplied invariant, so the detector must not report
+    // straight alpha by accident.
+    const std::vector<uint8_t> transparentBlack = {0, 0, 0, 0, 0, 0, 0, 0};
+    QVERIFY(!versus::video::isStraightAlphaBgra(
+        transparentBlack.data(), transparentBlack.size(), 2, 1, 8));
+}
+
+void TestSbsAlphaPack::testDetectorHonoursSourceStride() {
+    // Compliant frame, rows padded to 12 bytes. The padding is deliberately
+    // shaped like a straight-alpha violation (A = 0 with colour above it), so a
+    // detector that walked the buffer tightly instead of by stride would report
+    // straight alpha for a premultiplied frame.
+    const std::vector<uint8_t> padded = {
+        50, 50, 50, 100, 50, 50, 50, 100, 0xFF, 0xFF, 0xFF, 0x00,
+        50, 50, 50, 100, 50, 50, 50, 100, 0xFF, 0xFF, 0xFF, 0x00,
+    };
+    QVERIFY(!versus::video::isStraightAlphaBgra(
+        padded.data(), padded.size(), 2, 2, 12));
+
+    // A violation on a later row is still found, and blue alone is enough:
+    // B=255 with A=10.
+    const std::vector<uint8_t> lateViolation = {
+        10, 10, 10, 100, 20, 20, 20, 100,
+        30, 30, 30, 100, 255, 0, 0, 10,
+    };
+    QVERIFY(versus::video::isStraightAlphaBgra(
+        lateViolation.data(), lateViolation.size(), 2, 2, 8));
+}
+
+void TestSbsAlphaPack::testUnpremultiplyLeavesTransparentPixelsUntouched() {
+    // 50 * 255 / 200 = 63.75, truncated to 63 by integer division.
+    std::vector<uint8_t> dim = {50, 50, 50, 200};
+    versus::video::unpremultiplyBgraInPlace(dim.data(), 1);
+    QCOMPARE(static_cast<int>(dim[0]), 63);
+    QCOMPARE(static_cast<int>(dim[1]), 63);
+    QCOMPARE(static_cast<int>(dim[2]), 63);
+    // Alpha is not a colour channel and is not divided.
+    QCOMPARE(static_cast<int>(dim[3]), 200);
+
+    // Un-premultiplying cannot exceed full intensity: 100 * 255 / 100 = 255.
+    std::vector<uint8_t> full = {100, 100, 100, 100};
+    versus::video::unpremultiplyBgraInPlace(full.data(), 1);
+    QCOMPARE(static_cast<int>(full[0]), 255);
+    QCOMPARE(static_cast<int>(full[1]), 255);
+    QCOMPARE(static_cast<int>(full[2]), 255);
+
+    // A channel already above its alpha divides past 255; the result is clamped
+    // rather than wrapped: 200 * 255 / 100 = 510 -> 255.
+    std::vector<uint8_t> over = {200, 200, 200, 100};
+    versus::video::unpremultiplyBgraInPlace(over.data(), 1);
+    QCOMPARE(static_cast<int>(over[0]), 255);
+
+    // A fully transparent pixel with non-zero colour is meaningless to divide:
+    // the divisor is max(A, 1) = 1, so the pixel is left exactly as it was.
+    std::vector<uint8_t> transparent = {77, 88, 99, 0};
+    versus::video::unpremultiplyBgraInPlace(transparent.data(), 1);
+    QCOMPARE(static_cast<int>(transparent[0]), 77);
+    QCOMPARE(static_cast<int>(transparent[1]), 88);
+    QCOMPARE(static_cast<int>(transparent[2]), 99);
+    QCOMPARE(static_cast<int>(transparent[3]), 0);
+}
+
+void TestSbsAlphaPack::testAlphaHelpersRejectInvalidInput() {
+    const std::vector<uint8_t> source = makeTwoByTwoSource();
+
+    // A frame that cannot be read proves nothing, so the detector must not
+    // claim straight alpha for it. A null buffer would otherwise be
+    // dereferenced.
+    QVERIFY(!versus::video::isStraightAlphaBgra(nullptr, source.size(), 2, 2, 8));
+    QVERIFY(!versus::video::isStraightAlphaBgra(source.data(), source.size(), 0, 2, 8));
+    QVERIFY(!versus::video::isStraightAlphaBgra(source.data(), source.size(), 2, 0, 8));
+    QVERIFY(!versus::video::isStraightAlphaBgra(source.data(), source.size(), -2, 2, 8));
+    QVERIFY(!versus::video::isStraightAlphaBgra(source.data(), 15, 2, 2, 8));
+
+    // Stride 7 is one byte short of a row of 2 BGRA pixels. Read correctly, at
+    // stride 8, this buffer is fully premultiplied and the detector says so.
+    // Walked at the claimed 7, the pixels land on bytes 0/4/7/11 and bytes 7..10
+    // read B=G=R=255 with A=0, which would be reported as straight alpha. So
+    // this assertion fails if the stride guard is dropped.
+    const std::vector<uint8_t> strideTrap = {
+        10, 20, 30, 40, 0, 0, 0, 255,
+        255, 255, 0, 255, 10, 10, 10, 100,
+    };
+    QVERIFY(!versus::video::isStraightAlphaBgra(strideTrap.data(), strideTrap.size(), 2, 2, 8));
+    QVERIFY(!versus::video::isStraightAlphaBgra(strideTrap.data(), strideTrap.size(), 2, 2, 7));
+
+    // Converting nothing is not an error, and a null buffer is ignored rather
+    // than dereferenced.
+    versus::video::unpremultiplyBgraInPlace(nullptr, 4);
+    std::vector<uint8_t> pixel = {50, 50, 50, 200};
+    versus::video::unpremultiplyBgraInPlace(pixel.data(), 0);
+    QCOMPARE(static_cast<int>(pixel[0]), 50);
 }
 
 QTEST_MAIN(TestSbsAlphaPack)
