@@ -56,6 +56,8 @@ namespace {
 using versus::video::alphaTrackDimensions;
 using versus::video::alphaVideoEncoderConfig;
 using versus::video::lqVideoEncoderConfig;
+using versus::video::packedFrameWidth;
+using versus::video::packedWidthFitsEncoder;
 using versus::video::primaryVideoEncoderConfig;
 using versus::video::supportsVp9AlphaTrack;
 using versus::video::usesVp9AlphaTrack;
@@ -653,6 +655,22 @@ const char *alphaPackingName(video::AlphaPacking packing) {
     }
 }
 
+// Names the geometry the selected encoder cannot encode.
+//
+// Two things matter to whoever reads it: the width that was actually asked for
+// (the packed one, not the base width in the config) and which encoder refused
+// it. Without both, the operator is left with the encoder's own generic
+// "No capable devices found".
+std::string packedGeometryErrorText(const video::EncoderConfig &config) {
+    return "Packed frame width " +
+        std::to_string(packedFrameWidth(config, config.width)) +
+        " exceeds the 4096-pixel limit of the selected " +
+        videoCodecName(config.codec) + " " +
+        hardwareEncoderLabel(config.preferredHardware) +
+        " encoder. Lower the resolution, turn alpha packing off, or select a codec whose "
+        "hardware encoder accepts the packed width.";
+}
+
 const char *connectionStateName(webrtc::ConnectionState state) {
     switch (state) {
         case webrtc::ConnectionState::Disconnected:
@@ -981,6 +999,34 @@ bool VersusApp::startCapture(VideoSourceMode mode, const std::string &sourceId) 
     bool alphaEncoderOk = false;
     {
         std::lock_guard<std::mutex> lock(videoSendMutex_);
+        // Packing doubles the width the primary encoder is handed, so the
+        // geometry has to be checked against the encoder that will receive it.
+        // A strict hardware selection has no software fallback, which makes a
+        // width past that encoder's limit a hard startup failure - and naming
+        // the geometry here is the only way to say which width and which
+        // encoder, because the encoder's own refusal ("No capable devices
+        // found") says neither.
+        if (!packedWidthFitsEncoder(packedFrameWidth(config, config.width),
+                                    config.codec,
+                                    config.preferredHardware)) {
+            const std::string geometryError = packedGeometryErrorText(config);
+            if (config.explicitEncoderSelection) {
+                {
+                    std::lock_guard<std::mutex> errorLock(captureErrorMutex_);
+                    lastCaptureError_ = geometryError;
+                }
+                spdlog::error("[App] {}", geometryError);
+                emitRuntimeEvent(geometryError, true);
+                windowCapture_.stopCapture();
+                spoutCapture_.stopCapture();
+                cameraCapture_.stopCapture();
+                return false;
+            }
+            // Auto is vendor-neutral by contract: it tries the other hardware
+            // encoders and then software, so a width only the preferred
+            // hardware cannot take is not a reason to refuse to start.
+            spdlog::warn("[App] {}", geometryError);
+        }
         if (!videoEncoder_.initialize(primaryConfig)) {
             const std::string requestedEncoder = videoEncoder_.requestedEncoderMode();
             const std::string encoderError =
@@ -1639,8 +1685,11 @@ StreamMetrics VersusApp::buildStreamMetricsSnapshot(
     metrics.width = lastSentWidth_.load(std::memory_order_relaxed);
     metrics.height = lastSentHeight_.load(std::memory_order_relaxed);
     if (metrics.width <= 0 || metrics.height <= 0) {
-        metrics.width = videoState.hqWidth;
-        metrics.height = videoState.hqHeight;
+        // Stands in for lastSentWidth_/Height_ before the first frame goes out,
+        // so it must be the same on-the-wire quantity those hold, not the base
+        // width the state keeps.
+        metrics.width = packedFrameWidth(videoState.config, videoState.hqWidth);
+        metrics.height = packedFrameWidth(videoState.config, videoState.hqHeight);
     }
     metrics.codec = videoState.codecName;
     metrics.encoder = videoState.encoderName;
@@ -3370,8 +3419,14 @@ void VersusApp::setupSignalingCallbacks() {
         // the color track in an ordinary browser viewer's media element.
         peerConfig.reserveAlphaTrack = peerConfig.enableAlphaTrack;
         peerConfig.initialAlpha = false;
-        peerConfig.videoWidth = std::max(1, videoState.config.width);
-        peerConfig.videoHeight = std::max(1, videoState.config.height);
+        // On-the-wire geometry, not base: these become the H.264 profile-level-id
+        // in the offer and the resolution the peer is told it will receive. In
+        // packed mode the encoder emits 2W while videoState.hqWidth stays BASE,
+        // so advertising hqWidth here would understate the frame - and would
+        // pick an H.264 level that cannot carry the macroblock count of a
+        // doubled frame.
+        peerConfig.videoWidth = std::max(1, packedFrameWidth(videoState.config, videoState.hqWidth));
+        peerConfig.videoHeight = std::max(1, packedFrameWidth(videoState.config, videoState.hqHeight));
         peerConfig.videoFps = std::max(1, videoState.config.frameRate);
         if (!peer->client->initialize(peerConfig)) {
             spdlog::error("[WebRTC] Failed to initialize peer session {}:{}", uuid, resolvedSession);
@@ -3776,6 +3831,23 @@ bool VersusApp::applyRuntimeVideoControl(int bitrateKbps,
             height = videoConfig_.height;
         }
         return true;
+    }
+
+    // A runtime resolution change can push the packed width past what the
+    // selected encoder accepts. Refuse the change before touching the running
+    // encoder, so the stream that is already working keeps working instead of
+    // being shut down for a reconfigure that cannot succeed.
+    if (requiresReinit &&
+        !packedWidthFitsEncoder(packedFrameWidth(nextConfig, nextConfig.width),
+                                nextConfig.codec,
+                                nextConfig.preferredHardware)) {
+        const std::string geometryError = packedGeometryErrorText(nextConfig);
+        if (nextConfig.explicitEncoderSelection) {
+            spdlog::error("[App] {}", geometryError);
+            emitRuntimeEvent(geometryError, true);
+            return false;
+        }
+        spdlog::warn("[App] {}", geometryError);
     }
 
     const auto previousConfig = videoConfig_;
@@ -4373,6 +4445,16 @@ void VersusApp::sendPeerDataInfo(const std::shared_ptr<PeerSession> &peer, bool 
                    : (peerWantsLq ? kLqBitrateKbps : videoState.config.bitrate));
     const int effectiveWidth = peerWantsLq ? kLqWidth : videoState.hqWidth;
     const int effectiveHeight = peerWantsLq ? kLqHeight : videoState.hqHeight;
+    // What the receiver decodes, which in packed mode is not what the state
+    // above holds: every state field stays BASE and packing doubles the width
+    // on the wire only. The LQ tier is a separate H.264 stream that never
+    // packs, so it reports its own (already effective) dimensions.
+    const int reportedWidth = peerWantsLq
+        ? effectiveWidth
+        : packedFrameWidth(videoState.config, effectiveWidth);
+    const int reportedHeight = peerWantsLq
+        ? effectiveHeight
+        : packedFrameWidth(videoState.config, effectiveHeight);
     const int effectiveFps = peerWantsLq ? kLqFps : videoState.config.frameRate;
     const StreamMetrics streamMetrics = buildStreamMetricsSnapshot(false);
     const double aggregateVideoKbps = streamMetrics.videoBitrateKbps;
@@ -4386,11 +4468,11 @@ void VersusApp::sendPeerDataInfo(const std::shared_ptr<PeerSession> &peer, bool 
     info["version"] = publisherVersionTag();
     info["maxviewers_url"] = maxViewers_.load(std::memory_order_relaxed);
     info["quality_url"] = effectiveBitrate;
-    info["width_url"] = effectiveWidth;
-    info["height_url"] = effectiveHeight;
+    info["width_url"] = reportedWidth;
+    info["height_url"] = reportedHeight;
     info["fps_url"] = effectiveFps;
-    info["video_init_width"] = effectiveWidth;
-    info["video_init_height"] = effectiveHeight;
+    info["video_init_width"] = reportedWidth;
+    info["video_init_height"] = reportedHeight;
     info["video_init_frameRate"] = effectiveFps;
     info["codec_url"] = peerWantsLq ? "H.264" : videoCodecName(videoState.config.codec);
     if (peerWantsLq) {
@@ -4431,7 +4513,7 @@ void VersusApp::sendPeerDataInfo(const std::shared_ptr<PeerSession> &peer, bool 
     info["additional_audio_source"] = additionalMicrophoneActive
         ? lifecycleState.activeMicrophoneSourceName
         : "none";
-    info["resolution"] = resolutionLabel(effectiveWidth, effectiveHeight);
+    info["resolution"] = resolutionLabel(reportedWidth, reportedHeight);
     info["video_bitrate_kbps"] = aggregateVideoKbps;
     info["audio_bitrate_kbps"] = aggregateAudioKbps;
     info["nacks_per_second"] = 0;
@@ -4482,8 +4564,8 @@ void VersusApp::sendPeerDataInfo(const std::shared_ptr<PeerSession> &peer, bool 
             {"video_kbps", aggregateVideoKbps},
             {"audio_kbps", aggregateAudioKbps},
             {"fps", sentFps},
-            {"width", effectiveWidth},
-            {"height", effectiveHeight},
+            {"width", reportedWidth},
+            {"height", reportedHeight},
             {"codec", peerWantsLq ? "H.264" : videoCodecName(videoState.config.codec)}};
         miniInfo["rot"] = roomOnlyTier;
         msg["miniInfo"] = miniInfo;
@@ -4503,8 +4585,9 @@ void VersusApp::sendPeerRemoteStats(const std::shared_ptr<PeerSession> &peer) {
     int height = lastSentHeight_.load(std::memory_order_relaxed);
     const VideoStateSnapshot videoState = videoStateSnapshot();
     if (width <= 0 || height <= 0) {
-        width = videoState.hqWidth;
-        height = videoState.hqHeight;
+        // Same quantity as lastSentWidth_/Height_ above: what went on the wire.
+        width = packedFrameWidth(videoState.config, videoState.hqWidth);
+        height = packedFrameWidth(videoState.config, videoState.hqHeight);
     }
 
     const StreamMetrics streamMetrics = buildStreamMetricsSnapshot(false);
@@ -6136,12 +6219,18 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
     bool haveLqPacket = false;
 
     const bool alphaWorkflowForFrame = !hqPeers.empty() && usesVp9AlphaTrack(videoConfig_);
+    // BASE geometry, because the alpha track's dimensions are derived from it
+    // and packing never applies to the alpha track.
     const int primaryFrameWidth = activeHqWidth_ > 0
         ? activeHqWidth_
         : std::max(2, videoConfig_.width & ~1);
     const int primaryFrameHeight = activeHqHeight_ > 0
         ? activeHqHeight_
         : std::max(2, videoConfig_.height & ~1);
+    // What the primary encoder actually emits, which is what a peer received
+    // and what lastSentWidth_/Height_ must therefore record.
+    const int primaryWireWidth = packedFrameWidth(videoConfig_, primaryFrameWidth);
+    const int primaryWireHeight = packedFrameWidth(videoConfig_, primaryFrameHeight);
     AlphaFrameAdmission alphaFrameAdmission;
     if (alphaWorkflowForFrame) {
         if (requestKeyframe) {
@@ -6675,8 +6764,8 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
                 peer->videoBytesSent.fetch_add(packet.data.size(), std::memory_order_relaxed);
                 peer->videoFramesSent.fetch_add(1, std::memory_order_relaxed);
                 advanceMonotonic(peer->lastPrimaryPtsSent, packet.pts);
-                sentWidth = primaryFrameWidth;
-                sentHeight = primaryFrameHeight;
+                sentWidth = primaryWireWidth;
+                sentHeight = primaryWireHeight;
                 if (packet.isKeyframe) {
                     sentKeyframe = true;
                     peer->waitingForKeyframe.store(false, std::memory_order_relaxed);
@@ -6697,8 +6786,8 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
                 completedPrimary.pipelineGeneration = admission->pipelineGeneration;
                 completedPrimary.sourceAdmissionSequence = admission->sequence;
                 completedPrimary.encodedSequence = primaryPacketSequence_;
-                completedPrimary.encodedWidth = primaryFrameWidth;
-                completedPrimary.encodedHeight = primaryFrameHeight;
+                completedPrimary.encodedWidth = primaryWireWidth;
+                completedPrimary.encodedHeight = primaryWireHeight;
                 if (auto pair = alphaFramePairer_.submitPrimary(std::move(completedPrimary))) {
                     completedAlphaPairs.push_back(std::move(*pair));
                 }
@@ -6885,8 +6974,8 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
             peer->videoBytesSent.fetch_add(primaryPacket.data.size(), std::memory_order_relaxed);
             peer->videoFramesSent.fetch_add(1, std::memory_order_relaxed);
             advanceMonotonic(peer->lastPrimaryPtsSent, primaryPacket.pts);
-            sentWidth = primaryFrameWidth;
-            sentHeight = primaryFrameHeight;
+            sentWidth = primaryWireWidth;
+            sentHeight = primaryWireHeight;
             if (primaryPacket.isKeyframe) {
                 sentKeyframe = true;
             }

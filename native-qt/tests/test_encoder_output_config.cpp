@@ -17,6 +17,8 @@ class TestEncoderOutputConfig : public QObject {
     void testPrimaryConfigUnchangedForNonePacking();
     void testAlphaConfigIsAlwaysVp9SoftwareKeyframeOnly();
     void testLqConfigNeverPacksAndIsH264();
+    void testPackedFrameWidthUsesEffectiveWidthNotConfigWidth();
+    void testH264NvencPackedWidthCeiling();
 };
 
 namespace {
@@ -130,6 +132,36 @@ void TestEncoderOutputConfig::testLqConfigNeverPacksAndIsH264() {
     QCOMPARE(lq.forceFfmpegNvenc, false);
     QCOMPARE(lq.ffmpegPath.empty(), true);
     QCOMPARE(lq.ffmpegOptions.empty(), true);
+}
+
+void TestEncoderOutputConfig::testPackedFrameWidthUsesEffectiveWidthNotConfigWidth() {
+    EncoderConfig config = baseConfig();
+
+    config.alphaPacking = AlphaPacking::None;
+    QCOMPARE(versus::video::packedFrameWidth(config, 1920), 1920);
+
+    config.alphaPacking = AlphaPacking::SideBySideHorizontal;
+    QCOMPARE(versus::video::packedFrameWidth(config, 1920), 3840);
+
+    // The effective width is the one about to be encoded, so a runtime
+    // resolution change is honoured even though config.width still says 1920.
+    // Reading config.width here would answer 3840.
+    QCOMPARE(versus::video::packedFrameWidth(config, 1280), 2560);
+}
+
+void TestEncoderOutputConfig::testH264NvencPackedWidthCeiling() {
+    // 3840 is a 1920-wide source packed, which h264_nvenc accepted.
+    QCOMPARE(versus::video::packedWidthFitsEncoder(3840, VideoCodec::H264, HardwareEncoder::NVENC),
+             true);
+    // 5120x1440 is what the measured Warudo source packs to; h264_nvenc rejects
+    // it with "No capable devices found" while hevc_nvenc and av1_nvenc accept
+    // the same size.
+    QCOMPARE(versus::video::packedWidthFitsEncoder(5120, VideoCodec::H264, HardwareEncoder::NVENC),
+             false);
+    QCOMPARE(versus::video::packedWidthFitsEncoder(5120, VideoCodec::H265, HardwareEncoder::NVENC),
+             true);
+    QCOMPARE(versus::video::packedWidthFitsEncoder(5120, VideoCodec::AV1, HardwareEncoder::NVENC),
+             true);
 }
 
 QTEST_MAIN(TestEncoderOutputConfig)

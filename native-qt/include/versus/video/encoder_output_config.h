@@ -26,6 +26,35 @@ inline bool supportsVp9AlphaTrack(VideoCodec codec) {
     return codec == VideoCodec::H264 || codec == VideoCodec::VP9;
 }
 
+// The on-the-wire width of the primary frame for `config` when the effective
+// (pre-pack) width is `effectiveWidth`.
+//
+// The effective width is a separate argument on purpose. Callers hold BASE
+// dimensions in their own state, so a signature that read config.width would
+// answer the wrong number after a runtime resolution change - and its shape
+// would invite a caller to pass a base width where an on-the-wire width is
+// meant. Only packing is applied here; the height is not affected by
+// SideBySideHorizontal.
+inline int packedFrameWidth(const EncoderConfig &config, int effectiveWidth) {
+    return packedWidth(effectiveWidth, config.alphaPacking);
+}
+
+// The widest frame H.264 NVENC was measured to accept. h264_nvenc encoded
+// 3840x1080 and rejected 5120x1440 with "No capable devices found", while
+// hevc_nvenc and av1_nvenc both accepted 5120x1440 on the same machine.
+//
+// This matters because packing doubles the width: a 2560x1418 Warudo sender
+// packs to 5120x1418, so packing at that source's native size rules H.264 NVENC
+// out entirely. Callers refuse that combination before initialising, because
+// the encoder's own refusal names neither the width nor the cause.
+inline bool packedWidthFitsEncoder(int packedW, VideoCodec codec, HardwareEncoder hw) {
+    constexpr int kMaxH264NvencWidth = 4096;
+    if (codec == VideoCodec::H264 && hw == HardwareEncoder::NVENC) {
+        return packedW <= kMaxH264NvencWidth;
+    }
+    return true;
+}
+
 // Reports whether this config asks for the dual-track alpha workflow at all:
 // alpha must be wanted AND the codec must be able to carry it.
 inline bool usesVp9AlphaTrack(const EncoderConfig &config) {
