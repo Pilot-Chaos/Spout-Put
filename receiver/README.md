@@ -85,10 +85,11 @@ essentially unaffected. Layout is therefore a free choice, and it was made on de
 - **Width budget.** A 1920x1080 base packs to 3840x1080 horizontally or 1920x2160 vertically.
   Both fit a 4096x2160 decoder envelope, but horizontal has margin on both axes while vertical
   sits exactly on the height limit. It also keeps the packed width at 3840, which still fits
-  H.264 NVENC's 4096-wide ceiling; a 2560-wide base would pack to 5120 and fail there.
-- **CTU alignment.** The horizontal seam lands on a CTU column boundary (a 1920-wide half is 240
-  64-px CTU columns, and the packed 3840-wide frame is 480), because the split is a whole number of
-  CTUs. A vertical seam at y=1080 cuts through a CTU row instead. Measured as immaterial under
+  H.264 NVENC's 4096-wide ceiling; a 2560-wide base would pack to 5120 and fail as horizontal (its
+  vertical form, 2560x2880, fits the width but not the 2160 height envelope).
+- **CTU alignment.** The horizontal seam is a whole number of 64-px CTU columns: a 1920-wide half is
+  30 such columns, and the packed 3840-wide frame is 60, so the seam at x=1920 lands on a CTU column
+  boundary. A vertical seam at y=1080 cuts through a CTU row instead. Measured as immaterial under
   frame-level CBR, but it is a small structural reason to prefer horizontal.
 
 Note that the two layouts are **not** interchangeable from a level-conformance standpoint even

@@ -81,10 +81,11 @@ The Windows installer adds an inbound UDP firewall rule for its installed execut
 
 ### Side-by-side (SBS) alpha packing
 
-`Alpha Packing` is the third transparency mode, and the only one that carries alpha through an
-ordinary decoder with **no receiver plugin**. It needs no `ffmpeg.exe` and no dual-track VP9: the
-receiver is an OBS shader filter, `receiver/sbs-alpha-unpack.shader`, applied to a source showing
-the stream. `receiver/README.md` has the wire convention and the OBS setup steps.
+`Alpha Packing` is the third transparency mode, and the only one that needs **no VDO.Ninja receiver
+plugin** — it carries alpha through an ordinary decoder, so any viewer can receive it. It needs no
+`ffmpeg.exe` and no dual-track VP9. Unpacking is done at the receiving end by an OBS shader filter,
+`receiver/sbs-alpha-unpack.shader`, which requires the third-party `obs-shaderfilter` plugin in the
+receiving OBS; `receiver/README.md` has the wire convention and the OBS setup steps.
 
 - **It is a global publish mode, not a per-viewer setting.** One encoded frame is fanned out to
   every HQ viewer, so each of them receives the packed frame — a 1920x1080 source is encoded as
@@ -101,22 +102,32 @@ the stream. `receiver/README.md` has the wire convention and the OBS setup steps
   forces fully transparent pixels to black; the shader does no colour maths for a current stream.
   Premultiplication is a property of the individual sender, not a Spout convention.
 - **Codec.** AV1 is the recommended default and is confirmed working in OBS Browser Source 32+;
-  H.264 NVENC is the universal fallback. AV1 gave the best alpha fidelity of the three on the
-  measured hard-edged capture, and H.264 was worst on every alpha axis and the slowest, but H.264
-  held the lowest worst-pixel alpha error on the soft-particle capture, so this is a measured
-  trade-off rather than one codec dominating. H.264 NVENC accepts at most **4096**
+  H.264 NVENC is the universal fallback. The ranking is content-dependent, so it is measured per
+  capture rather than fixed: AV1 gave the best alpha fidelity of the three on the measured hard-edged
+  capture, H.264 held the lowest worst-pixel alpha error on the soft-particle capture, and HEVC won
+  the quality axes on the full-screen semi-transparency capture while AV1 stayed the fastest overall
+  and H.264 was worst on the alpha tail in both. Check which metric a recommendation rests on. H.264
+  NVENC accepts at most **4096**
   pixels of width (`kMaxH264NvencWidth` in `native-qt/include/versus/video/encoder_output_config.h`),
   and packing doubles the width, so any base wider than 2048 cannot use H.264 NVENC at all — a
   2560-wide Warudo sender packs to 5120. Game Capture refuses that combination before starting the
   encoder instead of letting it fail as "No capable devices found"; HEVC and AV1 have no such limit.
 - **Straight-alpha contract and why horizontal.** Packing stacks the halves horizontally rather than
   vertically because it keeps the packed width at 3840 for a 1080p base, inside both a 4096-wide
-  H.264 NVENC limit and the decoder's width budget, and puts the seam on a CTU column boundary. The
-  two layouts were measured as quality-equivalent, so the choice is structural, not visual.
-- **Bitrate.** Cost depends on how much soft alpha the content really contains: a hard-edged
-  silhouette cutout costs almost nothing, while soft particles and glows are the expensive case.
-  `Packed Bitrate` can auto-scale the selected bitrate by 1.5x for the roughly doubled pixel count.
-  Measure your own content; the numbers behind this guidance are in
+  H.264 NVENC limit and the decoder's width budget, and puts the seam on a CTU column boundary
+  (30 columns in a 1920-wide half, 60 across the packed frame). The two layouts were measured as
+  quality-equivalent, so the choice is structural, not visual.
+- **Bitrate.** Cost depends on the content, not just on how much soft alpha it contains: a hard-edged
+  silhouette cutout costs almost nothing, soft particles and glows are the expensive case, and
+  full-screen semi-transparency measured worse still — on that capture the alpha half was still not
+  clean at 20000 kbps while VMAF reported 99.6 full-frame on the same encode. What drives the cost is
+  how much of the frame is covered by intermediate alpha levels and how those levels are distributed;
+  the share of partly-transparent pixels alone did not order the results. Treat those VMAF figures as
+  relative only: the capture that produced them came from a recorder that silently lost about 43% of
+  its frames, so no absolute VMAF number from it describes real-time 60 fps delivery — the per-pixel
+  alpha measurements are unaffected. `Packed Bitrate` can auto-scale the
+  selected bitrate by 1.5x for the roughly doubled pixel count. Measure your own content; the numbers
+  behind this guidance are in
   [the validation reports](docs/sbs-alpha-packing-research-2026-10-08.md).
 
 ### Recording a real Spout sender
@@ -130,8 +141,9 @@ synthetic fixture. Its source is `native-qt/tests/spout_record.cpp` and CMake bu
 receive call as the shipped capture path. Two operating notes from the reviewed host: discover the
 sender with a throwaway probe instance and release it before receiving, because probing on the
 receiving instance stops `IsUpdated()` from reporting the first attach and the recording then times
-out; and do not expect a true 60 fps recording, since a 12 s request at 60 fps produced 620 frames
-in 10.33 s (~51.7 fps effective) — request `--fps=45` when elapsed time must match playback.
+out; and do not expect a true 60 fps recording, since a 12 s request at 60 fps produced 620 frames —
+10.33 s of container timing, but recorded at about 51.7 fps effective, so the file plays roughly 14%
+fast. Request `--fps=45` when elapsed time must match playback.
 `spout_test_sender` is the synthetic sender used by the packaged workflows; `spout_record` is the
 recorder for a real one.
 
