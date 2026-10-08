@@ -1018,7 +1018,12 @@ bool VersusApp::startCapture(VideoSourceMode mode, const std::string &sourceId) 
             fallbackConfig.forceFfmpegNvenc = false;
 
             videoEncoder_.shutdown();
-            if (!videoEncoder_.initialize(fallbackConfig)) {
+            // The fallback switches codec, not geometry: it still hands the
+            // primary encoder a config derived through the packing seam, so the
+            // encoder width matches the doubled width the rest of the pipeline
+            // expects in packed mode. `fallbackConfig` itself stays BASE and is
+            // what gets stored back into videoConfig_.
+            if (!videoEncoder_.initialize(primaryVideoEncoderConfig(fallbackConfig))) {
                 spdlog::error("[App] H.264 fallback encoder failed to initialize after {} startup failure",
                               videoCodecName(selectedCodec));
                 windowCapture_.stopCapture();
@@ -1028,7 +1033,6 @@ bool VersusApp::startCapture(VideoSourceMode mode, const std::string &sourceId) 
             }
 
             config = fallbackConfig;
-            primaryConfig = fallbackConfig;
             videoConfig_ = fallbackConfig;
             updateRoomQualityDecisionForCodecLocked();
             emitRuntimeEvent(
@@ -1036,8 +1040,12 @@ bool VersusApp::startCapture(VideoSourceMode mode, const std::string &sourceId) 
                     " encoder failed to initialize; switched to H.264 fallback.",
                 false);
         }
-        activeHqWidth_ = std::max(2, primaryConfig.width & ~1);
-        activeHqHeight_ = std::max(2, primaryConfig.height & ~1);
+        // BASE dimensions, deliberately: `config` (not primaryConfig) is the only
+        // config in scope that reflects the effective pre-pack geometry, whether
+        // or not the H.264 fallback above replaced it. primaryConfig carries the
+        // doubled packed width and must never reach this assignment.
+        activeHqWidth_ = std::max(2, config.width & ~1);
+        activeHqHeight_ = std::max(2, config.height & ~1);
         hqAspectLocked_ = false;
         activeEncoderName = videoEncoder_.activeEncoderName();
 
@@ -6172,8 +6180,10 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
                              videoCodecName(videoConfig_.codec));
                 videoEncoder_.shutdown();
                 if (videoEncoder_.initialize(recoveryConfig)) {
-                    activeHqWidth_ = std::max(2, recoveryConfig.width & ~1);
-                    activeHqHeight_ = std::max(2, recoveryConfig.height & ~1);
+                    // BASE width: recoveryConfig carries the doubled packed width,
+                    // which is exactly what activeHq*_ must not record.
+                    activeHqWidth_ = std::max(2, videoConfig_.width & ~1);
+                    activeHqHeight_ = std::max(2, videoConfig_.height & ~1);
                     publishVideoStateSnapshotLocked();
                     softwareExternalEncodeFailCount_ = 0;
                     softwareExternalFailWindowStartMs_ = 0;
@@ -6206,7 +6216,10 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
             fallbackConfig.forceFfmpegNvenc = false;
 
             videoEncoder_.shutdown();
-            if (!videoEncoder_.initialize(fallbackConfig)) {
+            // Only the config handed to the encoder goes through the packing
+            // seam; fallbackConfig stays BASE because it is stored into
+            // videoConfig_ below.
+            if (!videoEncoder_.initialize(primaryVideoEncoderConfig(fallbackConfig))) {
                 spdlog::error("[App] {} but H.264 fallback initialization failed", reason);
                 return false;
             }
@@ -6334,7 +6347,9 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
                         video::EncoderConfig selfRecoveryConfig = videoConfig_;
                         selfRecoveryConfig.codec = video::VideoCodec::H264;
                         selfRecoveryConfig.enableAlpha = false;
-                        if (reinitAndCheck(selfRecoveryConfig, true, false, "Self-recovery reinit", "current")) {
+                        const video::EncoderConfig selfRecoveryEncodedConfig =
+                            primaryVideoEncoderConfig(selfRecoveryConfig);
+                        if (reinitAndCheck(selfRecoveryEncodedConfig, true, false, "Self-recovery reinit", "current")) {
                             hardwareRecoveryAttemptCount_++;
                             publishRecoveredConfig(selfRecoveryConfig);
                             pendingGlobalKeyframe_.store(true, std::memory_order_relaxed);
@@ -6366,8 +6381,10 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
                             candidateConfig.codec = video::VideoCodec::H264;
                             candidateConfig.enableAlpha = false;
                             candidateConfig.forceFfmpegNvenc = false;
+                            const video::EncoderConfig candidateEncodedConfig =
+                                primaryVideoEncoderConfig(candidateConfig);
 
-                            if (!reinitAndCheck(candidateConfig,
+                            if (!reinitAndCheck(candidateEncodedConfig,
                                                 true,
                                                 true,
                                                 "Alternate hardware recovery",
@@ -6397,7 +6414,7 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
                         fallbackConfig.forceFfmpegNvenc = false;
 
                         videoEncoder_.shutdown();
-                        if (videoEncoder_.initialize(fallbackConfig)) {
+                        if (videoEncoder_.initialize(primaryVideoEncoderConfig(fallbackConfig))) {
                             publishRecoveredConfig(fallbackConfig);
                             hardwareAutoFallbackTriggered_ = true;
                             hardwareRecoveryAttemptCount_ = 0;
@@ -9313,7 +9330,7 @@ bool VersusApp::fallbackToH264AfterRejectedVideoAnswer(const std::shared_ptr<Pee
         }
         clearAlphaEncodeQueues();
         shutdownLqEncoderLocked();
-        if (!videoEncoder_.initialize(fallbackConfig)) {
+        if (!videoEncoder_.initialize(primaryVideoEncoderConfig(fallbackConfig))) {
             spdlog::error("[App] Remote rejected {} video but H.264 fallback initialization failed",
                           videoCodecName(previousCodec));
             if (videoEncoder_.initialize(primaryVideoEncoderConfig(previousConfig))) {
