@@ -2509,6 +2509,9 @@ versus::video::EncoderConfig MainWindow::buildEncoderConfigFromUi(
         std::clamp(alphaBackgroundColor_.green(), 0, 255));
     config.alphaBackgroundBlue = static_cast<uint8_t>(
         std::clamp(alphaBackgroundColor_.blue(), 0, 255));
+    // No UI control requests packing yet; the field is defaulted here so the
+    // builder owns the value it hands to the encoder.
+    config.alphaPacking = versus::video::AlphaPacking::None;
 
     if (config.enableAlpha && !codecSupportsAlphaWorkflow(config.codec)) {
         config.enableAlpha = false;

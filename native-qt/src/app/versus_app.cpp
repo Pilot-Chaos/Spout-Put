@@ -631,6 +631,16 @@ const char *alphaBackgroundModeName(video::AlphaBackgroundMode mode) {
     }
 }
 
+const char *alphaPackingName(video::AlphaPacking packing) {
+    switch (packing) {
+        case video::AlphaPacking::SideBySideHorizontal:
+            return "side-by-side-horizontal";
+        case video::AlphaPacking::None:
+        default:
+            return "none";
+    }
+}
+
 const char *connectionStateName(webrtc::ConnectionState state) {
     switch (state) {
         case webrtc::ConnectionState::Disconnected:
@@ -2066,6 +2076,8 @@ std::string VersusApp::buildDiagnosticsJson() const {
     };
     root["video"] = {
         {"configured_width", videoState.config.width},
+        {"alpha_packing", alphaPackingName(videoState.config.alphaPacking)},
+        {"encode_width", video::packedWidth(videoState.config.width, videoState.config.alphaPacking)},
         {"configured_height", videoState.config.height},
         {"configured_fps", videoState.config.frameRate},
         {"configured_bitrate_kbps", videoState.config.bitrate},
