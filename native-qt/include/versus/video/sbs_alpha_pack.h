@@ -32,6 +32,39 @@ inline int packedWidth(int baseWidth, AlphaPacking packing) {
     return packing == AlphaPacking::SideBySideHorizontal ? baseWidth * 2 : baseWidth;
 }
 
+namespace detail {
+
+// Reports whether `src` can be read as `width` x `height` BGRA pixels with the
+// claimed `srcStride`.
+//
+// The packer and the straight-alpha detector sit at opposite ends of the same
+// packed/unpacked pipeline and must agree on what counts as a readable frame:
+// if they drifted, a sender could be classified against a different contract
+// than the packer accepts. The contract therefore lives here once and both
+// callers ask this function.
+inline bool isReadableBgraBuffer(const uint8_t *src,
+                                 std::size_t srcSize,
+                                 int width,
+                                 int height,
+                                 std::size_t srcStride) {
+    if (src == nullptr || width <= 0 || height <= 0) {
+        return false;
+    }
+    const std::size_t pixelBytes = static_cast<std::size_t>(width) * 4u;
+    if (srcStride < pixelBytes) {
+        return false;
+    }
+    const std::size_t rows = static_cast<std::size_t>(height);
+    // Reject a buffer that cannot hold stride * height without risking
+    // overflow on the multiply.
+    if (rows > srcSize / srcStride) {
+        return false;
+    }
+    return true;
+}
+
+}  // namespace detail
+
 // Packs a premultiplied BGRA frame into the side-by-side alpha layout that
 // receiver/sbs-alpha-unpack.shader expects:
 //
@@ -57,20 +90,12 @@ inline bool packSideBySideAlphaBgra(const uint8_t *src,
                                     int height,
                                     std::size_t srcStride,
                                     std::vector<uint8_t> &out) {
-    if (src == nullptr || width <= 0 || height <= 0) {
-        return false;
-    }
-    const std::size_t pixelBytes = static_cast<std::size_t>(width) * 4u;
-    if (srcStride < pixelBytes) {
-        return false;
-    }
-    const std::size_t rows = static_cast<std::size_t>(height);
-    // Reject a buffer that cannot hold stride * height without risking
-    // overflow on the multiply.
-    if (rows > srcSize / srcStride) {
+    if (!detail::isReadableBgraBuffer(src, srcSize, width, height, srcStride)) {
         return false;
     }
 
+    const std::size_t pixelBytes = static_cast<std::size_t>(width) * 4u;
+    const std::size_t rows = static_cast<std::size_t>(height);
     const std::size_t columns = static_cast<std::size_t>(width);
     const std::size_t packedStride = pixelBytes * 2u;
     out.resize(packedStride * rows);
@@ -127,21 +152,12 @@ inline bool isStraightAlphaBgra(const uint8_t *src,
                                 int width,
                                 int height,
                                 std::size_t srcStride) {
-    if (src == nullptr || width <= 0 || height <= 0) {
-        return false;
-    }
-    const std::size_t pixelBytes = static_cast<std::size_t>(width) * 4u;
-    if (srcStride < pixelBytes) {
-        return false;
-    }
-    const std::size_t rows = static_cast<std::size_t>(height);
-    // Reject a buffer that cannot hold stride * height without risking
-    // overflow on the multiply.
-    if (rows > srcSize / srcStride) {
+    if (!detail::isReadableBgraBuffer(src, srcSize, width, height, srcStride)) {
         return false;
     }
 
     const std::size_t columns = static_cast<std::size_t>(width);
+    const std::size_t rows = static_cast<std::size_t>(height);
     for (std::size_t y = 0; y < rows; ++y) {
         const uint8_t *row = src + y * srcStride;
         for (std::size_t x = 0; x < columns; ++x) {
