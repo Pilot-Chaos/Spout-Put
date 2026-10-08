@@ -56,6 +56,7 @@ namespace {
 using versus::video::alphaTrackDimensions;
 using versus::video::alphaVideoEncoderConfig;
 using versus::video::lqVideoEncoderConfig;
+using versus::video::packedFrameHeight;
 using versus::video::packedFrameWidth;
 using versus::video::packedWidthFitsEncoder;
 using versus::video::primaryVideoEncoderConfig;
@@ -1689,7 +1690,7 @@ StreamMetrics VersusApp::buildStreamMetricsSnapshot(
         // so it must be the same on-the-wire quantity those hold, not the base
         // width the state keeps.
         metrics.width = packedFrameWidth(videoState.config, videoState.hqWidth);
-        metrics.height = packedFrameWidth(videoState.config, videoState.hqHeight);
+        metrics.height = packedFrameHeight(videoState.config, videoState.hqHeight);
     }
     metrics.codec = videoState.codecName;
     metrics.encoder = videoState.encoderName;
@@ -3426,7 +3427,7 @@ void VersusApp::setupSignalingCallbacks() {
         // pick an H.264 level that cannot carry the macroblock count of a
         // doubled frame.
         peerConfig.videoWidth = std::max(1, packedFrameWidth(videoState.config, videoState.hqWidth));
-        peerConfig.videoHeight = std::max(1, packedFrameWidth(videoState.config, videoState.hqHeight));
+        peerConfig.videoHeight = std::max(1, packedFrameHeight(videoState.config, videoState.hqHeight));
         peerConfig.videoFps = std::max(1, videoState.config.frameRate);
         if (!peer->client->initialize(peerConfig)) {
             spdlog::error("[WebRTC] Failed to initialize peer session {}:{}", uuid, resolvedSession);
@@ -4454,7 +4455,7 @@ void VersusApp::sendPeerDataInfo(const std::shared_ptr<PeerSession> &peer, bool 
         : packedFrameWidth(videoState.config, effectiveWidth);
     const int reportedHeight = peerWantsLq
         ? effectiveHeight
-        : packedFrameWidth(videoState.config, effectiveHeight);
+        : packedFrameHeight(videoState.config, effectiveHeight);
     const int effectiveFps = peerWantsLq ? kLqFps : videoState.config.frameRate;
     const StreamMetrics streamMetrics = buildStreamMetricsSnapshot(false);
     const double aggregateVideoKbps = streamMetrics.videoBitrateKbps;
@@ -4587,7 +4588,7 @@ void VersusApp::sendPeerRemoteStats(const std::shared_ptr<PeerSession> &peer) {
     if (width <= 0 || height <= 0) {
         // Same quantity as lastSentWidth_/Height_ above: what went on the wire.
         width = packedFrameWidth(videoState.config, videoState.hqWidth);
-        height = packedFrameWidth(videoState.config, videoState.hqHeight);
+        height = packedFrameHeight(videoState.config, videoState.hqHeight);
     }
 
     const StreamMetrics streamMetrics = buildStreamMetricsSnapshot(false);
@@ -6230,7 +6231,7 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
     // What the primary encoder actually emits, which is what a peer received
     // and what lastSentWidth_/Height_ must therefore record.
     const int primaryWireWidth = packedFrameWidth(videoConfig_, primaryFrameWidth);
-    const int primaryWireHeight = packedFrameWidth(videoConfig_, primaryFrameHeight);
+    const int primaryWireHeight = packedFrameHeight(videoConfig_, primaryFrameHeight);
     AlphaFrameAdmission alphaFrameAdmission;
     if (alphaWorkflowForFrame) {
         if (requestKeyframe) {

@@ -18,6 +18,8 @@ class TestEncoderOutputConfig : public QObject {
     void testAlphaConfigIsAlwaysVp9SoftwareKeyframeOnly();
     void testLqConfigNeverPacksAndIsH264();
     void testPackedFrameWidthUsesEffectiveWidthNotConfigWidth();
+    void testPackedFrameHeightIsNeverPacked();
+    void testPackedFrameAxesAreAsymmetricUnderPacking();
     void testH264NvencPackedWidthCeiling();
 };
 
@@ -147,6 +149,30 @@ void TestEncoderOutputConfig::testPackedFrameWidthUsesEffectiveWidthNotConfigWid
     // resolution change is honoured even though config.width still says 1920.
     // Reading config.width here would answer 3840.
     QCOMPARE(versus::video::packedFrameWidth(config, 1280), 2560);
+}
+
+void TestEncoderOutputConfig::testPackedFrameHeightIsNeverPacked() {
+    EncoderConfig config = baseConfig();
+
+    // Packing is horizontal: it widens the frame and leaves the height alone.
+    // The height must follow the EFFECTIVE height, so it is not config.height.
+    config.alphaPacking = AlphaPacking::None;
+    QCOMPARE(versus::video::packedFrameHeight(config, 1080), 1080);
+
+    config.alphaPacking = AlphaPacking::SideBySideHorizontal;
+    QCOMPARE(versus::video::packedFrameHeight(config, 1080), 1080);
+    QCOMPARE(versus::video::packedFrameHeight(config, 720), 720);
+}
+
+void TestEncoderOutputConfig::testPackedFrameAxesAreAsymmetricUnderPacking() {
+    EncoderConfig config = baseConfig();
+    config.alphaPacking = AlphaPacking::SideBySideHorizontal;
+
+    // A 1920x1080 source goes on the wire as 3840x1080, not 3840x2160. Both
+    // axes are asserted together because the width-only cases above are what
+    // let a doubled height through.
+    QCOMPARE(versus::video::packedFrameWidth(config, 1920), 3840);
+    QCOMPARE(versus::video::packedFrameHeight(config, 1080), 1080);
 }
 
 void TestEncoderOutputConfig::testH264NvencPackedWidthCeiling() {

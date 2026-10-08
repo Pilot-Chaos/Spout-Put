@@ -17,8 +17,10 @@ namespace versus::video {
 // (unpacked) dimensions in their own state - videoConfig_.width/height and
 // activeHqWidth_/activeHqHeight_ are always base - and only the returned
 // primaryVideoEncoderConfig carries the doubled width. Every other site that
-// needs the on-the-wire width (peer reporting, receiver geometry) asks
-// packedWidth() directly.
+// needs on-the-wire geometry (peer reporting, receiver geometry) asks
+// packedFrameWidth() for the width and packedFrameHeight() for the height -
+// never packedWidth(), whose one int argument it doubles unconditionally and
+// which therefore cannot be handed a height at all.
 
 // Reports whether `codec` is a codec the dual-track alpha path can carry alpha
 // for. VP8, H265 and AV1 have no alpha track here.
@@ -34,9 +36,31 @@ inline bool supportsVp9AlphaTrack(VideoCodec codec) {
 // answer the wrong number after a runtime resolution change - and its shape
 // would invite a caller to pass a base width where an on-the-wire width is
 // meant. Only packing is applied here; the height is not affected by
-// SideBySideHorizontal.
+// SideBySideHorizontal, so that axis is answered by packedFrameHeight().
 inline int packedFrameWidth(const EncoderConfig &config, int effectiveWidth) {
     return packedWidth(effectiveWidth, config.alphaPacking);
+}
+
+// The on-the-wire HEIGHT of the primary frame for `config` when the effective
+// (pre-pack) height is `effectiveHeight`.
+//
+// This exists so the width-only asymmetry has a name and a home instead of
+// living in a comment. SideBySideHorizontal packs along X alone - the encoded
+// frame is 2W x H - but packedWidth() doubles ANY positive int it is given, so
+// a caller holding a height had no honest way to ask "what is the wire height?"
+// except by calling the one function that would answer 2H. That is not
+// hypothetical: every height site in versus_app.cpp did exactly that. This
+// entry point cannot.
+//
+// The effective height is a separate argument for the same reason it is on
+// packedFrameWidth: callers hold BASE dimensions in their own state, so a
+// signature that read config.height would answer the wrong number after a
+// runtime resolution change. `config` is taken - rather than dropped - so both
+// axes have the same shape and a future vertical packing mode has the field it
+// would branch on.
+inline int packedFrameHeight(const EncoderConfig &config, int effectiveHeight) {
+    (void)config;
+    return effectiveHeight;
 }
 
 // The widest frame H.264 NVENC was measured to accept. h264_nvenc encoded
