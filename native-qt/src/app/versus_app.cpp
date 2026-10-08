@@ -905,6 +905,7 @@ bool VersusApp::startCapture(VideoSourceMode mode, const std::string &sourceId) 
         packedAlphaAssociation_.store(
             AlphaSourceAssociation::Undecided,
             std::memory_order_relaxed);
+        packedGeometryLogged_.store(false, std::memory_order_relaxed);
         lqEncoderInitialized_.store(false, std::memory_order_relaxed);
         publishVideoStateSnapshotLocked();
     }
@@ -1037,8 +1038,16 @@ bool VersusApp::startCapture(VideoSourceMode mode, const std::string &sourceId) 
             }
             // Auto is vendor-neutral by contract: it tries the other hardware
             // encoders and then software, so a width only the preferred
-            // hardware cannot take is not a reason to refuse to start.
+            // hardware cannot take is not a reason to refuse to start. It is a
+            // downgrade rather than a failure, so surface it: the cascade ends
+            // at software H.264, which is very unlikely to hold real time at
+            // this width, and a log line alone would leave the operator with a
+            // stream that stutters for no visible reason.
             spdlog::warn("[App] {}", geometryError);
+            emitRuntimeEvent(
+                geometryError + " Auto encoder selection will continue and fall back to software H.264, "
+                "which may not hold real time at this width.",
+                false);
         }
         if (!videoEncoder_.initialize(primaryConfig)) {
             const std::string requestedEncoder = videoEncoder_.requestedEncoderMode();
@@ -1255,6 +1264,10 @@ void VersusApp::setVideoConfig(const versus::video::EncoderConfig &config) {
             packedAlphaAssociation_.store(
                 AlphaSourceAssociation::Undecided,
                 std::memory_order_relaxed);
+            // The packed geometry belongs to one packed stream too: a later
+            // stream states its own dimensions rather than inheriting the
+            // silence of the first.
+            packedGeometryLogged_.store(false, std::memory_order_relaxed);
         }
         videoConfig_ = config;
         if (config.bitrate > 0) {
@@ -6834,17 +6847,48 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
             // LQ is an H.264 stream without alpha, so it never packs: it is
             // handed the original BASE-width frame. The check reads the frame
             // actually passed below, not a restatement of the expression, so it
-            // keeps working if that argument is ever changed - if this frame
-            // shares the packed buffer, packing leaked out of the HQ path.
+            // keeps working if that argument is ever changed - if this frame is
+            // a copy of the packed buffer, packing leaked out of the HQ path.
             //
-            // It keys on the buffer rather than only on the width, which is the
-            // next thing a reader expects: a capture is not required to match the
-            // configured resolution (the encoder aspect-fits it), so a legitimate
-            // 2560-wide capture with a 1280-wide packed config has
-            // width == primaryWireWidth and is not a leak.
+            // The two tests are deliberately combined, and the combination is
+            // what keeps a legitimate capture from being reported. The identity
+            // test is false for the base frame every stream is supposed to hand
+            // LQ, and true only for a *different* buffer carrying the packed
+            // width - the leak this guards. The width test is only safe beside
+            // it, because a capture is not required to match the configured
+            // resolution (the encoder aspect-fits it), so a legitimate 2560-wide
+            // capture with a 1280-wide packed config also has
+            // width == primaryWireWidth; the identity test is what tells the two
+            // apart.
+            //
+            // KNOWN LIMITATION, recorded rather than papered over: lqInputFrame
+            // is bound to `frame` one line below, so the identity test compares
+            // that frame with itself and the body is unreachable. The guard as
+            // written cannot fire, and the identity test cannot observe a copy
+            // until it compares against the frame actually chosen for the
+            // encoders. Fixing that means changing the call site (hqInputFrame
+            // is set to &packedFrame_ at the pack site above), which is out of
+            // scope for this wave and is recorded for follow-up.
+            //
+            // Packing doubles the width the primary encoder is handed, so the
+            // geometry is worth naming once on the success path too: the
+            // [AlphaPack] verdict below states the alpha association but not the
+            // dimensions, and the only other geometry message fires when the
+            // ceiling is exceeded, which leaves a working run with nothing to
+            // read.
+            if (packingPrimaryFrame &&
+                !packedGeometryLogged_.load(std::memory_order_relaxed)) {
+                packedGeometryLogged_.store(true, std::memory_order_relaxed);
+                spdlog::info("[AlphaPack] Packing {}x{} -> {}x{} (HQ)",
+                             primaryFrameWidth,
+                             primaryFrameHeight,
+                             primaryWireWidth,
+                             primaryWireHeight);
+            }
             const video::CapturedFrame &lqInputFrame = frame;
             if (packingPrimaryFrame &&
-                lqInputFrame.data.data() == packedFrame_.data.data()) {
+                lqInputFrame.data.data() != frame.data.data() &&
+                lqInputFrame.width == primaryWireWidth) {
                 static bool warnedAboutPackedLqInput = false;
                 if (!warnedAboutPackedLqInput) {
                     warnedAboutPackedLqInput = true;

@@ -887,6 +887,12 @@ class VersusApp {
         Premultiplied,
     };
     std::atomic<AlphaSourceAssociation> packedAlphaAssociation_{AlphaSourceAssociation::Undecided};
+    // Whether the packed stream's geometry (base -> packed) has been stated once
+    // in the log. A positive success-path line, because the geometry only
+    // otherwise appears when the encoder ceiling is exceeded and a working run
+    // would have nothing to read. Reset with the alpha association, so a
+    // reconfigured packed stream states its own dimensions.
+    std::atomic<bool> packedGeometryLogged_{false};
     versus::audio::WindowAudioCaptureCore audioCapture_;
     versus::audio::AudioResamplerState primaryAudioResampler_;
     versus::audio::AudioResamplerState additionalAudioResampler_;

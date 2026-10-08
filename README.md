@@ -105,13 +105,20 @@ receiving OBS; `receiver/README.md` has the wire convention and the OBS setup st
   H.264 NVENC is the universal fallback. The ranking is content-dependent, so it is measured per
   capture rather than fixed: AV1 gave the best alpha fidelity of the three on the measured hard-edged
   capture, H.264 held the lowest worst-pixel alpha error on the soft-particle capture, and HEVC won
-  the quality axes on the full-screen semi-transparency capture while AV1 stayed the fastest overall
-  and H.264 was worst on the alpha tail in both. Check which metric a recommendation rests on. H.264
+  the quality axes on the full-screen semi-transparency capture, where H.264 was worst on the alpha
+  tail. Throughput is mixed in the same way and is deliberately not summarised: no codec was fastest
+  across the measured arms, so read the per-arm figures in
+  `docs/sbs-alpha-full-transparency-validation-2026-10-08.md:195-220` rather than a ranking. Check
+  which metric a recommendation rests on. H.264
   NVENC accepts at most **4096**
   pixels of width (`kMaxH264NvencWidth` in `native-qt/include/versus/video/encoder_output_config.h`),
   and packing doubles the width, so any base wider than 2048 cannot use H.264 NVENC at all — a
-  2560-wide Warudo sender packs to 5120. Game Capture refuses that combination before starting the
-  encoder instead of letting it fail as "No capable devices found"; HEVC and AV1 have no such limit.
+  2560-wide Warudo sender packs to 5120. With a **strict** encoder selection (NVENC, QuickSync, AMF
+  or Software chosen explicitly) Game Capture refuses that combination before starting the encoder
+  instead of letting it fail as "No capable devices found". With the default **Auto** selection it
+  does not refuse: it warns that the packed width exceeds the preferred encoder's limit and then
+  falls back through the other hardware encoders to software H.264, which has no 4096-wide limit but
+  is unlikely to hold real time at that width. HEVC and AV1 have no such limit.
 - **Straight-alpha contract and why horizontal.** Packing stacks the halves horizontally rather than
   vertically because it keeps the packed width at 3840 for a 1080p base, inside both a 4096-wide
   H.264 NVENC limit and the decoder's width budget, and puts the seam on a CTU column boundary
