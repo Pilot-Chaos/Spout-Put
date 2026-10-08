@@ -551,7 +551,14 @@ bool buildAspectFitAlphaPlane(const video::CapturedFrame &frame,
 
 bool compositeAlphaBackground(video::CapturedFrame &frame,
                               const video::EncoderConfig &config) {
+    // Packing carries alpha as pixels in the frame itself, and the receiver
+    // recovers it from the packed mask. Compositing here would flatten every
+    // pixel to opaque and the mask with it, so packing must win over a
+    // background mode no matter how the config was built - not only when it
+    // came from the UI, which clamps the mode itself. This guard also covers a
+    // future CLI flag or any other programmatic config.
     if (config.alphaBackgroundMode == video::AlphaBackgroundMode::None ||
+        config.alphaPacking != video::AlphaPacking::None ||
         config.enableAlpha ||
         frame.format != video::CapturedFrame::Format::BGRA ||
         frame.width <= 0 ||

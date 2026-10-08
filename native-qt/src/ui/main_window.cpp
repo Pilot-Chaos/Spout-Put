@@ -2620,6 +2620,18 @@ versus::video::EncoderConfig MainWindow::buildEncoderConfigFromUi(
     // config is built, because setVideoConfig() can be handed this state.
     if (config.alphaPacking != versus::video::AlphaPacking::None) {
         config.enableAlpha = false;
+        // The background fill has to be cleared with it. Packing forces
+        // enableAlpha false just above, and that is precisely the state
+        // compositeAlphaBackground() treats as "composite this frame": it runs
+        // whenever alphaBackgroundMode != None and enableAlpha is false, then
+        // writes pixel[3] = 255 on every pixel. A chroma or opaque choice left
+        // standing here therefore flattens the packed frame to fully opaque
+        // before it is ever split, silently destroying the transparency that
+        // packing exists to carry. Clearing it on the built config only (never
+        // on the persisted setting) keeps the config coherent - the packer and
+        // the user's intent both contradict a background mode while packing is
+        // on - while the user's choice still applies once packing is off.
+        config.alphaBackgroundMode = versus::video::AlphaBackgroundMode::None;
     }
 
     const QString encoderMode = encoderSelect_

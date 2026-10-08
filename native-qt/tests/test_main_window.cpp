@@ -290,6 +290,7 @@ private slots:
     void testAlphaWorkflowMessaging();
     void testAlphaPackingComboDefaultsOffAndRoundTrips();
     void testPackedBitrateAutoScaleAppliesAndClamps();
+    void testAlphaPackingForcesNoBackgroundCompositing();
 
 private:
     QTemporaryDir settingsDir_;
@@ -2470,6 +2471,60 @@ void TestMainWindow::testPackedBitrateAutoScaleAppliesAndClamps() {
     QCOMPARE(versus::ui::MainWindowTestAccess::selectedBitrateKbps(*window_),
              customBitrate->maximum());
     QCOMPARE(customBitrate->value(), 40000);
+}
+
+void TestMainWindow::testAlphaPackingForcesNoBackgroundCompositing() {
+    auto *packingCombo = versus::ui::MainWindowTestAccess::alphaPackingSelect(*window_);
+    auto *backgroundCombo = window_->findChild<QComboBox*>("alphaBackgroundModeSelect");
+    auto *alphaCheck = window_->findChild<QCheckBox*>("alphaWorkflowCheck");
+    QVERIFY(packingCombo != nullptr);
+    QVERIFY(backgroundCombo != nullptr);
+    QVERIFY(alphaCheck != nullptr);
+
+    const int chromaIndex = backgroundCombo->findData(QStringLiteral("chroma"));
+    QVERIFY(chromaIndex >= 0);
+
+    // The reachable defect state: a background fill was chosen for the
+    // dual-track workflow, the alpha checkbox is clear, and packing is on (or
+    // the app was relaunched with both persisted). Turning packing on only
+    // *disables* the background combo, so its persisted value is still chroma.
+    alphaCheck->setChecked(false);
+    backgroundCombo->setCurrentIndex(chromaIndex);
+    packingCombo->setCurrentIndex(0);
+    QCoreApplication::processEvents();
+
+    // Packing off: the user's background choice must reach the config
+    // unchanged, because with packing off nothing neutralises compositing.
+    versus::video::EncoderConfig config =
+        versus::ui::MainWindowTestAccess::buildEncoderConfigFromUi(*window_, 1920, 1080, 60, 12000);
+    QVERIFY(!config.enableAlpha);
+    QCOMPARE(config.alphaPacking, versus::video::AlphaPacking::None);
+    QCOMPARE(config.alphaBackgroundMode, versus::video::AlphaBackgroundMode::Chroma);
+
+    // Packing on: the built config must not claim a background mode. The
+    // compositor runs exactly when alphaBackgroundMode != None && !enableAlpha,
+    // which is the state packing forces, and it writes pixel[3] = 255 on every
+    // pixel - so leaving chroma here ships a fully opaque packed stream and
+    // destroys the transparency packing exists to carry.
+    packingCombo->setCurrentIndex(1);
+    QCoreApplication::processEvents();
+    config = versus::ui::MainWindowTestAccess::buildEncoderConfigFromUi(
+        *window_, 1920, 1080, 60, 12000);
+    QCOMPARE(config.alphaPacking, versus::video::AlphaPacking::SideBySideHorizontal);
+    QVERIFY(!config.enableAlpha);
+    QCOMPARE(config.alphaBackgroundMode, versus::video::AlphaBackgroundMode::None);
+
+    // The clamp is confined to the built config: the persisted choice stays put
+    // so it applies again the moment packing is switched off.
+    QSettings settings(QSettings::IniFormat, QSettings::UserScope, "VDO.Ninja", "Game Capture");
+    settings.sync();
+    QCOMPARE(settings.value("video/alphaBackgroundMode").toString(), QStringLiteral("chroma"));
+
+    packingCombo->setCurrentIndex(0);
+    QCoreApplication::processEvents();
+    config = versus::ui::MainWindowTestAccess::buildEncoderConfigFromUi(
+        *window_, 1920, 1080, 60, 12000);
+    QCOMPARE(config.alphaBackgroundMode, versus::video::AlphaBackgroundMode::Chroma);
 }
 
 QTEST_MAIN(TestMainWindow)
