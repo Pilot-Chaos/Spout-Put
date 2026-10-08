@@ -900,6 +900,11 @@ bool VersusApp::startCapture(VideoSourceMode mode, const std::string &sourceId) 
         softwareExternalEncodeFailCount_ = 0;
         softwareExternalFailWindowStartMs_ = 0;
         hqAspectLocked_ = false;
+        // A new capture is a new sender, so its alpha convention has to be
+        // detected again rather than inherited from the previous one.
+        packedAlphaAssociation_.store(
+            AlphaSourceAssociation::Undecided,
+            std::memory_order_relaxed);
         lqEncoderInitialized_.store(false, std::memory_order_relaxed);
         publishVideoStateSnapshotLocked();
     }
@@ -1243,6 +1248,14 @@ void VersusApp::setVideoConfig(const versus::video::EncoderConfig &config) {
     uint64_t committedGeneration = 0;
     {
         std::lock_guard<std::mutex> lock(videoSendMutex_);
+        if (videoConfig_.alphaPacking != config.alphaPacking) {
+            // The cached alpha convention belongs to one packed stream. A changed
+            // packing mode is a different stream, so classify the sender again
+            // instead of carrying a verdict across it.
+            packedAlphaAssociation_.store(
+                AlphaSourceAssociation::Undecided,
+                std::memory_order_relaxed);
+        }
         videoConfig_ = config;
         if (config.bitrate > 0) {
             configuredVideoBitrateKbps_.store(config.bitrate, std::memory_order_relaxed);
@@ -2038,6 +2051,22 @@ std::string VersusApp::buildDiagnosticsJson() const {
         }
     }
 
+    // The published alpha convention for the current packed stream, as decided
+    // from its first classifiable frame. null means no packed frame has been
+    // classified yet, which is not the same as "straight": reporting false there
+    // would claim a verdict the detector never reached.
+    nlohmann::json alphaSourcePremultiplied = nullptr;
+    switch (packedAlphaAssociation_.load(std::memory_order_relaxed)) {
+        case AlphaSourceAssociation::Straight:
+            alphaSourcePremultiplied = false;
+            break;
+        case AlphaSourceAssociation::Premultiplied:
+            alphaSourcePremultiplied = true;
+            break;
+        case AlphaSourceAssociation::Undecided:
+            break;
+    }
+
     root["app"] = {
         {"live", live_.load(std::memory_order_relaxed)},
         {"capturing", capturing_.load(std::memory_order_relaxed)},
@@ -2104,6 +2133,9 @@ std::string VersusApp::buildDiagnosticsJson() const {
         {"configured_width", videoState.config.width},
         {"alpha_packing", alphaPackingName(videoState.config.alphaPacking)},
         {"encode_width", video::packedWidth(videoState.config.width, videoState.config.alphaPacking)},
+        // Whether the packed stream's sender colour is premultiplied, cached for
+        // the stream. null until the first packed frame has been classified.
+        {"alpha_source_premultiplied", alphaSourcePremultiplied},
         {"configured_height", videoState.config.height},
         {"configured_fps", videoState.config.frameRate},
         {"configured_bitrate_kbps", videoState.config.bitrate},
@@ -6077,6 +6109,102 @@ void VersusApp::handlePeerDataMessage(const std::shared_ptr<PeerSession> &peer, 
     }
 }
 
+// Packs one captured frame into the reusable side-by-side alpha frame that the
+// HQ encoder is handed: 2W x H, colour on the left, greyscale alpha mask on the
+// right, colour half in the straight (unassociated) alpha wire format.
+//
+// The sender's association is decided once - from the first frame that can be
+// classified, not necessarily the first frame captured - and then cached for the
+// stream, so no single ambiguous frame can flip the convention mid-recording.
+//
+// Returns false, having logged, when the frame cannot be packed. The caller
+// must then drop the frame: an unpacked or half-built buffer would still be
+// accepted by the encoder, which sizes its conversion from its own config and
+// would silently rescale the wrong picture rather than reject it.
+bool VersusApp::packAlphaFrameForHq(const video::CapturedFrame &frame) {
+    if (frame.format != video::CapturedFrame::Format::BGRA) {
+        spdlog::error("[AlphaPack] Cannot pack a non-BGRA frame (format={}); dropping the frame",
+                      static_cast<int>(frame.format));
+        return false;
+    }
+
+    video::AlphaAssociation association = video::AlphaAssociation::Premultiplied;
+    bool decidedNow = false;
+    if (packedAlphaAssociation_.load(std::memory_order_relaxed) ==
+        AlphaSourceAssociation::Undecided) {
+        if (!video::detectAlphaAssociation(
+                frame.data.data(),
+                frame.data.size(),
+                frame.width,
+                frame.height,
+                static_cast<std::size_t>(frame.stride),
+                association)) {
+            // Nothing is cached here on purpose: an unreadable frame proves
+            // nothing, and caching the premultiplied default from one would
+            // divide a straight sender's colours for the rest of the stream.
+            spdlog::error(
+                "[AlphaPack] Cannot classify the alpha convention of an unreadable {}x{} frame "
+                "(stride={}, bytes={}); dropping it and retrying on the next frame",
+                frame.width,
+                frame.height,
+                frame.stride,
+                frame.data.size());
+            return false;
+        }
+        decidedNow = true;
+    } else {
+        association =
+            packedAlphaAssociation_.load(std::memory_order_relaxed) == AlphaSourceAssociation::Straight
+            ? video::AlphaAssociation::Straight
+            : video::AlphaAssociation::Premultiplied;
+    }
+
+    if (!video::packStraightAlphaSideBySideBgra(
+            frame.data.data(),
+            frame.data.size(),
+            frame.width,
+            frame.height,
+            static_cast<std::size_t>(frame.stride),
+            association,
+            packedFrame_.data)) {
+        spdlog::error(
+            "[AlphaPack] Side-by-side alpha packing failed for {}x{} (stride={}, bytes={}); dropping the frame",
+            frame.width,
+            frame.height,
+            frame.stride,
+            frame.data.size());
+        return false;
+    }
+
+    if (decidedNow) {
+        packedAlphaAssociation_.store(
+            association == video::AlphaAssociation::Straight
+                ? AlphaSourceAssociation::Straight
+                : AlphaSourceAssociation::Premultiplied,
+            std::memory_order_relaxed);
+        if (association == video::AlphaAssociation::Straight) {
+            spdlog::info(
+                "[AlphaPack] Captured sender is straight (unassociated) alpha; the packed colour half is copied unchanged");
+        } else {
+            // The one-sidedness of the detector is worth stating once per stream:
+            // this branch also covers a sender that merely never exceeded its own
+            // alpha, and dividing such a sender brightens its soft edges.
+            spdlog::warn(
+                "[AlphaPack] No captured pixel is brighter than its own alpha, which is only consistent with "
+                "premultiplied alpha (the detector is one-sided); un-premultiplying the packed colour half for this "
+                "stream. A straight-alpha sender whose partial pixels never exceed their alpha would be brightened "
+                "into halos by this choice");
+        }
+    }
+
+    packedFrame_.width = frame.width * 2;
+    packedFrame_.height = frame.height;
+    packedFrame_.stride = packedFrame_.width * 4;
+    packedFrame_.format = video::CapturedFrame::Format::BGRA;
+    packedFrame_.timestamp = frame.timestamp;
+    return true;
+}
+
 bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
                                         bool forceKeyframe,
                                         int64_t outputTimestamp) {
@@ -6232,6 +6360,15 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
     bool haveLqPacket = false;
 
     const bool alphaWorkflowForFrame = !hqPeers.empty() && usesVp9AlphaTrack(videoConfig_);
+    // Whether the primary stream packs this frame. This MUST read
+    // videoConfig_.alphaPacking, the app's BASE state: primaryVideoEncoderConfig()
+    // clears alphaPacking on the copy it returns, so a check against the config
+    // handed to the encoder would read None forever and packing would silently
+    // never happen. The alpha track is a property of the HQ stream alone, so the
+    // LQ encoder below never packs.
+    const bool packingPrimaryFrame =
+        !hqPeers.empty() &&
+        videoConfig_.alphaPacking == video::AlphaPacking::SideBySideHorizontal;
     // BASE geometry, because the alpha track's dimensions are derived from it
     // and packing never applies to the alpha track.
     const int primaryFrameWidth = activeHqWidth_ > 0
@@ -6348,6 +6485,22 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
             videoEncoder_.requestKeyframe();
         }
 
+        // The HQ encoder is handed the packed 2W x H frame when packing is on;
+        // every other consumer of `frame` in this function (the LQ encode, the
+        // frame trace, the send-side bookkeeping) keeps the original base-width
+        // frame.
+        const video::CapturedFrame *hqInputFrame = &frame;
+        if (packingPrimaryFrame) {
+            if (!packAlphaFrameForHq(frame)) {
+                // Dropping the frame is the only safe option: the encoder sizes
+                // its BGRA conversion from its own packed config and would
+                // silently rescale whatever it is handed, so a malformed buffer
+                // ships a wrong picture rather than failing.
+                return false;
+            }
+            hqInputFrame = &packedFrame_;
+        }
+
         const auto encodeStart = std::chrono::steady_clock::now();
         const bool hardwareEncodingBefore = videoEncoder_.isHardwareEncoderActive();
         const int64_t encoderSourceTimestamp = alphaFrameAdmission.valid()
@@ -6355,7 +6508,7 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
             : frameOutputTimestamp;
         detail::FrameTrace::instance().record("submit", &frame, encoderSourceTimestamp);
         const bool encodeOk = videoEncoder_.encodeWithSourceTimestamp(
-            frame,
+            *hqInputFrame,
             hqPacket,
             encoderSourceTimestamp);
         hqEncodeElapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -6678,9 +6831,33 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
             if (requestKeyframe) {
                 videoEncoderLq_.requestKeyframe();
             }
+            // LQ is an H.264 stream without alpha, so it never packs: it is
+            // handed the original BASE-width frame. The check reads the frame
+            // actually passed below, not a restatement of the expression, so it
+            // keeps working if that argument is ever changed - if this frame
+            // shares the packed buffer, packing leaked out of the HQ path.
+            //
+            // It keys on the buffer rather than only on the width, which is the
+            // next thing a reader expects: a capture is not required to match the
+            // configured resolution (the encoder aspect-fits it), so a legitimate
+            // 2560-wide capture with a 1280-wide packed config has
+            // width == primaryWireWidth and is not a leak.
+            const video::CapturedFrame &lqInputFrame = frame;
+            if (packingPrimaryFrame &&
+                lqInputFrame.data.data() == packedFrame_.data.data()) {
+                static bool warnedAboutPackedLqInput = false;
+                if (!warnedAboutPackedLqInput) {
+                    warnedAboutPackedLqInput = true;
+                    spdlog::error(
+                        "[AlphaPack] The LQ encoder was handed the packed frame ({} wide, packed HQ wire width {}); "
+                        "packing leaked into the LQ path",
+                        lqInputFrame.width,
+                        primaryWireWidth);
+                }
+            }
             const auto lqEncodeStart = std::chrono::steady_clock::now();
             if (videoEncoderLq_.encodeWithSourceTimestamp(
-                    frame,
+                    lqInputFrame,
                     lqPacket,
                     frameOutputTimestamp)) {
                 lqEncodeElapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(

@@ -439,6 +439,7 @@ class VersusApp {
         bool forceKeyframe,
         int64_t outputTimestamp = std::numeric_limits<int64_t>::min());
     bool adaptHqEncoderToFrameLocked(const versus::video::CapturedFrame &frame, int64_t nowMs);
+    bool packAlphaFrameForHq(const versus::video::CapturedFrame &frame);
     std::shared_ptr<const versus::video::CapturedFrame> getCachedVideoFrame();
     std::string makePeerKey(const std::string &uuid, const std::string &session) const;
     std::shared_ptr<PeerSession> findPeerSessionForSignalLocked(const std::string &uuid,
@@ -866,6 +867,26 @@ class VersusApp {
     versus::video::VideoEncoder videoEncoderLq_;
     versus::video::VideoEncoder videoEncoderAlpha_;
     std::vector<uint8_t> alphaGrayBuffer_;
+    // The frame handed to the HQ encoder in packed mode: 2W x H, colour on the
+    // left and the greyscale alpha mask on the right.
+    //
+    // It is a member, and its `data` vector is the reused packed buffer, because
+    // a per-frame CapturedFrame value would copy the whole 2W x H buffer - the
+    // per-frame allocation packing must not make. The packer resizes `data` only
+    // when the packed dimensions change.
+    versus::video::CapturedFrame packedFrame_;
+    // Whether the packed stream's sender emits associated (premultiplied)
+    // colour. One state for the whole class because it is decided once, from the
+    // first frame that can be classified, and then cached for the stream's
+    // lifetime - an ambiguous frame must not be able to flip the convention
+    // mid-recording. Reset when packing is reconfigured or capture restarts.
+    // Atomic because the diagnostics reader does not hold videoSendMutex_.
+    enum class AlphaSourceAssociation {
+        Undecided,
+        Straight,
+        Premultiplied,
+    };
+    std::atomic<AlphaSourceAssociation> packedAlphaAssociation_{AlphaSourceAssociation::Undecided};
     versus::audio::WindowAudioCaptureCore audioCapture_;
     versus::audio::AudioResamplerState primaryAudioResampler_;
     versus::audio::AudioResamplerState additionalAudioResampler_;

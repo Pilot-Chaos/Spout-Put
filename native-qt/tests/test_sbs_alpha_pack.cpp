@@ -7,18 +7,24 @@
 
 // The SBS packed frame is what the OBS shader in receiver/ expects:
 //   encoded frame = 2W x H
-//   LEFT  half (x = 0 .. W-1)     : colour, PREMULTIPLIED, copied unchanged
+//   LEFT  half (x = 0 .. W-1)     : colour, STRAIGHT (unassociated) alpha
 //   RIGHT half (x = W .. 2W-1)    : alpha mask as greyscale, R = G = B = alpha
 // The encoded frame is opaque, so the A byte is 255 on both halves. It is not
 // transmitted by an alpha-less codec; it exists so the buffer is unambiguous
 // if it is ever previewed or inspected.
+//
+// The colour half is straight alpha because the publisher normalises it: the
+// receiver shader multiplies colour by the mask and never un-premultiplies.
+// packSideBySideAlphaBgra() is the low-level primitive that copies whatever
+// colour it is handed; packStraightAlphaSideBySideBgra() is the publisher entry
+// point that produces the wire format, and it is the one the app calls.
 
 class TestSbsAlphaPack : public QObject {
     Q_OBJECT
 
   private slots:
     void testPacksColourLeftAndAlphaRight();
-    void testPreservesPremultipliedColourUnchanged();
+    void testPackerCopiesColourBytesVerbatim();
     void testHonoursSourceStridePadding();
     void testRejectsInvalidInput();
     void testPackedWidthDoublesOnlyWhenPacking();
@@ -27,6 +33,8 @@ class TestSbsAlphaPack : public QObject {
     void testDetectorHonoursSourceStride();
     void testUnpremultiplyLeavesTransparentPixelsUntouched();
     void testAlphaHelpersRejectInvalidInput();
+    void testDetectsOnlyProvenStraightAlpha();
+    void testPackedColourHalfIsStraightAlpha();
 };
 
 namespace {
@@ -93,7 +101,7 @@ void TestSbsAlphaPack::testPacksColourLeftAndAlphaRight() {
              byteAt(packed, 2, 0, packedWidth, kRed));
 }
 
-void TestSbsAlphaPack::testPreservesPremultipliedColourUnchanged() {
+void TestSbsAlphaPack::testPackerCopiesColourBytesVerbatim() {
     // A premultiplied edge pixel: dim colour at reduced alpha.
     // B=4, G=8, R=12, A=51 is roughly (20,40,60) at 20% opacity.
     const std::vector<uint8_t> source = {4, 8, 12, 51};
@@ -102,8 +110,10 @@ void TestSbsAlphaPack::testPreservesPremultipliedColourUnchanged() {
     QVERIFY(versus::video::packSideBySideAlphaBgra(
         source.data(), source.size(), 1, 1, 4, packed));
 
-    // Un-premultiplying is the receiver's job. The packer must NOT touch the
-    // colour, so the packed left half still reads exactly as the source did.
+    // This primitive is association-agnostic: it copies the colour bytes it is
+    // handed, for good or ill. Normalising to the straight-alpha wire format is
+    // the publisher's job and happens before this call, in
+    // packStraightAlphaSideBySideBgra(). The receiver never un-premultiplies.
     QCOMPARE(byteAt(packed, 0, 0, 2, kBlue), 4);
     QCOMPARE(byteAt(packed, 0, 0, 2, kGreen), 8);
     QCOMPARE(byteAt(packed, 0, 0, 2, kRed), 12);
@@ -255,7 +265,10 @@ void TestSbsAlphaPack::testUnpremultiplyLeavesTransparentPixelsUntouched() {
     QCOMPARE(static_cast<int>(over[0]), 255);
 
     // A fully transparent pixel with non-zero colour is meaningless to divide:
-    // the divisor is max(A, 1) = 1, so the pixel is left exactly as it was.
+    // the divisor is max(A, 1) = 1, so the pixel is left exactly as it was. The
+    // publisher path does not rely on this: packStraightAlphaSideBySideBgra()
+    // forces such pixels to black itself, because black under zero alpha is the
+    // wire convention and the colour there is unobservable.
     std::vector<uint8_t> transparent = {77, 88, 99, 0};
     versus::video::unpremultiplyBgraInPlace(transparent.data(), 1);
     QCOMPARE(static_cast<int>(transparent[0]), 77);
@@ -294,6 +307,129 @@ void TestSbsAlphaPack::testAlphaHelpersRejectInvalidInput() {
     std::vector<uint8_t> pixel = {50, 50, 50, 200};
     versus::video::unpremultiplyBgraInPlace(pixel.data(), 0);
     QCOMPARE(static_cast<int>(pixel[0]), 50);
+}
+
+void TestSbsAlphaPack::testDetectsOnlyProvenStraightAlpha() {
+    using versus::video::AlphaAssociation;
+    using versus::video::detectAlphaAssociation;
+
+    // One pixel with max(R,G,B) > A proves straight alpha.
+    const std::vector<uint8_t> violation = {10, 10, 10, 100, 200, 200, 200, 100};
+    AlphaAssociation verdict = AlphaAssociation::Premultiplied;
+    QVERIFY(detectAlphaAssociation(violation.data(), violation.size(), 2, 1, 8, verdict));
+    QCOMPARE(static_cast<int>(verdict), static_cast<int>(AlphaAssociation::Straight));
+
+    // No violation is only CONSISTENT with premultiplied alpha: the detector is
+    // one-sided, so the publisher defaults to un-premultiplying. That default is
+    // what the app caches for the stream, and it carries the residual risk.
+    const std::vector<uint8_t> compliant = {50, 50, 50, 100, 50, 50, 50, 100};
+    verdict = AlphaAssociation::Straight;
+    QVERIFY(detectAlphaAssociation(compliant.data(), compliant.size(), 2, 1, 8, verdict));
+    QCOMPARE(static_cast<int>(verdict), static_cast<int>(AlphaAssociation::Premultiplied));
+
+    // The measured Warudo background - every pixel A = 0, RGB = 0 - is
+    // consistent with premultiplied too, so a packed stream whose first frame is
+    // one of those is un-premultiplied (a no-op for black).
+    const std::vector<uint8_t> transparentBlack = {0, 0, 0, 0, 0, 0, 0, 0};
+    verdict = AlphaAssociation::Straight;
+    QVERIFY(detectAlphaAssociation(transparentBlack.data(), transparentBlack.size(), 2, 1, 8, verdict));
+    QCOMPARE(static_cast<int>(verdict), static_cast<int>(AlphaAssociation::Premultiplied));
+
+    // A frame that cannot be read proves nothing, so it must report failure
+    // rather than a verdict. The publisher caches only on success: caching
+    // "premultiplied" from an unreadable frame would divide a straight sender's
+    // colours for the rest of the recording and produce bright halos.
+    verdict = AlphaAssociation::Straight;
+    QVERIFY(!detectAlphaAssociation(nullptr, compliant.size(), 2, 1, 8, verdict));
+    QCOMPARE(static_cast<int>(verdict), static_cast<int>(AlphaAssociation::Straight));
+    // Two rows at stride 8 need 16 bytes; 15 cannot hold them.
+    QVERIFY(!detectAlphaAssociation(compliant.data(), 15, 2, 2, 8, verdict));
+    QCOMPARE(static_cast<int>(verdict), static_cast<int>(AlphaAssociation::Straight));
+    QVERIFY(!detectAlphaAssociation(compliant.data(), compliant.size(), 0, 1, 8, verdict));
+    QCOMPARE(static_cast<int>(verdict), static_cast<int>(AlphaAssociation::Straight));
+}
+
+void TestSbsAlphaPack::testPackedColourHalfIsStraightAlpha() {
+    using versus::video::AlphaAssociation;
+    using versus::video::packStraightAlphaSideBySideBgra;
+
+    // The wire format is straight (unassociated) alpha, so a premultiplied
+    // sender is divided by its own alpha before packing. 50 * 255 / 200 = 63
+    // (truncated), and the opaque pixel is untouched.
+    const std::vector<uint8_t> premultiplied = {
+        50, 50, 50, 200,
+        10, 20, 30, 255,
+    };
+    std::vector<uint8_t> packed;
+    QVERIFY(packStraightAlphaSideBySideBgra(
+        premultiplied.data(), premultiplied.size(), 2, 1, 8,
+        AlphaAssociation::Premultiplied, packed));
+
+    constexpr int packedWidth = 4;
+    QCOMPARE(byteAt(packed, 0, 0, packedWidth, kBlue), 63);
+    QCOMPARE(byteAt(packed, 0, 0, packedWidth, kGreen), 63);
+    QCOMPARE(byteAt(packed, 0, 0, packedWidth, kRed), 63);
+    QCOMPARE(byteAt(packed, 1, 0, packedWidth, kBlue), 10);
+    QCOMPARE(byteAt(packed, 1, 0, packedWidth, kGreen), 20);
+    QCOMPARE(byteAt(packed, 1, 0, packedWidth, kRed), 30);
+
+    // The mask half still carries the source alpha, greyscale and aligned.
+    QCOMPARE(byteAt(packed, 2, 0, packedWidth, kRed), 200);
+    QCOMPARE(byteAt(packed, 3, 0, packedWidth, kRed), 255);
+    QCOMPARE(byteAt(packed, 2, 0, packedWidth, kBlue),
+             byteAt(packed, 2, 0, packedWidth, kRed));
+
+    // Both halves are opaque, as the wire format requires.
+    QCOMPARE(byteAt(packed, 0, 0, packedWidth, kAlpha), 255);
+    QCOMPARE(byteAt(packed, 2, 0, packedWidth, kAlpha), 255);
+
+    // A straight sender's partial pixel must be copied, not divided: dividing a
+    // straight pixel by its alpha is exactly what brightens soft edges into
+    // halos. B=50 with A=100 would otherwise become 127.
+    const std::vector<uint8_t> straight = {50, 60, 70, 100};
+    QVERIFY(packStraightAlphaSideBySideBgra(
+        straight.data(), straight.size(), 1, 1, 4,
+        AlphaAssociation::Straight, packed));
+    QCOMPARE(byteAt(packed, 0, 0, 2, kBlue), 50);
+    QCOMPARE(byteAt(packed, 0, 0, 2, kGreen), 60);
+    QCOMPARE(byteAt(packed, 0, 0, 2, kRed), 70);
+    QCOMPARE(byteAt(packed, 1, 0, 2, kRed), 100);
+
+    // Fully transparent pixels are forced to black under BOTH conventions. Real
+    // captures were measured carrying non-zero colour under A == 0 (3,066,462
+    // such pixels in one capture, 60,227 in another), the colour is unobservable
+    // there, and black under zero alpha is the wire convention the receiver
+    // shader expects - so leaving stray colour in would only cost bitrate.
+    const std::vector<uint8_t> strayColour = {77, 88, 99, 0};
+    QVERIFY(packStraightAlphaSideBySideBgra(
+        strayColour.data(), strayColour.size(), 1, 1, 4,
+        AlphaAssociation::Straight, packed));
+    QCOMPARE(byteAt(packed, 0, 0, 2, kBlue), 0);
+    QCOMPARE(byteAt(packed, 0, 0, 2, kGreen), 0);
+    QCOMPARE(byteAt(packed, 0, 0, 2, kRed), 0);
+    QCOMPARE(byteAt(packed, 1, 0, 2, kRed), 0);
+
+    QVERIFY(packStraightAlphaSideBySideBgra(
+        strayColour.data(), strayColour.size(), 1, 1, 4,
+        AlphaAssociation::Premultiplied, packed));
+    QCOMPARE(byteAt(packed, 0, 0, 2, kBlue), 0);
+    QCOMPARE(byteAt(packed, 0, 0, 2, kGreen), 0);
+    QCOMPARE(byteAt(packed, 0, 0, 2, kRed), 0);
+
+    // An unreadable frame fails without writing: the caller drops it rather than
+    // sending a malformed packed frame.
+    packed.assign(8, 0xAB);
+    QVERIFY(!packStraightAlphaSideBySideBgra(
+        nullptr, premultiplied.size(), 2, 1, 8,
+        AlphaAssociation::Premultiplied, packed));
+    QCOMPARE(packed.size(), static_cast<size_t>(8));
+    QCOMPARE(static_cast<int>(packed[0]), 0xAB);
+    // Two rows at stride 8 need 16 bytes; 15 cannot hold them.
+    QVERIFY(!packStraightAlphaSideBySideBgra(
+        premultiplied.data(), 15, 2, 2, 8,
+        AlphaAssociation::Premultiplied, packed));
+    QCOMPARE(packed.size(), static_cast<size_t>(8));
+    QCOMPARE(static_cast<int>(packed[0]), 0xAB);
 }
 
 QTEST_MAIN(TestSbsAlphaPack)
