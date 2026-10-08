@@ -1,0 +1,137 @@
+#pragma once
+
+#include <algorithm>
+#include <cstdint>
+#include <utility>
+
+#include "versus/video/sbs_alpha_pack.h"
+#include "versus/video/video_encoder.h"
+
+namespace versus::video {
+
+// Derivation of the concrete EncoderConfig handed to a VideoEncoder, kept as a
+// free function so the rules below can be gated by tests rather than reasoned
+// about inside versus_app.cpp.
+//
+// This is the ONE boundary where alpha packing is applied. Callers keep BASE
+// (unpacked) dimensions in their own state - videoConfig_.width/height and
+// activeHqWidth_/activeHqHeight_ are always base - and only the returned
+// primaryVideoEncoderConfig carries the doubled width. Every other site that
+// needs the on-the-wire width (peer reporting, receiver geometry) asks
+// packedWidth() directly.
+
+// Reports whether `codec` is a codec the dual-track alpha path can carry alpha
+// for. VP8, H265 and AV1 have no alpha track here.
+inline bool supportsVp9AlphaTrack(VideoCodec codec) {
+    return codec == VideoCodec::H264 || codec == VideoCodec::VP9;
+}
+
+// Reports whether this config asks for the dual-track alpha workflow at all:
+// alpha must be wanted AND the codec must be able to carry it.
+inline bool usesVp9AlphaTrack(const EncoderConfig &config) {
+    return config.enableAlpha && supportsVp9AlphaTrack(config.codec);
+}
+
+// Dimensions for the alpha track, derived from the PRIMARY (base) dimensions
+// rather than from config.width, because the caller may be asking before or
+// after packing has been applied to a config.
+//
+// Both dimensions are forced even and at least 2, which the 4:2:0 chroma
+// layouts of the alpha encoders require. The H.264-with-alpha "recovery" cases
+// additionally shrink the alpha track, since H.264 needs a separate encoder
+// there and full-resolution alpha would cost more than it carries.
+inline std::pair<int, int> alphaTrackDimensions(const EncoderConfig &config,
+                                                int primaryWidth,
+                                                int primaryHeight) {
+    int width = std::max(2, primaryWidth & ~1);
+    int height = std::max(2, primaryHeight & ~1);
+    const int64_t pixels = static_cast<int64_t>(width) * static_cast<int64_t>(height);
+    if (config.codec == VideoCodec::H264 &&
+        config.enableAlpha &&
+        pixels >= (3840LL * 2160LL)) {
+        width = std::max(2, (width / 4) & ~1);
+        height = std::max(2, (height / 4) & ~1);
+    } else if (config.codec == VideoCodec::H264 &&
+        config.enableAlpha &&
+        config.frameRate >= 50 &&
+        pixels > (1280LL * 720LL)) {
+        width = std::max(2, (width / 2) & ~1);
+        height = std::max(2, (height / 2) & ~1);
+    }
+    return {width, height};
+}
+
+// The config for the primary (colour) encoder.
+//
+// Packing is applied HERE and only here, and the request is then cleared, so
+// running this function twice can never produce a 4W-wide frame. The returned
+// config is what the encoder sees; it is the only config that carries the
+// doubled width.
+inline EncoderConfig primaryVideoEncoderConfig(EncoderConfig config) {
+    config.width = packedWidth(config.width, config.alphaPacking);
+    config.alphaPacking = AlphaPacking::None;
+
+    if (usesVp9AlphaTrack(config)) {
+        // Dual-track alpha sends color and alpha through separate encoders.
+        // The primary can be VP9 or H.264; the alpha mask is always VP9.
+        config.requireEveryFrameKeyframe = config.codec == VideoCodec::VP9;
+        config.enableAlpha = false;
+    }
+    return config;
+}
+
+// The config for the dedicated VP9 alpha-track encoder.
+//
+// The alpha track is never packed: it IS the transparency channel, so packing
+// it would be meaningless. It is always VP9 (the only codec here whose every
+// packet the receiver can decode independently), always software (hardware VP9
+// alpha is not reliably available), and always every-frame-keyframe so that
+// startup and recovery never depend on a packet the viewer missed.
+inline EncoderConfig alphaVideoEncoderConfig(EncoderConfig config) {
+    const auto [alphaWidth, alphaHeight] = alphaTrackDimensions(config, config.width, config.height);
+    config.codec = VideoCodec::VP9;
+    config.enableAlpha = true;
+    config.requireEveryFrameKeyframe = true;
+    config.width = alphaWidth;
+    config.height = alphaHeight;
+    config.bitrate = std::max(500, config.bitrate / 4);
+    config.minBitrate = std::max(250, config.bitrate / 2);
+    config.maxBitrate = std::max(config.bitrate + 1000, (config.bitrate * 3) / 2);
+    config.preferredHardware = HardwareEncoder::None;
+    return config;
+}
+
+// The config for the low-quality room-quality tier.
+//
+// Every field the old inline construction left alone is inherited from
+// `baseConfig` unchanged; only the fields below are overridden. LQ is a
+// separate H.264 stream, so it neither packs nor carries alpha: enableAlpha is
+// cleared deliberately rather than inherited, because an LQ stream must never
+// be asked to carry transparency it cannot encode and the alpha workflow is a
+// property of the HQ stream alone.
+inline EncoderConfig lqVideoEncoderConfig(const EncoderConfig &baseConfig,
+                                          int lqWidth,
+                                          int lqHeight,
+                                          int lqFps,
+                                          int lqBitrateKbps) {
+    EncoderConfig config = baseConfig;
+    config.codec = VideoCodec::H264;
+    config.preferredHardware = HardwareEncoder::None;
+    config.forceFfmpegNvenc = false;
+    config.ffmpegPath.clear();
+    config.ffmpegOptions.clear();
+    config.width = lqWidth;
+    config.height = lqHeight;
+    config.frameRate = lqFps;
+    config.bitrate = lqBitrateKbps;
+    config.minBitrate = 1000;
+    config.maxBitrate = 3000;
+    config.gopSize = 30;
+    config.bFrames = 0;
+    config.lowLatency = true;
+    config.alphaPacking = AlphaPacking::None;
+    config.enableAlpha = false;
+    return config;
+}
+
+}  // namespace versus::video

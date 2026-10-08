@@ -517,6 +517,13 @@ if(VERSUS_BUILD_TESTS)
     add_test(NAME SbsAlphaPackTest COMMAND test_sbs_alpha_pack)
     versus_set_qt_test_environment(SbsAlphaPackTest)
 
+    # Gate: encoder-config derivation, and packing applied exactly once
+    add_executable(test_encoder_output_config tests/test_encoder_output_config.cpp)
+    set_target_properties(test_encoder_output_config PROPERTIES AUTOMOC ON)
+    target_link_libraries(test_encoder_output_config PRIVATE versus-lib Qt6::Test)
+    add_test(NAME EncoderOutputConfigTest COMMAND test_encoder_output_config)
+    versus_set_qt_test_environment(EncoderOutputConfigTest)
+
     # Test: VDO signaling helpers
     add_executable(test_vdo_signaling tests/test_vdo_signaling.cpp)
     set_target_properties(test_vdo_signaling PROPERTIES AUTOMOC ON)

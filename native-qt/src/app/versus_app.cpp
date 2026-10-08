@@ -8,6 +8,7 @@
 
 #include "versus/audio/audio_format_converter.h"
 #include "versus/video/aspect_fit.h"
+#include "versus/video/encoder_output_config.h"
 
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
@@ -47,6 +48,17 @@ std::string sha256Hex(const std::string &value) {
 }  // namespace detail
 
 namespace {
+
+// The encoder-config derivation rules used to live here. They moved to
+// versus/video/encoder_output_config.h when the packed alpha mode made them
+// worth gating directly; these declarations keep every existing call site in
+// this file unchanged.
+using versus::video::alphaTrackDimensions;
+using versus::video::alphaVideoEncoderConfig;
+using versus::video::lqVideoEncoderConfig;
+using versus::video::primaryVideoEncoderConfig;
+using versus::video::supportsVp9AlphaTrack;
+using versus::video::usesVp9AlphaTrack;
 
 #ifndef APP_VERSION
 #define APP_VERSION "dev"
@@ -730,57 +742,6 @@ webrtc::PeerConfig::VideoCodec toPeerVideoCodec(video::VideoCodec codec) {
         default:
             return webrtc::PeerConfig::VideoCodec::H264;
     }
-}
-
-bool supportsVp9AlphaTrack(video::VideoCodec codec) {
-    return codec == video::VideoCodec::H264 || codec == video::VideoCodec::VP9;
-}
-
-bool usesVp9AlphaTrack(const video::EncoderConfig &config) {
-    return config.enableAlpha && supportsVp9AlphaTrack(config.codec);
-}
-
-std::pair<int, int> alphaTrackDimensions(const video::EncoderConfig &config, int primaryWidth, int primaryHeight) {
-    int width = std::max(2, primaryWidth & ~1);
-    int height = std::max(2, primaryHeight & ~1);
-    const int64_t pixels = static_cast<int64_t>(width) * static_cast<int64_t>(height);
-    if (config.codec == video::VideoCodec::H264 &&
-        config.enableAlpha &&
-        pixels >= (3840LL * 2160LL)) {
-        width = std::max(2, (width / 4) & ~1);
-        height = std::max(2, (height / 4) & ~1);
-    } else if (config.codec == video::VideoCodec::H264 &&
-        config.enableAlpha &&
-        config.frameRate >= 50 &&
-        pixels > (1280LL * 720LL)) {
-        width = std::max(2, (width / 2) & ~1);
-        height = std::max(2, (height / 2) & ~1);
-    }
-    return {width, height};
-}
-
-video::EncoderConfig primaryVideoEncoderConfig(video::EncoderConfig config) {
-    if (usesVp9AlphaTrack(config)) {
-        // Dual-track alpha sends color and alpha through separate encoders.
-        // The primary can be VP9 or H.264; the alpha mask is always VP9.
-        config.requireEveryFrameKeyframe = config.codec == video::VideoCodec::VP9;
-        config.enableAlpha = false;
-    }
-    return config;
-}
-
-video::EncoderConfig alphaVideoEncoderConfig(video::EncoderConfig config) {
-    const auto [alphaWidth, alphaHeight] = alphaTrackDimensions(config, config.width, config.height);
-    config.codec = video::VideoCodec::VP9;
-    config.enableAlpha = true;
-    config.requireEveryFrameKeyframe = true;
-    config.width = alphaWidth;
-    config.height = alphaHeight;
-    config.bitrate = std::max(500, config.bitrate / 4);
-    config.minBitrate = std::max(250, config.bitrate / 2);
-    config.maxBitrate = std::max(config.bitrate + 1000, (config.bitrate * 3) / 2);
-    config.preferredHardware = video::HardwareEncoder::None;
-    return config;
 }
 
 }  // namespace
@@ -4326,21 +4287,8 @@ bool VersusApp::ensureLqEncoderInitializedLocked() {
         return false;
     }
 
-    video::EncoderConfig lqConfig = videoConfig_;
-    lqConfig.codec = video::VideoCodec::H264;
-    lqConfig.preferredHardware = video::HardwareEncoder::None;
-    lqConfig.forceFfmpegNvenc = false;
-    lqConfig.ffmpegPath.clear();
-    lqConfig.ffmpegOptions.clear();
-    lqConfig.width = kLqWidth;
-    lqConfig.height = kLqHeight;
-    lqConfig.frameRate = kLqFps;
-    lqConfig.bitrate = kLqBitrateKbps;
-    lqConfig.minBitrate = 1000;
-    lqConfig.maxBitrate = 3000;
-    lqConfig.gopSize = 30;
-    lqConfig.bFrames = 0;
-    lqConfig.lowLatency = true;
+    const video::EncoderConfig lqConfig =
+        lqVideoEncoderConfig(videoConfig_, kLqWidth, kLqHeight, kLqFps, kLqBitrateKbps);
 
     if (!videoEncoderLq_.initialize(lqConfig)) {
         spdlog::error("[App] Failed to initialize LQ encoder");
