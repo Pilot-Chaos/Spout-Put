@@ -2100,6 +2100,11 @@ std::string VersusApp::buildDiagnosticsJson() const {
         {"configured_height", videoState.config.height},
         {"configured_fps", videoState.config.frameRate},
         {"configured_bitrate_kbps", videoState.config.bitrate},
+        // What the primary encoder is actually told to send. The UI applies the
+        // packed-mode auto-scale before the config reaches here, so this is the
+        // post-scale value and the reason a support log must carry it: a
+        // silently scaled bitrate is how an upload cap gets overshot.
+        {"bitrate_effective_kbps", videoState.config.bitrate},
         {"configured_codec", videoCodecName(roomQualitySnapshot.codec)},
         {"active_codec", videoState.codecName},
         {"requested_encoder", videoState.requestedEncoderMode},

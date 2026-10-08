@@ -191,6 +191,58 @@ versus::video::AlphaBackgroundMode alphaBackgroundModeFromUiValue(const QString 
     return versus::video::AlphaBackgroundMode::None;
 }
 
+versus::video::AlphaPacking alphaPackingFromUiValue(const QString &value) {
+    if (value == "side-by-side-horizontal") {
+        return versus::video::AlphaPacking::SideBySideHorizontal;
+    }
+    return versus::video::AlphaPacking::None;
+}
+
+// Packing is global, not per-peer: one encoded frame is fanned out to every HQ
+// viewer, so a viewer that does not unpack it sees the alpha mask beside the
+// colour. That is inherent to packing rather than a defect, so it is stated
+// here instead of being left to be discovered.
+QString alphaPackingTooltipFor(bool alphaWorkflowChecked) {
+    QString tooltip =
+        "Packs colour and alpha into one frame of double width (2x width, so a 1920x1080 source encodes as "
+        "3840x1080), which carries transparency through any codec an ordinary browser can decode. The packed "
+        "image is what every viewer of the stream receives until the receiver unpacks it with the OBS shader "
+        "filter, so viewers that do not unpack it see the mask beside the colour.";
+    if (alphaWorkflowChecked) {
+        tooltip +=
+            " The alpha workflow checkbox is also on, and the two are mutually exclusive: packed mode carries "
+            "alpha as pixels in the frame itself and does not use the dual-track VP9 alpha workflow, so one of "
+            "the two must be cleared.";
+    }
+    return tooltip;
+}
+
+QString packedModeAlphaWorkflowTooltip() {
+    return "Disabled while Alpha Packing is on: packed mode carries alpha as pixels in the frame itself and does "
+           "not use the dual-track alpha workflow.";
+}
+
+QString packedModeAlphaBackgroundTooltip() {
+    return "Disabled while Alpha Packing is on: packed mode carries alpha as pixels in the frame itself, so there "
+           "is no separate background compositing step.";
+}
+
+QString packedModeBackgroundColorTooltip() {
+    return "Disabled while Alpha Packing is on: packed mode carries alpha as pixels in the frame itself, so no "
+           "background colour is composited.";
+}
+
+QString alphaBackgroundColorTooltip() {
+    return "Choose the solid background color used for chroma or opaque alpha background mode.";
+}
+
+QString packedBitrateAutoScaleTooltip() {
+    return "Packing encodes roughly twice the pixels, so 1.5x restores comparable per-pixel quality. It stays off "
+           "by default because the risk is asymmetric: overshooting a capped upload link degrades everything "
+           "sharing that link as congestion and packet loss, while undershooting only softens the avatar. The "
+           "effective bitrate is written to the log and reported in diagnostics whenever this is on.";
+}
+
 QString colorToHex(const QColor &color) {
     return color.isValid()
         ? color.name(QColor::HexRgb).toUpper()
@@ -995,6 +1047,13 @@ void MainWindow::loadPersistedSettings() {
     if (alphaBackgroundModeSelect_) {
         restoreComboByData(alphaBackgroundModeSelect_, settings.value("video/alphaBackgroundMode", "none"));
     }
+    if (alphaPackingSelect_) {
+        restoreComboByData(alphaPackingSelect_, settings.value("video/alphaPacking", "none"));
+    }
+    if (packedBitrateAutoScaleCheck_) {
+        packedBitrateAutoScaleCheck_->setChecked(
+            settings.value("video/packedBitrateAutoScale", false).toBool());
+    }
     alphaBackgroundColor_ = QColor(settings.value("video/alphaBackgroundColor", "#00FF00").toString());
     if (!alphaBackgroundColor_.isValid()) {
         alphaBackgroundColor_ = QColor(0, 255, 0);
@@ -1037,6 +1096,8 @@ void MainWindow::savePersistedSettings() {
     settings.setValue("video/codec", codecSelect_ ? codecSelect_->currentData().toString() : QString("h264"));
     settings.setValue("video/alphaWorkflow", alphaWorkflowCheck_ ? alphaWorkflowCheck_->isChecked() : false);
     settings.setValue("video/alphaBackgroundMode", alphaBackgroundModeSelect_ ? alphaBackgroundModeSelect_->currentData().toString() : QString("none"));
+    settings.setValue("video/alphaPacking", alphaPackingSelect_ ? alphaPackingSelect_->currentData().toString() : QString("none"));
+    settings.setValue("video/packedBitrateAutoScale", packedBitrateAutoScaleCheck_ ? packedBitrateAutoScaleCheck_->isChecked() : false);
     settings.setValue("video/alphaBackgroundColor", colorToHex(alphaBackgroundColor_));
     settings.setValue("video/ffmpegPath", ffmpegPathInput_ ? ffmpegPathInput_->text().trimmed() : QString());
     settings.setValue("video/ffmpegOptions", ffmpegOptionsInput_ ? ffmpegOptionsInput_->text() : QString());
@@ -1212,6 +1273,12 @@ void MainWindow::connectPersistedSettingSignals() {
     }
     if (alphaBackgroundModeSelect_) {
         connect(alphaBackgroundModeSelect_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, saveNow);
+    }
+    if (alphaPackingSelect_) {
+        connect(alphaPackingSelect_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, saveNow);
+    }
+    if (packedBitrateAutoScaleCheck_) {
+        connect(packedBitrateAutoScaleCheck_, &QCheckBox::toggled, this, saveNow);
     }
     if (ffmpegPathInput_) {
         connect(ffmpegPathInput_, &QLineEdit::textChanged, this, saveNow);
@@ -1746,6 +1813,23 @@ void MainWindow::setupUI() {
     alphaWorkflowCheck_->setEnabled(false);
     advancedForm->addRow("Alpha", alphaWorkflowCheck_);
 
+    alphaPackingSelect_ = new QComboBox(this);
+    alphaPackingSelect_->setObjectName("alphaPackingSelect");
+    alphaPackingSelect_->addItem("Off", QVariant("none"));
+    alphaPackingSelect_->addItem(
+        "Side-by-side horizontal (2x width, unpack at receiver)",
+        QVariant("side-by-side-horizontal"));
+    alphaPackingSelect_->setToolTip(alphaPackingTooltipFor(false));
+    installComboWheelGuard(alphaPackingSelect_);
+    advancedForm->addRow("Alpha Packing", alphaPackingSelect_);
+
+    packedBitrateAutoScaleCheck_ = new QCheckBox("Auto-scale bitrate for packed mode (1.5x)", this);
+    packedBitrateAutoScaleCheck_->setObjectName("packedBitrateAutoScaleCheck");
+    packedBitrateAutoScaleCheck_->setChecked(false);
+    packedBitrateAutoScaleCheck_->setEnabled(false);
+    packedBitrateAutoScaleCheck_->setToolTip(packedBitrateAutoScaleTooltip());
+    advancedForm->addRow("Packed Bitrate", packedBitrateAutoScaleCheck_);
+
     alphaBackgroundModeSelect_ = new QComboBox(this);
     alphaBackgroundModeSelect_->setObjectName("alphaBackgroundModeSelect");
     alphaBackgroundModeSelect_->addItem("No background fill", QVariant("none"));
@@ -1759,7 +1843,7 @@ void MainWindow::setupUI() {
 
     alphaBackgroundColorButton_ = new QPushButton(this);
     alphaBackgroundColorButton_->setObjectName("alphaBackgroundColorButton");
-    alphaBackgroundColorButton_->setToolTip("Choose the solid background color used for chroma or opaque alpha background mode.");
+    alphaBackgroundColorButton_->setToolTip(alphaBackgroundColorTooltip());
     alphaBackgroundColorButton_->setMinimumHeight(34);
     updateAlphaBackgroundColorButton();
     connect(alphaBackgroundColorButton_, &QPushButton::clicked, this, &MainWindow::chooseAlphaBackgroundColor);
@@ -1794,6 +1878,12 @@ void MainWindow::setupUI() {
         syncCodecUiState();
     });
     connect(alphaBackgroundModeSelect_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int) {
+        syncCodecUiState();
+    });
+    connect(alphaPackingSelect_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int) {
+        syncCodecUiState();
+    });
+    connect(packedBitrateAutoScaleCheck_, &QCheckBox::toggled, this, [this](bool) {
         syncCodecUiState();
     });
     connect(alphaWorkflowCheck_, &QCheckBox::toggled, this, [this](bool) {
@@ -2509,15 +2599,27 @@ versus::video::EncoderConfig MainWindow::buildEncoderConfigFromUi(
         std::clamp(alphaBackgroundColor_.green(), 0, 255));
     config.alphaBackgroundBlue = static_cast<uint8_t>(
         std::clamp(alphaBackgroundColor_.blue(), 0, 255));
-    // No UI control requests packing yet; the field is defaulted here so the
-    // builder owns the value it hands to the encoder.
-    config.alphaPacking = versus::video::AlphaPacking::None;
+    config.alphaPacking = alphaPackingFromUiValue(
+        alphaPackingSelect_
+            ? alphaPackingSelect_->currentData().toString()
+            : QString("none"));
 
     if (config.enableAlpha && !codecSupportsAlphaWorkflow(config.codec)) {
         config.enableAlpha = false;
     }
     if (config.enableAlpha) {
         config.alphaBackgroundMode = versus::video::AlphaBackgroundMode::None;
+    }
+    // Packing is a separate field and is NOT cleared by the alpha clamp above.
+    // Packed mode and the dual-track alpha workflow are mutually exclusive:
+    // packing carries alpha as pixels inside the frame itself, and
+    // primaryVideoEncoderConfig clears enableAlpha only on the copy it returns,
+    // so a packed primary would otherwise be paired with a redundant VP9 alpha
+    // track - a second encoder burning CPU and upload bandwidth for a mask the
+    // receiver never reads. The clamp has to happen here, where the app's own
+    // config is built, because setVideoConfig() can be handed this state.
+    if (config.alphaPacking != versus::video::AlphaPacking::None) {
+        config.enableAlpha = false;
     }
 
     const QString encoderMode = encoderSelect_
@@ -2726,15 +2828,24 @@ void MainWindow::onGoLiveClicked() {
             static_cast<float>(microphoneAudioGainSpin_ ? microphoneAudioGainSpin_->value() : 100) / 100.0f;
         const bool audioLimiterEnabled = audioLimiterCheck_ ? audioLimiterCheck_->isChecked() : true;
         const std::string selectedWindowId = selectedWindowId_.toStdString();
-        spdlog::info("[UI] Applying encoder config: {}x{} @{}fps {}kbps mode={} codec={} alpha={} alphaBackground={}",
-                     config.width,
-                     config.height,
-                     config.frameRate,
-                     config.bitrate,
-                     encoderMode.toStdString(),
-                     codecValue.toStdString(),
-                     config.enableAlpha,
-                     static_cast<int>(config.alphaBackgroundMode));
+        // The effective bitrate is logged next to the configured one so a
+        // support log shows what was actually sent rather than what was typed.
+        const QString alphaPackingValue = alphaPackingSelect_
+            ? alphaPackingSelect_->currentData().toString()
+            : QString("none");
+        spdlog::info(
+            "[UI] Applying encoder config: {}x{} @{}fps bitrate={}kbps configuredBitrate={}kbps mode={} codec={} "
+            "alpha={} alphaBackground={} alphaPacking={}",
+            config.width,
+            config.height,
+            config.frameRate,
+            config.bitrate,
+            requestedBitrateKbps(),
+            encoderMode.toStdString(),
+            codecValue.toStdString(),
+            config.enableAlpha,
+            static_cast<int>(config.alphaBackgroundMode),
+            alphaPackingValue.toStdString());
 
         const bool requiresFfmpeg =
             codecUsesExternalFfmpeg(config.codec) || config.forceFfmpegNvenc || config.enableAlpha ||
@@ -3226,6 +3337,15 @@ void MainWindow::onStatsTimer() {
 void MainWindow::onBitratePresetChanged(int) {
     const bool custom = bitrateSelect_->currentData().toInt() <= 0;
     customBitrateSpin_->setEnabled(custom);
+    // Keep the effective bitrate visible at the moment the preset changes: a
+    // value that is scaled on the way to the encoder but never reported is how
+    // an upload cap gets overshot without anyone noticing.
+    if (packedBitrateAutoScaleActive()) {
+        spdlog::info(
+            "[UI] Packed bitrate auto-scale active: configured {} kbps sends {} kbps",
+            requestedBitrateKbps(),
+            selectedBitrateKbps());
+    }
 }
 
 void MainWindow::onAdvancedToggleChanged(bool checked) {
@@ -3263,8 +3383,16 @@ void MainWindow::syncCodecUiState() {
     const versus::video::VideoCodec selectedCodec = codecFromUiValue(codecSelect_->currentData().toString());
     const bool usesExternalFfmpeg = codecUsesExternalFfmpeg(selectedCodec);
     const QString mode = encoderSelect_->currentData().toString();
-    const bool alphaWorkflowSelected = alphaWorkflowEffectiveForSelectedCodec();
-    const bool enableFfmpegFields = mode == "ffmpeg_nvenc" || mode == "qsv" || usesExternalFfmpeg || alphaWorkflowSelected;
+    // `requested` is what the checkbox says; `enabled` is what will actually
+    // run. Packing wins, and the two are kept apart on purpose: the checkbox
+    // stays ticked (and disabled) so clearing packing restores the user's
+    // choice, while every statement that the workflow has an effect - ffmpeg
+    // included - must follow `enabled`.
+    const bool alphaWorkflowRequested = alphaWorkflowEffectiveForSelectedCodec();
+    const bool packingSelected = alphaPackingSelected();
+    const bool alphaWorkflowEnabled = alphaWorkflowRequested && !packingSelected;
+    const bool enableFfmpegFields =
+        mode == "ffmpeg_nvenc" || mode == "qsv" || usesExternalFfmpeg || alphaWorkflowEnabled;
     if (ffmpegPathInput_) {
         ffmpegPathInput_->setEnabled(configControlsEnabled_ && enableFfmpegFields);
     }
@@ -3273,25 +3401,44 @@ void MainWindow::syncCodecUiState() {
     }
 
     const bool supportsAlpha = codecSupportsAlphaWorkflow(selectedCodec);
-    if (alphaWorkflowCheck_) {
-        alphaWorkflowCheck_->setEnabled(configControlsEnabled_ && supportsAlpha);
-        alphaWorkflowCheck_->setText(alphaWorkflowTextFor(selectedCodec));
-        alphaWorkflowCheck_->setToolTip(alphaWorkflowTooltipFor(selectedCodec));
+    if (alphaPackingSelect_) {
+        // Packing never forces a codec, so it stays selectable for every codec
+        // and encoder choice; only the config controls as a whole gate it.
+        alphaPackingSelect_->setEnabled(configControlsEnabled_);
+        alphaPackingSelect_->setToolTip(alphaPackingTooltipFor(alphaWorkflowRequested));
     }
-    const bool alphaWorkflowEnabled = alphaWorkflowSelected;
+    if (packedBitrateAutoScaleCheck_) {
+        packedBitrateAutoScaleCheck_->setEnabled(configControlsEnabled_ && packingSelected);
+    }
+    if (alphaWorkflowCheck_) {
+        // Packing and the dual-track workflow cannot both run, so the checkbox
+        // is unreachable while packing is on rather than silently ignored.
+        alphaWorkflowCheck_->setEnabled(
+            configControlsEnabled_ && supportsAlpha && !packingSelected);
+        alphaWorkflowCheck_->setText(alphaWorkflowTextFor(selectedCodec));
+        alphaWorkflowCheck_->setToolTip(packingSelected
+            ? packedModeAlphaWorkflowTooltip()
+            : alphaWorkflowTooltipFor(selectedCodec));
+    }
     if (alphaBackgroundModeSelect_) {
         alphaBackgroundModeSelect_->setEnabled(
-            configControlsEnabled_ && !alphaWorkflowEnabled);
-        alphaBackgroundModeSelect_->setToolTip(alphaWorkflowEnabled
-            ? "Alpha-preserving encode is enabled, so Game Capture keeps the source alpha instead of compositing a background."
-            : "Composites transparent BGRA/Spout2 pixels over a solid color before encoding. Use chroma background with H.264/NVENC when true VP9 alpha is too CPU-heavy.");
+            configControlsEnabled_ && !alphaWorkflowEnabled && !packingSelected);
+        alphaBackgroundModeSelect_->setToolTip(packingSelected
+            ? packedModeAlphaBackgroundTooltip()
+            : (alphaWorkflowEnabled
+                ? "Alpha-preserving encode is enabled, so Game Capture keeps the source alpha instead of compositing a background."
+                : "Composites transparent BGRA/Spout2 pixels over a solid color before encoding. Use chroma background with H.264/NVENC when true VP9 alpha is too CPU-heavy."));
     }
     if (alphaBackgroundColorButton_) {
         const bool backgroundEnabled = alphaBackgroundModeSelect_ &&
             alphaBackgroundModeSelect_->currentData().toString() != "none" &&
-            !alphaWorkflowEnabled;
+            !alphaWorkflowEnabled &&
+            !packingSelected;
         alphaBackgroundColorButton_->setEnabled(
             configControlsEnabled_ && backgroundEnabled);
+        alphaBackgroundColorButton_->setToolTip(packingSelected
+            ? packedModeBackgroundColorTooltip()
+            : alphaBackgroundColorTooltip());
     }
 
     if (codecSelect_) {
@@ -3333,7 +3480,10 @@ void MainWindow::refreshFfmpegStatus() {
     if (ffmpegProbeTimer_) {
         ffmpegProbeTimer_->stop();
     }
-    const bool alphaWorkflowSelected = alphaWorkflowEffectiveForSelectedCodec();
+    // Packing carries alpha as pixels and needs no dual-track encoder, so it
+    // must not make ffmpeg a requirement on the alpha workflow's account.
+    const bool alphaWorkflowSelected =
+        alphaWorkflowEffectiveForSelectedCodec() && !alphaPackingSelected();
     const auto selectedCodec = codecSelect_
         ? codecFromUiValue(codecSelect_->currentData().toString())
         : versus::video::VideoCodec::H264;
@@ -3398,7 +3548,8 @@ void MainWindow::startFfmpegStatusProbe() {
 }
 
 void MainWindow::showFfmpegStatus(const versus::video::FfmpegProbeInfo &info) {
-    const bool alphaWorkflowSelected = alphaWorkflowEffectiveForSelectedCodec();
+    const bool alphaWorkflowSelected =
+        alphaWorkflowEffectiveForSelectedCodec() && !alphaPackingSelected();
     const auto selectedCodec = codecSelect_
         ? codecFromUiValue(codecSelect_->currentData().toString())
         : versus::video::VideoCodec::H264;
@@ -3444,12 +3595,62 @@ void MainWindow::showFfmpegStatus(const versus::video::FfmpegProbeInfo &info) {
     ffmpegStatusLabel_->setStyleSheet(QString("color: %1; font-size: 11px;").arg(COLOR_TEXT_DIM));
 }
 
-int MainWindow::selectedBitrateKbps() const {
-    const int presetValue = bitrateSelect_->currentData().toInt();
+int MainWindow::requestedBitrateKbps() const {
+    const int presetValue = bitrateSelect_ ? bitrateSelect_->currentData().toInt() : 0;
     if (presetValue > 0) {
         return presetValue;
     }
-    return customBitrateSpin_->value();
+    return customBitrateSpin_ ? customBitrateSpin_->value() : 12000;
+}
+
+// Whether the UI currently requests any packed layout at all. This gates the
+// controls that packing makes inert; it is deliberately not the same question
+// as packedBitrateAutoScaleActive(), which asks for the one mode the 1.5x scale
+// is calibrated for.
+bool MainWindow::alphaPackingSelected() const {
+    return alphaPackingSelect_ &&
+        alphaPackingFromUiValue(alphaPackingSelect_->currentData().toString()) !=
+            versus::video::AlphaPacking::None;
+}
+
+bool MainWindow::packedBitrateAutoScaleActive() const {
+    return packedBitrateAutoScaleCheck_ &&
+        packedBitrateAutoScaleCheck_->isChecked() &&
+        alphaPackingSelect_ &&
+        alphaPackingFromUiValue(alphaPackingSelect_->currentData().toString()) ==
+            versus::video::AlphaPacking::SideBySideHorizontal;
+}
+
+int MainWindow::selectedBitrateKbps() const {
+    const int requested = requestedBitrateKbps();
+
+    if (!packedBitrateAutoScaleActive()) {
+        return requested;
+    }
+
+    // 1.5x restores comparable per-pixel quality for the roughly doubled pixel
+    // count. It is never allowed to become silent: the scaled value is clamped
+    // to the range the custom bitrate field accepts, and a clamp is logged,
+    // because a silently scaled value is exactly how an upload cap is overshot.
+    // The custom bitrate spin box stays authoritative as the pre-scale value.
+    const int minimum = customBitrateSpin_ ? customBitrateSpin_->minimum() : 500;
+    const int maximum = customBitrateSpin_ ? customBitrateSpin_->maximum() : 50000;
+    const long long scaledTarget = static_cast<long long>(requested) * 3 / 2;
+    const int scaled = static_cast<int>(std::clamp(
+        scaledTarget,
+        static_cast<long long>(minimum),
+        static_cast<long long>(maximum)));
+    if (scaled != scaledTarget) {
+        spdlog::warn(
+            "[UI] Packed bitrate auto-scale clamped {} kbps (1.5x of {} kbps) to {} kbps, the range the custom "
+            "bitrate field accepts ({}..{})",
+            scaledTarget,
+            requested,
+            scaled,
+            minimum,
+            maximum);
+    }
+    return scaled;
 }
 
 QString MainWindow::audioSourceSummaryText() const {
@@ -3820,7 +4021,10 @@ void MainWindow::refreshSelectedWindowPreview() {
         }
 
         const bool vp9Selected = codecSelect_ && codecSelect_->currentData().toString() == "vp9";
-        const bool alphaEnabled = alphaWorkflowEffectiveForSelectedCodec();
+        // Packing is the plugin-free transparency path, so while it is on the
+        // preview must not claim that true alpha needs the VDO.Ninja OBS plugin.
+        const bool alphaEnabled =
+            alphaWorkflowEffectiveForSelectedCodec() && !alphaPackingSelected();
         const bool chromaBackground =
             alphaBackgroundModeSelect_ &&
             alphaBackgroundModeSelect_->currentData().toString() == "chroma" &&
