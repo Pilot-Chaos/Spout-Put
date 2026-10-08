@@ -14,10 +14,11 @@
 // if it is ever previewed or inspected.
 //
 // The colour half is straight alpha because the publisher normalises it: the
-// receiver shader multiplies colour by the mask and never un-premultiplies.
-// packSideBySideAlphaBgra() is the low-level primitive that copies whatever
-// colour it is handed; packStraightAlphaSideBySideBgra() is the publisher entry
-// point that produces the wire format, and it is the one the app calls.
+// receiver shader applies no colour maths to a current stream, and its legacy
+// "un-premultiply colour" toggle is an escape hatch for pre-normalisation
+// streams only. packSideBySideAlphaBgra() is the low-level primitive that copies
+// whatever colour it is handed; packStraightAlphaSideBySideBgra() is the publisher
+// entry point that produces the wire format, and it is the one the app calls.
 
 class TestSbsAlphaPack : public QObject {
     Q_OBJECT
@@ -102,8 +103,8 @@ void TestSbsAlphaPack::testPacksColourLeftAndAlphaRight() {
 }
 
 void TestSbsAlphaPack::testPackerCopiesColourBytesVerbatim() {
-    // A premultiplied edge pixel: dim colour at reduced alpha.
-    // B=4, G=8, R=12, A=51 is roughly (20,40,60) at 20% opacity.
+    // A dim colour at reduced alpha - the shape a premultiplied sender would
+    // produce. B=4, G=8, R=12, A=51 is roughly (20,40,60) at 20% opacity.
     const std::vector<uint8_t> source = {4, 8, 12, 51};
     std::vector<uint8_t> packed;
 
@@ -113,7 +114,8 @@ void TestSbsAlphaPack::testPackerCopiesColourBytesVerbatim() {
     // This primitive is association-agnostic: it copies the colour bytes it is
     // handed, for good or ill. Normalising to the straight-alpha wire format is
     // the publisher's job and happens before this call, in
-    // packStraightAlphaSideBySideBgra(). The receiver never un-premultiplies.
+    // packStraightAlphaSideBySideBgra(). The receiver applies no colour maths to
+    // a current stream, which is the point of normalising on the publisher.
     QCOMPARE(byteAt(packed, 0, 0, 2, kBlue), 4);
     QCOMPARE(byteAt(packed, 0, 0, 2, kGreen), 8);
     QCOMPARE(byteAt(packed, 0, 0, 2, kRed), 12);

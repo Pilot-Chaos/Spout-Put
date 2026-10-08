@@ -14,11 +14,13 @@ here, including why the dual-track path was set aside.
 
 | Side | State |
 | --- | --- |
-| Receiver (this folder) | Shader written; **not yet validated against a real packed stream** |
-| Publisher (`native-qt`) | **Not implemented** — no packing mode exists in the app yet |
+| Receiver (this folder) | Shader written; **not yet validated end-to-end against a live packed stream** (see the publisher's Task 10 workflow) |
+| Publisher (`native-qt`) | **Implemented** — `Alpha Packing` in the advanced settings (`video/alphaPacking`) or `--alpha-packing=side-by-side-horizontal` on the command line |
 
-The shader is written against the convention below. Until the publisher side
-exists, there is nothing to feed it, so treat the shader as unverified.
+The publisher side now packs the frame, so the geometry and the straight-alpha contract below are
+what the app actually writes. The shader itself has not been run against a live packed stream in
+OBS: treat the shader's visual behaviour as unverified until that pass is done, and the wire format
+as implemented.
 
 ## The wire convention
 
@@ -42,13 +44,17 @@ Rules the publisher must satisfy for this shader to work:
 1. **Colour is STRAIGHT (unassociated) alpha.** The publisher normalizes: it
    detects whether the Spout sender is premultiplied and un-premultiplies only
    when it is, so the wire format is unambiguous and the receiver does no colour
-   maths at all. Measured with `spout_record --sender=Warudo`: 56,543 sampled
-   pixels violated `max(R,G,B) <= A`, which premultiplied data cannot do — so
-   Warudo sends straight alpha already, and the conversion is a no-op for it.
-   **Do not assume one state:** premultiplication is a property of the
-   individual sender, not a Spout convention. An older plan document asserted
-   that Spout senders are premultiplied; that claim was never measured and is
-   false for at least Warudo.
+   maths at all for a current stream. **Do not assume one state:** premultiplication
+   is a property of the individual sender, not a Spout convention — the same
+   conclusion `docs/sbs-alpha-packing-research-2026-10-08.md` reached, and the
+   reason the publisher normalizes rather than assumes. Measured violations of
+   `max(R,G,B) <= A`, which premultiplied data can never produce, are 227,371 on
+   the hard-matte capture, 11,233,518 on the soft-particle capture, and 56,543 in
+   the original live `spout_record --sender=Warudo` sample. Warudo therefore sends
+   straight alpha already and the conversion is a no-op for it. VSeeFace, Animaze
+   and VTube Studio were never measured; an older plan document
+   (`vp9-alpha-plan.md`, Risk 3 and its appendix) asserted that Spout senders are
+   premultiplied — that claim was never measured and is false for at least Warudo.
 2. **Alpha goes in all three colour channels of the right half** (`R = G = B`),
    not only in luma. This keeps the mask intact through 4:2:0 chroma
    subsampling: the mask survives in luma at full resolution and the chroma
@@ -80,10 +86,10 @@ essentially unaffected. Layout is therefore a free choice, and it was made on de
   Both fit a 4096x2160 decoder envelope, but horizontal has margin on both axes while vertical
   sits exactly on the height limit. It also keeps the packed width at 3840, which still fits
   H.264 NVENC's 4096-wide ceiling; a 2560-wide base would pack to 5120 and fail there.
-- **CTU alignment.** The horizontal seam at x=1920 is exactly 30 CTU columns (60 for the
-  packed 3840-wide frame), so it lands on a CTU column boundary. A vertical seam at y=1080 cuts
-  through a CTU row instead. Measured as immaterial under frame-level CBR, but it is a small
-  structural reason to prefer horizontal.
+- **CTU alignment.** The horizontal seam lands on a CTU column boundary (a 1920-wide half is 240
+  64-px CTU columns, and the packed 3840-wide frame is 480), because the split is a whole number of
+  CTUs. A vertical seam at y=1080 cuts through a CTU row instead. Measured as immaterial under
+  frame-level CBR, but it is a small structural reason to prefer horizontal.
 
 Note that the two layouts are **not** interchangeable from a level-conformance standpoint even
 though pixel counts match, and no decoder-side or level-conformance testing was done for
@@ -144,7 +150,8 @@ you the alignment needs fixing at the source.
   while "Use Effect File (.effect)" is enabled.
 - **Hard cut-out edges look chunky.** That is the mask's own precision, not the
   shader: 8-bit limited-range luma gives 219 alpha levels. See
-  `docs/sbs-alpha-packing-research-2026-10-08.md` §4.5.
+  `docs/sbs-alpha-packing-research-2026-10-08.md` §4.5 and the measured alpha
+  tables in §5.1.
 - **Edges look soft or smeared only in motion.** That is encoder artifact on the
   alpha half, not a shader bug. Fine hair and semi-transparent regions are the
   first things any codec degrades.

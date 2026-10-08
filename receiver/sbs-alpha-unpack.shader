@@ -35,7 +35,7 @@
 
 uniform string notes<
     string widget_type = "info";
-> = "Unpacks side-by-side alpha packing. Left half = premultiplied colour, right half = greyscale alpha. Crop to the left half after this filter. Use Debug view to verify alignment.";
+> = "Unpacks side-by-side alpha packing. Left half = straight (unassociated) colour, right half = greyscale alpha. Crop to the left half after this filter. Use Debug view to verify alignment.";
 
 // Fraction of the frame width where colour ends and alpha begins.
 // 0.5 is correct for a true 2W x H packed frame. Nudge only if the video
@@ -124,7 +124,9 @@ float4 mainImage(VertData v_in) : TARGET
 	// transparent - which darkens the last visible column of the cropped image.
 	float colour_x = min(x, split - half_texel);
 
-	// Colour from the left half. This is the premultiplied Spout colour.
+	// Colour from the left half. This is straight (unassociated) alpha, already
+	// normalised by the publisher, so no colour maths is applied below unless
+	// the legacy "Un-premultiply colour" toggle is switched on.
 	float3 colour = image.Sample(textureSampler, float2(colour_x, uv.y)).rgb;
 
 	// Alpha from the right half, half a texel in so the sample lands on a texel

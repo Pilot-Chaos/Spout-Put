@@ -294,8 +294,9 @@ void reportStatistics(const FrameStatistics &stats,
                     static_cast<unsigned long long>(stats.colourExceedsAlpha),
                     violatingPercent);
         std::printf("  alpha, which premultiplied data can never do.\n");
-        std::printf("  The packer expects premultiplied input, so multiply RGB by alpha\n");
-        std::printf("  before packing, or report this to whoever owns the convention.\n");
+        std::printf("  The packer normalises the colour half to the straight-alpha wire\n");
+        std::printf("  format: straight colour is copied as-is, a premultiplied sender is\n");
+        std::printf("  un-premultiplied, and fully transparent pixels are forced to black.\n");
     } else {
         std::printf("verdict         : CONSISTENT WITH PREMULTIPLIED alpha\n");
         std::printf("  No sampled pixel has a colour channel greater than alpha, which is\n");

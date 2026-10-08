@@ -79,6 +79,62 @@ The Windows installer adds an inbound UDP firewall rule for its installed execut
 - If you need the broadest viewer compatibility, leave alpha disabled.
 - AV1 alpha-preserving encode remains experimental and is not the current OBS transparency path.
 
+### Side-by-side (SBS) alpha packing
+
+`Alpha Packing` is the third transparency mode, and the only one that carries alpha through an
+ordinary decoder with **no receiver plugin**. It needs no `ffmpeg.exe` and no dual-track VP9: the
+receiver is an OBS shader filter, `receiver/sbs-alpha-unpack.shader`, applied to a source showing
+the stream. `receiver/README.md` has the wire convention and the OBS setup steps.
+
+- **It is a global publish mode, not a per-viewer setting.** One encoded frame is fanned out to
+  every HQ viewer, so each of them receives the packed frame — a 1920x1080 source is encoded as
+  **3840x1080** (32:9), left half colour, right half a greyscale alpha mask. An HQ viewer that does
+  not unpack it sees the mask beside the colour, and the LQ/room viewer keeps its normal 16:9
+  opaque frame. Because the setting is global, it cannot be enabled for one viewer only.
+- **Where to set it.** In the app, `Alpha Packing` in the advanced settings, stored under
+  `video/alphaPacking`; from the command line, `--alpha-packing=<none|side-by-side-horizontal>`
+  (`side-by-side` and `sbs` are accepted as aliases, and any other value means do not pack). Packing
+  and the dual-track VP9 alpha workflow are mutually exclusive: enabling packing clears the alpha
+  workflow regardless of argument order.
+- **The colour half is straight (unassociated) alpha, normalised by the publisher.** The publisher
+  decides per sender whether the source is premultiplied and un-premultiplies only when it is, then
+  forces fully transparent pixels to black; the shader does no colour maths for a current stream.
+  Premultiplication is a property of the individual sender, not a Spout convention.
+- **Codec.** AV1 is the recommended default and is confirmed working in OBS Browser Source 32+;
+  H.264 NVENC is the universal fallback. AV1 gave the best alpha fidelity of the three on the
+  measured hard-edged capture, and H.264 was worst on every alpha axis and the slowest, but H.264
+  held the lowest worst-pixel alpha error on the soft-particle capture, so this is a measured
+  trade-off rather than one codec dominating. H.264 NVENC accepts at most **4096**
+  pixels of width (`kMaxH264NvencWidth` in `native-qt/include/versus/video/encoder_output_config.h`),
+  and packing doubles the width, so any base wider than 2048 cannot use H.264 NVENC at all — a
+  2560-wide Warudo sender packs to 5120. Game Capture refuses that combination before starting the
+  encoder instead of letting it fail as "No capable devices found"; HEVC and AV1 have no such limit.
+- **Straight-alpha contract and why horizontal.** Packing stacks the halves horizontally rather than
+  vertically because it keeps the packed width at 3840 for a 1080p base, inside both a 4096-wide
+  H.264 NVENC limit and the decoder's width budget, and puts the seam on a CTU column boundary. The
+  two layouts were measured as quality-equivalent, so the choice is structural, not visual.
+- **Bitrate.** Cost depends on how much soft alpha the content really contains: a hard-edged
+  silhouette cutout costs almost nothing, while soft particles and glows are the expensive case.
+  `Packed Bitrate` can auto-scale the selected bitrate by 1.5x for the roughly doubled pixel count.
+  Measure your own content; the numbers behind this guidance are in
+  [the validation reports](docs/sbs-alpha-packing-research-2026-10-08.md).
+
+### Recording a real Spout sender
+
+`spout_record` records a live transparent Spout sender — Warudo, VSeeFace, VTube Studio — to a
+lossless, alpha-preserving file, so quality work can be measured on real content instead of a
+synthetic fixture. Its source is `native-qt/tests/spout_record.cpp` and CMake builds it as the
+`spout_record` target, which takes `--sender=<name>` (default `Warudo`), `--out=<file.mov>`,
+`--fps=N`, `--seconds=N`, `--raw=<file.raw>`, `--ffmpeg=<path>` and `--list`. It links only
+`SpoutLibrary_static`, so it needs neither Qt nor `Spout.dll` on `PATH`, and it uses the same
+receive call as the shipped capture path. Two operating notes from the reviewed host: discover the
+sender with a throwaway probe instance and release it before receiving, because probing on the
+receiving instance stops `IsUpdated()` from reporting the first attach and the recording then times
+out; and do not expect a true 60 fps recording, since a 12 s request at 60 fps produced 620 frames
+in 10.33 s (~51.7 fps effective) — request `--fps=45` when elapsed time must match playback.
+`spout_test_sender` is the synthetic sender used by the packaged workflows; `spout_record` is the
+recorder for a real one.
+
 ### Codec compatibility and performance
 
 The OBS plugin v1.1.68 native receiver supports H.264 and VP9. HEVC/AV1 encoding availability does not imply that this receiver can play them. Hardware codec support depends on the GPU and driver; check the selected encoder and runtime log instead of assuming a hardware path is active.

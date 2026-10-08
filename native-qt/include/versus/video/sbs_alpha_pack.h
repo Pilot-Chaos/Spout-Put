@@ -123,7 +123,9 @@ inline bool packSideBySideAlphaBgra(const uint8_t *src,
         for (std::size_t x = 0; x < columns; ++x) {
             const uint8_t *pixel = srcRow + x * 4u;
 
-            // Left half: the premultiplied colour, byte for byte.
+            // Left half: the colour exactly as handed in, byte for byte. This
+            // primitive is association-agnostic; the wire format's straight
+            // alpha is normalised by packStraightAlphaSideBySideBgra().
             uint8_t *colour = dstRow + x * 4u;
             colour[0] = pixel[0];
             colour[1] = pixel[1];
