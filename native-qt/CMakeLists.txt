@@ -1,4 +1,4 @@
-﻿cmake_minimum_required(VERSION 3.24)
+cmake_minimum_required(VERSION 3.24)
 project(game-capture-native-qt VERSION 0.2.60 LANGUAGES CXX)
 
 # CMake 4 removed compatibility modes older than 3.5. Opus 1.4 still
@@ -510,6 +510,13 @@ if(VERSUS_BUILD_TESTS)
     versus_set_qt_test_environment(AlphaFramePairerTest)
     set_tests_properties(AlphaFramePairerTest PROPERTIES TIMEOUT 15)
 
+    # Gate: side-by-side alpha packing layout for the packed output mode
+    add_executable(test_sbs_alpha_pack tests/test_sbs_alpha_pack.cpp)
+    set_target_properties(test_sbs_alpha_pack PROPERTIES AUTOMOC ON)
+    target_link_libraries(test_sbs_alpha_pack PRIVATE versus-lib Qt6::Test)
+    add_test(NAME SbsAlphaPackTest COMMAND test_sbs_alpha_pack)
+    versus_set_qt_test_environment(SbsAlphaPackTest)
+
     # Test: VDO signaling helpers
     add_executable(test_vdo_signaling tests/test_vdo_signaling.cpp)
     set_target_properties(test_vdo_signaling PROPERTIES AUTOMOC ON)
@@ -611,6 +618,13 @@ if(VERSUS_BUILD_TESTS)
         add_executable(spout_test_sender tests/spout_test_sender.cpp)
         target_link_libraries(spout_test_sender PRIVATE SpoutLibrary_static)
         target_include_directories(spout_test_sender PRIVATE ${spout2_SOURCE_DIR}/SPOUTSDK/SpoutLibrary ${CMAKE_CURRENT_SOURCE_DIR}/include)
+
+        # Reference recorder: captures a real transparent Spout sender to a
+        # lossless alpha-preserving file. Links only SpoutLibrary_static so it
+        # runs without Qt on PATH.
+        add_executable(spout_record tests/spout_record.cpp)
+        target_link_libraries(spout_record PRIVATE SpoutLibrary_static)
+        target_include_directories(spout_record PRIVATE ${spout2_SOURCE_DIR}/SPOUTSDK/SpoutLibrary)
 
         add_executable(ffmpeg_probe_hang_helper tests/ffmpeg_probe_hang_helper.cpp)
         add_executable(ffmpeg_encoder_stall_helper tests/ffmpeg_encoder_stall_helper.cpp)
