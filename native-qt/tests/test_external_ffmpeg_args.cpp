@@ -1,0 +1,264 @@
+#include <QtTest/QtTest>
+
+#include <algorithm>
+#include <iterator>
+#include <string>
+#include <vector>
+
+#include "versus/video/external_ffmpeg_args.h"
+
+// The external-FFmpeg argument vector is the contract between this process and
+// ffmpeg.exe. These gates pin the properties of that contract that no compiler
+// and no type can hold: the low-latency rate-control flags, adaptive
+// quantisation on the NVENC path, the pixel format that decides whether a
+// per-frame swscale conversion is inserted, and the VBV depth rule at both ends
+// of its bitrate range.
+
+class TestExternalFfmpegArgs : public QObject {
+    Q_OBJECT
+
+  private slots:
+    void testNvencKeepsLowLatencyRateControlFlags();
+    void testNvencEnablesSpatialAq();
+    void testSpatialAqStaysOffNonNvencEncoders();
+    void testHardwarePixelFormatsMatchTheNv12Input();
+    void testSoftwarePixelFormatsStayYuv420p();
+    void testAv1HardwareAlphaKeepsNv12();
+    void testBufferDepthTracksRequestedBitrateAtBothEnds();
+    void testBufferThresholdIsInclusiveAndReadsTheRequestedBitrate();
+    void testMaxrateAndTransportFlagsAreUnchanged();
+};
+
+namespace {
+
+using versus::video::VideoCodec;
+using versus::video::detail::buildExternalFfmpegArgs;
+using versus::video::detail::ExternalFfmpegArgsRequest;
+using versus::video::detail::externalFfmpegBufferSizeKbps;
+using versus::video::detail::kLowBitrateBufsizeThresholdKbps;
+
+// The value token that follows the LAST `name` in argv, or an empty string when
+// the option is absent.
+//
+// The last occurrence is the one that counts: the vector names `-f` and
+// `-pix_fmt` once for the rawvideo INPUT and again for the encoder OUTPUT, and
+// FFmpeg resolves a repeated scalar option by taking the last value. Reading
+// the first occurrence would silently report the input format and make the
+// pixel-format gates below vacuous.
+QString optionValue(const std::vector<std::string> &args, const char *name) {
+    const auto it = std::find(args.rbegin(), args.rend(), name);
+    if (it == args.rend()) {
+        return QString();
+    }
+    const auto forward = std::prev(it.base());
+    if (std::next(forward) == args.end()) {
+        return QString();
+    }
+    return QString::fromStdString(*std::next(forward));
+}
+
+bool hasOption(const std::vector<std::string> &args, const char *name) {
+    return std::find(args.begin(), args.end(), name) != args.end();
+}
+
+// The numeric value of a "123k"-shaped kbps option, or -1 when absent.
+int kbpsOption(const std::vector<std::string> &args, const char *name) {
+    const QString value = optionValue(args, name);
+    if (value.isEmpty() || !value.endsWith(QLatin1Char('k'))) {
+        return -1;
+    }
+    bool ok = false;
+    const int parsed = value.left(value.size() - 1).toInt(&ok);
+    return ok ? parsed : -1;
+}
+
+VideoCodec codecForEncoder(const std::string &encoderName) {
+    if (encoderName.find("vp9") != std::string::npos) {
+        return VideoCodec::VP9;
+    }
+    if (encoderName.find("hevc") != std::string::npos) {
+        return VideoCodec::H265;
+    }
+    if (encoderName.find("av1") != std::string::npos) {
+        return VideoCodec::AV1;
+    }
+    return VideoCodec::H264;
+}
+
+// The 1920x1080@60 shape named by the task, with the caller-derived fields a
+// real initialize() supplies: already-clamped dimensions, GOP and B-frame
+// counts, and the chosen encoder name.
+ExternalFfmpegArgsRequest requestFor(const std::string &encoderName,
+                                     int bitrateKbps,
+                                     int maxBitrateKbps) {
+    ExternalFfmpegArgsRequest request;
+    request.codec = codecForEncoder(encoderName);
+    request.encoderName = encoderName;
+    request.width = 1920;
+    request.height = 1080;
+    request.frameRate = 60;
+    request.bitrateKbps = bitrateKbps;
+    request.maxBitrateKbps = maxBitrateKbps;
+    request.gop = 60;
+    request.bFrames = 0;
+    request.lowLatency = true;
+    request.inputIsNv12 = true;
+    request.hardwareEncoder = encoderName.find("_nvenc") != std::string::npos ||
+                              encoderName.find("_qsv") != std::string::npos ||
+                              encoderName.find("_amf") != std::string::npos;
+    return request;
+}
+
+}  // namespace
+
+void TestExternalFfmpegArgs::testNvencKeepsLowLatencyRateControlFlags() {
+    const std::vector<std::string> nvencEncoders = {"h264_nvenc", "hevc_nvenc", "av1_nvenc"};
+
+    for (const std::string &encoderName : nvencEncoders) {
+        const std::vector<std::string> args =
+            buildExternalFfmpegArgs(requestFor(encoderName, 12000, 18000));
+
+        QCOMPARE(optionValue(args, "-c:v"), QString::fromStdString(encoderName));
+        QCOMPARE(optionValue(args, "-tune"), QStringLiteral("ll"));
+        QCOMPARE(optionValue(args, "-zerolatency"), QStringLiteral("1"));
+        QCOMPARE(optionValue(args, "-rc-lookahead"), QStringLiteral("0"));
+        QCOMPARE(optionValue(args, "-bf"), QStringLiteral("0"));
+        QCOMPARE(optionValue(args, "-preset"), QStringLiteral("p4"));
+        QCOMPARE(optionValue(args, "-rc"), QStringLiteral("cbr"));
+    }
+}
+
+void TestExternalFfmpegArgs::testNvencEnablesSpatialAq() {
+    const std::vector<std::string> nvencEncoders = {"h264_nvenc", "hevc_nvenc", "av1_nvenc"};
+
+    for (const std::string &encoderName : nvencEncoders) {
+        const std::vector<std::string> args =
+            buildExternalFfmpegArgs(requestFor(encoderName, 12000, 18000));
+
+        // NVENC defaults adaptive quantisation off. It costs no frame delay, so
+        // it must not be traded away against the low-latency flags above.
+        QVERIFY2(hasOption(args, "-spatial-aq"), qPrintable(QString::fromStdString(encoderName)));
+        QCOMPARE(optionValue(args, "-spatial-aq"), QStringLiteral("1"));
+    }
+}
+
+void TestExternalFfmpegArgs::testSpatialAqStaysOffNonNvencEncoders() {
+    // Software encoders, plus the other hardware vendors, must not receive an
+    // NVENC-only option.
+    const std::vector<std::string> otherEncoders = {
+        "libx264", "libx265", "libaom-av1", "libvpx-vp9", "h264_qsv", "h264_amf"};
+
+    for (const std::string &encoderName : otherEncoders) {
+        const std::vector<std::string> args =
+            buildExternalFfmpegArgs(requestFor(encoderName, 12000, 18000));
+
+        QVERIFY2(!hasOption(args, "-spatial-aq"), qPrintable(QString::fromStdString(encoderName)));
+    }
+}
+
+void TestExternalFfmpegArgs::testHardwarePixelFormatsMatchTheNv12Input() {
+    // The rawvideo input side is nv12 for all of these, so an OUTPUT pixel
+    // format of nv12 is what keeps FFmpeg from inserting a per-frame swscale
+    // conversion. Each of these encoders advertises nv12 in its supported
+    // pixel formats (checked against the bundled build).
+    const std::vector<std::string> hardwareEncoders = {
+        "h264_nvenc", "hevc_nvenc", "av1_nvenc", "av1_qsv", "av1_amf"};
+
+    for (const std::string &encoderName : hardwareEncoders) {
+        // The input side already names nv12, so the assertion is only
+        // meaningful against the last -pix_fmt (see optionValue).
+        const std::vector<std::string> args =
+            buildExternalFfmpegArgs(requestFor(encoderName, 12000, 18000));
+
+        QCOMPARE(optionValue(args, "-pix_fmt"), QStringLiteral("nv12"));
+    }
+}
+
+void TestExternalFfmpegArgs::testSoftwarePixelFormatsStayYuv420p() {
+    // libaom-av1 and libvpx-vp9 have no nv12 in their supported pixel formats,
+    // so they keep the conversion they need.
+    const std::vector<std::string> yuv420pEncoders = {"libaom-av1", "libvpx-vp9"};
+    for (const std::string &encoderName : yuv420pEncoders) {
+        const std::vector<std::string> args =
+            buildExternalFfmpegArgs(requestFor(encoderName, 12000, 18000));
+        QCOMPARE(optionValue(args, "-pix_fmt"), QStringLiteral("yuv420p"));
+    }
+
+    // Software AV1 alpha keeps its alpha plane rather than the hardware nv12.
+    ExternalFfmpegArgsRequest alphaAv1 = requestFor("libaom-av1", 12000, 18000);
+    alphaAv1.enableAlpha = true;
+    alphaAv1.inputIsNv12 = false;
+    QCOMPARE(optionValue(buildExternalFfmpegArgs(alphaAv1), "-pix_fmt"), QStringLiteral("yuva420p"));
+
+    // libvpx-vp9 as the VP9 alpha track: gray input, yuv420p output.
+    ExternalFfmpegArgsRequest alphaVp9 = requestFor("libvpx-vp9", 3000, 3000);
+    alphaVp9.enableAlpha = true;
+    alphaVp9.inputIsNv12 = false;
+    alphaVp9.inputIsGray = true;
+    alphaVp9.requireEveryFrameKeyframe = true;
+    const std::vector<std::string> alphaVp9Args = buildExternalFfmpegArgs(alphaVp9);
+    QCOMPARE(optionValue(alphaVp9Args, "-pix_fmt"), QStringLiteral("yuv420p"));
+}
+
+void TestExternalFfmpegArgs::testAv1HardwareAlphaKeepsNv12() {
+    // AV1 hardware cannot carry alpha, so the workflow falls back to the
+    // ordinary nv12 output instead of yuva420p.
+    ExternalFfmpegArgsRequest request = requestFor("av1_nvenc", 12000, 18000);
+    request.enableAlpha = true;
+
+    QCOMPARE(optionValue(buildExternalFfmpegArgs(request), "-pix_fmt"), QStringLiteral("nv12"));
+}
+
+void TestExternalFfmpegArgs::testBufferDepthTracksRequestedBitrateAtBothEnds() {
+    const int highMaxRate = 18000;
+    const std::vector<std::string> high =
+        buildExternalFfmpegArgs(requestFor("av1_nvenc", 12000, highMaxRate));
+    // Roughly one second of VBV at normal bitrates, not the historical two.
+    QCOMPARE(kbpsOption(high, "-bufsize"), 1 * highMaxRate);
+    QCOMPARE(kbpsOption(high, "-bufsize"), externalFfmpegBufferSizeKbps(12000, highMaxRate));
+
+    const int lowMaxRate = 450;
+    const std::vector<std::string> low =
+        buildExternalFfmpegArgs(requestFor("av1_nvenc", 300, lowMaxRate));
+    // A little extra depth where poor connections land.
+    QCOMPARE(kbpsOption(low, "-bufsize"), (lowMaxRate * 3) / 2);
+    QCOMPARE(kbpsOption(low, "-bufsize"), externalFfmpegBufferSizeKbps(300, lowMaxRate));
+
+    // The same rule reaches the software encoder path, which shares the
+    // rate-control head of the argument vector.
+    const std::vector<std::string> software =
+        buildExternalFfmpegArgs(requestFor("libvpx-vp9", 12000, 12000));
+    QCOMPARE(kbpsOption(software, "-bufsize"), externalFfmpegBufferSizeKbps(12000, 12000));
+}
+
+void TestExternalFfmpegArgs::testBufferThresholdIsInclusiveAndReadsTheRequestedBitrate() {
+    const int maxRate = 1000;
+    // The threshold itself takes the deeper buffer; one kbps above it does not.
+    // Written against the named constant so tuning it moves this gate with it.
+    QCOMPARE(externalFfmpegBufferSizeKbps(kLowBitrateBufsizeThresholdKbps, maxRate),
+             (maxRate * 3) / 2);
+    QCOMPARE(externalFfmpegBufferSizeKbps(kLowBitrateBufsizeThresholdKbps + 1, maxRate), maxRate);
+
+    // The comparison is against the REQUESTED bitrate, never against maxrate: a
+    // low target under a high ceiling still gets the deeper buffer, while a
+    // high target under the same ceiling does not.
+    QCOMPARE(externalFfmpegBufferSizeKbps(300, 12000), 18000);
+    QCOMPARE(externalFfmpegBufferSizeKbps(12000, 12000), 12000);
+}
+
+void TestExternalFfmpegArgs::testMaxrateAndTransportFlagsAreUnchanged() {
+    const std::vector<std::string> args =
+        buildExternalFfmpegArgs(requestFor("h264_nvenc", 300, 450));
+
+    QCOMPARE(kbpsOption(args, "-maxrate"), 450);
+    QCOMPARE(kbpsOption(args, "-b:v"), 300);
+    // h264_nvenc keeps its forced-IDR, AUD and H.264 output flags.
+    QCOMPARE(optionValue(args, "-forced-idr"), QStringLiteral("1"));
+    QCOMPARE(optionValue(args, "-aud"), QStringLiteral("1"));
+    QCOMPARE(optionValue(args, "-f"), QStringLiteral("h264"));
+    QVERIFY(hasOption(args, "h264_metadata=aud=insert,dump_extra=freq=keyframe"));
+}
+
+QTEST_MAIN(TestExternalFfmpegArgs)
+
+#include "test_external_ffmpeg_args.moc"

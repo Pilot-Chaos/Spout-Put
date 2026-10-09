@@ -524,6 +524,14 @@ if(VERSUS_BUILD_TESTS)
     add_test(NAME EncoderOutputConfigTest COMMAND test_encoder_output_config)
     versus_set_qt_test_environment(EncoderOutputConfigTest)
 
+    # Gate: external-FFmpeg argument vector (latency flags, spatial AQ, pixel
+    # format, and the rate-control buffer depth at both ends of its range)
+    add_executable(test_external_ffmpeg_args tests/test_external_ffmpeg_args.cpp)
+    set_target_properties(test_external_ffmpeg_args PROPERTIES AUTOMOC ON)
+    target_link_libraries(test_external_ffmpeg_args PRIVATE versus-lib Qt6::Test)
+    add_test(NAME ExternalFfmpegArgsTest COMMAND test_external_ffmpeg_args)
+    versus_set_qt_test_environment(ExternalFfmpegArgsTest)
+
     # Test: VDO signaling helpers
     add_executable(test_vdo_signaling tests/test_vdo_signaling.cpp)
     set_target_properties(test_vdo_signaling PROPERTIES AUTOMOC ON)
