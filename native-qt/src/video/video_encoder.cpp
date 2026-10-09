@@ -1212,23 +1212,21 @@ void blitBgraAspectFit(const uint8_t *src, int srcW, int srcH, int srcStride,
 
 namespace detail {
 
-int externalFfmpegBufferSizeKbps(int requestedBitrateKbps) {
-    if (requestedBitrateKbps <= kLowBitrateBufsizeThresholdKbps) {
-        return (requestedBitrateKbps * 3) / 2;
-    }
-    return requestedBitrateKbps;
+int externalFfmpegBufferSizeKbps(int maxRateKbps) {
+    // Twice the ceiling, the historical depth: see the header for why the
+    // narrower 1.5x/1x-of-the-requested-bitrate rule was backed out.
+    return maxRateKbps * 2;
 }
 
 int externalFfmpegMaxRateKbps(int requestedBitrateKbps) {
-    // Integer division truncates on purpose: 3000 / 3 is exactly 1000, while
-    // 250 / 3 is 83. See the header for why the deleted
-    // `(requestedBitrateKbps * 3) / 2` term must not come back.
-    const int headroom = std::min(requestedBitrateKbps / 3, kMaxRateHeadroomCapKbps);
-    return requestedBitrateKbps + headroom;
+    // Truncating integer arithmetic on purpose, and the same expression the
+    // EncoderConfig callers compute for maxBitrate. 8000 is the crossover:
+    // below it `+4000` wins, above it `(bitrate * 3) / 2` does.
+    return std::max(requestedBitrateKbps + 4000, (requestedBitrateKbps * 3) / 2);
 }
 
 std::vector<std::string> buildExternalFfmpegArgs(const ExternalFfmpegArgsRequest &request) {
-    const int bufferSize = externalFfmpegBufferSizeKbps(request.bitrateKbps);
+    const int bufferSize = externalFfmpegBufferSizeKbps(request.maxBitrateKbps);
     const std::string &encoderName = request.encoderName;
 
     const char *inputPixelFormat =
@@ -2561,19 +2559,19 @@ class VideoEncoder::Impl {
         // the general ceiling here silently selected VBR even at lower targets.
         //
         // Every other codec takes its ceiling from the requested bitrate rather
-        // than from EncoderConfig::maxBitrate: the headroom this path hands
-        // FFmpeg is a property of the target, so it tightens as the requested
-        // bitrate falls instead of growing with it. See
-        // kMaxRateHeadroomCapKbps and externalFfmpegMaxRateKbps.
+        // than from EncoderConfig::maxBitrate, but through the same expression
+        // the EncoderConfig callers use for maxBitrate, so this path and the
+        // native Media Foundation ceiling agree exactly at every bitrate at or
+        // above the 250 kbps floor below. See externalFfmpegMaxRateKbps.
         const int maxBitrate = config_.codec == VideoCodec::VP9
             ? bitrate : detail::externalFfmpegMaxRateKbps(bitrate);
         const int gop = config_.lowLatency
             ? std::max(1, std::min(std::max(1, config_.gopSize), frameRate))
             : std::max(1, config_.gopSize);
         const int bFrames = std::max(0, config_.bFrames);
-        // The VBV buffer depth is derived from the requested bitrate and
-        // maxrate inside buildExternalFfmpegArgs; see
-        // kLowBitrateBufsizeThresholdKbps for the low-bitrate exception.
+        // The VBV buffer depth is twice maxrate and is derived inside
+        // buildExternalFfmpegArgs from the maxrate chosen here; see
+        // externalFfmpegBufferSizeKbps.
 
         std::string encoderName;
         auto chooseEncoder = [&](const char *nvenc,

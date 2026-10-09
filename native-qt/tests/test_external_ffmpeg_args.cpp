@@ -1,3 +1,4 @@
+#include <cstdio>
 #include <QtTest/QtTest>
 
 #include <algorithm>
@@ -11,8 +12,15 @@
 // ffmpeg.exe. These gates pin the properties of that contract that no compiler
 // and no type can hold: the low-latency rate-control flags, adaptive
 // quantisation on the NVENC path, the pixel format that decides whether a
-// per-frame swscale conversion is inserted, and the VBV depth rule at both ends
-// of its bitrate range.
+// per-frame swscale conversion is inserted, and the rate-control ceiling and
+// VBV depth.
+//
+// The two rate-control values are the pre-5d4a777 ones, restored. A
+// proportional ceiling and a narrower buffer were tried over a long-haul,
+// high-latency path (Canada to New Zealand) and backed out pending
+// investigation; read
+// .superpowers/sdd/sbs-alpha-packing-plan-2026-10-08/rate-control-revert-report.md
+// before re-tuning either number.
 
 class TestExternalFfmpegArgs : public QObject {
     Q_OBJECT
@@ -24,12 +32,13 @@ class TestExternalFfmpegArgs : public QObject {
     void testHardwarePixelFormatsMatchTheNv12Input();
     void testSoftwarePixelFormatsStayYuv420p();
     void testAv1HardwareAlphaKeepsNv12();
-    void testBufferDepthTracksRequestedBitrateAtBothEnds();
-    void testBufferThresholdIsInclusiveAndReadsTheRequestedBitrate();
-    void testMaxrateHeadroomIsAThirdOfTheRequestedBitrate();
-    void testMaxrateHeadroomPlateausAtTheCap();
-    void testMaxrateHeadroomTruncatesAtTheLowEndWithNoFloor();
+    void testBufsizeIsTwiceMaxrateAtALowAndAHighBitrate();
+    void testTheNarrowBufsizeRuleIsGone();
+    void testMaxrateUsesThePlus4000TermBelowTheCrossover();
+    void testMaxrateUsesTheOnePointFiveTermAboveTheCrossover();
     void testMaxrateReachesTheArgumentVectorInKbps();
+    void testMaxrateAgreesWithTheNativeCallerFormula();
+    void testRateControlCurveAcrossTheRange();
     void testTransportAndRateControlFlagsAreUnchanged();
 };
 
@@ -40,8 +49,6 @@ using versus::video::detail::buildExternalFfmpegArgs;
 using versus::video::detail::ExternalFfmpegArgsRequest;
 using versus::video::detail::externalFfmpegBufferSizeKbps;
 using versus::video::detail::externalFfmpegMaxRateKbps;
-using versus::video::detail::kLowBitrateBufsizeThresholdKbps;
-using versus::video::detail::kMaxRateHeadroomCapKbps;
 
 // The value token that follows the LAST `name` in argv, or an empty string when
 // the option is absent.
@@ -115,6 +122,29 @@ ExternalFfmpegArgsRequest requestFor(const std::string &encoderName,
     return request;
 }
 
+// The native Media Foundation ceiling is configured from
+// EncoderConfig::maxBitrate, and the three callers set that field to exactly
+// this expression:
+//   native-qt/src/ui/main_window.cpp:2585
+//     config.maxBitrate = std::max(config.bitrate + 4000, (config.bitrate * 3) / 2);
+//   native-qt/src/app/versus_app.cpp:3796
+//     nextConfig.maxBitrate = std::max(nextConfig.maxBitrate,
+//                                     std::max(clamped + 4000, (clamped * 3) / 2));
+//   native-qt/src/main.cpp:750
+//     encoderOverride.maxBitrate = std::max(bitrateKbps + 4000, (bitrateKbps * 3) / 2);
+// Written out here independently of the library so the two derivations can be
+// compared rather than assumed equal.
+int nativeCallerMaxBitrateKbps(int bitrateKbps) {
+    return std::max(bitrateKbps + 4000, (bitrateKbps * 3) / 2);
+}
+
+// The backed-out buffer rule, kept as an expression so the gates below can
+// assert its values are NOT produced any more: 1.5x the requested bitrate at or
+// below 3000 kbps, 1x above it.
+int backedOutBufsizeKbps(int requestedBitrateKbps) {
+    return requestedBitrateKbps <= 3000 ? (requestedBitrateKbps * 3) / 2 : requestedBitrateKbps;
+}
+
 }  // namespace
 
 void TestExternalFfmpegArgs::testNvencKeepsLowLatencyRateControlFlags() {
@@ -142,7 +172,9 @@ void TestExternalFfmpegArgs::testNvencEnablesSpatialAq() {
             buildExternalFfmpegArgs(requestFor(encoderName, 12000, 18000));
 
         // NVENC defaults adaptive quantisation off. It costs no frame delay, so
-        // it must not be traded away against the low-latency flags above.
+        // it must not be traded away against the low-latency flags above. This
+        // is one of the two changes the rate-control revert must NOT touch, so
+        // these assertions are deliberately unchanged by it.
         QVERIFY2(hasOption(args, "-spatial-aq"), qPrintable(QString::fromStdString(encoderName)));
         QCOMPARE(optionValue(args, "-spatial-aq"), QStringLiteral("1"));
     }
@@ -166,7 +198,9 @@ void TestExternalFfmpegArgs::testHardwarePixelFormatsMatchTheNv12Input() {
     // The rawvideo input side is nv12 for all of these, so an OUTPUT pixel
     // format of nv12 is what keeps FFmpeg from inserting a per-frame swscale
     // conversion. Each of these encoders advertises nv12 in its supported
-    // pixel formats (checked against the bundled build).
+    // pixel formats (checked against the bundled build). This is the second of
+    // the two changes the rate-control revert must NOT touch, so these
+    // assertions are deliberately unchanged by it.
     const std::vector<std::string> hardwareEncoders = {
         "h264_nvenc", "hevc_nvenc", "av1_nvenc", "av1_qsv", "av1_amf"};
 
@@ -215,121 +249,131 @@ void TestExternalFfmpegArgs::testAv1HardwareAlphaKeepsNv12() {
     QCOMPARE(optionValue(buildExternalFfmpegArgs(request), "-pix_fmt"), QStringLiteral("nv12"));
 }
 
-void TestExternalFfmpegArgs::testBufferDepthTracksRequestedBitrateAtBothEnds() {
-    const int highBitrate = 12000;
-    const int highMaxRate = externalFfmpegMaxRateKbps(highBitrate);
-    const std::vector<std::string> high =
-        buildExternalFfmpegArgs(requestFor("av1_nvenc", highBitrate, highMaxRate));
-    // Roughly one second of video at the target, not the historical two.
-    QCOMPARE(kbpsOption(high, "-bufsize"), 1 * highBitrate);
-    QCOMPARE(kbpsOption(high, "-bufsize"), externalFfmpegBufferSizeKbps(highBitrate));
-    // The ceiling is not the buffer's input, so it keeps its own value.
-    QCOMPARE(kbpsOption(high, "-maxrate"), highMaxRate);
+void TestExternalFfmpegArgs::testBufsizeIsTwiceMaxrateAtALowAndAHighBitrate() {
+    // Restored: bufsize = 2 * maxrate. The helper now takes the CEILING, not
+    // the requested bitrate, which is what the pre-5d4a777 code did when it
+    // derived the buffer from the caller-supplied maxBitrate
+    // (`bufferSize = std::max(maxBitrate, bitrate) * 2`). These calls go through
+    // the library, so a stale versus-lib cannot make them agree with a stale
+    // header.
+    struct Point {
+        int bitrate;
+        int maxrate;
+        int bufsize;
+    };
+    const Point points[] = {
+        {3000, 7000, 14000},   // max(3000 + 4000, 4500) = 7000;    2 * 7000 = 14000
+        {12000, 18000, 36000}, // max(12000 + 4000, 18000) = 18000; 2 * 18000 = 36000
+    };
 
-    // The app's own ceiling derivation is externalFfmpegMaxRateKbps, so the
-    // printed command line and this gate share one maxrate input even though
-    // the buffer does not read it.
-    const int lowBitrate = 3000;
-    const int lowMaxRate = externalFfmpegMaxRateKbps(lowBitrate);
-    const std::vector<std::string> low =
-        buildExternalFfmpegArgs(requestFor("av1_nvenc", lowBitrate, lowMaxRate));
-    // The top of the poor-connection band takes 1.5x the requested bitrate.
-    QCOMPARE(kbpsOption(low, "-bufsize"), (lowBitrate * 3) / 2);
-    QCOMPARE(kbpsOption(low, "-bufsize"), externalFfmpegBufferSizeKbps(lowBitrate));
+    for (const Point &point : points) {
+        const int maxrate = externalFfmpegMaxRateKbps(point.bitrate);
+        QCOMPARE(maxrate, point.maxrate);
+        QCOMPARE(externalFfmpegBufferSizeKbps(maxrate), point.bufsize);
+        QCOMPARE(externalFfmpegBufferSizeKbps(maxrate), 2 * maxrate);
 
-    // One kbps above the band, the argv carries one second of video again.
-    const std::vector<std::string> justAbove =
-        buildExternalFfmpegArgs(requestFor("av1_nvenc", lowBitrate + 1, lowMaxRate));
-    QCOMPARE(kbpsOption(justAbove, "-bufsize"), lowBitrate + 1);
+        const std::vector<std::string> args =
+            buildExternalFfmpegArgs(requestFor("av1_nvenc", point.bitrate, maxrate));
+        QCOMPARE(kbpsOption(args, "-maxrate"), point.maxrate);
+        QCOMPARE(kbpsOption(args, "-bufsize"), point.bufsize);
+        QCOMPARE(optionValue(args, "-bufsize"),
+                 QString::fromStdString(std::to_string(point.bufsize) + "k"));
+    }
 
     // The same rule reaches the software encoder path, which shares the
-    // rate-control head of the argument vector.
+    // rate-control head of the argument vector. VP9 keeps maxrate == bitrate,
+    // so its buffer is 2x the requested bitrate, as it was before 5d4a777.
     const std::vector<std::string> software =
         buildExternalFfmpegArgs(requestFor("libvpx-vp9", 12000, 12000));
     QCOMPARE(kbpsOption(software, "-bufsize"), externalFfmpegBufferSizeKbps(12000));
+    QCOMPARE(kbpsOption(software, "-bufsize"), 24000);
 }
 
-void TestExternalFfmpegArgs::testBufferThresholdIsInclusiveAndReadsTheRequestedBitrate() {
-    // The requirement fixes the boundary in kbps: at or below 3000 kbps is the
-    // poor-connection band. The literal below is the point of this gate -
-    // asserting only against the named constant would have passed just as
-    // happily with the constant an order of magnitude too low.
-    QCOMPARE(kLowBitrateBufsizeThresholdKbps, 3000);
-    // The threshold itself takes the deeper buffer; one kbps above it does not.
-    QCOMPARE(externalFfmpegBufferSizeKbps(3000), 4500);
-    QCOMPARE(externalFfmpegBufferSizeKbps(3001), 3001);
-    // Written against the named constant as well, so tuning it moves this gate
-    // with it.
-    QCOMPARE(externalFfmpegBufferSizeKbps(kLowBitrateBufsizeThresholdKbps), 4500);
-    QCOMPARE(externalFfmpegBufferSizeKbps(kLowBitrateBufsizeThresholdKbps + 1), 3001);
+void TestExternalFfmpegArgs::testTheNarrowBufsizeRuleIsGone() {
+    // The backed-out rule gave 1.5x the requested bitrate at or below
+    // 3000 kbps and 1x above it: 4500k at 3000 kbps and 12000k at 12000 kbps.
+    // Neither is produced now, at either end, which is the point of the revert.
+    struct Point {
+        int bitrate;
+        int maxrate;
+        int bufsize;
+    };
+    const Point points[] = {
+        {3000, 7000, 14000},
+        {12000, 18000, 36000},
+    };
 
-    // The buffer follows the requested bitrate and nothing else: the ceiling is
-    // not an input to it, so it can neither deepen nor flatten the buffer.
-    QCOMPARE(externalFfmpegBufferSizeKbps(12000), 12000);
-    QCOMPARE(externalFfmpegBufferSizeKbps(2000), 3000);
+    for (const Point &point : points) {
+        const int maxrate = externalFfmpegMaxRateKbps(point.bitrate);
+        const std::vector<std::string> args =
+            buildExternalFfmpegArgs(requestFor("av1_nvenc", point.bitrate, maxrate));
+
+        QCOMPARE(kbpsOption(args, "-bufsize"), point.bufsize);
+        QVERIFY2(kbpsOption(args, "-bufsize") != backedOutBufsizeKbps(point.bitrate),
+                 qPrintable(QStringLiteral("bitrate=%1 bufsize=%2")
+                                .arg(point.bitrate)
+                                .arg(kbpsOption(args, "-bufsize"))));
+        // The requested bitrate is not the buffer's input any more: 3000 kbps
+        // as a ceiling would be 6000k, and the backed-out 4500k is unreachable
+        // through the helper as well as through the argv.
+        QVERIFY(externalFfmpegBufferSizeKbps(point.bitrate) != backedOutBufsizeKbps(point.bitrate));
+    }
 }
 
-void TestExternalFfmpegArgs::testMaxrateHeadroomIsAThirdOfTheRequestedBitrate() {
-    // The three points the requirement names. The headroom is a third of the
-    // requested bitrate, so at 3k/6k/12k the ceiling is exactly 4/3 of the
-    // target. These calls go through the library, not a header constexpr, so a
-    // stale library cannot make them agree with a stale header.
-    QCOMPARE(externalFfmpegMaxRateKbps(3000), 4000);
-    QCOMPARE(externalFfmpegMaxRateKbps(6000), 8000);
-    QCOMPARE(externalFfmpegMaxRateKbps(12000), 16000);
+void TestExternalFfmpegArgs::testMaxrateUsesThePlus4000TermBelowTheCrossover() {
+    // Restored: maxrate = max(bitrate + 4000, (bitrate * 3) / 2). The two terms
+    // meet at exactly 8000 kbps, where both yield 12000. Below that the `+4000`
+    // term governs, so the ceiling is bitrate + 4000.
+    QCOMPARE(externalFfmpegMaxRateKbps(250), 4250);
+    QCOMPARE(externalFfmpegMaxRateKbps(3000), 7000);
+    QCOMPARE(externalFfmpegMaxRateKbps(6000), 10000);
+    QCOMPARE(externalFfmpegMaxRateKbps(7999), 11999);
 
-    // The ceiling deliberately is not the old one. The deleted
-    // `(bitrate * 3) / 2` term gave 4500/9000/18000 here, and it is strictly
-    // larger than `bitrate + bitrate / 3` at every positive bitrate, so
-    // re-adding it wins outright instead of combining with the new rule.
-    QVERIFY(externalFfmpegMaxRateKbps(3000) != 4500);
-    QVERIFY(externalFfmpegMaxRateKbps(6000) != 9000);
-    QVERIFY(externalFfmpegMaxRateKbps(12000) != 18000);
+    // The crossover itself is an exact tie, and the truncating 1.5x term is a
+    // single kbps short one kbps below it.
+    QCOMPARE(8000 + 4000, (8000 * 3) / 2);
+    QCOMPARE(externalFfmpegMaxRateKbps(8000), 12000);
+    QCOMPARE((7999 * 3) / 2, 11998);
+
+    // The backed-out proportional rule (bitrate + min(bitrate / 3, 4000)) gave
+    // 333 at 250 kbps and 8000 at 6000 kbps, which is not what is produced.
+    QCOMPARE(250 + 250 / 3, 333);
+    QVERIFY(externalFfmpegMaxRateKbps(250) != 250 + 250 / 3);
+    QVERIFY(externalFfmpegMaxRateKbps(6000) != 6000 + 6000 / 3);
 }
 
-void TestExternalFfmpegArgs::testMaxrateHeadroomPlateausAtTheCap() {
-    // Above the proportional band the headroom plateaus at the named cap
-    // instead of tracking the target. The plateau starts at 12000 kbps, where
-    // bitrate / 3 first reaches the cap.
-    QCOMPARE(kMaxRateHeadroomCapKbps, 4000);
-    QCOMPARE(externalFfmpegMaxRateKbps(12000), 16000);
-    QCOMPARE(externalFfmpegMaxRateKbps(12000 + 1), 16001);
-    QCOMPARE(externalFfmpegMaxRateKbps(20000), 24000);
-    // The top of the custom range keeps a constant, not proportional, burst.
-    QCOMPARE(externalFfmpegMaxRateKbps(50000), 54000);
-}
+void TestExternalFfmpegArgs::testMaxrateUsesTheOnePointFiveTermAboveTheCrossover() {
+    // Above 8000 kbps the `(bitrate * 3) / 2` term governs. 12000 kbps yields
+    // 18000k, never the 16000k the backed-out proportional rule produced.
+    QCOMPARE(externalFfmpegMaxRateKbps(8002), 12003);
+    QCOMPARE(externalFfmpegMaxRateKbps(12000), 18000);
+    QCOMPARE(externalFfmpegMaxRateKbps(20000), 30000);
+    QCOMPARE(externalFfmpegMaxRateKbps(50000), 75000);
 
-void TestExternalFfmpegArgs::testMaxrateHeadroomTruncatesAtTheLowEndWithNoFloor() {
-    // Truncating integer arithmetic: 250 / 3 is 83, so the ceiling is 333 and
-    // not a rounded 334. 250 is the encoder's own floor on the requested
-    // bitrate, so this is the bottom of the range as the app actually reaches
-    // it.
-    QCOMPARE(externalFfmpegMaxRateKbps(250), 333);
-    QCOMPARE(externalFfmpegMaxRateKbps(3001), 4001);
-    QCOMPARE(externalFfmpegMaxRateKbps(2999), 3998);
-    // No floor on the headroom: the bottom of the range keeps tightening, and
-    // below 3 kbps there is no burst left to add.
-    QCOMPARE(externalFfmpegMaxRateKbps(3), 4);
-    QCOMPARE(externalFfmpegMaxRateKbps(1), 1);
+    QVERIFY(externalFfmpegMaxRateKbps(12000) != 16000);
+    QVERIFY(externalFfmpegMaxRateKbps(20000) != 24000);
+    QVERIFY(externalFfmpegMaxRateKbps(50000) != 54000);
+    // The +4000 term is not the one governing up here.
+    QVERIFY(externalFfmpegMaxRateKbps(8002) > 8002 + 4000);
 }
 
 void TestExternalFfmpegArgs::testMaxrateReachesTheArgumentVectorInKbps() {
-    // 12000 kbps must print 16000k in the vector, never the old 18000k: this
-    // is the argument-level half of the old-rule distinction.
+    // 12000 kbps must print 18000k, the restored value, never the backed-out
+    // rule's 16000k: this is the argument-level half of the revert.
     const std::vector<std::string> twelveK =
         buildExternalFfmpegArgs(requestFor("h264_nvenc", 12000, externalFfmpegMaxRateKbps(12000)));
-    QCOMPARE(kbpsOption(twelveK, "-maxrate"), 16000);
-    QCOMPARE(optionValue(twelveK, "-maxrate"), QStringLiteral("16000k"));
-    QVERIFY(kbpsOption(twelveK, "-maxrate") != 18000);
+    QCOMPARE(kbpsOption(twelveK, "-maxrate"), 18000);
+    QCOMPARE(optionValue(twelveK, "-maxrate"), QStringLiteral("18000k"));
+    QVERIFY(kbpsOption(twelveK, "-maxrate") != 16000);
 
-    // The argument vector carries the ceiling at every point of the range. The
-    // request is built the way initializeExternalFfmpegNvenc builds it: the
-    // ceiling derived from the requested bitrate.
+    // The argument vector carries the ceiling, and twice it, at every point of
+    // the range. The request is built the way initializeExternalFfmpegNvenc
+    // builds it: the ceiling derived from the requested bitrate.
     struct Point {
         int bitrate;
         int ceiling;
     };
-    const Point points[] = {{250, 333}, {3000, 4000}, {6000, 8000}, {12000, 16000}, {20000, 24000}};
+    const Point points[] = {{250, 4250}, {3000, 7000}, {6000, 10000}, {12000, 18000}, {20000, 30000}};
     for (const Point &point : points) {
         const int ceiling = externalFfmpegMaxRateKbps(point.bitrate);
         QCOMPARE(ceiling, point.ceiling);
@@ -339,21 +383,84 @@ void TestExternalFfmpegArgs::testMaxrateReachesTheArgumentVectorInKbps() {
         QCOMPARE(kbpsOption(args, "-maxrate"), point.ceiling);
         QCOMPARE(optionValue(args, "-maxrate"),
                  QString::fromStdString(std::to_string(point.ceiling) + "k"));
-        // The ceiling is still not an input to the buffer, so the buffer rule
-        // this work must not disturb is unchanged at every point.
-        QCOMPARE(kbpsOption(args, "-bufsize"), externalFfmpegBufferSizeKbps(point.bitrate));
+        // The buffer is twice that same ceiling again.
+        QCOMPARE(kbpsOption(args, "-bufsize"), 2 * point.ceiling);
+        QCOMPARE(kbpsOption(args, "-bufsize"), externalFfmpegBufferSizeKbps(point.ceiling));
     }
+}
+
+void TestExternalFfmpegArgs::testMaxrateAgreesWithTheNativeCallerFormula() {
+    // The external-FFmpeg ceiling and the native Media Foundation ceiling (which
+    // reads EncoderConfig::maxBitrate, set by the three callers) have to agree
+    // exactly, or the two transports describe two different streams. 250 is the
+    // encoder's own floor on the requested bitrate and the bottom of the
+    // comparable range; below it the callers derive from an unclamped value
+    // while this path clamps first, so the range below 250 is deliberately not
+    // asserted here.
+    const int bitrates[] = {250, 300, 3000, 3001, 6000, 7999, 8000, 8002, 12000, 20000, 50000};
+
+    for (const int bitrate : bitrates) {
+        const int nativeCeiling = nativeCallerMaxBitrateKbps(bitrate);
+        QCOMPARE(externalFfmpegMaxRateKbps(bitrate), nativeCeiling);
+
+        // The agreement is not only between two functions: the agreed number is
+        // what actually reaches ffmpeg.exe.
+        const std::vector<std::string> args =
+            buildExternalFfmpegArgs(requestFor("h264_nvenc", bitrate, nativeCeiling));
+        const int argvMaxrate = kbpsOption(args, "-maxrate");
+        QCOMPARE(argvMaxrate, nativeCeiling);
+        std::printf("AGREE bitrate=%5d ffmpeg_helper=%5d native_caller=%5d argv_maxrate=%5d\n",
+                    bitrate, externalFfmpegMaxRateKbps(bitrate), nativeCeiling, argvMaxrate);
+    }
+    std::fflush(stdout);
+}
+
+void TestExternalFfmpegArgs::testRateControlCurveAcrossTheRange() {
+    // The five points the revert report prints, both asserted and printed from
+    // the built library, so the table in the report cannot drift from the code
+    // and can be reproduced with `ctest -R ExternalFfmpegArgsTest -V`.
+    struct Point {
+        int bitrate;
+        int maxrate;
+        int bufsize;
+    };
+    const Point points[] = {
+        {250, 4250, 8500},
+        {3000, 7000, 14000},
+        {6000, 10000, 20000},
+        {12000, 18000, 36000},
+        {20000, 30000, 60000},
+    };
+
+    for (const Point &point : points) {
+        const int ceiling = externalFfmpegMaxRateKbps(point.bitrate);
+        QCOMPARE(ceiling, point.maxrate);
+        QCOMPARE(externalFfmpegBufferSizeKbps(ceiling), point.bufsize);
+
+        const std::vector<std::string> args =
+            buildExternalFfmpegArgs(requestFor("h264_nvenc", point.bitrate, ceiling));
+        const int argvMaxrate = kbpsOption(args, "-maxrate");
+        const int argvBufsize = kbpsOption(args, "-bufsize");
+        QCOMPARE(argvMaxrate, point.maxrate);
+        QCOMPARE(argvBufsize, point.bufsize);
+        std::printf("CURVE bitrate=%5d maxrate=%5d bufsize=%5d\n", point.bitrate, argvMaxrate, argvBufsize);
+    }
+    std::fflush(stdout);
 }
 
 void TestExternalFfmpegArgs::testTransportAndRateControlFlagsAreUnchanged() {
     const std::vector<std::string> args =
         buildExternalFfmpegArgs(requestFor("h264_nvenc", 300, externalFfmpegMaxRateKbps(300)));
 
-    // The ceiling follows the new proportional rule, and at 300 kbps that is
-    // 300 + 100 - a long way below the old max(300 + 4000, 450) = 4300.
-    QCOMPARE(kbpsOption(args, "-maxrate"), 400);
-    QCOMPARE(optionValue(args, "-maxrate"), QStringLiteral("400k"));
+    // The restored ceiling at 300 kbps is max(300 + 4000, 450) = 4300, twice
+    // which is 8600. The backed-out pair had 400 for maxrate and 450 for the
+    // narrow buffer rule.
+    QCOMPARE(kbpsOption(args, "-maxrate"), 4300);
+    QCOMPARE(optionValue(args, "-maxrate"), QStringLiteral("4300k"));
     QCOMPARE(kbpsOption(args, "-b:v"), 300);
+    QCOMPARE(kbpsOption(args, "-bufsize"), 8600);
+    QVERIFY(kbpsOption(args, "-maxrate") != 400);
+    QVERIFY(kbpsOption(args, "-bufsize") != 450);
     // h264_nvenc keeps its forced-IDR, AUD and H.264 output flags.
     QCOMPARE(optionValue(args, "-forced-idr"), QStringLiteral("1"));
     QCOMPARE(optionValue(args, "-aud"), QStringLiteral("1"));

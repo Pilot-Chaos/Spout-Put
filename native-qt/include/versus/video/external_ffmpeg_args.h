@@ -8,59 +8,41 @@
 namespace versus::video {
 namespace detail {
 
-// The requested-bitrate ceiling, inclusive, at or below which the rate-control
-// buffer is given extra depth: at or below 3000 kbps the buffer is 1.5x the
-// requested bitrate, and above it the buffer is 1x the requested bitrate. 3000
-// kbps is where the bitrate-starved band actually sits, and a poor connection is
-// what lands there.
-constexpr int kLowBitrateBufsizeThresholdKbps = 3000;
-
-// The VBV buffer depth, in kbps, for an external-FFmpeg encoder asked for
-// `requestedBitrateKbps`. The ceiling takes no part in it: what the buffer is
-// sizing for is the receiver-side jitter of the rate the stream is actually
-// being sent at.
+// The VBV buffer depth, in kbps, for an external-FFmpeg encoder whose ceiling is
+// `maxRateKbps`: twice that ceiling. This is the historical depth, restored.
 //
-// Buffer depth is a latency/stability trade, not a quality dial. Above
-// kLowBitrateBufsizeThresholdKbps roughly one second of video bounds how much
-// the encoder may burst ahead of the target, which is what the network and the
-// receiver's jitter buffer have to absorb; the historical 2x maxrate bought
-// quality stability across scene cuts in exchange for bursts measured in
-// seconds. At or below kLowBitrateBufsizeThresholdKbps - the band where a
-// connection is bitrate-starved - a little extra depth (1.5x) buys encoding
-// stability without materially adding latency in absolute terms, because the
-// absolute size of the buffer is small.
-int externalFfmpegBufferSizeKbps(int requestedBitrateKbps);
-
-// The largest headroom, in kbps, the ceiling may hold above the requested
-// bitrate. The headroom is a third of the requested bitrate - proportional, so
-// that a bitrate-starved connection gets the tightest ceiling - and this caps
-// that proportion at 4000 kbps. Above 12000 kbps the request is generous
-// enough that a larger relative headroom buys nothing.
-constexpr int kMaxRateHeadroomCapKbps = 4000;
+// Buffer depth is a latency/stability trade, not a quality dial. Two seconds of
+// ceiling bounds how far the encoder may burst ahead of the target, which is
+// what the network and the receiver's jitter buffer have to absorb. A narrower
+// rule - 1.5x the requested bitrate at or below 3000 kbps and 1x above it,
+// roughly one second - was briefly in place and has been backed out: it was
+// implicated on a long-haul, high-latency path (Canada to New Zealand). Do not
+// re-tune this without reading
+// .superpowers/sdd/sbs-alpha-packing-plan-2026-10-08/rate-control-revert-report.md
+// first: those values were already tried and reverted pending investigation.
+int externalFfmpegBufferSizeKbps(int maxRateKbps);
 
 // The maxrate, in kbps, for an external-FFmpeg encoder asked for
-// `requestedBitrateKbps`: the requested bitrate plus
-// min(requestedBitrateKbps / 3, kMaxRateHeadroomCapKbps).
+// `requestedBitrateKbps`: max(requestedBitrateKbps + 4000,
+// (requestedBitrateKbps * 3) / 2), in truncating integer arithmetic.
 //
-// The rule this replaces grew its headroom as the connection got worse, which
-// is backwards: a bitrate-starved connection is exactly where an uncontrolled
-// burst does the most damage. The old `requestedBitrateKbps + 4000` term put
-// the 3000 kbps ceiling at 7000 kbps - 2.33x the target - and the old
-// `(requestedBitrateKbps * 3) / 2` term took over from 8000 kbps upwards. Both
-// are gone: a proportional headroom tightens as the bitrate falls, and the cap
-// keeps the top of the custom range (50000 kbps) from opening a
-// proportionally huge one.
+// This is the restored historical formula, and it is deliberately the same
+// expression the three EncoderConfig callers compute for config_.maxBitrate
+// (native-qt/src/ui/main_window.cpp, native-qt/src/app/versus_app.cpp,
+// native-qt/src/main.cpp), so the external-FFmpeg ceiling and the native Media
+// Foundation CODECAPI_AVEncCommonMaxBitRate path agree exactly at every
+// requested bitrate at or above the encoder's own 250 kbps floor. The `+4000`
+// term governs below 8000 kbps and the `1.5x` term above it; 8000 kbps is the
+// exact tie, where both terms yield 12000.
 //
-// Do not re-add the `std::max(requestedBitrateKbps + 4000,
-// (requestedBitrateKbps * 3) / 2)` form. `(bitrate * 3) / 2` is strictly larger
-// than `bitrate + bitrate / 3` at every positive bitrate, so it would silently
-// override the proportional term rather than combine with it, and the three
-// named points (3k -> 4000, 6k -> 8000, 12k -> 16000) would never be reached.
-//
-// Integer arithmetic throughout, truncating: `requestedBitrateKbps / 3` rounds
-// down, so 3000 -> +1000 exactly while 250 -> +83. There is deliberately no
-// floor on the headroom; one would only loosen the bottom end that this rule
-// tightens.
+// It replaces, for now, a headroom of a third of the requested bitrate capped at
+// 4000 kbps, which tightened the ceiling as the bitrate fell. That rule and the
+// narrower buffer above were tried together over a long-haul, high-latency path
+// (Canada to New Zealand) and reverted together to restore known-good behaviour
+// while the real cause is investigated. This is not a finding that the
+// proportional values were wrong in principle. Read
+// .superpowers/sdd/sbs-alpha-packing-plan-2026-10-08/rate-control-revert-report.md
+// before re-tuning either number.
 int externalFfmpegMaxRateKbps(int requestedBitrateKbps);
 
 // Every input the external-FFmpeg command line depends on, so that the
