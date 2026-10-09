@@ -75,3 +75,9 @@ native-qt/e2e/__pycache__/
 
 # Local helper tooling
 /.tools/
+
+# Local reference checkouts (read-only upstream sources kept for protocol work)
+dev-resources/
+
+# Local research scratch
+/.research/

@@ -29,6 +29,7 @@
 #include "versus/control/local_control_server.h"
 #include "versus/diagnostics/crash_reporter.h"
 #include "versus/ui/main_window.h"
+#include "versus/video/sbs_alpha_pack.h"
 #include "versus/video/window_capture.h"
 
 namespace {
@@ -215,6 +216,8 @@ int main(int argc, char *argv[]) {
     bool alphaBackgroundConfigured = false;
     versus::video::AlphaBackgroundMode alphaBackgroundMode = versus::video::AlphaBackgroundMode::None;
     std::array<uint8_t, 3> alphaBackgroundColor = {0, 255, 0};
+    bool alphaPackingConfigured = false;
+    versus::video::AlphaPacking alphaPacking = versus::video::AlphaPacking::None;
     bool includeMicrophone = false;
     std::string microphoneDeviceId;
     std::string diagnosticsOutArg;
@@ -372,6 +375,21 @@ int main(int argc, char *argv[]) {
             diagnosticsOutArg = arg.substr(18);
         } else if (arg == "--alpha-workflow") {
             alphaWorkflowEnabled = true;
+        } else if (arg.find("--alpha-packing=") == 0) {
+            std::string normalized = arg.substr(16);
+            std::transform(normalized.begin(), normalized.end(), normalized.begin(), [](unsigned char ch) {
+                return static_cast<char>(std::tolower(ch));
+            });
+            alphaPackingConfigured = true;
+            if (normalized == "side-by-side-horizontal" || normalized == "side-by-side" ||
+                normalized == "sbs") {
+                alphaPacking = versus::video::AlphaPacking::SideBySideHorizontal;
+            } else {
+                // Any other value, "none" included, means "do not pack". A value
+                // this ambiguous is not rejected outright because the flag is
+                // also how packing is turned back off.
+                alphaPacking = versus::video::AlphaPacking::None;
+            }
         } else if (arg.find("--alpha-background=") == 0) {
             std::string normalized = arg.substr(19);
             std::transform(normalized.begin(), normalized.end(), normalized.begin(), [](unsigned char ch) {
@@ -668,6 +686,37 @@ int main(int argc, char *argv[]) {
         }
     }
 
+    // Alpha packing is applied BEFORE the two flags it overrides, because all
+    // three live in this one deferred block rather than being applied as each
+    // argument is seen. Ordering is what makes the override independent of
+    // command-line order: side-by-side packing and the dual-track VP9 alpha
+    // workflow are mutually exclusive - packing carries alpha as pixels inside
+    // the frame itself, so a VP9 alpha track on top of it is a second encoder
+    // burning CPU and upload bandwidth for a mask the receiver never reads -
+    // and a background fill would flatten the packed frame to fully opaque
+    // before it was ever split, destroying the transparency packing exists to
+    // carry. Applying the packing consequences in this one deferred block,
+    // before the two flags it overrides, is what makes the outcome independent
+    // of argument order. Doing it as "--alpha-packing clears --alpha-workflow"
+    // at parse time would not: it would still be order-sensitive, exactly as
+    // the --alpha-background handling above is, and would leave the workflow
+    // enabled when `--alpha-packing` came first.
+    //
+    // The clearing is explicit rather than merely derived. --alpha-workflow is
+    // the only thing here that sets enableAlpha true, so skipping that
+    // assignment is already enough - but enableAlpha is what
+    // usesVp9AlphaTrack() keys on, and a config that claims packing while still
+    // asking for an alpha track would silently run both. Stating it keeps the
+    // two fields from drifting apart.
+    if (alphaPackingConfigured) {
+        encoderOverride.alphaPacking = alphaPacking;
+        if (alphaPacking != versus::video::AlphaPacking::None) {
+            alphaWorkflowEnabled = false;
+            encoderOverride.enableAlpha = false;
+            alphaBackgroundMode = versus::video::AlphaBackgroundMode::None;
+        }
+        hasVideoConfigOverride = true;
+    }
     if (alphaWorkflowEnabled) {
         encoderOverride.enableAlpha = true;
         hasVideoConfigOverride = true;
@@ -711,7 +760,7 @@ int main(int argc, char *argv[]) {
     }
 
     if (hasVideoConfigOverride) {
-        spdlog::info("[Main] Applying video config override: encoder={} codec={} resolution={}x{} fps={} bitrate={}kbps alpha={} alphaBackground={}",
+        spdlog::info("[Main] Applying video config override: encoder={} codec={} resolution={}x{} fps={} bitrate={}kbps alpha={} alphaBackground={} alphaPacking={}",
                      videoEncoderArg.empty() ? "default" : videoEncoderArg,
                      videoCodecArg.empty() ? "default" : videoCodecArg,
                      encoderOverride.width,
@@ -719,7 +768,8 @@ int main(int argc, char *argv[]) {
                      encoderOverride.frameRate,
                      encoderOverride.bitrate,
                      encoderOverride.enableAlpha,
-                     static_cast<int>(encoderOverride.alphaBackgroundMode));
+                     static_cast<int>(encoderOverride.alphaBackgroundMode),
+                     static_cast<int>(encoderOverride.alphaPacking));
         core.setVideoConfig(encoderOverride);
     }
     core.setAudioSourceMode(audioSourceMode);

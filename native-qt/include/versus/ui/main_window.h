@@ -96,6 +96,9 @@ class MainWindow : public QMainWindow {
     void savePersistedSettings();
     void connectPersistedSettingSignals();
     int selectedBitrateKbps() const;
+    int requestedBitrateKbps() const;
+    bool alphaPackingSelected() const;
+    bool packedBitrateAutoScaleActive() const;
     versus::video::EncoderConfig buildEncoderConfigFromUi(
         int width,
         int height,
@@ -141,6 +144,8 @@ class MainWindow : public QMainWindow {
     QComboBox *encoderSelect_ = nullptr;
     QComboBox *codecSelect_ = nullptr;
     QCheckBox *alphaWorkflowCheck_ = nullptr;
+    QComboBox *alphaPackingSelect_ = nullptr;
+    QCheckBox *packedBitrateAutoScaleCheck_ = nullptr;
     QComboBox *alphaBackgroundModeSelect_ = nullptr;
     QPushButton *alphaBackgroundColorButton_ = nullptr;
     QLabel *ffmpegStatusLabel_ = nullptr;

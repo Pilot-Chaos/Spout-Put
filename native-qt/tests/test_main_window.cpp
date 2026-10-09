@@ -60,6 +60,18 @@ class MainWindowTestAccess {
         return window.advancedToggle_;
     }
 
+    static QComboBox *alphaPackingSelect(MainWindow &window) {
+        return window.alphaPackingSelect_;
+    }
+
+    static QCheckBox *packedBitrateAutoScaleCheck(MainWindow &window) {
+        return window.packedBitrateAutoScaleCheck_;
+    }
+
+    static int selectedBitrateKbps(const MainWindow &window) {
+        return window.selectedBitrateKbps();
+    }
+
     static QSpinBox *wheelContractSpinBox(
         MainWindow &window,
         const QString &objectName) {
@@ -276,6 +288,9 @@ private slots:
     void testAlphaBackgroundControls();
     void testFfmpegAlphaStatusMessaging();
     void testAlphaWorkflowMessaging();
+    void testAlphaPackingComboDefaultsOffAndRoundTrips();
+    void testPackedBitrateAutoScaleAppliesAndClamps();
+    void testAlphaPackingForcesNoBackgroundCompositing();
 
 private:
     QTemporaryDir settingsDir_;
@@ -2363,6 +2378,153 @@ void TestMainWindow::testAlphaWorkflowMessaging() {
     codecCombo->setCurrentIndex(av1Index);
     QVERIFY(alphaCheck->text().contains("alpha-preserving"));
     QVERIFY(alphaCheck->toolTip().contains("use VP9"));
+}
+
+void TestMainWindow::testAlphaPackingComboDefaultsOffAndRoundTrips() {
+    auto *packingCombo = versus::ui::MainWindowTestAccess::alphaPackingSelect(*window_);
+    QVERIFY(packingCombo != nullptr);
+
+    QCOMPARE(packingCombo->count(), 2);
+    QCOMPARE(packingCombo->itemText(0), QString("Off"));
+    QCOMPARE(packingCombo->itemData(0).toString(), QString("none"));
+    QCOMPARE(packingCombo->itemText(1),
+             QString("Side-by-side horizontal (2x width, unpack at receiver)"));
+    QCOMPARE(packingCombo->itemData(1).toString(), QString("side-by-side-horizontal"));
+    QCOMPARE(packingCombo->currentIndex(), 0);
+    QCOMPARE(packingCombo->currentData().toString(), QString("none"));
+
+    versus::video::EncoderConfig config =
+        versus::ui::MainWindowTestAccess::buildEncoderConfigFromUi(*window_, 1920, 1080, 60, 12000);
+    QCOMPARE(config.alphaPacking, versus::video::AlphaPacking::None);
+
+    packingCombo->setCurrentIndex(1);
+    config = versus::ui::MainWindowTestAccess::buildEncoderConfigFromUi(*window_, 1920, 1080, 60, 12000);
+    QCOMPARE(config.alphaPacking, versus::video::AlphaPacking::SideBySideHorizontal);
+
+    const QString tooltip = packingCombo->toolTip();
+    QVERIFY2(tooltip.contains("double width", Qt::CaseInsensitive),
+             qPrintable(QString("The packing tooltip must state the doubled frame width: %1").arg(tooltip)));
+    QVERIFY2(tooltip.contains("every viewer", Qt::CaseInsensitive),
+             qPrintable(QString("The packing tooltip must state that every viewer sees the packed image: %1")
+                            .arg(tooltip)));
+
+    auto *alphaCheck = window_->findChild<QCheckBox*>("alphaWorkflowCheck");
+    auto *alphaModeCombo = window_->findChild<QComboBox*>("alphaBackgroundModeSelect");
+    auto *autoScaleCheck = versus::ui::MainWindowTestAccess::packedBitrateAutoScaleCheck(*window_);
+    QVERIFY(alphaCheck != nullptr);
+    QVERIFY(alphaModeCombo != nullptr);
+    QVERIFY(autoScaleCheck != nullptr);
+
+    packingCombo->setCurrentIndex(0);
+    // The auto-scale toggle ships off, and is only reachable while packing is
+    // on: overshooting a capped uplink degrades the whole link, so scaling must
+    // never be implicit.
+    QVERIFY(!autoScaleCheck->isChecked());
+    QVERIFY(!autoScaleCheck->isEnabled());
+
+    packingCombo->setCurrentIndex(1);
+    QVERIFY(autoScaleCheck->isEnabled());
+    QVERIFY(!alphaCheck->isEnabled());
+    QVERIFY(!alphaModeCombo->isEnabled());
+
+    // Packing and the dual-track alpha workflow are mutually exclusive. The
+    // builder must clear enableAlpha, otherwise a redundant VP9 alpha track is
+    // initialised alongside the packed primary.
+    alphaCheck->setChecked(true);
+    config = versus::ui::MainWindowTestAccess::buildEncoderConfigFromUi(*window_, 1920, 1080, 60, 12000);
+    QCOMPARE(config.alphaPacking, versus::video::AlphaPacking::SideBySideHorizontal);
+    QVERIFY(!config.enableAlpha);
+
+    packingCombo->setCurrentIndex(0);
+    QVERIFY(alphaCheck->isEnabled());
+    QVERIFY(!autoScaleCheck->isEnabled());
+}
+
+void TestMainWindow::testPackedBitrateAutoScaleAppliesAndClamps() {
+    auto *packingCombo = versus::ui::MainWindowTestAccess::alphaPackingSelect(*window_);
+    auto *autoScaleCheck = versus::ui::MainWindowTestAccess::packedBitrateAutoScaleCheck(*window_);
+    auto *bitrateCombo = window_->findChild<QComboBox*>("bitrateSelect");
+    auto *customBitrate = versus::ui::MainWindowTestAccess::wheelContractSpinBox(
+        *window_, QStringLiteral("customBitrateSpin"));
+    QVERIFY(packingCombo != nullptr);
+    QVERIFY(autoScaleCheck != nullptr);
+    QVERIFY(bitrateCombo != nullptr);
+    QVERIFY(customBitrate != nullptr);
+
+    // The toggle is what scales the bitrate, and it ships off: with packing on
+    // but the toggle clear, the selected preset reaches the encoder unchanged.
+    QCOMPARE(versus::ui::MainWindowTestAccess::selectedBitrateKbps(*window_), 12000);
+    packingCombo->setCurrentIndex(1);
+    QCOMPARE(versus::ui::MainWindowTestAccess::selectedBitrateKbps(*window_), 12000);
+
+    autoScaleCheck->setChecked(true);
+    QCOMPARE(versus::ui::MainWindowTestAccess::selectedBitrateKbps(*window_), 18000);
+
+    // The custom bitrate field stays authoritative as the pre-scale value, and
+    // the scaled result is clamped to the range that field accepts instead of
+    // silently exceeding the uplink the user configured.
+    const int customIndex = bitrateCombo->findData(-1);
+    QVERIFY(customIndex >= 0);
+    bitrateCombo->setCurrentIndex(customIndex);
+    customBitrate->setValue(40000);
+    QCOMPARE(customBitrate->value(), 40000);
+    QCOMPARE(versus::ui::MainWindowTestAccess::selectedBitrateKbps(*window_),
+             customBitrate->maximum());
+    QCOMPARE(customBitrate->value(), 40000);
+}
+
+void TestMainWindow::testAlphaPackingForcesNoBackgroundCompositing() {
+    auto *packingCombo = versus::ui::MainWindowTestAccess::alphaPackingSelect(*window_);
+    auto *backgroundCombo = window_->findChild<QComboBox*>("alphaBackgroundModeSelect");
+    auto *alphaCheck = window_->findChild<QCheckBox*>("alphaWorkflowCheck");
+    QVERIFY(packingCombo != nullptr);
+    QVERIFY(backgroundCombo != nullptr);
+    QVERIFY(alphaCheck != nullptr);
+
+    const int chromaIndex = backgroundCombo->findData(QStringLiteral("chroma"));
+    QVERIFY(chromaIndex >= 0);
+
+    // The reachable defect state: a background fill was chosen for the
+    // dual-track workflow, the alpha checkbox is clear, and packing is on (or
+    // the app was relaunched with both persisted). Turning packing on only
+    // *disables* the background combo, so its persisted value is still chroma.
+    alphaCheck->setChecked(false);
+    backgroundCombo->setCurrentIndex(chromaIndex);
+    packingCombo->setCurrentIndex(0);
+    QCoreApplication::processEvents();
+
+    // Packing off: the user's background choice must reach the config
+    // unchanged, because with packing off nothing neutralises compositing.
+    versus::video::EncoderConfig config =
+        versus::ui::MainWindowTestAccess::buildEncoderConfigFromUi(*window_, 1920, 1080, 60, 12000);
+    QVERIFY(!config.enableAlpha);
+    QCOMPARE(config.alphaPacking, versus::video::AlphaPacking::None);
+    QCOMPARE(config.alphaBackgroundMode, versus::video::AlphaBackgroundMode::Chroma);
+
+    // Packing on: the built config must not claim a background mode. The
+    // compositor runs exactly when alphaBackgroundMode != None && !enableAlpha,
+    // which is the state packing forces, and it writes pixel[3] = 255 on every
+    // pixel - so leaving chroma here ships a fully opaque packed stream and
+    // destroys the transparency packing exists to carry.
+    packingCombo->setCurrentIndex(1);
+    QCoreApplication::processEvents();
+    config = versus::ui::MainWindowTestAccess::buildEncoderConfigFromUi(
+        *window_, 1920, 1080, 60, 12000);
+    QCOMPARE(config.alphaPacking, versus::video::AlphaPacking::SideBySideHorizontal);
+    QVERIFY(!config.enableAlpha);
+    QCOMPARE(config.alphaBackgroundMode, versus::video::AlphaBackgroundMode::None);
+
+    // The clamp is confined to the built config: the persisted choice stays put
+    // so it applies again the moment packing is switched off.
+    QSettings settings(QSettings::IniFormat, QSettings::UserScope, "VDO.Ninja", "Game Capture");
+    settings.sync();
+    QCOMPARE(settings.value("video/alphaBackgroundMode").toString(), QStringLiteral("chroma"));
+
+    packingCombo->setCurrentIndex(0);
+    QCoreApplication::processEvents();
+    config = versus::ui::MainWindowTestAccess::buildEncoderConfigFromUi(
+        *window_, 1920, 1080, 60, 12000);
+    QCOMPARE(config.alphaBackgroundMode, versus::video::AlphaBackgroundMode::Chroma);
 }
 
 QTEST_MAIN(TestMainWindow)

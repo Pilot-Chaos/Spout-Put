@@ -1,0 +1,165 @@
+# SBS Alpha Packing — Receiver Side
+
+This folder holds the receiver-side half of the Side-By-Side (SBS) alpha packing
+format: an OBS shader that unpacks colour and alpha from a single packed video
+frame. It exists because VDO.Ninja and the VDO.Ninja OBS native receiver have no
+packed-alpha mode — their only alpha convention is dual-track VP9
+(`vp9-dualtrack-v1`). Packing alpha into ordinary pixels makes transparency work
+through a plain browser viewer instead, which is what an OBS Browser Source is.
+
+Read `docs/sbs-alpha-packing-research-2026-10-08.md` for the research that led
+here, including why the dual-track path was set aside.
+
+## Status
+
+| Side | State |
+| --- | --- |
+| Receiver (this folder) | Shader written; **not yet validated end-to-end against a live packed stream** (see the publisher's Task 10 workflow) |
+| Publisher (`native-qt`) | **Implemented** — `Alpha Packing` in the advanced settings (`video/alphaPacking`) or `--alpha-packing=side-by-side-horizontal` on the command line |
+
+The publisher side now packs the frame, so the geometry and the straight-alpha contract below are
+what the app actually writes. The shader itself has not been run against a live packed stream in
+OBS: treat the shader's visual behaviour as unverified until that pass is done, and the wire format
+as implemented.
+
+## The wire convention
+
+One encoded video frame carries both colour and alpha, doubling the width:
+
+```
+encoded frame = 2W x H          (a 1920x1080 source encodes as 3840x1080)
+
+  +------------------------------+------------------------------+
+  |  LEFT half                   |  RIGHT half                  |
+  |  W x H                       |  W x H                       |
+  |                              |                              |
+  |  colour, STRAIGHT alpha      |  alpha mask, greyscale       |
+  |  normalized by the publisher |  R = G = B = alpha           |
+  |  transparent areas are black |  chroma neutral (U = V = 128)|
+  +------------------------------+------------------------------+
+```
+
+Rules the publisher must satisfy for this shader to work:
+
+1. **Colour is STRAIGHT (unassociated) alpha.** The publisher normalizes: it
+   detects whether the Spout sender is premultiplied and un-premultiplies only
+   when it is, so the wire format is unambiguous and the receiver does no colour
+   maths at all for a current stream. **Do not assume one state:** premultiplication
+   is a property of the individual sender, not a Spout convention — the same
+   conclusion `docs/sbs-alpha-packing-research-2026-10-08.md` reached, and the
+   reason the publisher normalizes rather than assumes. Measured violations of
+   `max(R,G,B) <= A`, which premultiplied data can never produce, are 227,371 on
+   the hard-matte capture, 11,233,518 on the soft-particle capture, and 56,543 in
+   the original live `spout_record --sender=Warudo` sample. Warudo therefore sends
+   straight alpha already and the conversion is a no-op for it. VSeeFace, Animaze
+   and VTube Studio were never measured; an older plan document
+   (`vp9-alpha-plan.md`, Risk 3 and its appendix) asserted that Spout senders are
+   premultiplied — that claim was never measured and is false for at least Warudo.
+2. **Alpha goes in all three colour channels of the right half** (`R = G = B`),
+   not only in luma. This keeps the mask intact through 4:2:0 chroma
+   subsampling: the mask survives in luma at full resolution and the chroma
+   planes stay neutral.
+3. **No squish.** Both halves are full resolution. Do not halve each half's
+   width to keep the packed frame at W x H — that costs horizontal detail in
+   both colour and alpha, and it is a scaling loss rather than a compression
+   one.
+4. **Tag the range consistently.** The shader defaults to assuming the browser
+   has already expanded limited-range video to full-range RGB, which is what
+   Chromium does for a correctly tagged stream. If the mask arrives still
+   compressed into 16–235, switch on "Expand limited-range alpha".
+5. **No codec alpha support is needed.** Because alpha is ordinary pixels, the
+   packed stream works with H.264, HEVC, AV1, or VP9 — codec choice is
+   independent of packing. The dual-track VP9 alpha machinery must be *inactive*
+   in packed mode (no `video-alpha` m-line), and the packed stream can use a
+   normal GOP instead of the all-keyframe requirement that dual-track pairing
+   forces.
+
+### Why horizontal rather than vertical
+
+Horizontal (`2W x H`) and vertical (`W x 2H`) stacking carry identical pixel counts, and a
+direct measurement found **no material quality or throughput difference** between them:
+colour-half VMAF moved by at most 0.08 and throughput stayed inside run-to-run noise, because
+the layout is constant over time so inter-frame prediction — the dominant bit consumer — is
+essentially unaffected. Layout is therefore a free choice, and it was made on decoder grounds:
+
+- **Width budget.** A 1920x1080 base packs to 3840x1080 horizontally or 1920x2160 vertically.
+  Both fit a 4096x2160 decoder envelope, but horizontal has margin on both axes while vertical
+  sits exactly on the height limit. It also keeps the packed width at 3840, which still fits
+  H.264 NVENC's 4096-wide ceiling; a 2560-wide base would pack to 5120 and fail as horizontal (its
+  vertical form, 2560x2880, fits the width but not the 2160 height envelope).
+- **CTU alignment.** The horizontal seam is a whole number of 64-px CTU columns: a 1920-wide half is
+  30 such columns, and the packed 3840-wide frame is 60, so the seam at x=1920 lands on a CTU column
+  boundary. A vertical seam at y=1080 cuts through a CTU row instead. Measured as immaterial under
+  frame-level CBR, but it is a small structural reason to prefer horizontal.
+
+Note that the two layouts are **not** interchangeable from a level-conformance standpoint even
+though pixel counts match, and no decoder-side or level-conformance testing was done for
+either — only NVENC behaviour at 3000 and 12000 kbps on the reviewed host.
+
+## OBS setup
+
+**Requirement:** the [obs-shaderfilter](https://github.com/exeldro/obs-shaderfilter)
+plugin by Exeldro. The stock OBS install has no user-defined shader filter.
+
+1. Select the source showing the packed stream (normally an OBS **Browser
+   Source** playing the VDO.Ninja viewer page).
+2. **Filters** → add **User-defined shader**.
+3. Either paste the contents of `sbs-alpha-unpack.shader` into the shader text
+   box, or enable **Load shader text from file** and point it at the file.
+4. Leave **Use Effect File (.effect)** *disabled*. This is a `.shader` file
+   containing only a pixel shader; the plugin supplies the vertex shader and the
+   standard uniforms.
+5. **Crop the left half.** A shader filter cannot change a source's dimensions,
+   so the filter renders a 2W x H result whose right half is transparent. Crop
+   the source to the left half with OBS's built-in crop (hold **Alt** and drag a
+   source edge, or use Transform → Cropping), or add a **Crop/Pad** filter
+   *after* the shader.
+
+Filter order matters: **Browser Source → SBS Alpha Unpack → crop.**
+
+### Verifying it works
+
+Use the **Debug view** dropdown before you judge colours — it removes almost all
+of the guesswork:
+
+| Debug view | What you should see | If it looks wrong |
+| --- | --- | --- |
+| `Alpha mask only` | The avatar silhouette as hard black and white, no colour | Transparent background reading **grey** instead of black means the range is compressed → enable **Expand limited-range alpha**. A vertically or horizontally offset silhouette means the video does not fill the Browser Source (see below). |
+| `Colour half raw (as transmitted)` | The colour half unmodified — no fade, no premultiply, alpha forced to 1 — with the right half repeating it, so the avatar appears on whatever flat background the sender wrote under zero alpha (normally **black**). Edge pixels show their **unassociated colour at full opacity**: the shipped format is straight alpha (`receiver/sbs-alpha-unpack.shader:11-13, 127-137`, where the debug view returns the sampled colour with `1.0` alpha and no maths), so this view does not darken or fade edges the way a premultiplied colour half would. | A visible band or seam at the split, or a colour half that *does* fade to black toward its transparent regions, means the split point is off or the source is premultiplied (pre-normalization) — re-check with `Normal` and the **Un-premultiply colour** toggle. Non-black background here is normal if the sender left colour under zero alpha. |
+| `Normal` | Avatar with correct transparency and no dark fringe | Dark or muddy edges → enable **Un-premultiply colour** (the stream predates publisher normalization). Bright halos → it is wrongly enabled, which is the failure mode when straight data is divided by alpha. |
+
+### The Browser Source must fill the frame
+
+The shader assumes the packed video occupies the **entire** Browser Source
+texture, with UV `(0,0)`–`(1,1)` mapping to the packed frame. A Browser Source
+renders a whole web page, so this is not automatic.
+
+Make it true by sizing the Browser Source to the packed aspect ratio and using
+VDO.Ninja's clean-output parameters so the video fills the viewport with no page
+margin, no letterboxing, and no scrollbars. For a 3840x1080 packed stream that
+aspect is **32:9**; a 1920x540 Browser Source is a convenient size.
+
+If the video cannot be made to fill exactly, the **Split point** slider absorbs a
+small horizontal error, and a silhouette that sits offset in the debug view tells
+you the alignment needs fixing at the source.
+
+## Troubleshooting
+
+- **Nothing renders at all.** OBS gives no error message for a shader compile
+  failure — you just get an empty source. Check **Help → Log Files → View
+  Current Log** for the effect parser output. A common cause is pasting the file
+  while "Use Effect File (.effect)" is enabled.
+- **Hard cut-out edges look chunky.** That is the mask's own precision, not the
+  shader: 8-bit limited-range luma gives 219 alpha levels. See
+  `docs/sbs-alpha-packing-research-2026-10-08.md` §4.5 and the measured alpha
+  tables in §5.1.
+- **Edges look soft or smeared only in motion.** That is encoder artifact on the
+  alpha half, not a shader bug. Fine hair and semi-transparent regions are the
+  first things any codec degrades.
+
+## A note on the OBS colour space
+
+OBS's own "Apply alpha in linear space" option exists for image sources and is
+not equivalent here. This shader deliberately does its arithmetic on the values
+OBS hands it and lets OBS handle colour space. If you later find a gamma
+mismatch at soft edges, that is the place to look — not the packing convention.

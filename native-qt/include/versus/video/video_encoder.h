@@ -9,6 +9,8 @@
 #include <string>
 #include <vector>
 
+#include "versus/video/sbs_alpha_pack.h"
+
 namespace versus::video {
 
 struct CapturedFrame;
@@ -64,6 +66,10 @@ struct EncoderConfig {
     uint8_t alphaBackgroundRed = 0;
     uint8_t alphaBackgroundGreen = 255;
     uint8_t alphaBackgroundBlue = 0;
+    // The only field that requests packing. width and height are always BASE
+    // dimensions, and packing is applied exactly once - by
+    // primaryVideoEncoderConfig and at the peer-reporting sites - never twice.
+    AlphaPacking alphaPacking = AlphaPacking::None;
     int width = 1920;
     int height = 1080;
     int frameRate = 60;
