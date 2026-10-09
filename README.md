@@ -106,16 +106,18 @@ receiving OBS; `receiver/README.md` has the wire convention and the OBS setup st
   capture rather than fixed: AV1 gave the best alpha fidelity of the three on the measured hard-edged
   capture, H.264 held the lowest worst-pixel alpha error on the soft-particle capture, and HEVC won
   the quality axes on the full-screen semi-transparency capture, where H.264 was worst on the alpha
-  tail. Throughput is mixed in the same way and is deliberately not summarised: no codec was fastest
-  across the measured arms, so read the per-arm figures in
+  tail. Throughput is deliberately not summarised either — HEVC led all four arms where all three
+  codecs were compared at 12000 kbps — so read the per-arm figures in
   `docs/sbs-alpha-full-transparency-validation-2026-10-08.md:195-220` rather than a ranking. Check
   which metric a recommendation rests on. H.264
   NVENC accepts at most **4096**
   pixels of width (`kMaxH264NvencWidth` in `native-qt/include/versus/video/encoder_output_config.h`),
   and packing doubles the width, so any base wider than 2048 cannot use H.264 NVENC at all — a
-  2560-wide Warudo sender packs to 5120. With a **strict** encoder selection (NVENC, QuickSync, AMF
-  or Software chosen explicitly) Game Capture refuses that combination before starting the encoder
-  instead of letting it fail as "No capable devices found". With the default **Auto** selection it
+  2560-wide Warudo sender packs to 5120. With a **strict** encoder selection and **H.264 NVENC**
+  chosen, Game Capture refuses that combination before starting the encoder instead of letting it
+  fail as "No capable devices found". That is the only combination the guard rejects —
+  `packedWidthFitsEncoder` returns false for **H.264 + NVENC above 4096** alone, so QuickSync, AMF
+  and Software are not refused at that width. With the default **Auto** selection it
   does not refuse: it warns that the packed width exceeds the preferred encoder's limit and then
   falls back through the other hardware encoders to software H.264, which has no 4096-wide limit but
   is unlikely to hold real time at that width. HEVC and AV1 have no such limit.
@@ -136,6 +138,23 @@ receiving OBS; `receiver/README.md` has the wire convention and the OBS setup st
   selected bitrate by 1.5x for the roughly doubled pixel count. Measure your own content; the numbers
   behind this guidance are in
   [the validation reports](docs/sbs-alpha-packing-research-2026-10-08.md).
+- **Frame rate: at a constrained bitrate, choose 30 fps — the earlier "keep 60 fps" guidance was
+  wrong.** Corrected 2026-10-08 against the re-promoted full-transparency report's central finding.
+  At a fixed bitrate 60 fps splits the same budget across twice as many frames, and every frame of a
+  packed-alpha composite is a claim on that budget — the mask occupies half of every packed frame, so
+  alpha fidelity and colour fidelity compete for the same bits. Measured on 1080p AV1 at matched
+  bitrate, pixels off by 200+ alpha levels at 60 fps → 30 fps: 3000 kbps 92,361 → 7,891; 6000 kbps
+  10,751 → 534; 12000 kbps 574 → 1; 20000 kbps 24 → 0. Pixels off by 100+: 1,230,642 → 242,577;
+  390,836 → 29,037; 39,378 → 879; 3,403 → 4. The trade is therefore decisive at a low bitrate and
+  inconsequential at a high one. A VMAF delta must **not** be used either to support or to attack
+  this choice: VMAF, PSNR and SSIM are per-frame spatial metrics, structurally blind to judder and
+  motion smoothness, which are the only things the extra frames buy — VMAF's 30-fps "win" is an
+  arithmetic consequence of the fixed bitrate (twice the bits per frame), not an argument. What is
+  genuinely traded away is temporal smoothness, an operator decision; the alpha-error figures above
+  are measured directly. This is one host, one GPU and one avatar, so treat it as evidence for this
+  content class rather than a universal law. Full working is in
+  [the validation report](docs/sbs-alpha-full-transparency-validation-2026-10-08.md) and
+  [the research notes](docs/sbs-alpha-packing-research-2026-10-08.md).
 
 ### Recording a real Spout sender
 

@@ -6514,6 +6514,23 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
             hqInputFrame = &packedFrame_;
         }
 
+        // Packing doubles the width the primary encoder is handed, so the geometry
+        // is worth naming once on the success path: the next [AlphaPack] verdict
+        // states the alpha association but not the dimensions, and the only other
+        // geometry message fires when the ceiling is exceeded, which leaves a
+        // working run with nothing to read. This sits beside the pack site rather
+        // than inside the LQ branch below, so that a packed run with no LQ peers
+        // still reports its geometry.
+        if (packingPrimaryFrame &&
+            !packedGeometryLogged_.load(std::memory_order_relaxed)) {
+            packedGeometryLogged_.store(true, std::memory_order_relaxed);
+            spdlog::info("[AlphaPack] Packing {}x{} -> {}x{} (HQ)",
+                         primaryFrameWidth,
+                         primaryFrameHeight,
+                         primaryWireWidth,
+                         primaryWireHeight);
+        }
+
         const auto encodeStart = std::chrono::steady_clock::now();
         const bool hardwareEncodingBefore = videoEncoder_.isHardwareEncoderActive();
         const int64_t encoderSourceTimestamp = alphaFrameAdmission.valid()
@@ -6844,61 +6861,21 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
             if (requestKeyframe) {
                 videoEncoderLq_.requestKeyframe();
             }
-            // LQ is an H.264 stream without alpha, so it never packs: it is
-            // handed the original BASE-width frame. The check reads the frame
-            // actually passed below, not a restatement of the expression, so it
-            // keeps working if that argument is ever changed - if this frame is
-            // a copy of the packed buffer, packing leaked out of the HQ path.
+            // LQ is an H.264 stream without alpha, so it never packs: it is handed
+            // the original BASE-width frame. The guarantee is the binding below,
+            // not a runtime check - lqInputFrame is bound to `frame`, and `frame`
+            // is the captured base frame, so the LQ encoder cannot be handed the
+            // packed buffer by construction. lqVideoEncoderConfig also clears
+            // alphaPacking, so the LQ encoder has no packed geometry to ask for.
             //
-            // The two tests are deliberately combined, and the combination is
-            // what keeps a legitimate capture from being reported. The identity
-            // test is false for the base frame every stream is supposed to hand
-            // LQ, and true only for a *different* buffer carrying the packed
-            // width - the leak this guards. The width test is only safe beside
-            // it, because a capture is not required to match the configured
-            // resolution (the encoder aspect-fits it), so a legitimate 2560-wide
-            // capture with a 1280-wide packed config also has
-            // width == primaryWireWidth; the identity test is what tells the two
-            // apart.
-            //
-            // KNOWN LIMITATION, recorded rather than papered over: lqInputFrame
-            // is bound to `frame` one line below, so the identity test compares
-            // that frame with itself and the body is unreachable. The guard as
-            // written cannot fire, and the identity test cannot observe a copy
-            // until it compares against the frame actually chosen for the
-            // encoders. Fixing that means changing the call site (hqInputFrame
-            // is set to &packedFrame_ at the pack site above), which is out of
-            // scope for this wave and is recorded for follow-up.
-            //
-            // Packing doubles the width the primary encoder is handed, so the
-            // geometry is worth naming once on the success path too: the
-            // [AlphaPack] verdict below states the alpha association but not the
-            // dimensions, and the only other geometry message fires when the
-            // ceiling is exceeded, which leaves a working run with nothing to
-            // read.
-            if (packingPrimaryFrame &&
-                !packedGeometryLogged_.load(std::memory_order_relaxed)) {
-                packedGeometryLogged_.store(true, std::memory_order_relaxed);
-                spdlog::info("[AlphaPack] Packing {}x{} -> {}x{} (HQ)",
-                             primaryFrameWidth,
-                             primaryFrameHeight,
-                             primaryWireWidth,
-                             primaryWireHeight);
-            }
+            // Removed 2026-10-08: a guard here compared lqInputFrame against
+            // `frame`, which is the same object, so the comparison was false by
+            // construction and its body was unreachable in all three forms the
+            // check has taken. Its comment also claimed the check "keeps working
+            // if that argument is ever changed", which was untrue: the argument
+            // was the binding. Nothing is lost by deleting it, because the binding
+            // is what actually keeps the packed frame out of the LQ path.
             const video::CapturedFrame &lqInputFrame = frame;
-            if (packingPrimaryFrame &&
-                lqInputFrame.data.data() != frame.data.data() &&
-                lqInputFrame.width == primaryWireWidth) {
-                static bool warnedAboutPackedLqInput = false;
-                if (!warnedAboutPackedLqInput) {
-                    warnedAboutPackedLqInput = true;
-                    spdlog::error(
-                        "[AlphaPack] The LQ encoder was handed the packed frame ({} wide, packed HQ wire width {}); "
-                        "packing leaked into the LQ path",
-                        lqInputFrame.width,
-                        primaryWireWidth);
-                }
-            }
             const auto lqEncodeStart = std::chrono::steady_clock::now();
             if (videoEncoderLq_.encodeWithSourceTimestamp(
                     lqInputFrame,
