@@ -1219,6 +1219,14 @@ int externalFfmpegBufferSizeKbps(int requestedBitrateKbps) {
     return requestedBitrateKbps;
 }
 
+int externalFfmpegMaxRateKbps(int requestedBitrateKbps) {
+    // Integer division truncates on purpose: 3000 / 3 is exactly 1000, while
+    // 250 / 3 is 83. See the header for why the deleted
+    // `(requestedBitrateKbps * 3) / 2` term must not come back.
+    const int headroom = std::min(requestedBitrateKbps / 3, kMaxRateHeadroomCapKbps);
+    return requestedBitrateKbps + headroom;
+}
+
 std::vector<std::string> buildExternalFfmpegArgs(const ExternalFfmpegArgsRequest &request) {
     const int bufferSize = externalFfmpegBufferSizeKbps(request.bitrateKbps);
     const std::string &encoderName = request.encoderName;
@@ -2551,8 +2559,14 @@ class VideoEncoder::Impl {
         const int bitrate = std::max(250, config_.bitrate);
         // libvpx selects CBR only when minrate == maxrate == bitrate. Using
         // the general ceiling here silently selected VBR even at lower targets.
+        //
+        // Every other codec takes its ceiling from the requested bitrate rather
+        // than from EncoderConfig::maxBitrate: the headroom this path hands
+        // FFmpeg is a property of the target, so it tightens as the requested
+        // bitrate falls instead of growing with it. See
+        // kMaxRateHeadroomCapKbps and externalFfmpegMaxRateKbps.
         const int maxBitrate = config_.codec == VideoCodec::VP9
-            ? bitrate : std::max(bitrate, std::max(250, config_.maxBitrate));
+            ? bitrate : detail::externalFfmpegMaxRateKbps(bitrate);
         const int gop = config_.lowLatency
             ? std::max(1, std::min(std::max(1, config_.gopSize), frameRate))
             : std::max(1, config_.gopSize);
