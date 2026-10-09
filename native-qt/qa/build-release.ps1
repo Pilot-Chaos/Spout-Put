@@ -498,7 +498,10 @@ $runtimeDlls = @(
     "libpng16.dll",
     "md4c.dll",
     "pcre2-16.dll",
-    "zlib1.dll",
+    # vcpkg names its zlib runtime after the CMake target rather than after upstream zlib:
+    # this vcpkg revision emits z.dll, others emit zlib1.dll. Either name satisfies the
+    # zlib dependency, so the closure requires one of them to be present.
+    @("zlib1.dll", "z.dll"),
     "zstd.dll",
     "MSVCP140.dll",
     "MSVCP140_1.dll",
@@ -506,17 +509,25 @@ $runtimeDlls = @(
     "VCRUNTIME140.dll",
     "VCRUNTIME140_1.dll"
 )
-foreach ($dll in $runtimeDlls) {
-    $target = Join-Path $stageDir $dll
-    if (Test-Path $target) {
+foreach ($dependency in $runtimeDlls) {
+    # Each entry is one required name, or a set of interchangeable names for one dependency.
+    $dllNames = @($dependency)
+    $stagedName = $dllNames | Where-Object { Test-Path (Join-Path $stageDir $_) } | Select-Object -First 1
+    if ($stagedName) {
         continue
     }
-    $source = Resolve-RuntimeDll $dll
-    if ($source) {
-        Copy-Item -Path $source -Destination $target -Force
-        Write-Host "Copied $dll"
-    } else {
-        throw "Could not locate required runtime dependency $dll"
+    $copied = $false
+    foreach ($dll in $dllNames) {
+        $source = Resolve-RuntimeDll $dll
+        if ($source) {
+            Copy-Item -Path $source -Destination (Join-Path $stageDir $dll) -Force
+            Write-Host "Copied $dll"
+            $copied = $true
+            break
+        }
+    }
+    if (-not $copied) {
+        throw "Could not locate required runtime dependency $($dllNames -join ' or ')"
     }
 }
 
