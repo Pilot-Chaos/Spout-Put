@@ -8,24 +8,28 @@
 namespace versus::video {
 namespace detail {
 
-// The requested-bitrate ceiling below which the rate-control buffer is given
-// extra depth. It is the REQUESTED/user bitrate that is compared against this
-// threshold, never the derived maxrate: a low target is what a poor connection
-// lands on, and maxrate there is already a small number.
-constexpr int kLowBitrateBufsizeThresholdKbps = 300;
+// The requested-bitrate ceiling, inclusive, at or below which the rate-control
+// buffer is given extra depth: at or below 3000 kbps the buffer is 1.5x the
+// requested bitrate, and above it the buffer is 1x the requested bitrate. 3000
+// kbps is where the bitrate-starved band actually sits, and a poor connection is
+// what lands there.
+constexpr int kLowBitrateBufsizeThresholdKbps = 3000;
 
 // The VBV buffer depth, in kbps, for an external-FFmpeg encoder asked for
-// `requestedBitrateKbps` with a ceiling of `maxBitrateKbps`.
+// `requestedBitrateKbps`. The ceiling takes no part in it: what the buffer is
+// sizing for is the receiver-side jitter of the rate the stream is actually
+// being sent at.
 //
-// Buffer depth is a latency/stability trade, not a quality dial. At normal
-// bitrates roughly one second of VBV bounds how much the encoder may burst
-// ahead of the target, which is what the network and the receiver's jitter
-// buffer have to absorb; the historical 2x maxrate bought quality stability
-// across scene cuts in exchange for bursts measured in seconds. At very low
-// bitrates - where poor connections land - a little extra depth (1.5x) buys
-// stability without meaningfully adding latency in absolute terms, because the
+// Buffer depth is a latency/stability trade, not a quality dial. Above
+// kLowBitrateBufsizeThresholdKbps roughly one second of video bounds how much
+// the encoder may burst ahead of the target, which is what the network and the
+// receiver's jitter buffer have to absorb; the historical 2x maxrate bought
+// quality stability across scene cuts in exchange for bursts measured in
+// seconds. At or below kLowBitrateBufsizeThresholdKbps - the band where a
+// connection is bitrate-starved - a little extra depth (1.5x) buys encoding
+// stability without materially adding latency in absolute terms, because the
 // absolute size of the buffer is small.
-int externalFfmpegBufferSizeKbps(int requestedBitrateKbps, int maxBitrateKbps);
+int externalFfmpegBufferSizeKbps(int requestedBitrateKbps);
 
 // Every input the external-FFmpeg command line depends on, so that the
 // argument vector itself is reachable from a test instead of only from a

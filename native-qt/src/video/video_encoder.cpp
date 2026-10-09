@@ -1212,17 +1212,15 @@ void blitBgraAspectFit(const uint8_t *src, int srcW, int srcH, int srcStride,
 
 namespace detail {
 
-int externalFfmpegBufferSizeKbps(int requestedBitrateKbps, int maxBitrateKbps) {
-    const int maxBitrate = maxBitrateKbps;
+int externalFfmpegBufferSizeKbps(int requestedBitrateKbps) {
     if (requestedBitrateKbps <= kLowBitrateBufsizeThresholdKbps) {
-        return (maxBitrate * 3) / 2;
+        return (requestedBitrateKbps * 3) / 2;
     }
-    return maxBitrate;
+    return requestedBitrateKbps;
 }
 
 std::vector<std::string> buildExternalFfmpegArgs(const ExternalFfmpegArgsRequest &request) {
-    const int bufferSize =
-        externalFfmpegBufferSizeKbps(request.bitrateKbps, request.maxBitrateKbps);
+    const int bufferSize = externalFfmpegBufferSizeKbps(request.bitrateKbps);
     const std::string &encoderName = request.encoderName;
 
     const char *inputPixelFormat =

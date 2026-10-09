@@ -210,40 +210,57 @@ void TestExternalFfmpegArgs::testAv1HardwareAlphaKeepsNv12() {
 }
 
 void TestExternalFfmpegArgs::testBufferDepthTracksRequestedBitrateAtBothEnds() {
+    const int highBitrate = 12000;
     const int highMaxRate = 18000;
     const std::vector<std::string> high =
-        buildExternalFfmpegArgs(requestFor("av1_nvenc", 12000, highMaxRate));
-    // Roughly one second of VBV at normal bitrates, not the historical two.
-    QCOMPARE(kbpsOption(high, "-bufsize"), 1 * highMaxRate);
-    QCOMPARE(kbpsOption(high, "-bufsize"), externalFfmpegBufferSizeKbps(12000, highMaxRate));
+        buildExternalFfmpegArgs(requestFor("av1_nvenc", highBitrate, highMaxRate));
+    // Roughly one second of video at the target, not the historical two.
+    QCOMPARE(kbpsOption(high, "-bufsize"), 1 * highBitrate);
+    QCOMPARE(kbpsOption(high, "-bufsize"), externalFfmpegBufferSizeKbps(highBitrate));
+    // The ceiling is not the buffer's input, so it keeps its own value.
+    QCOMPARE(kbpsOption(high, "-maxrate"), highMaxRate);
 
-    const int lowMaxRate = 450;
+    // The app's own ceiling derivation at a 3000 kbps request is
+    // max(3000 + 4000, 1.5 * 3000) = 7000k, so the printed command line and this
+    // gate share one maxrate input even though the buffer no longer reads it.
+    const int lowBitrate = 3000;
+    const int lowMaxRate = 7000;
     const std::vector<std::string> low =
-        buildExternalFfmpegArgs(requestFor("av1_nvenc", 300, lowMaxRate));
-    // A little extra depth where poor connections land.
-    QCOMPARE(kbpsOption(low, "-bufsize"), (lowMaxRate * 3) / 2);
-    QCOMPARE(kbpsOption(low, "-bufsize"), externalFfmpegBufferSizeKbps(300, lowMaxRate));
+        buildExternalFfmpegArgs(requestFor("av1_nvenc", lowBitrate, lowMaxRate));
+    // The top of the poor-connection band takes 1.5x the requested bitrate.
+    QCOMPARE(kbpsOption(low, "-bufsize"), (lowBitrate * 3) / 2);
+    QCOMPARE(kbpsOption(low, "-bufsize"), externalFfmpegBufferSizeKbps(lowBitrate));
+
+    // One kbps above the band, the argv carries one second of video again.
+    const std::vector<std::string> justAbove =
+        buildExternalFfmpegArgs(requestFor("av1_nvenc", lowBitrate + 1, lowMaxRate));
+    QCOMPARE(kbpsOption(justAbove, "-bufsize"), lowBitrate + 1);
 
     // The same rule reaches the software encoder path, which shares the
     // rate-control head of the argument vector.
     const std::vector<std::string> software =
         buildExternalFfmpegArgs(requestFor("libvpx-vp9", 12000, 12000));
-    QCOMPARE(kbpsOption(software, "-bufsize"), externalFfmpegBufferSizeKbps(12000, 12000));
+    QCOMPARE(kbpsOption(software, "-bufsize"), externalFfmpegBufferSizeKbps(12000));
 }
 
 void TestExternalFfmpegArgs::testBufferThresholdIsInclusiveAndReadsTheRequestedBitrate() {
-    const int maxRate = 1000;
+    // The requirement fixes the boundary in kbps: at or below 3000 kbps is the
+    // poor-connection band. The literal below is the point of this gate -
+    // asserting only against the named constant would have passed just as
+    // happily with the constant an order of magnitude too low.
+    QCOMPARE(kLowBitrateBufsizeThresholdKbps, 3000);
     // The threshold itself takes the deeper buffer; one kbps above it does not.
-    // Written against the named constant so tuning it moves this gate with it.
-    QCOMPARE(externalFfmpegBufferSizeKbps(kLowBitrateBufsizeThresholdKbps, maxRate),
-             (maxRate * 3) / 2);
-    QCOMPARE(externalFfmpegBufferSizeKbps(kLowBitrateBufsizeThresholdKbps + 1, maxRate), maxRate);
+    QCOMPARE(externalFfmpegBufferSizeKbps(3000), 4500);
+    QCOMPARE(externalFfmpegBufferSizeKbps(3001), 3001);
+    // Written against the named constant as well, so tuning it moves this gate
+    // with it.
+    QCOMPARE(externalFfmpegBufferSizeKbps(kLowBitrateBufsizeThresholdKbps), 4500);
+    QCOMPARE(externalFfmpegBufferSizeKbps(kLowBitrateBufsizeThresholdKbps + 1), 3001);
 
-    // The comparison is against the REQUESTED bitrate, never against maxrate: a
-    // low target under a high ceiling still gets the deeper buffer, while a
-    // high target under the same ceiling does not.
-    QCOMPARE(externalFfmpegBufferSizeKbps(300, 12000), 18000);
-    QCOMPARE(externalFfmpegBufferSizeKbps(12000, 12000), 12000);
+    // The buffer follows the requested bitrate and nothing else: the ceiling is
+    // not an input to it, so it can neither deepen nor flatten the buffer.
+    QCOMPARE(externalFfmpegBufferSizeKbps(12000), 12000);
+    QCOMPARE(externalFfmpegBufferSizeKbps(2000), 3000);
 }
 
 void TestExternalFfmpegArgs::testMaxrateAndTransportFlagsAreUnchanged() {
