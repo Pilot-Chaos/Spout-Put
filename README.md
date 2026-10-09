@@ -108,7 +108,7 @@ receiving OBS; `receiver/README.md` has the wire convention and the OBS setup st
   the quality axes on the full-screen semi-transparency capture, where H.264 was worst on the alpha
   tail. Throughput is deliberately not summarised either — HEVC led all four arms where all three
   codecs were compared at 12000 kbps — so read the per-arm figures in
-  `docs/sbs-alpha-full-transparency-validation-2026-10-08.md:195-220` rather than a ranking. Check
+  `docs/sbs-alpha-full-transparency-validation-2026-10-08.md:316-341` rather than a ranking. Check
   which metric a recommendation rests on. H.264
   NVENC accepts at most **4096**
   pixels of width (`kMaxH264NvencWidth` in `native-qt/include/versus/video/encoder_output_config.h`),
@@ -121,6 +121,13 @@ receiving OBS; `receiver/README.md` has the wire convention and the OBS setup st
   does not refuse: it warns that the packed width exceeds the preferred encoder's limit and then
   falls back through the other hardware encoders to software H.264, which has no 4096-wide limit but
   is unlikely to hold real time at that width. HEVC and AV1 have no such limit.
+  (Dated note 2026-10-08: this bullet's cited range and its throughput clause were both corrected
+  without their own dated marker. The range read `:195-220` and is now `:316-341`; the clause
+  previously said "no codec was fastest across the measured arms", which the per-arm table
+  contradicts because HEVC led all four 12000 kbps arms. The guard enumeration immediately above was
+  corrected in the same round: it previously implied that an explicit NVENC, QuickSync, AMF or
+  Software selection refuses a packed width above 4096, when `packedWidthFitsEncoder` refuses
+  **H.264 + NVENC** above that width alone.)
 - **Straight-alpha contract and why horizontal.** Packing stacks the halves horizontally rather than
   vertically because it keeps the packed width at 3840 for a 1080p base, inside both a 4096-wide
   H.264 NVENC limit and the decoder's width budget, and puts the seam on a CTU column boundary
@@ -139,7 +146,8 @@ receiving OBS; `receiver/README.md` has the wire convention and the OBS setup st
   behind this guidance are in
   [the validation reports](docs/sbs-alpha-packing-research-2026-10-08.md).
 - **Frame rate: at a constrained bitrate, choose 30 fps — the earlier "keep 60 fps" guidance was
-  wrong.** Corrected 2026-10-08 against the re-promoted full-transparency report's central finding.
+  wrong.** Corrected 2026-10-08 against the re-promoted full-transparency report's central finding,
+  and marked here so the reversal is visible from the README alone.
   At a fixed bitrate 60 fps splits the same budget across twice as many frames, and every frame of a
   packed-alpha composite is a claim on that budget — the mask occupies half of every packed frame, so
   alpha fidelity and colour fidelity compete for the same bits. Measured on 1080p AV1 at matched
