@@ -187,6 +187,7 @@ set(VERSUS_HEADERS
     include/versus/signaling/vdo_signaling.h
     include/versus/webrtc/webrtc_client.h
     include/versus/webrtc/ice_config.h
+    include/versus/webrtc/pacing_policy.h
     include/versus/video/aspect_fit.h
     include/versus/video/camera_capture.h
     include/versus/video/spout_capture.h
@@ -493,6 +494,13 @@ if(VERSUS_BUILD_TESTS)
     target_link_libraries(test_runtime_recovery_policy PRIVATE versus-lib Qt6::Test)
     add_test(NAME RuntimeRecoveryPolicyTest COMMAND test_runtime_recovery_policy)
     versus_set_qt_test_environment(RuntimeRecoveryPolicyTest)
+
+    # Gate: pure send-pacing budget arithmetic (credit accrual, cap, queue bound)
+    add_executable(test_pacing_policy tests/test_pacing_policy.cpp)
+    set_target_properties(test_pacing_policy PROPERTIES AUTOMOC ON)
+    target_link_libraries(test_pacing_policy PRIVATE versus-lib Qt6::Test)
+    add_test(NAME PacingPolicyTest COMMAND test_pacing_policy)
+    versus_set_qt_test_environment(PacingPolicyTest)
 
     # Gate: Room Quality request/effect policy and runtime state integrity
     add_executable(test_room_quality_runtime tests/test_room_quality_runtime.cpp)
