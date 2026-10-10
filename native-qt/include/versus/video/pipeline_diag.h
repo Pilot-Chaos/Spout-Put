@@ -98,6 +98,16 @@ inline int64_t steadyNowUs() {
 
 }  // namespace detail
 
+// Whether a capture stamp may be subtracted from a steady-clock reading to give
+// an age. Both conditions matter: a stamp from another epoch makes the
+// subtraction an epoch difference (days), and a ZERO stamp is not a time at all
+// - desktop duplication reports zero when only the pointer moved - so
+// subtracting it yields the machine's uptime. Either way the result would look
+// like a plausible number, which is the defect class no gate catches.
+inline bool frameAgeMeasurable(bool timestampIsSteadyClock, int64_t timestamp) {
+    return timestampIsSteadyClock && timestamp > 0;
+}
+
 // Read live rather than cached: qputenv/qunsetenv are the documented way to
 // control it, and a cached verdict makes the gate order-dependent.
 inline bool enabled() {

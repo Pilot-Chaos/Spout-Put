@@ -8290,16 +8290,26 @@ void VersusApp::startEncodeThread() {
             // Both frame-age figures are taken at the hand-off above, where the
             // consumed frame and the clock are both in hand. captureEntryTimestamp
             // is a steady-clock callback-entry stamp in 100 ns units, so the lag
-            // is a duration. `timestamp` is a steady-clock stamp only for the
-            // sources that set timestampIsSteadyClock: a camera's Media
-            // Foundation sample time is not, and subtracting it would report an
-            // epoch difference of days as an age. Unmeasured is left at 0 rather
-            // than filled with a plausible wrong number.
+            // is a duration. `timestamp` is a duration from steady now only for a
+            // source that says so AND a non-zero stamp: a camera's Media
+            // Foundation sample time is another epoch, and a desktop-duplication
+            // zero means the desktop image did not update, so subtracting either
+            // would report an epoch difference or the machine's uptime as an age.
+            // Unmeasured is left at 0 rather than filled with a plausible wrong
+            // number. The producer-side flag is set in each capture backend;
+            // frameAgeMeasurable() is the contract those stamps have to satisfy.
+            //
+            // shortcut: /10 assumes a 100 ns stamp, which holds for WGC's
+            // TimeSpan but only matches desktop duplication's raw QPC ticks on a
+            // 10 MHz QPC (this machine's, measured). On other QPC frequencies
+            // this divide is wrong by frequency/10MHz; upgrade by deriving the
+            // divisor from the counter's frequency.
             const int64_t consumeNowUs = std::chrono::duration_cast<std::chrono::microseconds>(
                                              Clock::now().time_since_epoch())
                                              .count();
             if (frame) {
-                if (frame->timestampIsSteadyClock) {
+                if (versus::diag::frameAgeMeasurable(frame->timestampIsSteadyClock,
+                                                     frame->timestamp)) {
                     phases.frameAgeUs = consumeNowUs - frame->timestamp / 10;
                 }
                 if (frame->captureEntryTimestamp > 0) {

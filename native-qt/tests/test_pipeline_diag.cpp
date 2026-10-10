@@ -30,6 +30,7 @@ class TestPipelineDiag : public QObject {
     void testBytesOutMatchesUnpackedNv12();
     void testResidualViolationIsReported();
     void testSlotWiringSetsTheObservedTotal();
+    void testZeroStampLeavesFrameAgeUnmeasured();
     void testZeroFrameWindowStillReports();
     void testIdleSlotsAreDistinctFromFrames();
     void testDeliveredToPeersIsPerWindowDelta();
@@ -218,6 +219,53 @@ void TestPipelineDiag::testSlotWiringSetsTheObservedTotal() {
                               12000);
     QCOMPARE(idle.totalUs, int64_t(16700));
     QCOMPARE(idle.slot, versus::diag::FramePhases::Slot::Idle);
+}
+
+// A zero capture stamp is not a time. Desktop duplication reports zero when only
+// the pointer moved, and subtracting it from a steady reading gives the machine's
+// uptime as a frame age - a number in days that looks like data and resets each
+// window, so nothing downstream notices. The age must stay unset instead.
+void TestPipelineDiag::testZeroStampLeavesFrameAgeUnmeasured() {
+    const int64_t consumeNowUs = 653'913'206'333;  // uptime-ish, as on a real run
+
+    // The contract both the producer and the consumer apply.
+    QVERIFY(!versus::diag::frameAgeMeasurable(true, 0));    // duplication, no update
+    QVERIFY(!versus::diag::frameAgeMeasurable(false, 0));   // camera, no stamp either
+    QVERIFY(!versus::diag::frameAgeMeasurable(false, 6539132063335LL));  // other epoch
+    QVERIFY(versus::diag::frameAgeMeasurable(true, 6539132063335LL));    // real stamp
+
+    // What the unchecked subtraction would have produced: ~7.5 days, reported as
+    // an age. This is the number the consumer's guard keeps out of the line.
+    const int64_t unguardedAgeUs = consumeNowUs - 0 / 10;
+    QVERIFY(unguardedAgeUs > 7LL * 24 * 60 * 60 * 1000000);
+
+    // The consumer's guard, spelled as versus_app.cpp spells it: a zero stamp
+    // leaves frameAgeUs at its default, which the line renders as frameAge=0 -
+    // "not measured", not "no latency".
+    versus::diag::FramePhases f;
+    f.measured = true;
+    const int64_t zeroStamp = 0;
+    if (versus::diag::frameAgeMeasurable(true, zeroStamp)) {
+        f.frameAgeUs = consumeNowUs - zeroStamp / 10;
+    }
+    QCOMPARE(f.frameAgeUs, int64_t(0));
+    QVERIFY(f.frameAgeUs != unguardedAgeUs);
+
+    versus::diag::PipelineDiag d;
+    d.setReportIntervalUs(0);
+    d.record(f);
+    QVERIFY(has(d.report(), "frameAge=0"));
+
+    // The same frame as the unguarded consumer would have recorded it, so the
+    // difference is visible in the rendered line rather than only in a variable:
+    // an age of 7.5 days printed as though it were millisecond-scale latency.
+    versus::diag::PipelineDiag unguarded;
+    unguarded.setReportIntervalUs(0);
+    f.frameAgeUs = unguardedAgeUs;
+    unguarded.record(f);
+    const std::string badLine = unguarded.report();
+    QVERIFY(has(badLine, "frameAge=" + std::to_string(unguardedAgeUs)));
+    QVERIFY(!has(badLine, "frameAge=0 "));
 }
 
 // A window in which nothing at all was recorded still reports. The loop going

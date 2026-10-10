@@ -1300,12 +1300,21 @@ class WindowCapture::Impl {
         frame.height = gpuScaled ? static_cast<int>(readbackDesc.Height) : contentHeight;
         frame.stride = frame.width * 4;
         frame.timestamp = timestamp;
-        // WGC's SystemRelativeTime is the QPC time the compositor rendered the
-        // frame, and MSVC's steady_clock is a QPC wrapper with no epoch
-        // adjustment, so this stamp is a real duration from steady now. Set
-        // explicitly: the struct default reads as "not steady" and leaving it
-        // would silently discard a valid frame age on this path.
-        frame.timestampIsSteadyClock = true;
+        // Both methods that reach this readback stamp a QPC time in the same
+        // epoch as std::chrono::steady_clock: WGC's SystemRelativeTime is the
+        // compositor's QPC render time, and desktop duplication's
+        // LastPresentTime is documented as the QPC time of the last desktop
+        // update. So a real stamp is a duration from steady now.
+        //
+        // A ZERO stamp is not a time: desktop duplication reports 0 when only
+        // the pointer moved, so the desktop image was not updated. Treating it
+        // as a time would give an age of the machine's uptime (days), which is
+        // the same plausible-wrong-number defect as the camera stamp. There is
+        // no fallback stamp on this path, so zero simply means "not measured".
+        //
+        // Set explicitly rather than left to the default, which reads as "not
+        // steady" and would silently discard a valid frame age.
+        frame.timestampIsSteadyClock = timestamp > 0;
         frame.format = CapturedFrame::Format::BGRA;
         size_t dataSize = static_cast<size_t>(frame.stride) * static_cast<size_t>(frame.height);
         frame.data.resize(dataSize);
