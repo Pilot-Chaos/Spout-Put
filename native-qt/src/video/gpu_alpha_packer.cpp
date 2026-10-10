@@ -1,0 +1,748 @@
+#include "versus/video/gpu_alpha_packer.h"
+
+#include <spdlog/spdlog.h>
+
+#include <d3dcompiler.h>
+
+#include <chrono>
+#include <cstring>
+
+namespace versus::video {
+
+namespace {
+
+// The compute shader.
+//
+// It reproduces Nv12Kernel's arithmetic term for term, because byte equality is
+// the contract and the encoded bitrate depends on these bytes. Read it beside
+// nv12_kernel.h:
+//
+//   * The packed frame is addressed as one flat 2W x H byte plane for luma and
+//     one W x H/2 byte plane for interleaved chroma, exactly as
+//     fuseToPackedNv12's yPlane/uvPlane pointers address it.
+//   * Base column c lands at packed column c as the colour half and packed
+//     column c + baseWidth as the mask half - the defect the kernel's parity
+//     test caught first, so it is stated here in the same terms.
+//   * The colour rules and the truncating un-premultiply are nv12_kernel_detail
+//     ::packedPixel's, including A == 0 forced to black rather than divided.
+//   * The chroma 2x2 box filter, its +2 rounding and the integer division are
+//     the kernel's. That division truncates: use int, never float.
+//   * Every luma and chroma value saturates exactly where the clamp in
+//     convertBGRAtoNV12 saturates, which is why the arithmetic is 32-bit int.
+//   * Unwritten positions take 128, which is the prefill fuseToPackedNv12
+//     assigns and the encoder's own behaviour for a geometry it cannot cover.
+//
+// The source is read as raw BYTES rather than through a texture view on purpose.
+// Loading a BGRA surface as a float4 puts the channels in the view's order, not
+// the buffer's, and on the hardware this was measured on the red channel came
+// back in .x while the byte in memory was blue - which silently swaps two of the
+// BT.601 coefficients and produces output that is wrong by a small amount and
+// looks plausible. A byte read has no channel order to get wrong.
+const char *const kPackingShaderSource = R"HLSL(
+cbuffer PackConstants : register(b0) {
+    int baseWidth;
+    int baseHeight;
+    int srcStride;
+    int association;
+    int packedWidth;
+    int yRows;
+    int uvRows;
+    int uvRowBase;
+    int uvBytes;
+    int pad0;
+    int pad1;
+    int pad2;
+};
+
+ByteAddressBuffer packedSource : register(t0);
+// R8_UINT, matching the R8_UINT resource bound to slot 0. A UINT-returning UAV
+// against an R8_UNORM view is a resource-type mismatch: D3D11 reports it only
+// through the debug layer, and the driver drops every write without failing the
+// dispatch, which reads as an output that is silently all zero.
+RWTexture2D<uint> packedDest : register(u0);
+
+// The BGRA byte quad of one source pixel. ByteAddressBuffer loads are 4-byte
+// aligned, so the pixel's own 4-byte word is loaded once and unpacked - which is
+// also what makes the row stride free to be any multiple of four.
+uint4 sourcePixel(int column, int row) {
+    const uint word = packedSource.Load((uint)(row * srcStride + column * 4));
+    return uint4(word & 0xFFu, (word >> 8) & 0xFFu, (word >> 16) & 0xFFu, (word >> 24) & 0xFFu);
+}
+
+[numthreads(16, 8, 1)]
+void PackNv12(uint3 id : SV_DispatchThreadID) {
+    const int x = (int)id.x;
+    const int y = (int)id.y;
+    if (x >= packedWidth) {
+        return;
+    }
+
+    // The colour half reads base column x; the mask half reads base column
+    // x - baseWidth. One expression, used by every branch below.
+    const int baseColumn = x < baseWidth ? x : x - baseWidth;
+    const uint4 pixel = sourcePixel(baseColumn, y);
+    const int rawB = (int)pixel.x;
+    const int rawG = (int)pixel.y;
+    const int rawR = (int)pixel.z;
+    const int alpha = (int)pixel.w;
+
+    if (y < yRows) {
+        if (x < baseWidth) {
+            // nv12_kernel_detail::packedPixel's colour rule: a fully transparent
+            // pixel is black, and premultiplied colour is divided by max(A, 1)
+            // with the truncation and the clamp the kernel uses.
+            int b = 0;
+            int g = 0;
+            int r = 0;
+            if (alpha != 0) {
+                if (association == 0) {
+                    b = rawB;
+                    g = rawG;
+                    r = rawR;
+                } else {
+                    b = min(rawB * 255 / alpha, 255);
+                    g = min(rawG * 255 / alpha, 255);
+                    r = min(rawR * 255 / alpha, 255);
+                }
+            }
+            // nv12_kernel_detail::lumaOf, including its coefficient order. The
+            // kernel's clamp is kept even though the weighted sum of three bytes
+            // cannot leave [16, 235]: a redundant clamp that matches the shipped
+            // code costs nothing, and one that does not is a mismatch nobody
+            // looks for.
+            const int luma = ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16;
+            packedDest[int2(x, y)] = (uint)clamp(luma, 0, 255);
+        } else {
+            // The mask half is R = G = B = alpha, so its luma is a function of
+            // the alpha alone.
+            const int luma = ((66 * alpha + 129 * alpha + 25 * alpha + 128) >> 8) + 16;
+            packedDest[int2(x, y)] = (uint)clamp(luma, 0, 255);
+        }
+        return;
+    }
+
+    // Chroma, one thread per byte of the interleaved plane, so every byte is
+    // written and none keeps a stale value from the previous frame.
+    const int chromaRow = y - uvRowBase;
+    const int planeOffset = chromaRow * packedWidth + x;
+    const bool insidePlane = chromaRow >= 0 && planeOffset >= 0 &&
+                             planeOffset < uvBytes;
+    int value = 128;
+    // A pair is computed for every complete 2x2 block of luma rows - the
+    // kernel's loop is `y + 1 < dstH`, so chroma row c covers luma rows 2c and
+    // 2c + 1 and every chroma row of a frame with an even height is written.
+    // What keeps its 128 fill is the odd final LUMA row, which has no following
+    // row to pair with, and the pad rows this texture has and the frame does not.
+    //
+    // This thread owns ONE byte of the interleaved plane: the pair is built from
+    // the block whose top-left packed column is x rounded down to even, and the
+    // column's low bit picks which byte of it this thread is - even columns are U
+    // and odd columns are V, which is uvRow[x] = u and uvRow[x + 1] = v. Gating
+    // the branch on the row or column being even is what silently left bytes at
+    // the fill.
+    const int lumaRow0 = chromaRow * 2;
+    if (insidePlane && lumaRow0 + 1 < baseHeight) {
+        const int blockColumn = x & ~1;
+        if (blockColumn + 1 < packedWidth) {
+            // The kernel clamps the block's right column and bottom row to the
+            // frame edge (`std::min(x + 1, dstW - 1)` and `dstH - 1`), so the
+            // block at the colour/mask boundary reuses the last column of one
+            // half rather than being skipped. Reading the unclamped neighbours is
+            // what left the odd-width case's boundary pair at the fill.
+            const int rightColumn = min(blockColumn + 1, packedWidth - 1);
+            const int bottomLumaRow = min(lumaRow0 + 1, baseHeight - 1);
+            // The four packed samples of the block, each reduced to a B, G, R
+            // triple by the same rules as the luma path. Which half a sample is
+            // in is decided PER SAMPLE, not once for the block: with an odd base
+            // width the boundary pair genuinely spans both halves - its left
+            // column is the last colour pixel and its right column is the first
+            // mask pixel - and the kernel's own packedRow does exactly that.
+            int3 triple[4];
+            for (int i = 0; i < 4; ++i) {
+                const int column = (i & 1) == 0 ? blockColumn : rightColumn;
+                const int row = (i >> 1) == 0 ? lumaRow0 : bottomLumaRow;
+                const int sampleColumn = column < baseWidth ? column : column - baseWidth;
+                const uint4 sample = sourcePixel(sampleColumn, row);
+                const int sampleAlpha = (int)sample.w;
+                if (column < baseWidth) {
+                    if (sampleAlpha == 0) {
+                        triple[i] = int3(0, 0, 0);
+                    } else if (association == 0) {
+                        triple[i] = int3((int)sample.x, (int)sample.y, (int)sample.z);
+                    } else {
+                        triple[i] = min(int3((int)sample.x * 255 / sampleAlpha,
+                                             (int)sample.y * 255 / sampleAlpha,
+                                             (int)sample.z * 255 / sampleAlpha),
+                                        int3(255, 255, 255));
+                    }
+                } else {
+                    // The mask half's colour is R = G = B = alpha on all four.
+                    triple[i] = int3(sampleAlpha, sampleAlpha, sampleAlpha);
+                }
+            }
+            const int b = (triple[0].x + triple[1].x + triple[2].x + triple[3].x + 2) / 4;
+            const int g = (triple[0].y + triple[1].y + triple[2].y + triple[3].y + 2) / 4;
+            const int r = (triple[0].z + triple[1].z + triple[2].z + triple[3].z + 2) / 4;
+            const int u = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
+            const int v = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
+            value = ((x & 1) == 0) ? clamp(u, 0, 255) : clamp(v, 0, 255);
+        }
+    }
+    packedDest[int2(x, y)] = (uint)value;
+}
+)HLSL";
+
+// The shader's constant buffer. Every member is 4 bytes and the block is a
+// multiple of 16, which D3D11 requires of a constant buffer; the stride is an
+// int rather than a size_t because HLSL has no 64-bit integer.
+struct PackConstants {
+    int baseWidth;
+    int baseHeight;
+    int srcStride;
+    int association;
+    int packedWidth;
+    int yRows;
+    int uvRows;
+    int uvRowBase;
+    int uvBytes;
+    int pad0;
+    int pad1;
+    int pad2;
+};
+
+static_assert(sizeof(PackConstants) % 16 == 0, "constant buffer must be 16-byte aligned");
+
+int64_t steadyNowUs() {
+    return std::chrono::duration_cast<std::chrono::microseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+bool failed(HRESULT hr, const char *what) {
+    if (SUCCEEDED(hr)) {
+        return false;
+    }
+    spdlog::warn("[GpuAlphaPacker] {} failed hr=0x{:08x}", what, static_cast<unsigned>(hr));
+    return true;
+}
+
+}  // namespace
+
+GpuAlphaPacker::GpuAlphaPacker() {
+    if (!createDevice() || !createPipeline()) {
+        // A packer that cannot run must be indistinguishable from one that was
+        // never constructed: `available()` false and every method returning
+        // false, so the caller's CPU fallback is the only path taken.
+        ready_ = false;
+        return;
+    }
+    ready_ = true;
+}
+
+GpuAlphaPacker::~GpuAlphaPacker() = default;
+
+bool GpuAlphaPacker::createDevice() {
+    // The shape the encoder creates its own device with. Without
+    // D3D11_CREATE_DEVICE_BGRA_SUPPORT a BGRA surface cannot be created at all,
+    // which is what the texture overload may be handed.
+    D3D_FEATURE_LEVEL featureLevels[] = {
+        D3D_FEATURE_LEVEL_11_1,
+        D3D_FEATURE_LEVEL_11_0,
+        D3D_FEATURE_LEVEL_10_1,
+        D3D_FEATURE_LEVEL_10_0,
+    };
+    D3D_FEATURE_LEVEL created = D3D_FEATURE_LEVEL_11_0;
+
+    HRESULT hr = D3D11CreateDevice(nullptr,
+                                   D3D_DRIVER_TYPE_HARDWARE,
+                                   nullptr,
+                                   D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                                   featureLevels,
+                                   ARRAYSIZE(featureLevels),
+                                   D3D11_SDK_VERSION,
+                                   device_.ReleaseAndGetAddressOf(),
+                                   &created,
+                                   context_.ReleaseAndGetAddressOf());
+    if (FAILED(hr)) {
+        spdlog::warn("[GpuAlphaPacker] D3D11CreateDevice(HARDWARE) failed hr=0x{:08x}",
+                     static_cast<unsigned>(hr));
+        hr = D3D11CreateDevice(nullptr,
+                               D3D_DRIVER_TYPE_WARP,
+                               nullptr,
+                               D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                               featureLevels,
+                               ARRAYSIZE(featureLevels),
+                               D3D11_SDK_VERSION,
+                               device_.ReleaseAndGetAddressOf(),
+                               &created,
+                               context_.ReleaseAndGetAddressOf());
+    }
+    if (FAILED(hr)) {
+        spdlog::warn("[GpuAlphaPacker] no D3D11 device, falling back to the CPU kernel "
+                     "hr=0x{:08x}",
+                     static_cast<unsigned>(hr));
+        return false;
+    }
+    // cs_5_0 needs feature level 11.0; anything lower cannot run this shader and
+    // must report unavailable rather than fail once per frame.
+    if (created < D3D_FEATURE_LEVEL_11_0) {
+        spdlog::warn("[GpuAlphaPacker] device is feature level {:#x}, below the compute path",
+                     static_cast<unsigned>(created));
+        device_.Reset();
+        context_.Reset();
+        return false;
+    }
+    return true;
+}
+
+bool GpuAlphaPacker::createPipeline() {
+    Microsoft::WRL::ComPtr<ID3DBlob> bytecode;
+    Microsoft::WRL::ComPtr<ID3DBlob> errors;
+    const HRESULT hr = D3DCompile(kPackingShaderSource,
+                                  std::strlen(kPackingShaderSource),
+                                  "gpu_alpha_packer.hlsl",
+                                  nullptr,
+                                  nullptr,
+                                  "PackNv12",
+                                  "cs_5_0",
+                                  0,
+                                  0,
+                                  bytecode.GetAddressOf(),
+                                  errors.GetAddressOf());
+    if (FAILED(hr)) {
+        spdlog::error("[GpuAlphaPacker] shader compile failed hr=0x{:08x}: {}",
+                      static_cast<unsigned>(hr),
+                      errors ? static_cast<const char *>(errors->GetBufferPointer()) : "no detail");
+        return false;
+    }
+    if (failed(device_->CreateComputeShader(bytecode->GetBufferPointer(),
+                                            bytecode->GetBufferSize(),
+                                            nullptr,
+                                            shader_.GetAddressOf()),
+               "CreateComputeShader")) {
+        return false;
+    }
+
+    D3D11_BUFFER_DESC constantDesc{};
+    constantDesc.ByteWidth = sizeof(PackConstants);
+    constantDesc.Usage = D3D11_USAGE_DYNAMIC;
+    constantDesc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    constantDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    if (failed(device_->CreateBuffer(&constantDesc, nullptr, constants_.GetAddressOf()),
+               "CreateBuffer(constants)")) {
+        return false;
+    }
+
+    D3D11_QUERY_DESC queryDesc{};
+    queryDesc.Query = D3D11_QUERY_TIMESTAMP_DISJOINT;
+    queryDesc.MiscFlags = 0;
+    HRESULT hrTiming = device_->CreateQuery(&queryDesc, disjointQuery_.GetAddressOf());
+    queryDesc.Query = D3D11_QUERY_TIMESTAMP;
+    hrTiming = SUCCEEDED(hrTiming)
+                   ? device_->CreateQuery(&queryDesc, beginQuery_.GetAddressOf())
+                   : hrTiming;
+    hrTiming = SUCCEEDED(hrTiming)
+                   ? device_->CreateQuery(&queryDesc, endQuery_.GetAddressOf())
+                   : hrTiming;
+    if (FAILED(hrTiming)) {
+        // Timings are diagnostics, not correctness. A device that cannot be
+        // timestamped still packs; its GPU phases report 0, which is "not
+        // measured" rather than "instant".
+        spdlog::warn("[GpuAlphaPacker] timestamp queries unavailable hr=0x{:08x}",
+                     static_cast<unsigned>(hrTiming));
+        disjointQuery_.Reset();
+        beginQuery_.Reset();
+        endQuery_.Reset();
+        timingQueriesReady_ = false;
+    } else {
+        timingQueriesReady_ = true;
+    }
+    return true;
+}
+
+bool GpuAlphaPacker::ensureOutputFor(int width, int height, std::size_t sourceStride) {
+    const int outputWidth = width * 2;
+    // Chroma is one interleaved row per complete 2x2 block of luma rows. The
+    // rounded-up count is what makes the texture hold every byte of the NV12
+    // frame and no more; for an even height it is exactly half.
+    const int outputHeight = height + height / 2;
+    if (sourceWidth_ == width && sourceHeight_ == height && sourceStride_ == sourceStride &&
+        outputTexture_) {
+        return true;
+    }
+
+    sourceBuffer_.Reset();
+    sourceView_.Reset();
+    outputTexture_.Reset();
+    outputView_.Reset();
+    stagingTexture_.Reset();
+    sourceWidth_ = 0;
+    sourceHeight_ = 0;
+
+    // The source frame as a raw byte buffer: one BGRA pixel per four bytes at
+    // sourceStride per row. Readable as bytes and never converted, so no channel
+    // order is assumed anywhere in this pass.
+    //
+    // Sized from the STRIDE, not from width * 4: a caller may hand a frame whose
+    // rows are padded, and UpdateSubresource would then be writing past a buffer
+    // sized for tight rows.
+    D3D11_BUFFER_DESC sourceDesc{};
+    sourceDesc.ByteWidth = static_cast<UINT>(sourceStride * static_cast<std::size_t>(height));
+    sourceDesc.Usage = D3D11_USAGE_DEFAULT;
+    sourceDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    if (failed(device_->CreateBuffer(&sourceDesc, nullptr, sourceBuffer_.GetAddressOf()),
+               "CreateBuffer(source)")) {
+        return false;
+    }
+    D3D11_SHADER_RESOURCE_VIEW_DESC sourceViewDesc{};
+    sourceViewDesc.Format = DXGI_FORMAT_R32_UINT;
+    sourceViewDesc.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+    sourceViewDesc.Buffer.FirstElement = 0;
+    sourceViewDesc.Buffer.NumElements = sourceDesc.ByteWidth / 4u;
+    if (failed(device_->CreateShaderResourceView(sourceBuffer_.Get(), &sourceViewDesc,
+                                                 sourceView_.GetAddressOf()),
+               "CreateShaderResourceView(source)")) {
+        return false;
+    }
+
+    // R8_UINT, one byte per texel, laid out so the rows concatenate to the NV12
+    // frame: rows [0, H) are the packed luma plane and rows [H, H + H/2) the
+    // interleaved chroma plane. Each row is exactly packedWidth bytes, so the
+    // pitch inside the readback is the frame's own row pitch.
+    //
+    // A single R8 resource rather than a DXGI_FORMAT_NV12 one on purpose: D3D11
+    // cannot create a UAV for a typed planar format, so a dispatch can never
+    // write NV12 itself. R8_UINT is UAV-bindable on every feature level this
+    // packer accepts.
+    //
+    // UINT rather than UNORM because the shader's UAV is RWTexture2D<uint>: the
+    // resource return type has to match the view's, and the mismatch is silent
+    // apart from a debug-layer message. The bytes are identical either way -
+    // each texel is one byte and the shader writes 0..255.
+    D3D11_TEXTURE2D_DESC outputDesc{};
+    outputDesc.Width = static_cast<UINT>(outputWidth);
+    outputDesc.Height = static_cast<UINT>(outputHeight);
+    outputDesc.MipLevels = 1;
+    outputDesc.ArraySize = 1;
+    outputDesc.Format = DXGI_FORMAT_R8_UINT;
+    outputDesc.SampleDesc.Count = 1;
+    outputDesc.Usage = D3D11_USAGE_DEFAULT;
+    // The UAV is the only write path a dispatch has. SRV is kept so the surface
+    // is readable by a later consumer; nothing is ever simultaneously an RTV and
+    // a UAV, which is the binding-time rule the earlier render-target-first
+    // instruction got wrong.
+    outputDesc.BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE;
+    if (failed(device_->CreateTexture2D(&outputDesc, nullptr, outputTexture_.GetAddressOf()),
+               "CreateTexture2D(output)")) {
+        return false;
+    }
+    D3D11_UNORDERED_ACCESS_VIEW_DESC uavDesc{};
+    uavDesc.Format = DXGI_FORMAT_R8_UINT;
+    uavDesc.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
+    uavDesc.Texture2D.MipSlice = 0;
+    if (failed(device_->CreateUnorderedAccessView(outputTexture_.Get(), &uavDesc,
+                                                  outputView_.GetAddressOf()),
+               "CreateUnorderedAccessView(output)")) {
+        return false;
+    }
+
+    D3D11_TEXTURE2D_DESC stagingDesc = outputDesc;
+    stagingDesc.Usage = D3D11_USAGE_STAGING;
+    stagingDesc.BindFlags = 0;
+    stagingDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    if (failed(device_->CreateTexture2D(&stagingDesc, nullptr, stagingTexture_.GetAddressOf()),
+               "CreateTexture2D(staging)")) {
+        return false;
+    }
+
+    sourceWidth_ = width;
+    sourceHeight_ = height;
+    // Assigned here, not only on the cache-miss path: the shader reads this from
+    // the constant buffer on every dispatch, and leaving it unassigned gives the
+    // shader a stride of zero - which reads the first row for every row and
+    // produces output that is horizontal detail repeated down the frame.
+    sourceStride_ = sourceStride;
+    outputWidth_ = outputWidth;
+    outputHeight_ = outputHeight;
+    // Allocated here, on a geometry change, and never per frame.
+    stagingBytes_.resize(packedNv12Bytes(width, height));
+    return true;
+}
+
+bool GpuAlphaPacker::uploadPixels(const uint8_t *bgra,
+                                  int width,
+                                  int height,
+                                  std::size_t stride) {
+    (void)width;
+    (void)height;
+    // The row pitch is the SOURCE stride, not width * 4: a captured frame is not
+    // obliged to be tightly packed, and fuseToPackedNv12 honours the stride it is
+    // handed, so this pass must too. UpdateSubresource returns void - a copy into
+    // a DEFAULT-usage buffer has no failure to report beyond device removal,
+    // which the readback Map would report anyway.
+    context_->UpdateSubresource(sourceBuffer_.Get(), 0, nullptr, bgra,
+                                static_cast<UINT>(stride), 0);
+    return true;
+}
+
+std::size_t GpuAlphaPacker::textureRowPitch(ID3D11Texture2D *source) {
+    D3D11_TEXTURE2D_DESC desc{};
+    source->GetDesc(&desc);
+    if (desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM && desc.Format != DXGI_FORMAT_B8G8R8X8_UNORM) {
+        spdlog::warn("[GpuAlphaPacker] source texture format {} is not BGRA",
+                     static_cast<unsigned>(desc.Format));
+        return 0;
+    }
+    // A staging copy of a DEFAULT-usage texture keeps the resource's own row
+    // pitch, which for a tightly packed BGRA surface is four bytes per texel.
+    // This is the pitch Map will report; uploadTexture asserts nothing here, it
+    // just uploads with whatever pitch the mapping reports.
+    return static_cast<std::size_t>(desc.Width) * 4u;
+}
+
+bool GpuAlphaPacker::uploadTexture(ID3D11Texture2D *source, int width, int height) {
+    // A texture on our own device is read back through a staging copy and then
+    // uploaded as bytes. The staging texture is the one place this class crosses
+    // to the CPU for input, and the texture overload is not the default path:
+    // the encode loop hands pixels, and only a future WGC capture point hands a
+    // texture.
+    D3D11_TEXTURE2D_DESC desc{};
+    source->GetDesc(&desc);
+    if (desc.Width != static_cast<UINT>(width) || desc.Height != static_cast<UINT>(height)) {
+        spdlog::warn("[GpuAlphaPacker] source texture is {}x{}, expected {}x{}", desc.Width,
+                     desc.Height, width, height);
+        return false;
+    }
+
+    D3D11_TEXTURE2D_DESC stagingDesc = desc;
+    stagingDesc.Usage = D3D11_USAGE_STAGING;
+    stagingDesc.BindFlags = 0;
+    stagingDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    stagingDesc.MiscFlags = 0;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> staging;
+    if (failed(device_->CreateTexture2D(&stagingDesc, nullptr, staging.GetAddressOf()),
+               "CreateTexture2D(texture staging)")) {
+        return false;
+    }
+    context_->CopyResource(staging.Get(), source);
+
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (failed(context_->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped), "Map(source)")) {
+        return false;
+    }
+    // Uploaded with the staging pitch as the row stride, so the shader reads the
+    // rows from the same layout the mapping reported.
+    context_->UpdateSubresource(sourceBuffer_.Get(), 0, nullptr, mapped.pData,
+                                mapped.RowPitch, 0);
+    context_->Unmap(staging.Get(), 0);
+    return true;
+}
+
+void GpuAlphaPacker::dispatchPacking(int width, int height, AlphaAssociation association) {
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (FAILED(context_->Map(constants_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+        spdlog::warn("[GpuAlphaPacker] could not map the constant buffer");
+        return;
+    }
+    PackConstants pack{};
+    pack.baseWidth = width;
+    pack.baseHeight = height;
+    pack.srcStride = static_cast<int>(sourceStride_);
+    pack.association = association == AlphaAssociation::Premultiplied ? 1 : 0;
+    pack.packedWidth = outputWidth_;
+    pack.yRows = height;
+    pack.uvRows = outputHeight_ - height;
+    pack.uvRowBase = height;
+    pack.uvBytes = outputWidth_ * pack.uvRows;
+    std::memcpy(mapped.pData, &pack, sizeof(pack));
+    context_->Unmap(constants_.Get(), 0);
+
+    ID3D11ShaderResourceView *views[] = {sourceView_.Get()};
+    ID3D11UnorderedAccessView *uavs[] = {outputView_.Get()};
+    ID3D11Buffer *buffers[] = {constants_.Get()};
+    context_->CSSetShader(shader_.Get(), nullptr, 0);
+    context_->CSSetShaderResources(0, 1, views);
+    context_->CSSetConstantBuffers(0, 1, buffers);
+    context_->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
+
+    // Fill the whole output with the neutral value BEFORE the dispatch. This is
+    // not tidiness: fuseToPackedNv12 pre-fills its output with 128 and leaves
+    // exactly the positions it does not compute at that value, so a dispatch
+    // without the fill would leave the previous frame's bytes in the 4:2:0 tail
+    // and disagree with the kernel on odd heights.
+    //
+    // The clear value is unsigned 8-bit; D3D11 requires a 4-byte-aligned array.
+    union {
+        unsigned int words[4];
+        uint8_t bytes[16];
+    } clear{};
+    clear.bytes[0] = 128;
+    clear.bytes[1] = 128;
+    clear.bytes[2] = 128;
+    clear.bytes[3] = 128;
+    context_->ClearUnorderedAccessViewUint(outputView_.Get(), clear.words);
+
+    const UINT groupsX =
+        (static_cast<UINT>(outputWidth_) + kGpuPackerGroupX - 1u) / kGpuPackerGroupX;
+    const UINT groupsY =
+        (static_cast<UINT>(outputHeight_) + kGpuPackerGroupY - 1u) / kGpuPackerGroupY;
+    context_->Dispatch(groupsX, groupsY, 1);
+}
+
+bool GpuAlphaPacker::readbackOutput() {
+    context_->CopyResource(stagingTexture_.Get(), outputTexture_.Get());
+
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (failed(context_->Map(stagingTexture_.Get(), 0, D3D11_MAP_READ, 0, &mapped),
+               "Map(staging)")) {
+        return false;
+    }
+    const std::size_t rowBytes = static_cast<std::size_t>(outputWidth_);
+    const uint8_t *rows = static_cast<const uint8_t *>(mapped.pData);
+    for (int y = 0; y < outputHeight_; ++y) {
+        std::memcpy(stagingBytes_.data() + static_cast<std::size_t>(y) * rowBytes,
+                    rows + static_cast<std::size_t>(y) * mapped.RowPitch,
+                    rowBytes);
+    }
+    context_->Unmap(stagingTexture_.Get(), 0);
+    // packedNv12Bytes is the true NV12 size, and for an odd height it is up to
+    // one packed row larger than the texture this class sizes for chroma:
+    // width * 2 * height * 3 / 2 is not always (width * 2) * (height + height/2).
+    // fuseToPackedNv12 fills every byte of that size with 128 and writes the
+    // frame over it, so the bytes with no texture row behind them stay at the
+    // fill rather than at a stale or zero value.
+    std::fill(stagingBytes_.begin() + static_cast<std::ptrdiff_t>(rowBytes * outputHeight_),
+              stagingBytes_.end(),
+              static_cast<uint8_t>(128));
+    lastBytesOut_ = stagingBytes_.size();
+    return true;
+}
+
+void GpuAlphaPacker::measureGpuPhase() {
+    lastDispatchUs_ = 0;
+    // Blocking read, which flushes the queue. The interval it reports covers the
+    // dispatch and the readback, because both are inside it; it is recorded as
+    // the dispatch phase and the readback phase stays 0 rather than claiming a
+    // split this cannot separate honestly.
+    D3D11_QUERY_DATA_TIMESTAMP_DISJOINT disjoint{};
+    const HRESULT hr = context_->GetData(disjointQuery_.Get(), &disjoint, sizeof(disjoint), 0);
+    if (hr != S_OK || disjoint.Disjoint || disjoint.Frequency == 0) {
+        // Disjoint means the GPU clock changed mid-interval, so the tick
+        // difference is meaningless. Unmeasured, not fast.
+        return;
+    }
+    UINT64 begin = 0;
+    UINT64 end = 0;
+    if (context_->GetData(beginQuery_.Get(), &begin, sizeof(begin), 0) != S_OK ||
+        context_->GetData(endQuery_.Get(), &end, sizeof(end), 0) != S_OK || end < begin) {
+        return;
+    }
+    const double ticks = static_cast<double>(end - begin);
+    lastDispatchUs_ =
+        static_cast<int64_t>(ticks * 1000000.0 / static_cast<double>(disjoint.Frequency));
+}
+
+bool GpuAlphaPacker::packPixels(const uint8_t *bgra,
+                                std::size_t srcSize,
+                                int width,
+                                int height,
+                                std::size_t srcStride,
+                                ID3D11Texture2D *sourceTexture,
+                                AlphaAssociation association,
+                                std::vector<uint8_t> &nv12Out) {
+    lastUploadUs_ = 0;
+    lastDispatchUs_ = 0;
+    lastReadbackUs_ = 0;
+    lastBytesOut_ = 0;
+
+    if (!ready_) {
+        return false;
+    }
+    if (sourceTexture == nullptr) {
+        // The kernel's readability contract, asked of the same function the
+        // kernel asks, so the two paths accept and refuse exactly the same
+        // frames rather than drifting apart.
+        if (!detail::isReadableBgraBuffer(bgra, srcSize, width, height, srcStride)) {
+            return false;
+        }
+    }
+    // The kernel's geometry ceiling as well, so a frame it refuses is refused
+    // here too instead of overflowing the shader's 32-bit arithmetic.
+    if (width > (1 << 23) || height > (1 << 23)) {
+        return false;
+    }
+
+    const int64_t uploadStart = steadyNowUs();
+    // The stride the buffer has to hold is the caller's stride on the frame
+    // overload and the source texture's own row pitch on the texture overload.
+    // It is needed BEFORE the buffer is created, because a buffer sized for
+    // tight rows would be overrun by a padded stride.
+    const std::size_t bufferStride =
+        sourceTexture != nullptr ? textureRowPitch(sourceTexture) : srcStride;
+    if (bufferStride == 0) {
+        return false;
+    }
+    if (!ensureOutputFor(width, height, bufferStride)) {
+        return false;
+    }
+    if (sourceTexture != nullptr) {
+        // The texture overload supplies its own bytes, so its stride is the
+        // staging pitch, not the caller's - the caller has no stride to offer.
+        if (!uploadTexture(sourceTexture, width, height)) {
+            return false;
+        }
+    } else {
+        if (!uploadPixels(bgra, width, height, srcStride)) {
+            return false;
+        }
+    }
+    lastUploadUs_ = steadyNowUs() - uploadStart;
+
+    const bool timing = timingQueriesReady_;
+    if (timing) {
+        context_->Begin(disjointQuery_.Get());
+        context_->End(beginQuery_.Get());
+    }
+    dispatchPacking(width, height, association);
+    if (timing) {
+        context_->End(endQuery_.Get());
+    }
+    if (!readbackOutput()) {
+        return false;
+    }
+    if (timing) {
+        measureGpuPhase();
+    }
+
+    // The only place the caller's buffer is touched, and only after every stage
+    // has succeeded. A failure above leaves it exactly as the caller left it, so
+    // a fallback to the CPU pass cannot ship a half-filled frame.
+    nv12Out = stagingBytes_;
+    return true;
+}
+
+bool GpuAlphaPacker::packToNv12(const CapturedFrame &frame,
+                                AlphaAssociation association,
+                                std::vector<uint8_t> &nv12Out) {
+    return packPixels(frame.data.empty() ? nullptr : frame.data.data(),
+                      frame.data.size(),
+                      frame.width,
+                      frame.height,
+                      static_cast<std::size_t>(frame.stride),
+                      nullptr,
+                      association,
+                      nv12Out);
+}
+
+bool GpuAlphaPacker::packToNv12(ID3D11Texture2D *source,
+                                int width,
+                                int height,
+                                AlphaAssociation association,
+                                std::vector<uint8_t> &nv12Out) {
+    if (source == nullptr) {
+        return false;
+    }
+    return packPixels(nullptr, 0, width, height, 0, source, association, nv12Out);
+}
+
+}  // namespace versus::video

@@ -1,0 +1,177 @@
+#pragma once
+
+// The fused side-by-side alpha pack and BGRA-to-NV12 conversion, on the GPU.
+//
+// This exists because the CPU fused kernel does not fit the frame budget. At
+// 1920x1080 with packing on, the fused CPU pass measures ~12.7-13.4 ms against a
+// 16.7 ms slot while running at ~1.6 GB/s - at the per-core memory ceiling - and
+// the two-pass path it replaced was worse still at ~33 ms. The work has to leave
+// the CPU rather than get cheaper on it.
+//
+// One compute dispatch reads the base BGRA frame and writes the packed NV12
+// frame, never materialising the 2W x H intermediate the two-pass path wrote and
+// read back (16.6 MB per 1080p frame). What is left on the encode thread is an
+// upload, a dispatch and a readback.
+//
+// The shader is held byte for byte to versus::video::fuseToPackedNv12
+// (nv12_kernel.h), which was itself proven against VideoEncoder's shipped
+// convertBGRAtoNV12 through a real oracle hook. A tolerance here would be a
+// defect: the encoded bitrate depends on these exact bytes.
+
+#include <cstddef>
+#include <cstdint>
+#include <vector>
+
+#include <d3d11.h>
+#include <wrl/client.h>
+
+#include "versus/video/nv12_kernel.h"
+#include "versus/video/sbs_alpha_pack.h"
+#include "versus/video/window_capture.h"
+
+namespace versus::video {
+
+// The 16 x 8 thread-group shape the design fixes, so the dispatch geometry is
+// one number to reason about rather than a literal in the dispatch.
+inline constexpr unsigned int kGpuPackerGroupX = 16;
+inline constexpr unsigned int kGpuPackerGroupY = 8;
+
+// GPU fused alpha packer. Owns its own ID3D11Device, the compiled shader and
+// every resource it needs; creates nothing per frame.
+//
+// Thread affinity: one instance is used from one thread at a time, the encode
+// thread. The immediate context it holds is not free-threaded.
+//
+// Cheap to construct even where D3D11 is absent: device creation happens up
+// front, and every method returns false rather than throwing when `available()`
+// is false, so a caller can hold one unconditionally and fall back to the CPU
+// kernel.
+class GpuAlphaPacker {
+  public:
+    GpuAlphaPacker();
+    ~GpuAlphaPacker();
+
+    GpuAlphaPacker(const GpuAlphaPacker &) = delete;
+    GpuAlphaPacker &operator=(const GpuAlphaPacker &) = delete;
+
+    // False when no device, shader or reusable resource could be created. The
+    // caller's signal to use the fused CPU kernel instead.
+    bool available() const { return ready_; }
+
+    // Packs `frame` (base-geometry BGRA, honouring frame.stride) into the packed
+    // 2W x H NV12 frame in `nv12Out`.
+    //
+    // On any failure returns false and leaves `nv12Out` exactly as it was: the
+    // caller falls back to the CPU pass, and a half-written or resized buffer
+    // would be shipped as a truncated frame.
+    bool packToNv12(const CapturedFrame &frame,
+                    AlphaAssociation association,
+                    std::vector<uint8_t> &nv12Out);
+
+    // The same pack for a caller that already holds a BGRA texture on this
+    // device - a WGC frame arrives that way. `width`/`height` are the base
+    // geometry; the texture is expected to be BGRA at exactly that size.
+    bool packToNv12(ID3D11Texture2D *source,
+                    int width,
+                    int height,
+                    AlphaAssociation association,
+                    std::vector<uint8_t> &nv12Out);
+
+    // The device the output texture belongs to. Exposed so a future in-process
+    // encoder can adopt it through MFCreateDXGIDeviceManager instead of creating
+    // a second device: a texture is only usable by the device that made it.
+    ID3D11Device *device() const { return device_.Get(); }
+
+    // The packed NV12 output for the last successful pack, as an R8_UINT
+    // texture of width 2W and height H + H/2 whose rows concatenate to exactly
+    // the byte layout of the NV12 frame (row y is packed luma row y; row H + c
+    // is packed chroma row c). It carries BIND_SHADER_RESOURCE so an encoder or
+    // a blit can read it.
+    //
+    // R8_UINT rather than R8_UNORM because the shader's UAV is a
+    // RWTexture2D<uint>: the view's resource return type has to match, and a
+    // mismatch is silent outside the debug layer - the driver drops every write
+    // and the dispatch still returns success. The bytes are identical either
+    // way, one byte per texel.
+    //
+    // It is NOT a DXGI_FORMAT_NV12 resource. That format cannot carry a UAV in
+    // D3D11 - CreateUnorderedAccessView rejects typed planar formats at every
+    // feature level - so a dispatch can never write one, and this single-R8
+    // layout is what the write path can actually produce. An encoder hand-off
+    // would therefore need one GPU-to-GPU repack, not zero; see the task report.
+    //
+    // Borrowed, not owned; null before the first successful pack.
+    ID3D11Texture2D *outputTexture() const { return outputTexture_.Get(); }
+
+    // Per-phase timings of the last successful pack, in microseconds, for
+    // versus::diag instrumentation. 0 means "not measured", never "no work":
+    // dispatchUs/readbackUs need a device that can be timestamped, and a device
+    // that cannot is reported as 0 rather than as a fast frame.
+    int64_t lastUploadUs() const { return lastUploadUs_; }
+    int64_t lastDispatchUs() const { return lastDispatchUs_; }
+    int64_t lastReadbackUs() const { return lastReadbackUs_; }
+    // The NV12 byte count the last successful pack produced, which the diag line
+    // checks against the encoder's wire geometry.
+    std::size_t lastBytesOut() const { return lastBytesOut_; }
+
+  private:
+    // The one pack path both public overloads funnel into. `bgra` may be null
+    // only when `srcSize` is 0 and the source is a texture instead.
+    bool packPixels(const uint8_t *bgra,
+                    std::size_t srcSize,
+                    int width,
+                    int height,
+                    std::size_t srcStride,
+                    ID3D11Texture2D *sourceTexture,
+                    AlphaAssociation association,
+                    std::vector<uint8_t> &nv12Out);
+
+    bool createDevice();
+    bool createPipeline();
+    bool ensureOutputFor(int width, int height, std::size_t sourceStride);
+    // The row pitch the source texture's staging copy will report. Zero for a
+    // texture that is not BGRA, which the caller treats as a refusal.
+    static std::size_t textureRowPitch(ID3D11Texture2D *source);
+    bool uploadPixels(const uint8_t *bgra, int width, int height, std::size_t stride);
+    bool uploadTexture(ID3D11Texture2D *source, int width, int height);
+    void dispatchPacking(int width, int height, AlphaAssociation association);
+    bool readbackOutput();
+    void measureGpuPhase();
+
+    Microsoft::WRL::ComPtr<ID3D11Device> device_;
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext> context_;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> shader_;
+    Microsoft::WRL::ComPtr<ID3D11Buffer> constants_;
+    // The source frame, as bytes. Not a texture: a byte buffer has no channel
+    // order for a view to reinterpret, which is what makes the BGRA input
+    // unambiguous.
+    Microsoft::WRL::ComPtr<ID3D11Buffer> sourceBuffer_;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> sourceView_;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> outputTexture_;
+    Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> outputView_;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> stagingTexture_;
+    Microsoft::WRL::ComPtr<ID3D11Query> disjointQuery_;
+    Microsoft::WRL::ComPtr<ID3D11Query> beginQuery_;
+    Microsoft::WRL::ComPtr<ID3D11Query> endQuery_;
+
+    bool ready_ = false;
+    bool timingQueriesReady_ = false;
+    int sourceWidth_ = 0;
+    int sourceHeight_ = 0;
+    // The row pitch of the source bytes currently in sourceBuffer_. It is the
+    // caller's stride on the frame overload, and the staging pitch on the
+    // texture overload, and the shader reads it from the constant buffer.
+    std::size_t sourceStride_ = 0;
+    int outputWidth_ = 0;
+    int outputHeight_ = 0;
+    // Scratch for the readback, so no frame allocates. It is deliberately not
+    // the caller's buffer: `nv12Out` is touched exactly once, at the end, which
+    // is what keeps a failed pack from modifying it.
+    std::vector<uint8_t> stagingBytes_;
+    int64_t lastUploadUs_ = 0;
+    int64_t lastDispatchUs_ = 0;
+    int64_t lastReadbackUs_ = 0;
+    std::size_t lastBytesOut_ = 0;
+};
+
+}  // namespace versus::video

@@ -197,6 +197,7 @@ set(VERSUS_HEADERS
     include/versus/video/window_capture.h
     include/versus/video/video_encoder.h
     include/versus/video/pipeline_diag.h
+    include/versus/video/gpu_alpha_packer.h
     include/versus/audio/audio_format_converter.h
     include/versus/audio/opus_encoder.h
     include/versus/audio/window_audio_capture_core.h
@@ -258,6 +259,7 @@ if(WIN32)
         dwmapi
         d3d11
         dxgi
+        d3dcompiler
         dbghelp
         winhttp
         runtimeobject
@@ -387,6 +389,7 @@ if(VERSUS_BUILD_TESTS)
         src/video/spout_capture.cpp
         src/video/window_capture.cpp
         src/video/video_encoder.cpp
+        src/video/gpu_alpha_packer.cpp
         src/audio/audio_format_converter.cpp
         src/audio/opus_encoder.cpp
         src/audio/window_audio_capture_core.cpp
@@ -420,7 +423,7 @@ if(VERSUS_BUILD_TESTS)
     endif()
     if(WIN32)
         target_link_libraries(versus-lib PUBLIC
-            ole32 oleaut32 uuid user32 gdi32 shlwapi winmm dwmapi d3d11 dxgi winhttp
+            ole32 oleaut32 uuid user32 gdi32 shlwapi winmm dwmapi d3d11 dxgi d3dcompiler winhttp
             dbghelp runtimeobject mf mfplat mfreadwrite mfuuid
         )
     endif()
@@ -556,6 +559,15 @@ if(VERSUS_BUILD_TESTS)
     target_link_libraries(test_nv12_kernel PRIVATE versus-lib Qt6::Test)
     add_test(NAME Nv12KernelTest COMMAND test_nv12_kernel)
     versus_set_qt_test_environment(Nv12KernelTest)
+
+    # Gate: the D3D11 compute packer, held byte for byte to Nv12Kernel.
+    # QSKIPs rather than claims a pass where no D3D11 device exists, so a
+    # skip here is unverified shader output, not a green run.
+    add_executable(test_gpu_alpha_packer tests/test_gpu_alpha_packer.cpp)
+    set_target_properties(test_gpu_alpha_packer PROPERTIES AUTOMOC ON)
+    target_link_libraries(test_gpu_alpha_packer PRIVATE versus-lib Qt6::Test)
+    add_test(NAME GpuAlphaPackerTest COMMAND test_gpu_alpha_packer)
+    versus_set_qt_test_environment(GpuAlphaPackerTest)
 
     # Gate: per-phase pipeline counters (pack vs convert split, size invariant,
     # and the residual rule that separates an idle slot from an untimed gap)
