@@ -31,6 +31,23 @@
 //
 // What each assertion would have to break for it to fail is stated beside it.
 
+namespace versus::video {
+
+// The test-only bridge to VideoEncoder::Impl::prepareExternalInputFrame, declared
+// here rather than in a product header so no shipped translation unit can call it.
+// Defined in video_encoder.cpp as a forwarding call into the real branch, the same
+// shape as the oracle hook in test_nv12_kernel.cpp. It exists because assertions
+// about a predicate cannot pin the CALL: an edit restoring the replaced
+// `if (input.format == NV12 && packing == NV12) { out = input.data; }` leaves every
+// one of them green while disconnecting the geometry guard on a live path.
+bool testOnlyPrepareExternalInputForIngest(const CapturedFrame &input,
+                                           int encoderWidth,
+                                           int encoderHeight,
+                                           std::vector<uint8_t> &out,
+                                           std::size_t &ingestBytes);
+
+}  // namespace versus::video
+
 namespace {
 
 using versus::video::AlphaAssociation;
@@ -104,9 +121,12 @@ class TestNv12Passthrough : public QObject {
   private slots:
     void testPassthroughPredicateAcceptsOnlyNv12PackingAndGeometry();
     void testPassthroughPredicateRefusesAnUndersizedBuffer();
+    void testPassthroughPredicateRefusesPaddedRows();
     void testEncoderGeometryPredicateRefusesAMismatch();
     void testPackedFrameGeometryIsTheFramesNotTheEncoders();
     void testReconfigurePacksEachGeometryAgainstItsOwnOracle();
+    void testIngestBranchAcceptsAMatchingFrameAndCopiesExactly();
+    void testIngestBranchRefusesAMismatchedFrameBeforeCopying();
 };
 
 void TestNv12Passthrough::testPassthroughPredicateAcceptsOnlyNv12PackingAndGeometry() {
@@ -170,9 +190,38 @@ void TestNv12Passthrough::testPassthroughPredicateRefusesAnUndersizedBuffer() {
 
     const CapturedFrame oversized = nv12Frame(3840, 1080, adequate + 4096);
     // An oversized buffer is accepted: the passthrough copies the leading
-    // `packedNv12Bytes` bytes, and rejecting a buffer with padding would refuse
-    // a legitimate frame. Fails if the comparison became an equality.
+    // `nv12FrameBytes` bytes, and rejecting a buffer with extra bytes would refuse
+    // a legitimate frame. Fails if the size comparison became an equality.
     QVERIFY(versus::video::isNv12PassthroughInput(oversized, /*packingIsNv12=*/true));
+}
+
+// A padded row pitch is REFUSED, not tolerated. Both consumers treat the buffer as
+// a contiguous NV12 image - the FFmpeg branch copies `W * H * 1.5` bytes straight
+// out of it and the MF branch forwards the whole vector - so a stride wider than
+// the row would shift every row after the first and ship a sheared picture that
+// passed every other check in this file.
+void TestNv12Passthrough::testPassthroughPredicateRefusesPaddedRows() {
+    const CapturedFrame contiguous = nv12Frame(3840, 1080);
+    QCOMPARE(contiguous.stride, contiguous.width);
+    QVERIFY(versus::video::isNv12PassthroughInput(contiguous, /*packingIsNv12=*/true));
+
+    CapturedFrame padded = contiguous;
+    padded.stride = contiguous.width + 256;
+    // The buffer is oversized by the same padding, so the SIZE check passes and
+    // the stride check is the only thing standing between this and a sheared
+    // frame. Fails if the requirement goes back to `stride >= width`, which is the
+    // BGRA idiom (`stride >= width * 4`) where the tolerance is real because the
+    // conversion walks rows by the stride - and which reads as generous rather
+    // than as the defect it is.
+    padded.data.assign(versus::video::nv12FrameBytes(padded.width, padded.height) +
+                           static_cast<std::size_t>(padded.stride) * padded.height,
+                       0);
+    QVERIFY(versus::video::isNv12PassthroughInput(padded, /*packingIsNv12=*/true) == false);
+
+    // And the same frame with the padding removed is accepted, so the assertion
+    // above is about the stride alone and not about the buffer's size.
+    padded.stride = contiguous.width;
+    QVERIFY(versus::video::isNv12PassthroughInput(padded, /*packingIsNv12=*/true));
 }
 
 void TestNv12Passthrough::testEncoderGeometryPredicateRefusesAMismatch() {
@@ -315,6 +364,94 @@ void TestNv12Passthrough::testReconfigurePacksEachGeometryAgainstItsOwnOracle() 
         // proves the packer's output still matches the frame it declares.
         QCOMPARE(fromGpu.size(), versus::video::packedNv12Bytes(c.width, c.height));
     }
+}
+
+// The ingest BRANCH, not the predicate. These two assertions are the ones that go
+// red if someone restores the code this task replaced -
+//
+//     if (input.format == NV12 && packing == NV12) { out = input.data; return true; }
+//
+// - because they call the shipping `prepareExternalInputFrame` through a forwarding
+// bridge rather than asking the predicate what it thinks. Every other assertion in
+// this file stays green under that edit, which is exactly the gap the reviewer
+// identified.
+void TestNv12Passthrough::testIngestBranchAcceptsAMatchingFrameAndCopiesExactly() {
+    constexpr int kPackedWidth = 3840;
+    constexpr int kPackedHeight = 1080;
+    CapturedFrame frame = nv12Frame(kPackedWidth, kPackedHeight);
+    // Make the bytes distinguishable from the fresh buffer's zeros so a copy of
+    // the wrong region cannot pass as the right one.
+    for (std::size_t i = 0; i < frame.data.size(); ++i) {
+        frame.data[i] = static_cast<uint8_t>((i * 31 + 7) % 251);
+    }
+
+    std::vector<uint8_t> prepared;
+    std::size_t ingestBytes = 0;
+    QVERIFY2(versus::video::testOnlyPrepareExternalInputForIngest(
+                 frame, kPackedWidth, kPackedHeight, prepared, ingestBytes),
+             "the ingest branch refused a frame whose geometry matches the encoder's");
+
+    // The copied byte count is the FRAME's NV12 size, and the recorded ingest
+    // figure is the same number - i.e. the buffer the encoder is handed is exactly
+    // the frame. Fails if the branch ever sizes its output from the RESOURCE's
+    // geometry (an even-height/pitch-padded extent), which is the trap Task 4's
+    // review flagged.
+    const std::size_t expected = versus::video::nv12FrameBytes(kPackedWidth, kPackedHeight);
+    QCOMPARE(prepared.size(), expected);
+    QCOMPARE(ingestBytes, expected);
+
+    // Byte for byte, no tolerance: the passthrough is a copy, not a conversion.
+    QVERIFY2(prepared == frame.data, "the passthrough copied different bytes");
+}
+
+void TestNv12Passthrough::testIngestBranchRefusesAMismatchedFrameBeforeCopying() {
+    // The frame DECLARES 5120 x 2160, which owes 16 588 800 bytes; its buffer is
+    // 17 000 000, so the size predicate is satisfied and the frame is one the
+    // passthrough would legitimately accept on its own terms. The encoder is
+    // configured at 2560 x 1080, whose copy is 4 147 200 bytes.
+    //
+    // On this branch the copy length comes from the CONFIGURED geometry
+    // (`dstW * dstH * 1.5`), which is now LESS than the buffer, so the mutation
+    // that removes the guard yields a truncated picture rather than a read past the
+    // end. The over-read direction needs a frame smaller than the configuration,
+    // which the predicate refuses before the copy could reach it; this fixture
+    // exercises the direction the guard is the only defence for, and it is bounded
+    // on purpose so a mutated build reports a FAILURE instead of taking the suite
+    // down with it.
+    constexpr int kFrameWidth = 5120;
+    constexpr int kFrameHeight = 2160;
+    constexpr int kEncoderWidth = 2560;
+    constexpr int kEncoderHeight = 1080;
+    QVERIFY(versus::video::nv12FrameBytes(kEncoderWidth, kEncoderHeight) < 17000000u);
+    QVERIFY(versus::video::nv12FrameBytes(kFrameWidth, kFrameHeight) < 17000000u);
+
+    const CapturedFrame frame = nv12Frame(kFrameWidth, kFrameHeight, 17000000u);
+    // The predicate alone accepts it, so the refusal below can only come from the
+    // geometry guard.
+    QVERIFY(versus::video::isNv12PassthroughInput(frame, /*packingIsNv12=*/true));
+    QVERIFY(!versus::video::nv12PassthroughGeometryMatches(frame, kEncoderWidth, kEncoderHeight));
+
+    std::vector<uint8_t> prepared;
+    std::size_t ingestBytes = 0;
+    QVERIFY2(!versus::video::testOnlyPrepareExternalInputForIngest(
+                 frame, kEncoderWidth, kEncoderHeight, prepared, ingestBytes),
+             "the ingest branch accepted a frame whose geometry disagrees with the encoder's, "
+             "so it copied a length derived from the configuration and not from the buffer");
+
+    // Untouched on refusal, which is the same contract the GPU packer keeps: a
+    // refused frame must not leave a half-written buffer for a fallback to ship.
+    QVERIFY(prepared.empty());
+    QCOMPARE(ingestBytes, std::size_t(0));
+
+    // A/B on the geometry alone: the same frame is accepted when the encoder is
+    // configured to match its DECLARED size, so the refusal above is about the
+    // mismatch and not about the fixture. (Its buffer is short of its own
+    // declaration, which this passthrough does not check - the predicate bounds the
+    // copy from below and the guard keeps the two geometries equal from above.)
+    QVERIFY(versus::video::testOnlyPrepareExternalInputForIngest(
+        frame, kFrameWidth, kFrameHeight, prepared, ingestBytes));
+    QCOMPARE(prepared.size(), versus::video::nv12FrameBytes(kFrameWidth, kFrameHeight));
+    QCOMPARE(ingestBytes, versus::video::nv12FrameBytes(kFrameWidth, kFrameHeight));
 }
 
 QTEST_MAIN(TestNv12Passthrough)

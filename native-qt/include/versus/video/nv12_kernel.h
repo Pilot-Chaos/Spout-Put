@@ -104,6 +104,17 @@ inline std::size_t nv12FrameBytes(int width, int height) {
 // capture backend that pads its rows is legitimate and rejecting it would refuse
 // working frames, while the copy is still bounded by the frame's size.
 //
+// `stride` must EQUAL `width`, not merely reach it. Both consumers handle the
+// buffer as a contiguous NV12 image - the FFmpeg branch copies `dstW * dstH *
+// 1.5` bytes straight out of it and the MF branch forwards the whole vector - so
+// a source with real row padding would ship a silently sheared picture that
+// passed every other check here. NV12's contiguous layout has no separate row
+// pitch for these consumers to honour, and the one producer of a fused packed
+// frame (`packAlphaFrameForHq`) sets `stride == width`. Accepting `stride >
+// width` looks generous and reads like the BGRA idiom (`stride >= width * 4`),
+// where the tolerance IS real because the conversion below walks rows by the
+// stride; there is no such walk on the passthrough.
+//
 // A REFUSAL HERE IS NOT A FALLBACK. There is no second conversion behind this
 // predicate on the fused path: a frame it refuses is dropped by the caller, so
 // the conditions below are the difference between an encoded frame and none.
@@ -114,7 +125,7 @@ inline bool isNv12PassthroughInput(const CapturedFrame &input, bool packingIsNv1
     if (input.width <= 0 || input.height <= 0 || input.data.empty()) {
         return false;
     }
-    if (input.stride < input.width) {
+    if (input.stride != input.width) {
         return false;
     }
     return input.data.size() >= nv12FrameBytes(input.width, input.height);

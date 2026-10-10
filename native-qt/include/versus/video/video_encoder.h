@@ -260,6 +260,19 @@ class VideoEncoder {
                                           int dstW,
                                           int dstH);
 
+    // Test-only bridge to Impl::prepareExternalInputFrame, for the ingest gate in
+    // tests/test_nv12_passthrough.cpp. Same shape and same reason as the oracle
+    // above: Impl is private, and the predicate tests can pin the decision the
+    // NV12 branch makes but not that the branch makes it. `encoderWidth`/
+    // `encoderHeight` are the geometry the encoder is configured with, which is
+    // what the geometry guard compares the frame against. Reached only by the
+    // test-only free function in that test file.
+    static bool testOnlyPrepareExternalInput(const CapturedFrame &input,
+                                             int encoderWidth,
+                                             int encoderHeight,
+                                             std::vector<uint8_t> &out,
+                                             std::size_t &ingestBytes);
+
   private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

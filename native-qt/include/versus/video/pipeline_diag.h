@@ -12,6 +12,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <string>
 
 namespace versus::diag {
@@ -124,6 +125,15 @@ inline bool frameAgeMeasurable(bool timestampIsSteadyClock, int64_t timestamp) {
 inline bool enabled() {
     return !qgetenv("GAME_CAPTURE_PIPELINE_DIAG").isEmpty();
 }
+
+// The empty state of a per-window phase MINIMUM, in microseconds. Deliberately
+// INT64_MAX and not 0: a zero-microsecond phase is a real reading on this
+// workload (a fused pack can round to 0 us at a small geometry), so 0 would make
+// "no frame recorded in this window" and "the minimum was measured as zero" the
+// same number. render() prints 0 for the empty state, which is the existing
+// convention for an unmeasured field on this line (see `writerBytesPerSec=0`),
+// but the accessor cannot be read as a measurement while the slot is empty.
+inline constexpr int64_t kPhaseMinimumEmpty = std::numeric_limits<int64_t>::max();
 
 // The only correct size for a packed NV12 frame: 2W x H x 1.5 for a frame whose
 // base dimensions are baseWidth x baseHeight. Kept as a free function because
@@ -347,6 +357,20 @@ class PipelineDiag {
         maxFrameAgeUs_ = std::max(maxFrameAgeUs_, frame.frameAgeUs);
         maxCaptureToEncodeLagUs_ =
             std::max(maxCaptureToEncodeLagUs_, frame.captureToEncodeLagUs);
+        // Minimums, for the same reason the maxima are here: the phases are a
+        // distribution and the two ends answer different questions. A maximum is
+        // what a budget is measured against; a minimum is what a cost actually
+        // is, because on this bandwidth-bound workload the spread is ~2 ms and
+        // the mean moves with it. There is deliberately still no percentile: a
+        // p50 needs a histogram, and the minimum carries the reproducible signal
+        // (R81: minimums reproduce to ~5%, means move ~2000 us).
+        recordPhaseMinimum(waitMinUs_, frame.waitUs);
+        recordPhaseMinimum(graceMinUs_, frame.graceUs);
+        recordPhaseMinimum(fuseMinUs_, frame.fuseUs);
+        recordPhaseMinimum(encodeMinUs_, frame.encodeUs);
+        recordPhaseMinimum(sendMinUs_, frame.sendUs);
+        recordPhaseMinimum(frameAgeMinUs_, frame.frameAgeUs);
+        recordPhaseMinimum(captureToEncodeLagMinUs_, frame.captureToEncodeLagUs);
         if (!frame.fresh) {
             ++replayedFrames_;
         }
@@ -417,25 +441,33 @@ class PipelineDiag {
         raiseHighWater(queueDepthHighWaterBytes_, bytes);
     }
 
-    // The size invariant with a measured left-hand side. `producedBytes` is the
-    // buffer the encoder is handed; `frameWidth`/`frameHeight` are the frame it
-    // was handed. A mismatch is counted for every frame and logged once per
-    // window: an encoder whose geometry disagrees with the frame it is handed
-    // disagrees on every frame of that run, so logging each one would reproduce
-    // the per-frame flood this instrument exists to remove.
+    // The size invariant, as measured as the recording site can make it.
+    // `producedBytes` is the buffer the encoder is handed; `frameWidth`/
+    // `frameHeight` are the frame it was handed. A mismatch is counted for every
+    // frame and logged once per window: an encoder whose geometry disagrees with
+    // the frame it is handed disagrees on every frame of that run, so logging
+    // each one would reproduce the per-frame flood this instrument exists to
+    // remove.
     //
-    // WHAT A MISMATCH MEANS, and what it does not. The buffer is sized and filled
-    // for the ENCODER CONFIG's geometry, so when the config and the frame agree -
-    // the owner's Gate 4/5 setup - this reads ZERO. When they disagree it reads
-    // EVERY frame, and that is a legitimate configuration rather than a defect:
-    // convertBGRAtoNV12 begins with blitBgraAspectFit, which deliberately
-    // resamples a frame whose geometry differs from the configured destination.
-    // So a non-zero count says "encoder geometry differs from frame geometry" and
-    // is NOT by itself evidence that the buffer is the wrong size - the two cases
-    // are indistinguishable from here, because both operands of the comparison
-    // are derived and neither is the encoder's own allocation. A frame's worth of
-    // bytes is still the only real byte-count check on this board, so it stays
-    // measured and it stays reported; it is reported as a condition.
+    // WHETHER THE COMPARISON CAN FIRE IS A PROPERTY OF THE CALLER, NOT OF THIS
+    // FUNCTION. Where the caller passes the FRAME's own buffer size - the Media
+    // Foundation passthrough - it is a measurement. Where the caller passes a
+    // buffer that was sized from the encoder's configured geometry, and a guard
+    // upstream has already refused any frame whose geometry differs from that
+    // same configuration, the two operands descend from one number and the
+    // comparison cannot fail. See `ingestSizeMismatchCount()` for the branch
+    // table; the FFmpeg NV12 passthrough is the derived case.
+    //
+    // WHAT A MISMATCH MEANS, and what it does not. A produced buffer sized and
+    // filled for the ENCODER CONFIG's geometry reads ZERO when the config and the
+    // frame agree. When they disagree it reads EVERY frame, and that is a
+    // legitimate configuration rather than a defect: convertBGRAtoNV12 begins
+    // with blitBgraAspectFit, which deliberately resamples a frame whose geometry
+    // differs from the configured destination. So a non-zero count says "encoder
+    // geometry differs from frame geometry" and is NOT by itself evidence that
+    // the buffer is the wrong size - the two cases are indistinguishable from
+    // here, because both operands of the comparison are derived and neither is
+    // the encoder's own allocation.
     void recordIngestBytes(std::size_t producedBytes, int frameWidth, int frameHeight) {
         if (!enabled()) {
             return;
@@ -482,11 +514,37 @@ class PipelineDiag {
                static_cast<double>(us);
     }
 
-    // Mismatches recorded in the window. Non-zero means the encoder's configured
-    // geometry disagreed with the frame it was handed on that many frames - which
-    // a resampling configuration does on every frame, and a matching one never
-    // does. It is a geometry-disagreement count, not a buffer-size verdict; see
-    // recordIngestBytes for why the two cannot be told apart from here.
+    // Mismatches recorded in the window.
+    //
+    // WHICH BRANCHES THIS ACTUALLY MEASURES, because a zero means different
+    // things on different ones and this board has already paid six times for a
+    // check that was correct in form and empty in substance:
+    //
+    //   * MEASURED, can fire: the Media Foundation passthrough branch, which
+    //     records the frame buffer's own `input.data.size()`
+    //     (video_encoder.cpp, prepareInputBuffer), and the BGRA conversion arm,
+    //     where the produced buffer is sized from the encoder's configured
+    //     geometry against a source that may differ.
+    //   * DERIVED BY CONSTRUCTION, cannot fire: the FFmpeg NV12 passthrough,
+    //     which is the PRIMARY path for every non-H.264 codec (AV1/HEVC/VP9;
+    //     VideoEncoder::Impl::initialize routes them there) and a fallback only
+    //     for H.264. Both operands descend from one geometry - the buffer is
+    //     sized from config_.width/height and the geometry guard inside
+    //     prepareExternalInputFrame has already refused any frame whose own
+    //     dimensions differ from exactly that - so the comparison is
+    //     self-satisfied.
+    //
+    // Therefore a ZERO on an FFmpeg NV12 passthrough run (the AV1/HEVC/VP9
+    // codecs, which route there as their primary path) is truthful but carries
+    // almost no information, and must NOT be cited as independent confirmation of
+    // the NV12 byte count. The check with teeth on that branch is
+    // nv12PassthroughGeometryMatches(), whose removal is a heap over-read rather
+    // than a wrong picture: the copy there is sized from the configured geometry
+    // while the ingest predicate only guarantees the frame's size. A NON-zero
+    // count still means something on every branch - it is the zero that is weak.
+    //
+    // `ingestFrames=` is unaffected by any of this and remains the field that
+    // proves the passthrough was reached at all.
     unsigned ingestSizeMismatchCount() const {
         return ingestSizeMismatches_.load(std::memory_order_relaxed);
     }
@@ -529,6 +587,18 @@ class PipelineDiag {
     unsigned noFrameSlotCount() const { return noFrameSlots_; }
     int64_t totalFuseUs() const { return totalFuseUs_; }
     int64_t maxEncodeUs() const { return maxEncodeUs_; }
+    // The window's per-phase MINIMA. kPhaseMinimumEmpty means no frame recorded a
+    // value in the window (an idle slot contributes none), which is distinct from
+    // a minimum of 0 - a phase can genuinely round to zero microseconds.
+    int64_t minWaitUs() const { return waitMinUs_.load(std::memory_order_relaxed); }
+    int64_t minGraceUs() const { return graceMinUs_.load(std::memory_order_relaxed); }
+    int64_t minFuseUs() const { return fuseMinUs_.load(std::memory_order_relaxed); }
+    int64_t minEncodeUs() const { return encodeMinUs_.load(std::memory_order_relaxed); }
+    int64_t minSendUs() const { return sendMinUs_.load(std::memory_order_relaxed); }
+    int64_t minFrameAgeUs() const { return frameAgeMinUs_.load(std::memory_order_relaxed); }
+    int64_t minCaptureToEncodeLagUs() const {
+        return captureToEncodeLagMinUs_.load(std::memory_order_relaxed);
+    }
     unsigned violations() const { return violations_; }
     // The `totalUs` of the last frame accepted for measurement, which is the
     // interval the residual check judged it by. Zero means the caller never
@@ -613,6 +683,23 @@ class PipelineDiag {
         line += " send=" + std::to_string(maxSendUs_);
         line += " frameAge=" + std::to_string(maxFrameAgeUs_);
         line += " captureLag=" + std::to_string(maxCaptureToEncodeLagUs_) + "]";
+        // The window's per-phase MINIMA, which is what a cost is read from on this
+        // workload: the phases are a distribution, the maximum is what a budget is
+        // measured against, and the minimum is the reproducible end (R81: minimums
+        // reproduce to ~5% while means move ~2000 us). An empty window renders 0,
+        // which is this line's existing convention for an unmeasured field
+        // (`writerBytesPerSec=0`, `dispatchUs=0`), NOT a measured zero: use the
+        // accessors, which return kPhaseMinimumEmpty, if the distinction matters.
+        //
+        // There is deliberately no percentile here. A p50 needs a histogram, and
+        // the minimum carries the signal a percentile would be reached for.
+        line += " minUs[wait=" + std::to_string(renderMinimum(waitMinUs_));
+        line += " grace=" + std::to_string(renderMinimum(graceMinUs_));
+        line += " fuse=" + std::to_string(renderMinimum(fuseMinUs_));
+        line += " encode=" + std::to_string(renderMinimum(encodeMinUs_));
+        line += " send=" + std::to_string(renderMinimum(sendMinUs_));
+        line += " frameAge=" + std::to_string(renderMinimum(frameAgeMinUs_));
+        line += " captureLag=" + std::to_string(renderMinimum(captureToEncodeLagMinUs_)) + "]";
         line += " bytesOut=" + std::to_string(lastSettings_.bytesOut);
         // The packed size the base dimensions imply. It equals bytesOut when
         // packing is on and is 2x it when packing is off, which is what tells a
@@ -633,6 +720,29 @@ class PipelineDiag {
                !slot.compare_exchange_weak(
                    current, value, std::memory_order_relaxed, std::memory_order_relaxed)) {
         }
+    }
+
+    // The minimum counterpart of raiseHighWater, over a signed phase counter.
+    // INT64_MAX rather than 0 is the empty state on purpose: a stored 0 is a real
+    // reading here (a phase can round to zero), so 0 would make "not measured" and
+    // "measured as zero" the same number - the confusion this file's
+    // `unmeasured=` and GPU-dispatch comments already exist to avoid.
+    // resetWindow() restores INT64_MAX, so each window renders its OWN minimum
+    // rather than the smallest value ever seen in the run.
+    static void recordPhaseMinimum(std::atomic<int64_t> &slot, int64_t value) {
+        int64_t current = slot.load(std::memory_order_relaxed);
+        while (current > value &&
+               !slot.compare_exchange_weak(
+                   current, value, std::memory_order_relaxed, std::memory_order_relaxed)) {
+        }
+    }
+
+    // An empty minimum renders as 0, the line's convention for "no value"; any
+    // real measurement passes through. Negative phase times do not exist, so 0 is
+    // unambiguous in the rendered text for a reader who also has `frames=`.
+    static int64_t renderMinimum(const std::atomic<int64_t> &slot) {
+        const int64_t value = slot.load(std::memory_order_relaxed);
+        return value == kPhaseMinimumEmpty ? 0 : value;
     }
 
     // Window accumulators. report() renders them, then restarts the window.
@@ -660,6 +770,16 @@ class PipelineDiag {
         maxSendUs_ = 0;
         maxFrameAgeUs_ = 0;
         maxCaptureToEncodeLagUs_ = 0;
+        // The phase minimums restart EMPTY, which is INT64_MAX, not 0 - see
+        // recordPhaseMinimum. A 0 here would render as a measured zero-microsecond
+        // phase in a window whose first record has not happened yet.
+        waitMinUs_ = kPhaseMinimumEmpty;
+        graceMinUs_ = kPhaseMinimumEmpty;
+        fuseMinUs_ = kPhaseMinimumEmpty;
+        encodeMinUs_ = kPhaseMinimumEmpty;
+        sendMinUs_ = kPhaseMinimumEmpty;
+        frameAgeMinUs_ = kPhaseMinimumEmpty;
+        captureToEncodeLagMinUs_ = kPhaseMinimumEmpty;
         // exchange() rather than store() throughout: a producer on another
         // thread may be mid-record, and a store would drop an increment that
         // happened between the render and the reset.
@@ -702,6 +822,19 @@ class PipelineDiag {
     mutable int64_t maxSendUs_ = 0;
     mutable int64_t maxFrameAgeUs_ = 0;
     mutable int64_t maxCaptureToEncodeLagUs_ = 0;
+    // Phase minimums for the window, in microseconds. ATOMIC because the producer
+    // is not guaranteed to be the render thread (the writer thread records, and a
+    // configuration call can prime), which is the same reason the ingest counters
+    // below are atomic. The empty sentinel is kPhaseMinimumEmpty (INT64_MAX), and
+    // render() treats it as "no frame recorded a value in this window" rather than
+    // printing it as a measurement.
+    mutable std::atomic<int64_t> waitMinUs_{kPhaseMinimumEmpty};
+    mutable std::atomic<int64_t> graceMinUs_{kPhaseMinimumEmpty};
+    mutable std::atomic<int64_t> fuseMinUs_{kPhaseMinimumEmpty};
+    mutable std::atomic<int64_t> encodeMinUs_{kPhaseMinimumEmpty};
+    mutable std::atomic<int64_t> sendMinUs_{kPhaseMinimumEmpty};
+    mutable std::atomic<int64_t> frameAgeMinUs_{kPhaseMinimumEmpty};
+    mutable std::atomic<int64_t> captureToEncodeLagMinUs_{kPhaseMinimumEmpty};
     // Follows the configured frame rate, which can change mid-run.
     int64_t frameIntervalUs_ = 0;
     // The last measured frame's own interval, for lastObservedTotalUs().

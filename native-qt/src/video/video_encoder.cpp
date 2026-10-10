@@ -3279,15 +3279,21 @@ class VideoEncoder::Impl {
         }
 
         if (isNv12PassthroughInput(input, externalInputIsNv12_)) {
-            // The FFmpeg FALLBACK path, not the live one: on this machine the
-            // primary encoder resolves to a Media Foundation MFT and this
-            // function is never entered unless that failed and NVENC was
-            // re-requested through ffmpeg. It is here because the fused packer's
-            // output is NV12 and this path rejected every non-BGRA frame
-            // outright, so a fallback would have dropped every packed frame
-            // rather than encoded one. Same guard and same refusal as the MF
-            // branch, for the same reason: there is no resample behind a
-            // passthrough.
+            // Which path this is depends on the CODEC, not on a fallback order.
+            // `initialize()` sets `requireExternalFfmpeg = forceFfmpegNvenc ||
+            // codec != H264 || (explicit selection && QuickSync)` and then calls
+            // initializeExternalFfmpegNvenc(), so every non-H.264 codec - AV1,
+            // HEVC, VP9 - reaches THIS function as its primary path, and MF is
+            // the H.264 (and non-FFmpeg-selected) path. A comment here once said
+            // this was "the FALLBACK path, not the live one", which is backwards
+            // and is easy to believe because initialize() logs "Initializing MF
+            // encoder" before it decides; that log is emitted before the branch,
+            // not by it.
+            //
+            // The branch exists because this path rejected every non-BGRA frame
+            // outright, so the fused packer's NV12 output could not be encoded
+            // here at all. Same predicate and same refusal as the MF branch, for
+            // the same reason: there is no resample behind a passthrough.
             if (!nv12PassthroughGeometryMatches(input, dstW, dstH)) {
                 spdlog::error(
                     "[FFmpegEncoder] Refusing an NV12 passthrough: the frame is {}x{} and the encoder "
@@ -3623,14 +3629,27 @@ class VideoEncoder::Impl {
             return false;
         }
 
-        // Spec §8.1 row 3 with a measured left-hand side: the bytes the encoder is
-        // actually handed, against the NV12 count the frame it is handed implies.
-        // externalInputBuffer_ is the vector that moves into the pipe queue on the
-        // next statement, and input.width/height are the frame's own dimensions -
-        // the pack has already doubled the width when packing is on, so those two
-        // carry the 2W x H the invariant names. This is the check Task 1's
-        // wire-geometry comparison could not make: there both operands come from
-        // one packing state, so they agree by construction.
+        // Spec §8.1 row 3's size invariant, and on THIS branch it is DERIVED BY
+        // CONSTRUCTION rather than measured. Both operands descend from the same
+        // geometry: `externalInputBuffer_.size()` was sized from
+        // `config_.width/height` a few statements up, and the NV12 passthrough
+        // inside prepareExternalInputFrame has already refused any frame whose
+        // own geometry differs from exactly that configuration. So on the
+        // passthrough arm this comparison cannot fail.
+        //
+        // That is a statement about provenance, not about correctness: the check
+        // with teeth here is nv12PassthroughGeometryMatches() in
+        // prepareExternalInputFrame, and removing it is a heap over-read (the
+        // copy there is sized from the configured geometry while the predicate
+        // only guarantees the frame's), not merely a wrong picture. What this
+        // recording still does is put the buffer's own byte count on the line for
+        // a reader to compare against bytesOut=, and let the counter fire on the
+        // BGRA conversion arm, where the buffer really is sized against a source
+        // that may differ.
+        //
+        // The MF branch records input.data.size(), the frame buffer itself, so
+        // there the same counter IS a measurement. See the field comment in
+        // pipeline_diag.h.
         if (ingestDiag_ && externalInputIsNv12_) {
             ingestDiag_->recordIngestBytes(externalInputBuffer_.size(), input.width, input.height);
         }
@@ -4891,6 +4910,40 @@ class VideoEncoder::Impl {
         convertBGRAtoNV12(bgra, srcW, srcH, srcStride, nv12, dstW, dstH);
     }
 
+    // Test-only entrance to prepareExternalInputFrame, for the ingest gate in
+    // test_nv12_passthrough.cpp. It exists because the branch is otherwise
+    // unfalsifiable from a test: `packAlphaFrameForHq` is a VersusApp member,
+    // `prepareExternalInputFrame` is a member of this private nested class, and
+    // the four predicate tests can only pin the DECISION the branch makes, never
+    // that the branch makes it. A future edit restoring the replaced
+    // `input.format == NV12 && packing == NV12` leaves every predicate green
+    // while disconnecting the geometry guard on a live path - and deleting that
+    // guard is a heap over-read, not merely a wrong picture, because this
+    // function sizes its copy from the CONFIGURED geometry while the predicate
+    // only guarantees the FRAME's. So the branch gets an entrance of its own.
+    //
+    // No encoder is built and no child process is started: this sets the
+    // configuration the caller names and calls the real frame preparation, the
+    // same way testOnlyConvertBGRAtoNV12 calls the real conversion.
+    bool testOnlyPrepareExternalInput(const CapturedFrame& input,
+                                      int encoderWidth,
+                                      int encoderHeight,
+                                      std::vector<uint8_t>& out,
+                                      std::size_t& ingestBytes) {
+        config_.width = encoderWidth;
+        config_.height = encoderHeight;
+        ingestBytes = 0;
+        ingestDiag_ = nullptr;
+        if (!prepareExternalInputFrame(input)) {
+            return false;
+        }
+        out = externalInputBuffer_;
+        // The figure the enqueue site records for `ingestBytes=`, read from the
+        // same buffer it would hand the pipe.
+        ingestBytes = externalInputBuffer_.size();
+        return true;
+    }
+
     void convertBGRAtoI420(const uint8_t *bgra, int srcW, int srcH, int srcStride,
                            uint8_t *yPlane, uint8_t *uPlane, uint8_t *vPlane,
                            int dstW, int dstH) {
@@ -5084,6 +5137,32 @@ void VideoEncoder::testOnlyConvertBGRAtoNV12(const uint8_t *bgra,
                                    nv12, dstW, dstH);
 }
 #endif
+
+bool VideoEncoder::testOnlyPrepareExternalInput(const CapturedFrame &input,
+                                                int encoderWidth,
+                                                int encoderHeight,
+                                                std::vector<uint8_t> &out,
+                                                std::size_t &ingestBytes) {
+#if !defined(VERSUS_HAS_FFMPEG) && defined(_WIN32)
+    Impl impl;
+    return impl.testOnlyPrepareExternalInput(input, encoderWidth, encoderHeight, out, ingestBytes);
+#else
+    (void)input;
+    (void)encoderWidth;
+    (void)encoderHeight;
+    (void)out;
+    (void)ingestBytes;
+    return false;
+#endif
+}
+
+bool testOnlyPrepareExternalInputForIngest(const CapturedFrame &input,
+                                           int encoderWidth,
+                                           int encoderHeight,
+                                           std::vector<uint8_t> &out,
+                                           std::size_t &ingestBytes) {
+    return VideoEncoder::testOnlyPrepareExternalInput(input, encoderWidth, encoderHeight, out, ingestBytes);
+}
 
 void testOnlyConvertBGRAtoNV12ForOracle(const uint8_t *bgra,
                                         int srcW,

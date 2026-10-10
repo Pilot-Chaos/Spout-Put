@@ -37,6 +37,8 @@ class TestPipelineDiag : public QObject {
     void testIngestBufferSizeIsMeasuredAgainstTheFrame();
     void testIngestCountersAreDistinct();
     void testWriterThroughputIsDerived();
+    void testPhaseMinimumsAreTheWindowsOwnAndPerWindow();
+    void testAnEmptyMinimumIsNotAMeasuredZero();
     // Declared last because QtTest runs slots in declaration order and this one
     // clears the variable every other slot above depends on.
     void testDisabledRecordsNothing();
@@ -436,6 +438,88 @@ void TestPipelineDiag::testWriterThroughputIsDerived() {
     // The rate is a window figure, not a lifetime average: a running total would
     // fall towards zero as the run went on and would read as a slow pipe.
     QCOMPARE(d.writerBytesPerSecond(), 0.0);
+}
+
+// The per-phase MINIMUMS, which is the reproducible end of a distribution whose
+// spread is ~2 ms on this workload (R81: minimums reproduce to ~5%, means move
+// ~2000 us). Three properties are asserted, each because it can be wrong
+// independently of the others:
+//   1. the minimum is the SMALLEST value recorded, not the first or the last;
+//   2. it is per phase, not one shared figure;
+//   3. it is per WINDOW, so a slow window does not inherit a fast one's minimum.
+void TestPipelineDiag::testPhaseMinimumsAreTheWindowsOwnAndPerWindow() {
+    versus::diag::PipelineDiag d;
+    d.setReportIntervalUs(0);
+
+    // Descending fuse, so the first record is the largest: a slot that kept the
+    // first value instead of the smallest would report 9000.
+    const int64_t fuseValues[] = {9000, 5000, 7000};
+    const int64_t encodeValues[] = {300, 700, 500};
+    for (int i = 0; i < 3; ++i) {
+        versus::diag::FramePhases f;
+        f.measured = true;
+        f.totalUs = 16700;
+        f.fuseUs = fuseValues[i];
+        f.encodeUs = encodeValues[i];
+        f.sendUs = 100;
+        d.record(f);
+    }
+    QCOMPARE(d.minFuseUs(), int64_t(5000));
+    QCOMPARE(d.minEncodeUs(), int64_t(300));
+    // The same frame carried sendUs = 100 every time, so its minimum must be 100
+    // and not one of the fuse values: a single shared accumulator would report
+    // 100 for all three accessors and this pair is what separates them.
+    QCOMPARE(d.minSendUs(), int64_t(100));
+    QVERIFY(d.minFuseUs() != d.minEncodeUs());
+
+    const std::string line = d.report();
+    QVERIFY(has(line, "minUs[wait="));
+    QVERIFY(has(line, "fuse=5000"));
+    QVERIFY(has(line, "encode=300"));
+    QVERIFY(has(line, "send=100"));
+
+    // Property 3: the reported minimum was the window's, and the window restarted
+    // EMPTY - a carry-over would render the previous window's 5000 here.
+    QCOMPARE(d.minFuseUs(), versus::diag::kPhaseMinimumEmpty);
+    QVERIFY(has(d.report(), "minUs[wait=0"));
+
+    versus::diag::FramePhases slow;
+    slow.measured = true;
+    slow.totalUs = 33000;
+    slow.fuseUs = 22000;
+    slow.encodeUs = 9000;
+    d.record(slow);
+    // The second window's own minimum is the slow figure, not the fast window's.
+    QCOMPARE(d.minFuseUs(), int64_t(22000));
+}
+
+// A phase minimum of 0 is a real reading (a pack can round to zero microseconds
+// at a small geometry), so it must be distinguishable from the empty slot that
+// means "no frame recorded a value in this window". If both were 0 the accessor
+// could not be used to tell a fast window from an idle one.
+void TestPipelineDiag::testAnEmptyMinimumIsNotAMeasuredZero() {
+    versus::diag::PipelineDiag d;
+    d.setReportIntervalUs(0);
+    QCOMPARE(d.minFuseUs(), versus::diag::kPhaseMinimumEmpty);
+
+    versus::diag::FramePhases idle;
+    idle.slot = versus::diag::FramePhases::Slot::Idle;
+    d.record(idle);
+    // An idle slot contributes no phase time and no frame, so it must NOT close
+    // the minimum: reading a measured 0 out of an idle window would be a
+    // fabricated number.
+    QCOMPARE(d.minFuseUs(), versus::diag::kPhaseMinimumEmpty);
+
+    versus::diag::FramePhases fast;
+    fast.measured = true;
+    fast.totalUs = 16700;
+    fast.fuseUs = 0;
+    d.record(fast);
+    QCOMPARE(d.minFuseUs(), int64_t(0));
+    QVERIFY(d.minFuseUs() != versus::diag::kPhaseMinimumEmpty);
+    // The rendered line prints 0 for both, which is why the accessor exists; the
+    // test above is the one that pins the rendered empty case.
+    QVERIFY(has(d.report(), "fuse=0"));
 }
 
 void TestPipelineDiag::testDisabledRecordsNothing() {
