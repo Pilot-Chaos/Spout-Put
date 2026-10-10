@@ -1464,6 +1464,64 @@ std::vector<std::string> buildExternalFfmpegArgs(const ExternalFfmpegArgsRequest
 
 }  // namespace detail
 
+// The warm-up probe's frame shape, and why it is not built inline in the probe.
+//
+// The probe frame must be the format the LIVE frames will be, because it goes
+// through the same prepareInputBuffer. That matters in both directions, and the
+// second one is the failure this exists to prevent: an encoder that negotiated
+// ARGB32 while the live frames are packed NV12 accepts a BGRA probe - the
+// conversion arm handles it - and then refuses every live frame, which is how a
+// 0-bitrate run passed its health check.
+//
+// It lives here rather than in the header because CapturedFrame is only
+// forward-declared there, and rather than inline in runWarmupProbe because the
+// format choice is the part that must be right and the part nothing covered: a
+// mutation restoring the unconditional BGRA probe left every assertion in the
+// input-preference suite green, which was checked by building it. The probe is the
+// only code that runs before the stream starts, so a mis-negotiated subtype has to
+// be caught here.
+//
+// `externalInputIsGray` is the encoder's own VP9-alpha-track state, passed in
+// rather than re-derived: it is set by the FFmpeg backend's argument construction
+// and is not a function of the config, so reading enableAlpha here would be a
+// second, silently divergent definition. The Gray arm takes precedence, because
+// that encoder is fed Gray whatever the packing state.
+//
+// The shape of the frame a warm-up probe hands its encoder: which format, the row
+// stride, and the buffer size. This is VideoEncoder::ProbeFrameShape - the same
+// struct the test-only bridge returns - because the format travels as an int: the
+// enum lives in window_capture.h, which video_encoder.h does not include and should
+// not have to.
+VideoEncoder::ProbeFrameShape warmupProbeFrame(int width,
+                                               int height,
+                                               const EncoderConfig &config,
+                                               bool externalInputIsGray) {
+    const int safeWidth = std::max(1, width);
+    const int safeHeight = std::max(1, height);
+    VideoEncoder::ProbeFrameShape shape;
+    if (externalInputIsGray) {
+        shape.format = static_cast<int>(CapturedFrame::Format::Gray);
+        shape.stride = safeWidth;
+        shape.bytes = static_cast<std::size_t>(safeWidth) * static_cast<std::size_t>(safeHeight);
+        return shape;
+    }
+    if (config.prefersNv12Frames) {
+        // A zero-filled frame is a valid NV12 frame (luma 0, chroma 0): the probe
+        // proves the encoder emits a packet, not anything about the picture, so no
+        // conversion is needed to build one. `nv12FrameBytes` is W x H x 1.5 and is
+        // the same figure the live path's size invariant uses, so the two cannot
+        // disagree about what a packed frame of this geometry weighs.
+        shape.format = static_cast<int>(CapturedFrame::Format::NV12);
+        shape.stride = safeWidth;
+        shape.bytes = versus::video::nv12FrameBytes(safeWidth, safeHeight);
+        return shape;
+    }
+    shape.format = static_cast<int>(CapturedFrame::Format::BGRA);
+    shape.stride = safeWidth * 4;
+    shape.bytes = static_cast<std::size_t>(shape.stride) * static_cast<std::size_t>(safeHeight);
+    return shape;
+}
+
 #ifdef VERSUS_HAS_FFMPEG
 
 class VideoEncoder::Impl {
@@ -3833,8 +3891,14 @@ class VideoEncoder::Impl {
         return 100;
     }
 
-    static MfInputPreference mfInputPreferenceOverride() {
-        const char *raw = std::getenv("GAME_CAPTURE_MF_INPUT");
+    // The PARSER, separated from the environment read so it can be gated with a
+    // string. Driving it through the process environment from a test is not
+    // reliable on this build: the test binary links the static CRT (/MT) while Qt,
+    // which provides qputenv, links the dynamic one, so a variable the test sets
+    // does not reach this getenv. That was measured - the gate read Auto after
+    // qputenv("GAME_CAPTURE_MF_INPUT","nv12") - and a gate that cannot set its own
+    // input is exactly the vacuity this board has paid for repeatedly.
+    static MfInputPreference mfInputPreferenceFromValue(const char *raw) {
         if (!raw || !*raw) {
             return MfInputPreference::Auto;
         }
@@ -3847,6 +3911,10 @@ class VideoEncoder::Impl {
             return MfInputPreference::RGB32;
         }
         return MfInputPreference::Auto;
+    }
+
+    static MfInputPreference mfInputPreferenceOverride() {
+        return mfInputPreferenceFromValue(std::getenv("GAME_CAPTURE_MF_INPUT"));
     }
 
     static const char *mfInputPreferenceName(MfInputPreference preference) {
@@ -4191,31 +4259,18 @@ class VideoEncoder::Impl {
         probeFrame.width = std::max(1, config_.width);
         probeFrame.height = std::max(1, config_.height);
         probeFrame.timestamp = 0;
-        if (externalInputIsGray_) {
-            probeFrame.stride = probeFrame.width;
-            probeFrame.format = CapturedFrame::Format::Gray;
-            probeFrame.data.assign(static_cast<size_t>(probeFrame.stride) * static_cast<size_t>(probeFrame.height), 0xFF);
-        } else if (config_.prefersNv12Frames) {
-            // The probe frame must be the format the LIVE frames will be, not a
-            // convenient one. It is handed to the same prepareInputBuffer, so a
-            // BGRA probe against an encoder that negotiated NV12 would be
-            // converted - or, against one that negotiated ARGB32 while the live
-            // frames are NV12, would exercise exactly the path the live frames
-            // cannot use, which is how a broken configuration still passed its
-            // warm-up probe.
-            //
-            // No conversion is needed to build this: a zero-filled frame is a
-            // valid NV12 frame (luma 0, chroma 0), and the probe exists to prove
-            // the encoder emits a packet, not to prove anything about the picture.
-            probeFrame.stride = probeFrame.width;
-            probeFrame.format = CapturedFrame::Format::NV12;
-            probeFrame.data.assign(
-                versus::video::nv12FrameBytes(probeFrame.width, probeFrame.height), 0);
-        } else {
-            probeFrame.stride = probeFrame.width * 4;
-            probeFrame.format = CapturedFrame::Format::BGRA;
-            probeFrame.data.assign(static_cast<size_t>(probeFrame.stride) * static_cast<size_t>(probeFrame.height), 0);
-        }
+        // The format comes from versus::video::warmupProbeFrame, which is gated.
+        // The probe is the only code that runs before the stream starts, so a
+        // mismatch between the negotiated subtype and the frames this encoder will
+        // actually be handed has to be caught here rather than silently once per
+        // frame: that is exactly how a 0-bitrate run passed its health check.
+        const ProbeFrameShape probeShape =
+            warmupProbeFrame(probeFrame.width, probeFrame.height, config_, externalInputIsGray_);
+        probeFrame.format = static_cast<CapturedFrame::Format>(probeShape.format);
+        probeFrame.stride = probeShape.stride;
+        probeFrame.data.assign(
+            probeShape.bytes,
+            probeFrame.format == CapturedFrame::Format::Gray ? 0xFF : 0x00);
 
         EncodedPacket probePacket;
         constexpr int kMaxProbeFrames = 18;
@@ -4973,6 +5028,36 @@ class VideoEncoder::Impl {
         return shouldPreferRgbInput();
     }
 
+    // Test-only entrance to the warm-up probe frame's shape, for the gate in
+    // test_encoder_output_config.cpp. It exists because the format the probe hands
+    // the encoder is the MANDATORY half of the NV12 input-preference fix - without
+    // it, correcting the preference alone fails the probe instead of the live
+    // frames - and nothing else covers it: a mutation restoring the unconditional
+    // BGRA probe leaves every other assertion in that suite green, which was
+    // checked by building it.
+    //
+    // It forwards to the same versus::video::warmupProbeFrame the probe calls, so
+    // there is no second copy of the choice to drift. No encoder, device or
+    // transform is created.
+    VideoEncoder::ProbeFrameShape testOnlyWarmupProbeFrame(int encoderWidth,
+                                                           int encoderHeight,
+                                                           bool framesArePackedNv12,
+                                                           bool externalInputIsGray) {
+        config_.width = encoderWidth;
+        config_.height = encoderHeight;
+        config_.prefersNv12Frames = framesArePackedNv12;
+        return warmupProbeFrame(encoderWidth, encoderHeight, config_, externalInputIsGray);
+    }
+
+    // Test-only entrance to the environment override PARSER, so the gate can pin
+    // what GAME_CAPTURE_MF_INPUT means without depending on the process environment
+    // reaching this translation unit (see mfInputPreferenceFromValue). The
+    // precedence claim - override read before the rule - is structural in
+    // chooseInputType and unchanged by this.
+    MfInputPreference testOnlyMfInputPreference(const char *raw) const {
+        return mfInputPreferenceFromValue(raw);
+    }
+
     void convertBGRAtoI420(const uint8_t *bgra, int srcW, int srcH, int srcStride,
                            uint8_t *yPlane, uint8_t *uPlane, uint8_t *vPlane,
                            int dstW, int dstH) {
@@ -5183,6 +5268,23 @@ bool VideoEncoder::testOnlyPrefersRgbInput(const std::string &encoderName,
     Impl impl;
     return impl.testOnlyPrefersRgbInput(encoderName, hardware, framesArePackedNv12);
 }
+
+// Test-only bridge to the warm-up probe's frame shape. Same guard and same reason
+// as the two above: it needs Impl, and the probe's format is the half of the input
+// preference fix that nothing else covers.
+VideoEncoder::ProbeFrameShape VideoEncoder::testOnlyWarmupProbeFrame(int encoderWidth,
+                                                                    int encoderHeight,
+                                                                    bool framesArePackedNv12,
+                                                                    bool externalInputIsGray) {
+    Impl impl;
+    return impl.testOnlyWarmupProbeFrame(encoderWidth, encoderHeight, framesArePackedNv12,
+                                         externalInputIsGray);
+}
+
+int VideoEncoder::testOnlyMfInputPreference(const char *rawValue) {
+    Impl impl;
+    return static_cast<int>(impl.testOnlyMfInputPreference(rawValue));
+}
 #endif
 
 bool VideoEncoder::testOnlyPrepareExternalInput(const CapturedFrame &input,
@@ -5224,6 +5326,29 @@ bool testOnlyPrefersRgbInputForPreference(const std::string &encoderName,
     // "no preference", and the gate asserts both directions.
     return false;
 #endif
+}
+
+// The warm-up probe's frame shape, through the real helper. Returns a default
+// (BGRA, zero extent) off the Media Foundation backend, which the gate's
+// non-BGRA assertions fail on rather than passing quietly.
+VideoEncoder::ProbeFrameShape testOnlyWarmupProbeFrameForIngest(int encoderWidth,
+                                                                int encoderHeight,
+                                                                bool framesArePackedNv12,
+                                                                bool externalInputIsGray) {
+#if !defined(VERSUS_HAS_FFMPEG) && defined(_WIN32)
+    return VideoEncoder::testOnlyWarmupProbeFrame(encoderWidth, encoderHeight, framesArePackedNv12,
+                                                  externalInputIsGray);
+#else
+    (void)encoderWidth;
+    (void)encoderHeight;
+    (void)framesArePackedNv12;
+    (void)externalInputIsGray;
+    return VideoEncoder::ProbeFrameShape{};
+#endif
+}
+
+int testOnlyMfInputPreferenceForIngest(const char *rawValue) {
+    return VideoEncoder::testOnlyMfInputPreference(rawValue);
 }
 
 void testOnlyConvertBGRAtoNV12ForOracle(const uint8_t *bgra,

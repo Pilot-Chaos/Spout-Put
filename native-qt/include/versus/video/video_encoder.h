@@ -85,6 +85,14 @@ struct EncoderConfig {
     // packing rather than the fact itself, and a config whose width happens to be
     // widened for another reason would otherwise claim to carry NV12. Default
     // false, so every existing construction keeps the BGRA behaviour.
+    //
+    // Trap, because this field is DERIVED rather than user-set and the struct's
+    // operator== is defaulted (below), so it participates in equality: comparing a
+    // config that has been through primaryVideoEncoderConfig against one that has
+    // not reports a difference that is derivation rather than intent. Nothing does
+    // that today - the only config-vs-config comparison compares two app-level
+    // configs, where the field is false on both sides - but a future one would see
+    // a spurious change.
     bool prefersNv12Frames = false;
     int width = 1920;
     int height = 1080;
@@ -293,6 +301,43 @@ class VideoEncoder {
     static bool testOnlyPrefersRgbInput(const std::string &encoderName,
                                         bool hardware,
                                         bool framesArePackedNv12);
+
+    // Test-only bridge to Impl::testOnlyWarmupProbeFrame, i.e. to the format the
+    // warm-up probe will hand the encoder. The probe's format is the mandatory half
+    // of the NV12 input-preference fix and is otherwise uncovered - a mutation
+    // restoring the unconditional BGRA probe leaves every other assertion green.
+    //
+    // `framesArePackedNv12` and `externalInputIsGray` are the two inputs that
+    // decide the shape; the bridge sets them on the Impl, because the real probe
+    // reads them from the encoder's own state.
+    struct ProbeFrameShape {
+        // A CapturedFrame::Format value, as an int because that enum lives in
+        // window_capture.h, which this header does not include. The gate compares
+        // it against CapturedFrame::Format.
+        int format = 0;
+        int stride = 0;
+        std::size_t bytes = 0;
+    };
+    static ProbeFrameShape testOnlyWarmupProbeFrame(int encoderWidth,
+                                                    int encoderHeight,
+                                                    bool framesArePackedNv12,
+                                                    bool externalInputIsGray);
+
+    // Test-only bridge to Impl's GAME_CAPTURE_MF_INPUT PARSER. Exists so the gate
+    // can pin what the override means: it is the operator's escape hatch and the
+    // only way to reproduce the original diagnosis, and nothing else fails if its
+    // values are changed.
+    //
+    // Takes the raw value rather than reading the environment, because the test
+    // binary's static CRT and Qt's dynamic one do not share an environment block on
+    // this build - measured: the gate read Auto after qputenv. Pinning the parser is
+    // the part that can be gated; the precedence (override before the rule) is
+    // structural in chooseInputType.
+    //
+    // Returns an `int` matching Impl's private MfInputPreference (Auto=0, NV12=1,
+    // RGB32=2) rather than exposing that enum in this header; the test declares a
+    // matching local enum by name so the assertions read as states.
+    static int testOnlyMfInputPreference(const char *rawValue);
 
   private:
     struct Impl;

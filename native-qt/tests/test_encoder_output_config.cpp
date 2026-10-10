@@ -1,6 +1,7 @@
 #include <QtTest/QtTest>
 
 #include "versus/video/encoder_output_config.h"
+#include "versus/video/window_capture.h"
 
 // The encoder-config boundary is the ONE place where packing is applied.
 // Everything upstream (videoConfig_, activeHqWidth_/activeHqHeight_) keeps BASE
@@ -11,9 +12,9 @@
 // The Media Foundation input-preference gates below also pin the CALL SITE, not
 // only the rule: `versus::video::mfInputPrefersRgb32` is pure and gated directly,
 // but `Impl::shouldPreferRgbInput` is where the frame-format signal enters, and a
-// rule that is gated is not the same claim as a rule that is read. The bridge at
-// the bottom of this file is the same three-layer test-only shape the parity
-// oracle and the ingest gate use.
+// rule that is gated is not the same claim as a rule that is read. The bridges at
+// the top of this file are the same three-layer test-only shape the parity oracle
+// and the ingest gate use.
 
 namespace versus::video {
 
@@ -23,6 +24,25 @@ namespace versus::video {
 bool testOnlyPrefersRgbInputForPreference(const std::string &encoderName,
                                           bool hardware,
                                           bool framesArePackedNv12);
+
+// The same bridge for the warm-up probe's frame shape, forwarding to
+// warmupProbeFrame - the helper the probe itself calls, so the gate and the probe
+// cannot drift. The shape returns its format as an int because CapturedFrame's
+// enum is not visible in video_encoder.h; the assertions cast it back.
+VideoEncoder::ProbeFrameShape testOnlyWarmupProbeFrameForIngest(int encoderWidth,
+                                                                int encoderHeight,
+                                                                bool framesArePackedNv12,
+                                                                bool externalInputIsGray);
+
+// The GAME_CAPTURE_MF_INPUT parser, which is private to video_encoder.cpp. The
+// values match Impl's own enum, and are declared as one here so the assertions read
+// as states rather than as bare integers. It takes the raw value rather than reading
+// the environment: on this build the test binary's static CRT and Qt's dynamic one
+// do not share an environment block, so a qputenv from the test does not reach the
+// product code's getenv. The precedence (override read before the rule) is
+// structural in chooseInputType and unchanged.
+enum MfPreferenceForTesting { MfAutoForTesting = 0, MfNv12ForTesting = 1, MfRgb32ForTesting = 2 };
+int testOnlyMfInputPreferenceForIngest(const char *rawValue);
 
 }  // namespace versus::video
 
@@ -43,6 +63,9 @@ class TestEncoderOutputConfig : public QObject {
     void testMfInputPreferenceFollowsTheFrameFormatNotTheVendor();
     void testMfInputPreferenceKeepsTheVendorRuleForBgraFrames();
     void testMfInputPreferenceCallSiteReadsTheFrameFormat();
+    void testMfInputPreferenceLeavesTheOverrideInCharge();
+    void testWarmupProbeFrameMatchesTheFramesTheEncoderWillGet();
+    void testWarmupProbeFrameIsGrayForTheAlphaTrack();
     void testMfInputPreferenceNeedsAHardwareEncoder();
     void testMfInputPreferenceIgnoresNonVendorEncoders();
 };
@@ -238,6 +261,18 @@ void TestEncoderOutputConfig::testPackingSetsTheNv12FramePreference() {
     // Nor the LQ stream, which never packs.
     QCOMPARE(versus::video::lqVideoEncoderConfig(packedSource, 640, 360, 30, 2000).prefersNv12Frames,
              false);
+
+    // The two above pass an UNPRIMED source, so they only prove those constructors
+    // do not SET the flag. Pin the argument as well: both must clear it even when
+    // handed a config that has already been through the packing step, or a future
+    // caller that passes a primed config leaks "these frames are NV12" into an
+    // encoder that is never handed NV12 frames. The alpha track is fed Gray and the
+    // LQ stream is a separate H.264 stream at its own geometry.
+    const EncoderConfig primed = versus::video::primaryVideoEncoderConfig(packedSource);
+    QCOMPARE(primed.prefersNv12Frames, true);
+    QCOMPARE(versus::video::alphaVideoEncoderConfig(primed).prefersNv12Frames, false);
+    QCOMPARE(versus::video::lqVideoEncoderConfig(primed, 640, 360, 30, 2000).prefersNv12Frames,
+             false);
 }
 
 // The defect this rule exists to prevent: the vendor heuristic used to answer
@@ -319,6 +354,116 @@ void TestEncoderOutputConfig::testMfInputPreferenceIgnoresNonVendorEncoders() {
     QVERIFY(!versus::video::mfInputPrefersRgb32(true, "H264 Encoder MFT", true));
     // An empty name is not a vendor either, and must not be read as one.
     QVERIFY(!versus::video::mfInputPrefersRgb32(true, "", false));
+}
+
+// The operator's escape hatch, pinned so a later change cannot quietly read the
+// rule first. `GAME_CAPTURE_MF_INPUT=rgb` is what reproduced V23's failing
+// configuration and `=nv12` is what made the same build work, so the VALUES matter:
+// an unparseable or missing value must fall back to Auto (the rule decides), and an
+// explicit one must win.
+void TestEncoderOutputConfig::testMfInputPreferenceLeavesTheOverrideInCharge() {
+    using versus::video::testOnlyMfInputPreferenceForIngest;
+
+    // Unset and empty are Auto, which is the state the rule answers for.
+    QCOMPARE(testOnlyMfInputPreferenceForIngest(nullptr),
+             static_cast<int>(versus::video::MfAutoForTesting));
+    QCOMPARE(testOnlyMfInputPreferenceForIngest(""),
+             static_cast<int>(versus::video::MfAutoForTesting));
+
+    // Forcing NV12 is what made the packed H.264 configuration work before the
+    // preference was fixed, and it must keep working as an override.
+    QCOMPARE(testOnlyMfInputPreferenceForIngest("nv12"),
+             static_cast<int>(versus::video::MfNv12ForTesting));
+    // Case-insensitive, like the encoder-name matching elsewhere.
+    QCOMPARE(testOnlyMfInputPreferenceForIngest("NV12"),
+             static_cast<int>(versus::video::MfNv12ForTesting));
+
+    // The case that reproduces the defect, and it MUST stay reachable: an explicit
+    // RGB32 request has to reach chooseInputType even though the frames are packed
+    // NV12. That is a deliberate escape hatch, not an oversight - V23 could not be
+    // reproduced without it, and this is the configuration the operator was in.
+    QCOMPARE(testOnlyMfInputPreferenceForIngest("rgb"),
+             static_cast<int>(versus::video::MfRgb32ForTesting));
+    QCOMPARE(testOnlyMfInputPreferenceForIngest("RGB32"),
+             static_cast<int>(versus::video::MfRgb32ForTesting));
+    QCOMPARE(testOnlyMfInputPreferenceForIngest("argb"),
+             static_cast<int>(versus::video::MfRgb32ForTesting));
+    QCOMPARE(testOnlyMfInputPreferenceForIngest("ARGB32"),
+             static_cast<int>(versus::video::MfRgb32ForTesting));
+
+    // An unrecognised value is Auto, so a typo does not silently change behaviour
+    // in either direction.
+    QCOMPARE(testOnlyMfInputPreferenceForIngest("not-a-mode"),
+             static_cast<int>(versus::video::MfAutoForTesting));
+}
+
+// Minor 1: the warm-up probe's frame format, which is the MANDATORY half of the
+// NV12 input-preference fix - without it, correcting the preference alone fails
+// the probe (and with it initialisation) instead of the live frames. Nothing else
+// covers it: a mutation restoring the unconditional BGRA probe leaves every other
+// assertion in this suite green, which was checked by building it.
+//
+// The probe frame must BE the format the live frames will be, so it is asserted
+// together with the preference the same config produces: one config, both halves.
+void TestEncoderOutputConfig::testWarmupProbeFrameMatchesTheFramesTheEncoderWillGet() {
+    // Packing on: the frames are packed NV12, so the preference must not ask for
+    // ARGB32 AND the probe must hand the encoder NV12. Asserting only one of these
+    // was the gap.
+    constexpr int kPackedWidth = 3840;
+    constexpr int kPackedHeight = 1080;
+    const versus::video::VideoEncoder::ProbeFrameShape packedProbe =
+        versus::video::testOnlyWarmupProbeFrameForIngest(kPackedWidth, kPackedHeight,
+                                                         /*framesArePackedNv12=*/true,
+                                                         /*externalInputIsGray=*/false);
+    QCOMPARE(packedProbe.format,
+             static_cast<int>(versus::video::CapturedFrame::Format::NV12));
+    QCOMPARE(packedProbe.stride, kPackedWidth);
+    // The exact byte count, so a probe sized from the 2W x H BGRA intermediate -
+    // or from a stride that is not the packed width - is caught rather than
+    // converted silently.
+    QCOMPARE(packedProbe.bytes,
+             static_cast<std::size_t>(kPackedWidth) * static_cast<std::size_t>(kPackedHeight) * 3u / 2u);
+
+    // Packing off: the frames are BGRA, the vendor rule may prefer ARGB32, and the
+    // probe must match THAT. This is the direction that keeps the original
+    // optimisation from being lost to this fix.
+    const versus::video::VideoEncoder::ProbeFrameShape bgraProbe =
+        versus::video::testOnlyWarmupProbeFrameForIngest(1920, 1080,
+                                                         /*framesArePackedNv12=*/false,
+                                                         /*externalInputIsGray=*/false);
+    QCOMPARE(bgraProbe.format,
+             static_cast<int>(versus::video::CapturedFrame::Format::BGRA));
+    QCOMPARE(bgraProbe.stride, 1920 * 4);
+    QCOMPARE(bgraProbe.bytes, static_cast<std::size_t>(1920) * 4u * 1080u);
+
+    // One input differs, so any constant answer fails one of the two above; this
+    // states it as the property rather than leaving it to the reader.
+    QVERIFY(packedProbe.format != bgraProbe.format);
+}
+
+// The Gray arm is what the VP9 alpha-track encoder is fed, and it takes precedence
+// over the packing state because that encoder never packs. It is driven explicitly
+// because the condition is the FFmpeg backend's own state, not a function of the
+// config - reading enableAlpha instead would be a second, divergent definition.
+void TestEncoderOutputConfig::testWarmupProbeFrameIsGrayForTheAlphaTrack() {
+    const versus::video::VideoEncoder::ProbeFrameShape grayProbe =
+        versus::video::testOnlyWarmupProbeFrameForIngest(1920, 1080,
+                                                         /*framesArePackedNv12=*/false,
+                                                         /*externalInputIsGray=*/true);
+    QCOMPARE(grayProbe.format,
+             static_cast<int>(versus::video::CapturedFrame::Format::Gray));
+    QCOMPARE(grayProbe.stride, 1920);
+    // One byte per pixel: the alpha track is a luma-only plane.
+    QCOMPARE(grayProbe.bytes, static_cast<std::size_t>(1920) * 1080u);
+
+    // Precedence: the same call with the packing flag set must still be Gray, so a
+    // VP9 alpha encoder is never handed NV12 just because another stream packs.
+    const versus::video::VideoEncoder::ProbeFrameShape grayDespitePacking =
+        versus::video::testOnlyWarmupProbeFrameForIngest(1920, 1080,
+                                                         /*framesArePackedNv12=*/true,
+                                                         /*externalInputIsGray=*/true);
+    QCOMPARE(grayDespitePacking.format,
+             static_cast<int>(versus::video::CapturedFrame::Format::Gray));
 }
 
 QTEST_MAIN(TestEncoderOutputConfig)

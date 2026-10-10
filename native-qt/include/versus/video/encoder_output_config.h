@@ -217,6 +217,13 @@ inline EncoderConfig alphaVideoEncoderConfig(EncoderConfig config) {
     config.minBitrate = std::max(250, config.bitrate / 2);
     config.maxBitrate = std::max(config.bitrate + 1000, (config.bitrate * 3) / 2);
     config.preferredHardware = HardwareEncoder::None;
+    // Never inherited. The alpha track is fed Gray whatever the primary stream
+    // does, and `prefersNv12Frames` is derived state, so a base config that has
+    // already been through primaryVideoEncoderConfig would otherwise tell this
+    // encoder's Media Foundation input-type choice that its frames are packed NV12.
+    // The gate caught the leak; both constructors that build a second stream need
+    // the line, for the same reason they clear alphaPacking.
+    config.prefersNv12Frames = false;
     return config;
 }
 
@@ -250,6 +257,14 @@ inline EncoderConfig lqVideoEncoderConfig(const EncoderConfig &baseConfig,
     config.lowLatency = true;
     config.alphaPacking = AlphaPacking::None;
     config.enableAlpha = false;
+    // Cleared for the same reason alphaPacking and enableAlpha are, and it is not
+    // cosmetic: `prefersNv12Frames` is derived state, so inheriting it from a base
+    // config that has already been through primaryVideoEncoderConfig would tell the
+    // LQ encoder's Media Foundation input-type choice that its frames are packed
+    // NV12 when they are BGRA frames at their own geometry - the same wrong-subtype
+    // mistake this flag exists to prevent, on a second stream. The new gate caught
+    // the leak; without this line the LQ config inherits `true`.
+    config.prefersNv12Frames = false;
     return config;
 }
 
