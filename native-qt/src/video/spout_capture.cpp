@@ -400,6 +400,7 @@ bool SpoutCapture::startCapture(const std::string &senderName, int, int, int fps
             frame.height = static_cast<int>(impl_->senderHeight);
             frame.stride = frame.width * 4;
             frame.timestamp = steadyTimestamp100ns();
+            frame.timestampIsSteadyClock = true;
             frame.format = CapturedFrame::Format::BGRA;
             frame.data = impl_->pixelBuffer;
 

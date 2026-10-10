@@ -626,6 +626,9 @@ class CameraCapture::Impl {
         frame.height = height;
         frame.stride = width * 4;
         frame.timestamp = timestamp > 0 ? timestamp : steadyTimestamp100ns();
+        // Only the fallback above is steady clock; a Media Foundation sample
+        // time is not, so an age computed from it would be an epoch difference.
+        frame.timestampIsSteadyClock = timestamp <= 0;
         frame.format = CapturedFrame::Format::BGRA;
         frame.data.resize(
             static_cast<size_t>(frame.stride) * static_cast<size_t>(frame.height));

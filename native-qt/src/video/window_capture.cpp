@@ -1300,6 +1300,12 @@ class WindowCapture::Impl {
         frame.height = gpuScaled ? static_cast<int>(readbackDesc.Height) : contentHeight;
         frame.stride = frame.width * 4;
         frame.timestamp = timestamp;
+        // WGC's SystemRelativeTime is the QPC time the compositor rendered the
+        // frame, and MSVC's steady_clock is a QPC wrapper with no epoch
+        // adjustment, so this stamp is a real duration from steady now. Set
+        // explicitly: the struct default reads as "not steady" and leaving it
+        // would silently discard a valid frame age on this path.
+        frame.timestampIsSteadyClock = true;
         frame.format = CapturedFrame::Format::BGRA;
         size_t dataSize = static_cast<size_t>(frame.stride) * static_cast<size_t>(frame.height);
         frame.data.resize(dataSize);

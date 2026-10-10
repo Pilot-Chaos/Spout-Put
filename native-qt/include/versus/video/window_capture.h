@@ -29,6 +29,16 @@ struct CapturedFrame {
     int height = 0;
     int stride = 0;
     int64_t timestamp = 0;
+    // True when `timestamp` shares std::chrono::steady_clock's epoch, which is
+    // what makes `now - timestamp` a duration rather than an epoch difference.
+    // Spout is steady (steadyTimestamp100ns) - true. WGC is steady: its
+    // SystemRelativeTime is the QPC time the compositor rendered the frame, and
+    // MSVC's steady_clock is a QPC wrapper with no epoch adjustment - true.
+    // Camera carries the Media Foundation sample presentation time, so it is
+    // false except on the fallback that already substitutes steady time. Each
+    // backend sets this explicitly for its own source; a consumer that sees
+    // false must leave the age unset rather than report a plausible wrong one.
+    bool timestampIsSteadyClock = false;
     // Steady-clock 100 ns stamp taken where the capture callback is entered.
     // `timestamp` is the publication time of the image and can predate the
     // callback by an arbitrary amount (a WGC compositor stamp is the extreme
