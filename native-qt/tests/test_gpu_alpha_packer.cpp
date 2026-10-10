@@ -186,6 +186,9 @@ class TestGpuAlphaPacker : public QObject {
     void testOddGeometryMatchesKernelByteForByte();
     void testPaddedStrideMatchesKernelByteForByte();
     void testTextureOverloadMatchesKernelByteForByte();
+    void testTextureSourceScaledColourHalfMatchesCpuReferenceByteForByte();
+    void testTextureSourceIdentityMatchesKernelAndByteSourceExactly();
+    void testReadbackBgraReturnsTheTextureBytesExactly();
     void testResourceSurfaceMatchesKernelByteForByte();
     void testScaledColourHalfMatchesCpuReferenceByteForByte();
     void testScaledMaskHalfMatchesCpuReferenceByteForByte();
@@ -726,6 +729,33 @@ CapturedFrame scaledFrameFrom(const std::vector<uint8_t> &bytes, int width, int 
     return frame;
 }
 
+// The texture the texture-source pass reads, built the way the receiver builds
+// it: a uniform BGRA resource on the packer's own device, which is the only
+// device that can pack it. Same create call as the texture overload's gate, so a
+// failure here is a host problem and not a difference between the two routes.
+Microsoft::WRL::ComPtr<ID3D11Texture2D> makeSourceTexture(GpuAlphaPacker &p,
+                                                          const std::vector<uint8_t> &bytes,
+                                                          int width,
+                                                          int height) {
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = static_cast<UINT>(width);
+    desc.Height = static_cast<UINT>(height);
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    D3D11_SUBRESOURCE_DATA init{};
+    init.pSysMem = bytes.data();
+    init.SysMemPitch = static_cast<UINT>(width) * 4u;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
+    if (FAILED(p.device()->CreateTexture2D(&desc, &init, texture.GetAddressOf()))) {
+        return nullptr;
+    }
+    return texture;
+}
+
 }  // namespace
 
 void TestGpuAlphaPacker::testScaledColourHalfMatchesCpuReferenceByteForByte() {
@@ -863,6 +893,201 @@ void TestGpuAlphaPacker::testScaledMaskHalfMatchesCpuReferenceByteForByte() {
                             .arg(firstBadY)
                             .arg(compared)));
     QVERIFY(compared == fit.width * fit.height);
+}
+
+void TestGpuAlphaPacker::testTextureSourceScaledColourHalfMatchesCpuReferenceByteForByte() {
+    // The fused scaled pack read from a TEXTURE instead of a byte buffer: the
+    // route that removes the BGRA readback and the re-upload a sender's frame
+    // otherwise pays for. Same fixture, geometry and reference as
+    // testScaledColourHalfMatchesCpuReferenceByteForByte above, so the two source
+    // routes are held to the same numbers rather than to two copies of them.
+    //
+    // What this catches that the byte route cannot is the SRV read itself. A
+    // B8G8R8A8 texture sampled as float4 reports red in .x and blue in .z, so a
+    // shader that does not put the channels back the way memory holds them swaps
+    // two BT.601 coefficients: a small, plausible-looking error that only a
+    // byte-exact comparison against the shipped conversion sees.
+    //
+    // Fails if: that channel swap happens; the view is built over the wrong
+    // resource or format; the sampled texel is not quantised back to 8 bits; the
+    // texture path dispatches with different axis maps or geometry; or the pad is
+    // no longer B = G = R = A = 0.
+    GpuAlphaPacker p;
+    if (!p.available()) {
+        QSKIP("no D3D11 device on this host");
+    }
+    const int srcW = 320;
+    const int srcH = 240;
+    const int dstW = 256;
+    const int dstH = 256;
+    const std::vector<uint8_t> bgra = makeScaledColourPattern(srcW, srcH);
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> texture = makeSourceTexture(p, bgra, srcW, srcH);
+    QVERIFY2(texture != nullptr, "could not create the source texture on the packer's device");
+
+    std::vector<uint8_t> fromGpu;
+    QVERIFY(p.packScaledToNv12(texture.Get(), srcW, srcH, dstW, dstH, AlphaAssociation::Straight,
+                               fromGpu));
+    QCOMPARE(fromGpu.size(), versus::video::packedNv12Bytes(dstW, dstH));
+
+    // The whole frame against the byte route first: that single comparison covers
+    // the pad and the chroma the scan below deliberately skips, and it is the one
+    // assertion that fails on a differing byte anywhere.
+    std::vector<uint8_t> fromBytes;
+    QVERIFY(p.packScaledToNv12(scaledFrameFrom(bgra, srcW, srcH), dstW, dstH,
+                               AlphaAssociation::Straight, fromBytes));
+    QVERIFY2(fromGpu == fromBytes,
+             describeMismatch(fromGpu, fromBytes, dstW, dstH, AlphaAssociation::Straight).c_str());
+
+    std::vector<uint8_t> fromCpu(versus::video::nv12FrameBytes(dstW, dstH), 0);
+    versus::video::testOnlyConvertBGRAtoNV12ForOracle(
+        bgra.data(), srcW, srcH, static_cast<std::size_t>(srcW) * 4, fromCpu.data(), dstW, dstH);
+
+    const versus::video::AspectFitRect fit =
+        versus::video::computeAspectFitRect(srcW, srcH, dstW, dstH);
+    QVERIFY(fit.width > 0 && fit.height > 0);
+    QVERIFY2(fit.x > 0 || fit.y > 0, "the fixture must letterbox, or the pad is untested");
+
+    const int packedWidth = dstW * 2;
+    int comparedPixels = 0;
+    int firstBadX = -1;
+    int firstBadY = -1;
+    for (int y = fit.y; y < fit.y + fit.height && firstBadX < 0; ++y) {
+        for (int x = fit.x; x < fit.x + fit.width; ++x) {
+            const uint8_t gpu = fromGpu[static_cast<std::size_t>(y) * packedWidth + x];
+            const uint8_t cpu = fromCpu[static_cast<std::size_t>(y) * dstW + x];
+            if (gpu != cpu) {
+                firstBadX = x;
+                firstBadY = y;
+                break;
+            }
+            ++comparedPixels;
+        }
+    }
+    QVERIFY2(firstBadX < 0,
+             qPrintable(QString("texture-source luma differs at %1,%2 after %3 pixels")
+                            .arg(firstBadX)
+                            .arg(firstBadY)
+                            .arg(comparedPixels)));
+    QVERIFY(comparedPixels == fit.width * fit.height);
+
+    // Chroma over the pairs whose whole 2x2 block is inside the fitted rect, as
+    // above: a block straddling the boundary legitimately reads the pad, which is
+    // the one thing the two paths are allowed to disagree about.
+    int comparedPairs = 0;
+    int firstBadPair = -1;
+    int firstBadRow = -1;
+    for (int row = 0; row * 2 + 1 < fit.y + fit.height; ++row) {
+        if (row * 2 < fit.y) {
+            continue;
+        }
+        for (int pair = 0; pair * 2 + 1 < fit.x + fit.width; ++pair) {
+            if (pair * 2 < fit.x) {
+                continue;
+            }
+            const std::size_t gpuIndex = static_cast<std::size_t>(packedWidth) * dstH +
+                                         static_cast<std::size_t>(row) * packedWidth + 2u * pair;
+            const std::size_t cpuIndex = static_cast<std::size_t>(dstW) * dstH +
+                                         static_cast<std::size_t>(row) * dstW + 2u * pair;
+            if (fromGpu[gpuIndex] != fromCpu[cpuIndex] ||
+                fromGpu[gpuIndex + 1] != fromCpu[cpuIndex + 1]) {
+                firstBadPair = pair;
+                firstBadRow = row;
+                break;
+            }
+            ++comparedPairs;
+        }
+        if (firstBadPair >= 0) {
+            break;
+        }
+    }
+    QVERIFY2(firstBadPair < 0,
+             qPrintable(QString("texture-source chroma differs at pair %1 row %2 after %3 pairs")
+                            .arg(firstBadPair)
+                            .arg(firstBadRow)
+                            .arg(comparedPairs)));
+    QVERIFY(comparedPairs > 0);
+}
+
+void TestGpuAlphaPacker::testTextureSourceIdentityMatchesKernelAndByteSourceExactly() {
+    // The identity case: the requested base geometry IS the capture geometry, so
+    // the fitted rect covers the whole frame and both axis maps are identities.
+    // The identity case has to stay this same pass rather than becoming a second
+    // code path - a second path could drift from the scale - so the texture
+    // source must agree both with the byte source and with the kernel the whole
+    // byte route is held to.
+    //
+    // Odd width and height on purpose: an even-only fixture would leave a tap and
+    // a chroma row at the edge of the padded surface unexercised.
+    //
+    // Fails if: the texture read is off by a texel or a row; the identity axis
+    // map is wrong; or the texture path takes a different dispatch, pad or
+    // readback route than the buffer path.
+    GpuAlphaPacker p;
+    if (!p.available()) {
+        QSKIP("no D3D11 device on this host");
+    }
+    const int width = 65;
+    const int height = 37;
+    const std::vector<uint8_t> bgra = makeScaledColourPattern(width, height);
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> texture = makeSourceTexture(p, bgra, width, height);
+    QVERIFY2(texture != nullptr, "could not create the source texture on the packer's device");
+
+    std::vector<uint8_t> fromTexture;
+    QVERIFY(p.packScaledToNv12(texture.Get(), width, height, width, height,
+                               AlphaAssociation::Straight, fromTexture));
+
+    std::vector<uint8_t> fromBytes;
+    QVERIFY(p.packScaledToNv12(scaledFrameFrom(bgra, width, height), width, height,
+                               AlphaAssociation::Straight, fromBytes));
+    QVERIFY2(fromTexture == fromBytes,
+             describeMismatch(fromTexture, fromBytes, width, height, AlphaAssociation::Straight)
+                 .c_str());
+
+    std::vector<uint8_t> fromKernel;
+    QVERIFY(versus::video::fuseToPackedNv12(bgra.data(), bgra.size(), width, height,
+                                           static_cast<std::size_t>(width) * 4,
+                                           AlphaAssociation::Straight, fromKernel));
+    QVERIFY2(fromTexture == fromKernel,
+             describeMismatch(fromTexture, fromKernel, width, height, AlphaAssociation::Straight)
+                 .c_str());
+}
+
+void TestGpuAlphaPacker::testReadbackBgraReturnsTheTextureBytesExactly() {
+    // readbackBgra is the one path that puts a texture's bytes back in host
+    // memory, and it exists for the LQ encoder, which still needs BGRA pixels.
+    // It is checked against the bytes the texture was built from: same bytes,
+    // same order, at the frame's own size. That is the contract a strided Map
+    // breaks silently - the mapped row pitch is the driver's, not the caller's.
+    //
+    // Fails if: the row copy uses the frame stride instead of the mapped pitch;
+    // the readback reads the wrong resource; or the channel order is not the
+    // memory order the texturing above relies on.
+    GpuAlphaPacker p;
+    if (!p.available()) {
+        QSKIP("no D3D11 device on this host");
+    }
+    const int width = 66;
+    const int height = 39;
+    const std::vector<uint8_t> bgra = makeAlphaTestPattern(width, height);
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> texture = makeSourceTexture(p, bgra, width, height);
+    QVERIFY2(texture != nullptr, "could not create the source texture on the packer's device");
+
+    std::vector<uint8_t> readback;
+    QVERIFY(p.readbackBgra(texture.Get(), width, height, readback));
+    QCOMPARE(readback.size(), static_cast<std::size_t>(width) * height * 4u);
+
+    std::size_t firstBad = readback.size();
+    for (std::size_t i = 0; i < readback.size(); ++i) {
+        if (readback[i] != bgra[i]) {
+            firstBad = i;
+            break;
+        }
+    }
+    QVERIFY2(firstBad == readback.size(),
+             qPrintable(QString("bgra byte %1 differs: readback=%2 source=%3")
+                            .arg(firstBad)
+                            .arg(firstBad < readback.size() ? readback[firstBad] : 0)
+                            .arg(firstBad < bgra.size() ? bgra[firstBad] : 0)));
 }
 
 void TestGpuAlphaPacker::testScaledLetterboxPadIsTransparent() {

@@ -20,6 +20,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <vector>
 
 #include <d3d11.h>
@@ -99,10 +100,47 @@ class GpuAlphaPacker {
                           AlphaAssociation association,
                           std::vector<uint8_t> &nv12Out);
 
+    // The fused scaled pack with the source SAMPLED WHERE IT LIVES: `source` is a
+    // BGRA texture on this device - a Spout sender's frame, copied GPU to GPU
+    // into a texture the receiver owns - and no host bytes are involved at either
+    // end. It is the same dispatch, the same axis maps and the same arithmetic as
+    // the frame overload above; only where `sourceTexel` gets its four bytes
+    // changes, and the identity case is still an axis map rather than a second
+    // code path.
+    //
+    // This is deliberately NOT the staging overload above it (packToNv12 with a
+    // texture argument): that one copies the texture into a staging resource,
+    // maps it, and uploads the result into the source buffer, which is the host
+    // round trip the texture route exists to delete.
+    bool packScaledToNv12(ID3D11Texture2D *source,
+                          int sourceWidth,
+                          int sourceHeight,
+                          int dstBaseWidth,
+                          int dstBaseHeight,
+                          AlphaAssociation association,
+                          std::vector<uint8_t> &nv12Out);
+
+    // The source texture's bytes, tightly packed at width * 4 per row, for the
+    // consumers that genuinely need host pixels - the LQ encoder, which is an
+    // H.264 stream that never packs and cannot be handed a texture. `bgraOut` is
+    // resized on success and untouched on failure.
+    bool readbackBgra(ID3D11Texture2D *source,
+                      int width,
+                      int height,
+                      std::vector<uint8_t> &bgraOut);
+
     // The device the output texture belongs to. Exposed so a future in-process
     // encoder can adopt it through MFCreateDXGIDeviceManager instead of creating
     // a second device: a texture is only usable by the device that made it.
     ID3D11Device *device() const { return device_.Get(); }
+
+    // The immediate context is not free-threaded, and the Spout receiver shares
+    // it: OpenDirectX11(device()) makes the SDK's device and immediate context
+    // this object's own. A caller that has to submit on it - the capture thread's
+    // receive and its GPU to GPU copy into the receiver-owned texture - takes
+    // this for the whole sequence. Packing takes it internally and never holds it
+    // across a call back into the caller, so nothing here nests.
+    std::mutex &contextMutex() { return contextMutex_; }
 
     // The packed NV12 output for the last successful pack: a real
     // DXGI_FORMAT_NV12 resource, 2W wide, carrying BIND_SHADER_RESOURCE so an
@@ -189,7 +227,10 @@ class GpuAlphaPacker {
 
   private:
     // The one pack path both public overloads funnel into. `bgra` may be null
-    // only when `srcSize` is 0 and the source is a texture instead.
+    // only when `srcSize` is 0 and the source is a texture instead. With
+    // `sampleSourceTexture` the texture IS the source and is read through a view
+    // on the device; without it the texture (if any) is staged, mapped and
+    // uploaded into a byte buffer first.
     bool packPixels(const uint8_t *bgra,
                     std::size_t srcSize,
                     int width,
@@ -199,7 +240,8 @@ class GpuAlphaPacker {
                     AlphaAssociation association,
                     std::vector<uint8_t> &nv12Out,
                     int scaleToBaseWidth,
-                    int scaleToBaseHeight);
+                    int scaleToBaseHeight,
+                    bool sampleSourceTexture = false);
 
     bool createDevice();
     bool createPipeline();
@@ -225,19 +267,29 @@ class GpuAlphaPacker {
     static std::size_t textureRowPitch(ID3D11Texture2D *source);
     bool uploadPixels(const uint8_t *bgra, int width, int height, std::size_t stride);
     bool uploadTexture(ID3D11Texture2D *source, int width, int height);
-    void dispatchPacking(AlphaAssociation association);
+    // The view the resident-source shader reads t0 through. Recreated per pack,
+    // because the texture it views is the receiver's copy for THAT frame.
+    bool createResidentView(ID3D11Texture2D *source);
+    void dispatchPacking(AlphaAssociation association, bool sampleSourceTexture);
     bool readbackOutput();
     void measureGpuPhase();
 
     Microsoft::WRL::ComPtr<ID3D11Device> device_;
     Microsoft::WRL::ComPtr<ID3D11DeviceContext> context_;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> shader_;
+    // The same source compiled with SOURCE_TEXTURE defined, so the resident
+    // source is read as a texture and the byte path is untouched. Two shaders
+    // from one source rather than two sources: the arithmetic cannot drift.
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> textureShader_;
     Microsoft::WRL::ComPtr<ID3D11Buffer> constants_;
     // The source frame, as bytes. Not a texture: a byte buffer has no channel
     // order for a view to reinterpret, which is what makes the BGRA input
     // unambiguous.
     Microsoft::WRL::ComPtr<ID3D11Buffer> sourceBuffer_;
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> sourceView_;
+    // t0 on the resident-source path: a float4 view over the receiver-owned BGRA
+    // texture. Overwritten by each resident pack and unused by the byte path.
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> residentView_;
     // The letterbox taps, one int4 per output column and one per output row.
     // Always bound: the identity case is a map, not a branch in the shader.
     Microsoft::WRL::ComPtr<ID3D11Buffer> xAxisBuffer_;
@@ -296,6 +348,9 @@ class GpuAlphaPacker {
     int64_t lastDispatchUs_ = 0;
     int64_t lastReadbackUs_ = 0;
     std::size_t lastBytesOut_ = 0;
+    // See contextMutex(). Held by every pack that submits and by every readback,
+    // so a pack cannot interleave with the capture thread's receive.
+    std::mutex contextMutex_;
 };
 
 }  // namespace versus::video

@@ -65,7 +65,14 @@ cbuffer PackConstants : register(b0) {
     int pad2;
 };
 
+#ifdef SOURCE_TEXTURE
+// The same source, sampled where it lives. A UNORM resource cannot be viewed as
+// a UINT one, so the texel arrives as floats and the read has to be put back
+// into the byte path's order explicitly - see sourceTexel.
+Texture2D<float4> residentSource : register(t0);
+#else
 ByteAddressBuffer packedSource : register(t0);
+#endif
 // Per-output-column and per-output-row bilinear taps and 8-bit weights:
 // int4(x0, x1, weight, 0). Computed on the HOST by the same integer arithmetic
 // blitBgraAspectFit uses (lround(frac * 256), clamped), because the weight
@@ -108,8 +115,28 @@ RWTexture2D<uint2> chromaPlane : register(u1);
 // BT.601 coefficients and produces luma that is wrong by a small amount and
 // looks plausible. A byte read has no channel order to get wrong.
 uint4 sourceTexel(int column, int row) {
+#ifdef SOURCE_TEXTURE
+    // The one place the two source paths differ. A BGRA texture viewed as
+    // Texture2D<float4> reports the channels in the VIEW's order - .x is red -
+    // while the byte in memory is blue, and the warning above is exactly about
+    // that swap. So the read is reordered back into memory order, B then G then
+    // R then A, before anything downstream sees it: same bytes, same order, same
+    // coefficients.
+    //
+    // UNORM conversion is exact in both directions for an 8-bit channel: the
+    // stored word is c and the sampled float is round(c / 255), so
+    // (uint)(v * 255.0f + 0.5f) is c again for every c in [0, 255]. The
+    // byte-for-byte gate against the CPU oracle is what proves it here rather
+    // than the argument.
+    const float4 texel = residentSource.Load(int3(column, row, 0));
+    return uint4((uint)(texel.z * 255.0f + 0.5f),
+                 (uint)(texel.y * 255.0f + 0.5f),
+                 (uint)(texel.x * 255.0f + 0.5f),
+                 (uint)(texel.w * 255.0f + 0.5f));
+#else
     const uint word = packedSource.Load((uint)(row * srcStride + column * 4));
     return uint4(word & 0xFFu, (word >> 8) & 0xFFu, (word >> 16) & 0xFFu, (word >> 24) & 0xFFu);
+#endif
 }
 
 // The source pixel AT AN OUTPUT BASE COORDINATE: blitBgraAspectFit's arithmetic,
@@ -369,30 +396,39 @@ bool GpuAlphaPacker::createDevice() {
 }
 
 bool GpuAlphaPacker::createPipeline() {
-    Microsoft::WRL::ComPtr<ID3DBlob> bytecode;
-    Microsoft::WRL::ComPtr<ID3DBlob> errors;
-    const HRESULT hr = D3DCompile(kPackingShaderSource,
-                                  std::strlen(kPackingShaderSource),
-                                  "gpu_alpha_packer.hlsl",
-                                  nullptr,
-                                  nullptr,
-                                  "PackNv12",
-                                  "cs_5_0",
-                                  0,
-                                  0,
-                                  bytecode.GetAddressOf(),
-                                  errors.GetAddressOf());
-    if (FAILED(hr)) {
-        spdlog::error("[GpuAlphaPacker] shader compile failed hr=0x{:08x}: {}",
-                      static_cast<unsigned>(hr),
-                      errors ? static_cast<const char *>(errors->GetBufferPointer()) : "no detail");
-        return false;
-    }
-    if (failed(device_->CreateComputeShader(bytecode->GetBufferPointer(),
-                                            bytecode->GetBufferSize(),
-                                            nullptr,
-                                            shader_.GetAddressOf()),
-               "CreateComputeShader")) {
+    // One source, compiled twice: the byte path and the resident-texture path
+    // differ only in how sourceTexel reads its four bytes, and a second copy of
+    // the shader would be a second place for the arithmetic to drift.
+    const auto compileShader = [&](const D3D_SHADER_MACRO *defines,
+                                   Microsoft::WRL::ComPtr<ID3D11ComputeShader> &out) {
+        Microsoft::WRL::ComPtr<ID3DBlob> bytecode;
+        Microsoft::WRL::ComPtr<ID3DBlob> errors;
+        const HRESULT hr = D3DCompile(kPackingShaderSource,
+                                      std::strlen(kPackingShaderSource),
+                                      "gpu_alpha_packer.hlsl",
+                                      defines,
+                                      nullptr,
+                                      "PackNv12",
+                                      "cs_5_0",
+                                      0,
+                                      0,
+                                      bytecode.GetAddressOf(),
+                                      errors.GetAddressOf());
+        if (FAILED(hr)) {
+            spdlog::error("[GpuAlphaPacker] shader compile failed hr=0x{:08x}: {}",
+                          static_cast<unsigned>(hr),
+                          errors ? static_cast<const char *>(errors->GetBufferPointer())
+                                 : "no detail");
+            return false;
+        }
+        return !failed(device_->CreateComputeShader(bytecode->GetBufferPointer(),
+                                                    bytecode->GetBufferSize(),
+                                                    nullptr,
+                                                    out.GetAddressOf()),
+                       "CreateComputeShader");
+    };
+    const D3D_SHADER_MACRO textureDefines[] = {{"SOURCE_TEXTURE", "1"}, {nullptr, nullptr}};
+    if (!compileShader(nullptr, shader_) || !compileShader(textureDefines, textureShader_)) {
         return false;
     }
 
@@ -749,7 +785,17 @@ bool GpuAlphaPacker::uploadTexture(ID3D11Texture2D *source, int width, int heigh
     return true;
 }
 
-void GpuAlphaPacker::dispatchPacking(AlphaAssociation association) {
+bool GpuAlphaPacker::createResidentView(ID3D11Texture2D *source) {
+    // A null descriptor takes the resource's own format, which is BGRA for both
+    // producers of these textures (the WGC texture and the Spout receiver's copy,
+    // which is created to match the sender's). No format is guessed here.
+    residentView_.Reset();
+    return !failed(device_->CreateShaderResourceView(source, nullptr,
+                                                     residentView_.GetAddressOf()),
+                   "CreateShaderResourceView(resident)");
+}
+
+void GpuAlphaPacker::dispatchPacking(AlphaAssociation association, bool sampleSourceTexture) {
     D3D11_MAPPED_SUBRESOURCE mapped{};
     if (FAILED(context_->Map(constants_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
         spdlog::warn("[GpuAlphaPacker] could not map the constant buffer");
@@ -778,14 +824,17 @@ void GpuAlphaPacker::dispatchPacking(AlphaAssociation association) {
 
     // t0 is the source bytes, t1/t2 the letterbox taps. The taps are bound on the
     // identity path too, where they describe a one-to-one map, so there is one
-    // read path rather than two.
+    // read path rather than two. On the resident path t0 is a view over the
+    // source texture and the shader is the SOURCE_TEXTURE build of the same
+    // source: only sourceTexel differs between them.
     ID3D11ShaderResourceView *views[] = {
-        sourceView_.Get(), xAxisView_.Get(), yAxisView_.Get()};
+        sampleSourceTexture ? residentView_.Get() : sourceView_.Get(), xAxisView_.Get(),
+        yAxisView_.Get()};
     // Slot 0 is the luminance plane and slot 1 the chrominance plane, matching
     // the shader's u0/u1. Both views address the SAME NV12 resource.
     ID3D11UnorderedAccessView *uavs[] = {lumaView_.Get(), chromaView_.Get()};
     ID3D11Buffer *buffers[] = {constants_.Get()};
-    context_->CSSetShader(shader_.Get(), nullptr, 0);
+    context_->CSSetShader(sampleSourceTexture ? textureShader_.Get() : shader_.Get(), nullptr, 0);
     context_->CSSetShaderResources(0, 3, views);
     context_->CSSetConstantBuffers(0, 1, buffers);
     context_->CSSetUnorderedAccessViews(0, 2, uavs, nullptr);
@@ -906,6 +955,9 @@ std::vector<uint8_t> GpuAlphaPacker::mapResourceForVerification() {
     if (!ready_ || !outputTexture_ || !stagingTexture_ || outputWidth_ <= 0) {
         return out;
     }
+    // Same shared context as the pack: a verification copy must not interleave
+    // with the capture thread's receive either.
+    std::lock_guard<std::mutex> contextLock(contextMutex_);
     context_->CopyResource(stagingTexture_.Get(), outputTexture_.Get());
     D3D11_MAPPED_SUBRESOURCE mapped{};
     if (FAILED(context_->Map(stagingTexture_.Get(), 0, D3D11_MAP_READ, 0, &mapped))) {
@@ -985,7 +1037,8 @@ bool GpuAlphaPacker::packPixels(const uint8_t *bgra,
                                 AlphaAssociation association,
                                 std::vector<uint8_t> &nv12Out,
                                 int scaleToBaseWidth,
-                                int scaleToBaseHeight) {
+                                int scaleToBaseHeight,
+                                bool sampleSourceTexture) {
     lastUploadUs_ = 0;
     lastDispatchUs_ = 0;
     lastReadbackUs_ = 0;
@@ -994,6 +1047,11 @@ bool GpuAlphaPacker::packPixels(const uint8_t *bgra,
     if (!ready_) {
         return false;
     }
+    // The immediate context is shared with the capture thread's Spout receive
+    // (see contextMutex()), and every stage below submits on it - the copy, the
+    // dispatch, the readback's copy and both Maps. Held for the whole pack so the
+    // two threads never interleave commands on one context.
+    std::lock_guard<std::mutex> contextLock(contextMutex_);
     if (sourceTexture == nullptr) {
         // The kernel's readability contract, asked of the same function the
         // kernel asks, so the two paths accept and refuse exactly the same
@@ -1029,9 +1087,17 @@ bool GpuAlphaPacker::packPixels(const uint8_t *bgra,
         return false;
     }
     const bool timing = timingQueriesReady_;
-    // The upload is a CPU-side copy into the source buffer, timed on the host.
-    if (sourceTexture != nullptr) {
-        // The texture overload supplies its own bytes, so its stride is the
+    // The upload is a CPU-side copy into the source buffer, timed on the host. On
+    // the resident path there is no upload at all: the dispatch reads the source
+    // texture where it lies, and the only host work before the dispatch is the
+    // view it reads through, which is timed here so lastUploadUs() keeps meaning
+    // "host work before the dispatch".
+    if (sampleSourceTexture) {
+        if (!createResidentView(sourceTexture)) {
+            return false;
+        }
+    } else if (sourceTexture != nullptr) {
+        // The staging overload supplies its own bytes, so its stride is the
         // staging pitch, not the caller's - the caller has no stride to offer.
         if (!uploadTexture(sourceTexture, width, height)) {
             return false;
@@ -1051,7 +1117,7 @@ bool GpuAlphaPacker::packPixels(const uint8_t *bgra,
         context_->Begin(disjointQuery_.Get());
         context_->End(beginQuery_.Get());
     }
-    dispatchPacking(association);
+    dispatchPacking(association, sampleSourceTexture);
     if (timing) {
         context_->End(endQuery_.Get());
     }
@@ -1118,6 +1184,70 @@ bool GpuAlphaPacker::packToNv12(ID3D11Texture2D *source,
         return false;
     }
     return packPixels(nullptr, 0, width, height, 0, source, association, nv12Out, 0, 0);
+}
+
+bool GpuAlphaPacker::packScaledToNv12(ID3D11Texture2D *source,
+                                      int sourceWidth,
+                                      int sourceHeight,
+                                      int dstBaseWidth,
+                                      int dstBaseHeight,
+                                      AlphaAssociation association,
+                                      std::vector<uint8_t> &nv12Out) {
+    if (source == nullptr || sourceWidth <= 0 || sourceHeight <= 0 || dstBaseWidth <= 0 ||
+        dstBaseHeight <= 0) {
+        return false;
+    }
+    return packPixels(nullptr, 0, sourceWidth, sourceHeight, 0, source, association, nv12Out,
+                      dstBaseWidth, dstBaseHeight, /*sampleSourceTexture=*/true);
+}
+
+bool GpuAlphaPacker::readbackBgra(ID3D11Texture2D *source,
+                                  int width,
+                                  int height,
+                                  std::vector<uint8_t> &bgraOut) {
+    if (!ready_ || source == nullptr || width <= 0 || height <= 0) {
+        return false;
+    }
+    // The same row pitch the byte path would use for this texture, so a format
+    // this class will not read as BGRA is refused here rather than copied.
+    const std::size_t stride = textureRowPitch(source);
+    if (stride == 0) {
+        return false;
+    }
+    D3D11_TEXTURE2D_DESC desc{};
+    source->GetDesc(&desc);
+    if (desc.Width < static_cast<UINT>(width) || desc.Height < static_cast<UINT>(height)) {
+        spdlog::warn("[GpuAlphaPacker] readback texture is {}x{}, smaller than the frame {}x{}",
+                     desc.Width, desc.Height, width, height);
+        return false;
+    }
+    std::lock_guard<std::mutex> contextLock(contextMutex_);
+    D3D11_TEXTURE2D_DESC stagingDesc = desc;
+    stagingDesc.Usage = D3D11_USAGE_STAGING;
+    stagingDesc.BindFlags = 0;
+    stagingDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    stagingDesc.MiscFlags = 0;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> staging;
+    if (failed(device_->CreateTexture2D(&stagingDesc, nullptr, staging.GetAddressOf()),
+               "CreateTexture2D(readback staging)")) {
+        return false;
+    }
+    context_->CopyResource(staging.Get(), source);
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (failed(context_->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped), "Map(readback)")) {
+        return false;
+    }
+    bgraOut.resize(stride * static_cast<std::size_t>(height));
+    // Tight rows: the frame this feeds is one whose stride IS width * 4, so the
+    // mapped pitch is dropped here rather than carried in the frame.
+    for (int y = 0; y < height; ++y) {
+        std::memcpy(bgraOut.data() + static_cast<std::size_t>(y) * stride,
+                    static_cast<const uint8_t *>(mapped.pData) +
+                        static_cast<std::size_t>(y) * mapped.RowPitch,
+                    stride);
+    }
+    context_->Unmap(staging.Get(), 0);
+    return true;
 }
 
 }  // namespace versus::video
