@@ -4753,6 +4753,19 @@ class VideoEncoder::Impl {
         }
     }
 
+  public:
+    // Test-only entrance to the conversion above, for the parity oracle in
+    // test_nv12_kernel.cpp. It calls the real convertBGRAtoNV12 rather than
+    // repeating its arithmetic: an oracle that duplicated the coefficients could
+    // be wrong in the same way as the kernel it is judging, which would make the
+    // parity gate prove nothing. Impl is a private nested class and every other
+    // conversion here is a member, so this adds one entry point rather than a
+    // new surface on VideoEncoder.
+    void testOnlyConvertBGRAtoNV12(const uint8_t* bgra, int srcW, int srcH, int srcStride,
+                                   uint8_t* nv12, int dstW, int dstH) {
+        convertBGRAtoNV12(bgra, srcW, srcH, srcStride, nv12, dstW, dstH);
+    }
+
     void convertBGRAtoI420(const uint8_t *bgra, int srcW, int srcH, int srcStride,
                            uint8_t *yPlane, uint8_t *uPlane, uint8_t *vPlane,
                            int dstW, int dstH) {
@@ -4910,6 +4923,58 @@ class VideoEncoder::Impl {
 #endif
 
 #endif
+
+#if !defined(VERSUS_HAS_FFMPEG) && defined(_WIN32)
+// Test-only oracle for the fused NV12 kernel's parity gate.
+//
+// It exists so a test can compare against the conversion that ships instead of
+// against a second copy of the same coefficients: two implementations that
+// repeat each other's arithmetic can be wrong in the same way. The body is a
+// forwarding call to the conversion above; it computes nothing itself.
+//
+// VideoEncoder::Impl is a private nested class, so the bridge is a private
+// static member of VideoEncoder, defined after Impl's last partial definition.
+// Its instance is never initialised: convertBGRAtoNV12 reaches only the
+// aspect-fit rule and its own scratch buffer, so no encoder has to exist for the
+// oracle to answer.
+//
+// Guarded because convertBGRAtoNV12 is part of the Media Foundation backend: the
+// FFmpeg backend hands its frames to libswscale and has no copy of this
+// arithmetic to compare against. Building this bridge under that backend would
+// fail at link, so the wrapper below is a no-op there and leaves its output
+// untouched, which makes the parity test fail loudly instead.
+void VideoEncoder::testOnlyConvertBGRAtoNV12(const uint8_t *bgra,
+                                             int srcW,
+                                             int srcH,
+                                             std::size_t srcStride,
+                                             uint8_t *nv12,
+                                             int dstW,
+                                             int dstH) {
+    Impl impl;
+    impl.testOnlyConvertBGRAtoNV12(bgra, srcW, srcH, static_cast<int>(srcStride),
+                                   nv12, dstW, dstH);
+}
+#endif
+
+void testOnlyConvertBGRAtoNV12ForOracle(const uint8_t *bgra,
+                                        int srcW,
+                                        int srcH,
+                                        std::size_t srcStride,
+                                        uint8_t *nv12,
+                                        int dstW,
+                                        int dstH) {
+#if !defined(VERSUS_HAS_FFMPEG) && defined(_WIN32)
+    VideoEncoder::testOnlyConvertBGRAtoNV12(bgra, srcW, srcH, srcStride, nv12, dstW, dstH);
+#else
+    (void)bgra;
+    (void)srcW;
+    (void)srcH;
+    (void)srcStride;
+    (void)nv12;
+    (void)dstW;
+    (void)dstH;
+#endif
+}
 
 VideoEncoder::VideoEncoder() : impl_(std::make_unique<Impl>()) {}
 VideoEncoder::~VideoEncoder() { shutdown(); }

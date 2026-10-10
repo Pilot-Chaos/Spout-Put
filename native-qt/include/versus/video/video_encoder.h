@@ -225,6 +225,18 @@ class VideoEncoder {
     using PacketCallback = std::function<void(const EncodedPacket &)>;
     void setPacketCallback(PacketCallback cb) { packetCallback_ = std::move(cb); }
 
+    // Test-only bridge to Impl::convertBGRAtoNV12, for the fused kernel's
+    // parity oracle. Reached only by the test-only free function declared in
+    // tests/test_nv12_kernel.cpp and defined in video_encoder.cpp; it exists
+    // because Impl is private, so a free function cannot construct it directly.
+    static void testOnlyConvertBGRAtoNV12(const uint8_t *bgra,
+                                          int srcW,
+                                          int srcH,
+                                          std::size_t srcStride,
+                                          uint8_t *nv12,
+                                          int dstW,
+                                          int dstH);
+
   private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

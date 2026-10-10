@@ -547,6 +547,16 @@ if(VERSUS_BUILD_TESTS)
     add_test(NAME SbsAlphaPackTest COMMAND test_sbs_alpha_pack)
     versus_set_qt_test_environment(SbsAlphaPackTest)
 
+    # Gate: fused pack-and-convert arithmetic, compared byte for byte against
+    # the shipped two-pass path (packStraightAlphaSideBySideBgra plus the
+    # encoder's own convertBGRAtoNV12, reached through the test-only oracle
+    # hook in video_encoder.cpp)
+    add_executable(test_nv12_kernel tests/test_nv12_kernel.cpp)
+    set_target_properties(test_nv12_kernel PROPERTIES AUTOMOC ON)
+    target_link_libraries(test_nv12_kernel PRIVATE versus-lib Qt6::Test)
+    add_test(NAME Nv12KernelTest COMMAND test_nv12_kernel)
+    versus_set_qt_test_environment(Nv12KernelTest)
+
     # Gate: per-phase pipeline counters (pack vs convert split, size invariant,
     # and the residual rule that separates an idle slot from an untimed gap)
     add_executable(test_pipeline_diag tests/test_pipeline_diag.cpp)
