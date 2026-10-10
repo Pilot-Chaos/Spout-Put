@@ -20,6 +20,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <utility>
@@ -98,6 +99,19 @@ bool sendVp9FrameRtp(const std::shared_ptr<rtc::Track> &track,
     return true;
 }
 
+// Test-seam helper: walks a media chain from its head through the public
+// MediaHandler::next() and counts the SendPacer handlers in it.
+std::size_t sendPacerCountInChain(const std::shared_ptr<rtc::Track> &track) {
+    if (!track) return 0;
+    std::size_t count = 0;
+    auto handler = track->getMediaHandler();
+    while (handler) {
+        if (dynamic_cast<const SendPacer *>(handler.get()) != nullptr) ++count;
+        handler = handler->next();
+    }
+    return count;
+}
+
 std::string selectH264ProfileLevelId(int width, int height, int fps) {
     const int safeWidth = std::max(1, width);
     const int safeHeight = std::max(1, height);
@@ -162,6 +176,10 @@ struct WebRtcClient::Impl : std::enable_shared_from_this<WebRtcClient::Impl> {
         std::shared_ptr<rtc::RtpPacketizationConfig> videoRtpConfig;
         std::shared_ptr<rtc::RtpPacketizationConfig> alphaVideoRtpConfig;
         std::shared_ptr<rtc::RtpPacketizationConfig> audioRtpConfig;
+        // One pacer per paced chain, or null when that chain is not paced. Audio
+        // has no pacer field on purpose: it is never paced.
+        std::shared_ptr<SendPacer> videoPacer;
+        std::shared_ptr<SendPacer> alphaPacer;
 
         std::mutex descriptionMutex;
         std::string localDescription;
@@ -193,6 +211,19 @@ struct WebRtcClient::Impl : std::enable_shared_from_this<WebRtcClient::Impl> {
 
         void close() noexcept {
             if (closed.exchange(true, std::memory_order_acq_rel)) return;
+
+            // Release the paced backlog before anything the release touches is
+            // torn down. `drain` holds the pacer's mutex across the chain's
+            // terminal send and disabling takes that same mutex, so once this
+            // returns the queue is empty and no further packet can leave this
+            // transport's chain. Disabling releases rather than discards: teardown
+            // strands nothing.
+            try {
+                if (videoPacer) videoPacer->setEnabled(false);
+                if (alphaPacer) alphaPacer->setEnabled(false);
+            } catch (...) {
+                spdlog::debug("[WebRTC] Pacer disable during transport close raised an exception");
+            }
 
             try {
                 if (videoTrack) videoTrack->resetCallbacks();
@@ -245,6 +276,16 @@ struct WebRtcClient::Impl : std::enable_shared_from_this<WebRtcClient::Impl> {
     // generation alive until the operation using it has returned.
     mutable std::mutex transportMutex;
     std::shared_ptr<TransportState> transport;
+    // Declared after `transport` on purpose: members are destroyed in reverse
+    // declaration order, so the pacing thread is joined before the transport
+    // bundle whose chain callbacks and DTLS transport a drain can reach.
+    std::shared_ptr<PacerScheduler> pacerScheduler_;
+    // The pacing state a transport is built with, so a transport rebuilt by a
+    // renegotiation inherits it. Written under operationMutex, read at
+    // track-build time.
+    std::atomic<bool> sendPacingEnabled_{false};
+    std::atomic<int> sendPacingKbps_{0};
+
     std::recursive_mutex operationMutex;
     std::atomic<uint64_t> nextGeneration{0};
     std::atomic<uint64_t> activeGeneration{0};
@@ -297,6 +338,58 @@ struct WebRtcClient::Impl : std::enable_shared_from_this<WebRtcClient::Impl> {
     std::condition_variable callbackLifecycleCv;
     bool callbacksSuppressed = true;
     size_t callbacksInFlight = 0;
+
+    ~Impl() {
+        // Belt and braces over the declaration order of `pacerScheduler_`: join
+        // the pacing thread before any member is released.
+        stopPacingScheduler();
+    }
+
+    // Stops and joins the pacing thread. Only the controlling thread calls this --
+    // the paths that hold operationMutex -- because the scheduler's start() and
+    // stop() must not run concurrently with each other, and because a tick in
+    // flight holds a strong reference to a pacer that remove() would not take
+    // away. It waits for the drain already running, never for an interval.
+    void stopPacingScheduler() {
+        if (pacerScheduler_) pacerScheduler_->stop();
+    }
+
+    // Lazily creates the one pacing thread and registers a pacer with it. Called
+    // under operationMutex, so start()/stop() have a single controlling thread.
+    // Registration does not own the pacer: the scheduler holds a weak_ptr, and a
+    // pacer that dies with its transport simply expires.
+    void registerPacer(const std::shared_ptr<SendPacer> &pacer) {
+        if (!pacerScheduler_) pacerScheduler_ = std::make_shared<PacerScheduler>();
+        pacerScheduler_->add(pacer);
+        pacerScheduler_->start();
+    }
+
+    // The one place that decides whether a chain may be paced, and the only place
+    // a pacer is appended to one. VP9 is excluded: it is the one codec with no
+    // packetizer (the app hand-builds complete RTP packets in sendVp9FrameRtp and
+    // the chain is a bare NACK responder), so a pacer there would be handed whole
+    // encoded frames rather than RTP packets.
+    //
+    // The codec is an argument rather than a member read, so each call site names
+    // the codec its chain was actually built for: a mid-stream switch to VP9
+    // rebuilds the transport and drops the pacer with it.
+    std::shared_ptr<SendPacer> appendPacerIfEnabled(const std::shared_ptr<rtc::Track> &track,
+                                                    PeerConfig::VideoCodec codec) {
+        if (!track || codec == PeerConfig::VideoCodec::VP9) return {};
+        if (!sendPacingEnabled_.load(std::memory_order_acquire)) return {};
+
+        // Appended last, never prepended and never in place of the existing chain:
+        // the callback the chain hands to `outgoing` is its terminal send, so a
+        // pacer anywhere but the tail would strand every packet it later releases
+        // behind it, and a pacer ahead of the packetizer would be handed whole
+        // frames instead of RTP. RTCP is unaffected either way -- the SR reporter
+        // emits it through the chain's own send, which bypasses the queue.
+        auto pacer = std::make_shared<SendPacer>(
+            static_cast<double>(sendPacingKbps_.load(std::memory_order_acquire)));
+        track->chainMediaHandler(pacer);
+        registerPacer(pacer);
+        return pacer;
+    }
 
     static std::vector<const Impl *> &callbackStack() {
         static thread_local std::vector<const Impl *> stack;
@@ -730,12 +823,16 @@ struct WebRtcClient::Impl : std::enable_shared_from_this<WebRtcClient::Impl> {
             // without discarding the entire independently decodable frame.
             track->setMediaHandler(std::make_shared<rtc::RtcpNackResponder>());
         }
+        // After the chain is complete, and only for a codec that has a
+        // packetizer. See appendPacerIfEnabled for why the position matters.
+        auto pacer = appendPacerIfEnabled(track, codec);
         const bool open = track->isOpen();
         {
             std::lock_guard<std::mutex> lock(target->videoSendMutex);
             target->videoTrack = std::move(track);
             target->videoRtpConfig = std::move(rtpConfig);
             target->videoPacketizer = std::move(packetizer);
+            target->videoPacer = std::move(pacer);
         }
         target->hasVideoSection = true;
         target->videoTrackOpen.store(open, std::memory_order_release);
@@ -774,12 +871,19 @@ struct WebRtcClient::Impl : std::enable_shared_from_this<WebRtcClient::Impl> {
         auto rtpConfig = std::make_shared<rtc::RtpPacketizationConfig>(
             target->alphaVideoSsrc, "gamecapture-alpha", kAlphaVideoPayloadType, kVideoClockRate);
         track->setMediaHandler(std::make_shared<rtc::RtcpNackResponder>());
+        // Alpha is built as a VP9 chain above -- the description advertises VP9
+        // and sendAlphaVideo hand-builds its RTP -- so the codec gate declines to
+        // pace it and alphaPacer stays null. The codec is passed in rather than
+        // assumed so that a future packetized alpha codec is paced from here
+        // without a second place to change.
+        auto pacer = appendPacerIfEnabled(track, PeerConfig::VideoCodec::VP9);
         const bool open = track->isOpen();
         {
             std::lock_guard<std::mutex> lock(target->alphaVideoSendMutex);
             target->alphaVideoTrack = std::move(track);
             target->alphaVideoRtpConfig = std::move(rtpConfig);
             target->alphaVideoPacketizer.reset();
+            target->alphaPacer = std::move(pacer);
         }
         target->hasAlphaSection = true;
         target->alphaVideoTrackOpen.store(open, std::memory_order_release);
@@ -998,6 +1102,10 @@ bool WebRtcClient::initialize(const PeerConfig &config) {
     {
         std::lock_guard<std::recursive_mutex> operationLock(impl_->operationMutex);
         impl_->shutdownRequested = false;
+        // initialize() is authoritative for the pacing configuration; the atomics
+        // also carry the current state to every transport built later.
+        impl_->sendPacingEnabled_.store(config.enableSendPacing, std::memory_order_release);
+        impl_->sendPacingKbps_.store(config.sendPacingKbps, std::memory_order_release);
         impl_->configuredVideoCodec = config.videoCodec;
         impl_->enableAlphaTrack = config.enableAlphaTrack;
         impl_->reserveAlphaTrack = config.reserveAlphaTrack;
@@ -1032,6 +1140,11 @@ void WebRtcClient::shutdown() {
     {
         std::lock_guard<std::recursive_mutex> operationLock(impl_->operationMutex);
         impl_->shutdownRequested = true;
+        // Stop and join the pacing thread before the transport its drains run
+        // through is released. The tick's snapshot holds a strong reference to a
+        // pacer, so dropping the transport pointer would not by itself stop a
+        // drain already in flight.
+        impl_->stopPacingScheduler();
         retired = impl_->swapTransport({}, ConnectionState::Closed);
     }
     // A send or callback that already captured this generation keeps it alive;
@@ -1599,6 +1712,156 @@ bool WebRtcClient::hasConfiguredAudioTrack() const {
     if (!target || !impl_->isCurrentTransport(target)) return false;
     std::lock_guard<std::mutex> lock(target->audioSendMutex);
     return static_cast<bool>(target->audioTrack);
+}
+
+void WebRtcClient::setSendPacingEnabled(bool enabled, int kbps) {
+    std::lock_guard<std::recursive_mutex> operationLock(impl_->operationMutex);
+    if (kbps > 0) impl_->sendPacingKbps_.store(kbps, std::memory_order_release);
+    impl_->sendPacingEnabled_.store(enabled, std::memory_order_release);
+
+    // Only the current transport has pacers. A retired transport's pacers were
+    // disabled by its close(), and a transport built later reads the atomics set
+    // above, so there is nothing else to walk.
+    auto target = impl_->transportSnapshot();
+    if (!target) return;
+
+    std::shared_ptr<SendPacer> video;
+    std::shared_ptr<SendPacer> alpha;
+    {
+        std::lock_guard<std::mutex> lock(target->videoSendMutex);
+        video = target->videoPacer;
+    }
+    {
+        std::lock_guard<std::mutex> lock(target->alphaVideoSendMutex);
+        alpha = target->alphaPacer;
+    }
+
+    const double rate =
+        static_cast<double>(impl_->sendPacingKbps_.load(std::memory_order_acquire));
+    for (const auto &pacer : {video, alpha}) {
+        if (!pacer) continue;
+        pacer->setKbps(rate);
+        // A disable releases the queue inside setEnabled. An enable finds it
+        // empty already: nothing is stranded either way.
+        pacer->setEnabled(enabled);
+    }
+
+    if (enabled && impl_->pacerScheduler_ && (video || alpha)) {
+        impl_->pacerScheduler_->start();
+    }
+}
+
+bool WebRtcClient::sendPacingEnabled() const {
+    return impl_->sendPacingEnabled_.load(std::memory_order_acquire);
+}
+
+SendPacerStats WebRtcClient::sendPacingStats() const {
+    // The counters are cumulative for the life of each pacer, so this reports the
+    // pacers of the current transport only: a retired generation's pacer is
+    // destroyed with its transport. See send_pacer.h for what each counter means
+    // -- in particular sendFailures counts failed send attempts, not failed
+    // outgoing calls, and so is not the same quantity as the app's
+    // videoSendFailures_.
+    SendPacerStats total;
+    auto target = impl_->transportSnapshot();
+    if (!target || !impl_->isCurrentTransport(target)) return total;
+
+    std::shared_ptr<SendPacer> video;
+    std::shared_ptr<SendPacer> alpha;
+    {
+        std::lock_guard<std::mutex> lock(target->videoSendMutex);
+        video = target->videoPacer;
+    }
+    {
+        std::lock_guard<std::mutex> lock(target->alphaVideoSendMutex);
+        alpha = target->alphaPacer;
+    }
+
+    const auto accumulate = [&total](const std::shared_ptr<SendPacer> &pacer) {
+        if (!pacer) return;
+        const SendPacerStats stats = pacer->stats();
+        total.queuedPackets += stats.queuedPackets;
+        total.queuedBytes += stats.queuedBytes;
+        total.releasedPackets += stats.releasedPackets;
+        total.overflowPackets += stats.overflowPackets;
+        total.droppedPackets += stats.droppedPackets;
+        total.sendFailures += stats.sendFailures;
+    };
+    accumulate(video);
+    accumulate(alpha);
+    return total;
+}
+
+bool WebRtcClient::videoPacerEnabledForTesting() const {
+    auto target = impl_->transportSnapshot();
+    if (!target || !impl_->isCurrentTransport(target)) return false;
+    std::lock_guard<std::mutex> lock(target->videoSendMutex);
+    return target->videoPacer && target->videoPacer->enabled();
+}
+
+std::size_t WebRtcClient::pacerCountForTesting() const {
+    auto target = impl_->transportSnapshot();
+    if (!target || !impl_->isCurrentTransport(target)) return 0;
+    std::size_t count = 0;
+    {
+        std::lock_guard<std::mutex> lock(target->videoSendMutex);
+        if (target->videoPacer) ++count;
+    }
+    {
+        std::lock_guard<std::mutex> lock(target->alphaVideoSendMutex);
+        if (target->alphaPacer) ++count;
+    }
+    return count;
+}
+
+bool WebRtcClient::videoChainEndsWithPacerForTesting() const {
+    auto target = impl_->transportSnapshot();
+    if (!target || !impl_->isCurrentTransport(target)) return false;
+
+    std::shared_ptr<rtc::Track> track;
+    std::shared_ptr<SendPacer> pacer;
+    {
+        std::lock_guard<std::mutex> lock(target->videoSendMutex);
+        track = target->videoTrack;
+        pacer = target->videoPacer;
+    }
+    if (!track || !pacer) return false;
+
+    auto head = track->getMediaHandler();
+    if (!head) return false;
+    // last() walks next() from the head, so a tail match proves this pacer is
+    // reachable from the chain's first handler rather than merely constructed
+    // beside it; the head check and the count prove the pacer was appended to the
+    // chain exactly once instead of replacing it or being added twice.
+    return head->last().get() == pacer.get() && head.get() != pacer.get() &&
+        sendPacerCountInChain(track) == 1;
+}
+
+bool WebRtcClient::audioChainContainsPacerForTesting() const {
+    auto target = impl_->transportSnapshot();
+    if (!target || !impl_->isCurrentTransport(target)) return false;
+    std::shared_ptr<rtc::Track> track;
+    {
+        std::lock_guard<std::mutex> lock(target->audioSendMutex);
+        track = target->audioTrack;
+    }
+    return sendPacerCountInChain(track) != 0;
+}
+
+bool WebRtcClient::alphaChainContainsPacerForTesting() const {
+    auto target = impl_->transportSnapshot();
+    if (!target || !impl_->isCurrentTransport(target)) return false;
+    std::shared_ptr<rtc::Track> track;
+    {
+        std::lock_guard<std::mutex> lock(target->alphaVideoSendMutex);
+        track = target->alphaVideoTrack;
+    }
+    return sendPacerCountInChain(track) != 0;
+}
+
+void WebRtcClient::pauseSendPacingForTesting() {
+    std::lock_guard<std::recursive_mutex> operationLock(impl_->operationMutex);
+    impl_->stopPacingScheduler();
 }
 
 SelectedIcePath WebRtcClient::selectedIcePath() const {

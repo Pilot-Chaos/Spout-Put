@@ -10,6 +10,7 @@
 #include <rtc/common.hpp>
 
 #include "versus/webrtc/ice_config.h"
+#include "versus/webrtc/send_pacer.h"
 
 namespace versus::webrtc {
 
@@ -47,6 +48,15 @@ struct PeerConfig {
     int videoWidth = 1920;
     int videoHeight = 1080;
     int videoFps = 60;
+    // Pace the outgoing video and alpha chains. Off by default: with pacing off
+    // no pacer is constructed at all, so the send path is exactly the one that
+    // shipped before this feature. Audio is never paced, whatever this says.
+    bool enableSendPacing = false;
+    // The pacer's rate in kbps, exactly as sendPacingKbps() computes it (see
+    // pacing_policy.h). The client does not re-derive it: the rate depends on
+    // encoder configuration this layer does not own. A pacer left at zero does
+    // not stall and does not pace -- it releases every packet unpaced.
+    int sendPacingKbps = 0;
 };
 
 enum class ConnectionState {
@@ -113,6 +123,21 @@ class WebRtcClient {
     void setDataChannelStateCallback(DataChannelStateCallback cb);
     MediaPlanChange ensureMediaTracks(bool enableVideo, bool enableAudio, bool enableAlpha);
 
+    // Turn send pacing on or off for the current video and alpha chains, and set
+    // the rate in kbps. Pacing is off until PeerConfig::enableSendPacing or this
+    // call says otherwise; turning it off releases everything still queued rather
+    // than stranding it, so mid-stream disable never costs a packet.
+    //
+    // The stored state is inherited by transports built later, so a renegotiation
+    // keeps pacing; a pacer is only ever installed on a codec that has a
+    // packetizer, which excludes VP9. A kbps argument of zero or less keeps the
+    // rate that is already configured.
+    void setSendPacingEnabled(bool enabled, int kbps);
+    bool sendPacingEnabled() const;
+    // Depth and counters with the video and alpha pacers summed. Zeros when the
+    // current transport has no pacer, and always zeros while pacing is off.
+    SendPacerStats sendPacingStats() const;
+
     bool sendVideo(const EncodedVideoPacket &packet);
     bool sendAlphaVideo(const EncodedVideoPacket &packet);
     bool sendAudio(const EncodedAudioPacket &packet);
@@ -147,6 +172,27 @@ class WebRtcClient {
                                                   uint64_t transportGeneration);
     std::size_t callbacksInFlightForTesting() const;
     std::pair<uint16_t, uint16_t> vp9SequenceNumbersForTesting() const;
+
+    // Send-pacing seams for WebRtcClientTestAccess. Impl and TransportState are
+    // defined in webrtc_client.cpp, so a friend class in the tests can only reach
+    // them through these.
+    bool videoPacerEnabledForTesting() const;
+    std::size_t pacerCountForTesting() const;
+    // Structural: walks the video chain from its head through MediaHandler::next()
+    // to last(), and is true only when that chain contains exactly one pacer and
+    // this transport's pacer is its tail. Proves the pacer was appended to the
+    // chain rather than constructed beside it, put in place of it, or appended
+    // twice.
+    bool videoChainEndsWithPacerForTesting() const;
+    // The video chain's counterpart for audio, which must never carry a pacer.
+    bool audioChainContainsPacerForTesting() const;
+    // And for the alpha chain, which is VP9 by construction and so must never
+    // carry one either.
+    bool alphaChainContainsPacerForTesting() const;
+    // Stops the pacing thread so a test can assert queue depth without racing a
+    // tick. Only a test calls it, from the thread that would otherwise drive the
+    // scheduler's start/stop.
+    void pauseSendPacingForTesting();
 
     struct Impl;
     // libdatachannel callbacks can finish after a transport has been retired.

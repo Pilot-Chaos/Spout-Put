@@ -16,6 +16,7 @@
 #include <nlohmann/json.hpp>
 
 #include "versus/webrtc/webrtc_client.h"
+#include "versus/webrtc/send_pacer.h"
 #include "versus/app/versus_app.h"
 
 namespace versus::webrtc {
@@ -76,6 +77,36 @@ class WebRtcClientTestAccess {
                                                bool open,
                                                uint64_t generation) {
         client.invokeDataChannelStateCallbackForTesting(open, generation);
+    }
+
+    // Send-pacing seams. Each one forwards to a private seam on WebRtcClient,
+    // because Impl and TransportState are defined in webrtc_client.cpp and this
+    // file only sees the header.
+    static bool videoPacerEnabled(const WebRtcClient &client) {
+        return client.videoPacerEnabledForTesting();
+    }
+
+    static std::size_t pacerCount(const WebRtcClient &client) {
+        return client.pacerCountForTesting();
+    }
+
+    static bool videoChainEndsWithPacer(WebRtcClient &client) {
+        return client.videoChainEndsWithPacerForTesting();
+    }
+
+    static bool audioChainContainsPacer(WebRtcClient &client) {
+        return client.audioChainContainsPacerForTesting();
+    }
+
+    static bool alphaChainContainsPacer(WebRtcClient &client) {
+        return client.alphaChainContainsPacerForTesting();
+    }
+
+    // Stops the pacing thread. The queue-depth assertions that use this must not
+    // race a 5 ms tick that would release the packet just queued; what they are
+    // asserting is that the pacer intercepted it, not that the thread ran.
+    static void pauseSendPacing(WebRtcClient &client) {
+        client.pauseSendPacingForTesting();
     }
 };
 
@@ -918,6 +949,14 @@ class TestWebRtcClient : public QObject {
     void testVp9AlphaOfferUsesPluginDualTrackContract();
     void testAlphaMlineOrderSurvivesResetAndCodecFallback();
     void testReservedAlphaIsInactiveUntilCapability();
+    void testSendPacingInsertsAPacerAtTheEndOfTheVideoChain();
+    void testSendPacingLeavesAudioUnpaced();
+    void testSendPacingIsStickyAcrossTransportGenerations();
+    void testQueuedPacketIsNotSentInlineWhileEnabled();
+    void testMidStreamDisableReleasesTheQueue();
+    void testPacingOffIsTheCurrentBehaviour();
+    void testTeardownWithQueuedPacketsDoesNotStrand();
+    void testSendPacingIsNotInstalledForVp9();
     void testSharedBitrateDoesNotSuspendCurrentRoute();
     void testAlphaCapabilityRequiresExactPluginField_data();
     void testAlphaCapabilityRequiresExactPluginField();
@@ -1044,6 +1083,25 @@ versus::webrtc::PeerConfig alphaPeerConfig() {
     return config;
 }
 
+versus::webrtc::PeerConfig pacingPeerConfig(bool enableSendPacing, int kbps = 15000) {
+    versus::webrtc::PeerConfig config;
+    config.enableDataChannel = true;
+    config.iceMode = versus::webrtc::IceMode::HostOnly;
+    config.enableSendPacing = enableSendPacing;
+    config.sendPacingKbps = kbps;
+    return config;
+}
+
+// Annex-B start code plus one IDR NAL header, padded out. The H264 packetizer
+// turns this into exactly one RTP packet, so the pacer's queue depth is
+// unambiguous, and the packet is far below the latency bound at 15000 kbps, so
+// it stays queued rather than overflowing.
+versus::webrtc::EncodedVideoPacket pacingVideoPacket() {
+    std::vector<uint8_t> payload{0x00, 0x00, 0x00, 0x01, 0x65};
+    payload.resize(64, 0x00);
+    return versus::webrtc::EncodedVideoPacket{std::move(payload), 1000, true};
+}
+
 template <typename Predicate>
 bool waitUntil(Predicate &&predicate,
                std::chrono::milliseconds timeout,
@@ -1054,6 +1112,75 @@ bool waitUntil(Predicate &&predicate,
         std::this_thread::sleep_for(pollInterval);
     }
     return predicate();
+}
+
+// A negotiated H264 loopback pair, built the way
+// testConcurrentSendResetAndShutdownCompletes builds one.
+//
+// A queue-depth assertion cannot be made through a track with no DTLS transport.
+// Track::outgoing does run the handler chain before it touches the transport, but
+// the chain's SR reporter emits its first sender report through the chain's own
+// send (rtcpsrreporter.cpp:66, before the pacer, because the pacer is appended
+// last), and Track::transportSend throws "Track is not open" while no DTLS
+// transport is attached. That throw aborts the chain before the pacer is reached,
+// so the packet never reaches the queue. Negotiating a real pair removes the
+// throw, and the tests then drive WebRtcClient::sendVideo, the production path.
+struct PacedLoopback {
+    std::shared_ptr<versus::webrtc::WebRtcClient> offerer =
+        std::make_shared<versus::webrtc::WebRtcClient>();
+    std::shared_ptr<versus::webrtc::WebRtcClient> answerer =
+        std::make_shared<versus::webrtc::WebRtcClient>();
+    bool negotiated = false;
+
+    void shutdown() {
+        offerer->shutdown();
+        answerer->shutdown();
+    }
+};
+
+PacedLoopback negotiatePacedLoopback(bool enableSendPacing = true) {
+    PacedLoopback pair;
+    std::weak_ptr<versus::webrtc::WebRtcClient> weakOfferer = pair.offerer;
+    std::weak_ptr<versus::webrtc::WebRtcClient> weakAnswerer = pair.answerer;
+    pair.offerer->setIceCandidateCallback(
+        [weakAnswerer](const std::string &candidate,
+                       const std::string &mid,
+                       int mlineIndex,
+                       uint64_t) {
+            if (auto answerer = weakAnswerer.lock()) {
+                answerer->addRemoteCandidate(candidate, mid, mlineIndex);
+            }
+        });
+    pair.answerer->setIceCandidateCallback(
+        [weakOfferer](const std::string &candidate,
+                      const std::string &mid,
+                      int mlineIndex,
+                      uint64_t) {
+            if (auto offerer = weakOfferer.lock()) {
+                offerer->addRemoteCandidate(candidate, mid, mlineIndex);
+            }
+        });
+
+    auto offererConfig = pacingPeerConfig(enableSendPacing);
+    offererConfig.initialVideo = true;
+    auto answererConfig = pacingPeerConfig(false);
+    answererConfig.initialVideo = false;
+    if (!pair.offerer->initialize(offererConfig) || !pair.answerer->initialize(answererConfig)) {
+        return pair;
+    }
+
+    const std::string offer = pair.offerer->createOffer();
+    const std::string answer =
+        offer.empty() ? std::string{} : pair.answerer->createAnswer(offer);
+    if (answer.empty() || !pair.offerer->setRemoteDescription(answer, "answer")) {
+        return pair;
+    }
+
+    pair.negotiated = waitUntil(
+        [&pair]() { return pair.offerer->hasActiveVideoTrack(); },
+        std::chrono::seconds(8),
+        std::chrono::milliseconds(10));
+    return pair;
 }
 
 // std::future returned by std::async blocks in its destructor. That behavior
@@ -1319,6 +1446,206 @@ void TestWebRtcClient::testReservedAlphaIsInactiveUntilCapability() {
     verifyCanonicalAlphaSections(reset, "inactive reset");
     QVERIFY(alphaSection(reset).find("a=inactive") != std::string::npos);
     client.shutdown();
+}
+
+void TestWebRtcClient::testSendPacingInsertsAPacerAtTheEndOfTheVideoChain() {
+    using Access = versus::webrtc::WebRtcClientTestAccess;
+    versus::webrtc::WebRtcClient client;
+    QVERIFY(client.initialize(pacingPeerConfig(true)));
+    QVERIFY(client.ensureMediaTracks(true, false, false).changed);
+
+    QVERIFY2(Access::videoPacerEnabled(client),
+             "The transport was built with pacing on but has no enabled pacer");
+    QCOMPARE(Access::pacerCount(client), std::size_t{1});
+    QVERIFY2(Access::videoChainEndsWithPacer(client),
+             "The pacer is not the single tail of the video media chain");
+
+    client.shutdown();
+}
+
+void TestWebRtcClient::testSendPacingLeavesAudioUnpaced() {
+    using Access = versus::webrtc::WebRtcClientTestAccess;
+    versus::webrtc::WebRtcClient client;
+    QVERIFY(client.initialize(pacingPeerConfig(true)));
+    QVERIFY(client.ensureMediaTracks(true, true, false).changed);
+
+    // pacerCount counts the fields this client fills for a paced transport, so on
+    // its own it cannot see a pacer someone added to the audio chain: there is no
+    // audio pacer field to become non-null. The chain walk is what makes "never
+    // pace audio" observable, and both are asserted.
+    QCOMPARE(Access::pacerCount(client), std::size_t{1});
+    QVERIFY2(!Access::audioChainContainsPacer(client),
+             "The audio chain gained a pacer: audio must never be paced");
+
+    client.shutdown();
+}
+
+void TestWebRtcClient::testSendPacingIsStickyAcrossTransportGenerations() {
+    using Access = versus::webrtc::WebRtcClientTestAccess;
+    versus::webrtc::WebRtcClient client;
+    QVERIFY(client.initialize(pacingPeerConfig(true)));
+    QVERIFY(client.ensureMediaTracks(true, false, false).changed);
+    QVERIFY(Access::videoChainEndsWithPacer(client));
+
+    QVERIFY(client.resetPeerConnection(true, false, false));
+
+    // The rebuilt transport inherits the stored pacing state, and the chain it
+    // built must carry exactly one pacer rather than a duplicate appended to a
+    // chain that already had one.
+    QVERIFY2(Access::videoPacerEnabled(client),
+             "The rebuilt transport inherited the pacing flag but has no enabled pacer");
+    QCOMPARE(Access::pacerCount(client), std::size_t{1});
+    QVERIFY2(Access::videoChainEndsWithPacer(client),
+             "The rebuilt video chain does not end in exactly one pacer");
+
+    client.shutdown();
+}
+
+void TestWebRtcClient::testQueuedPacketIsNotSentInlineWhileEnabled() {
+    using Access = versus::webrtc::WebRtcClientTestAccess;
+    auto pair = negotiatePacedLoopback();
+    QVERIFY2(pair.negotiated, "The paced loopback pair never opened a video transport");
+    // Determinism: a tick would release the packet we are about to queue, and the
+    // assertion below is about the pacer intercepting it, not about the thread.
+    Access::pauseSendPacing(*pair.offerer);
+
+    QVERIFY(pair.offerer->sendVideo(pacingVideoPacket()));
+
+    const auto stats = pair.offerer->sendPacingStats();
+    QCOMPARE(stats.queuedPackets, uint64_t{1});
+    QCOMPARE(stats.releasedPackets, uint64_t{0});
+    QCOMPARE(stats.overflowPackets, uint64_t{0});
+    QCOMPARE(stats.droppedPackets, uint64_t{0});
+
+    pair.shutdown();
+}
+
+void TestWebRtcClient::testMidStreamDisableReleasesTheQueue() {
+    using Access = versus::webrtc::WebRtcClientTestAccess;
+    auto pair = negotiatePacedLoopback();
+    QVERIFY2(pair.negotiated, "The paced loopback pair never opened a video transport");
+    Access::pauseSendPacing(*pair.offerer);
+    QVERIFY(pair.offerer->sendVideo(pacingVideoPacket()));
+    QCOMPARE(pair.offerer->sendPacingStats().queuedPackets, uint64_t{1});
+
+    pair.offerer->setSendPacingEnabled(false, 15000);
+
+    QVERIFY2(!pair.offerer->sendPacingEnabled(), "setSendPacingEnabled(false) did not take");
+    const auto stats = pair.offerer->sendPacingStats();
+    QCOMPARE(stats.queuedPackets, uint64_t{0});
+    QCOMPARE(stats.releasedPackets, uint64_t{1});
+    QCOMPARE(stats.overflowPackets, uint64_t{0});
+    QCOMPARE(stats.droppedPackets, uint64_t{0});
+
+    pair.shutdown();
+}
+
+void TestWebRtcClient::testPacingOffIsTheCurrentBehaviour() {
+    using Access = versus::webrtc::WebRtcClientTestAccess;
+    auto pair = negotiatePacedLoopback(false);
+    QVERIFY2(pair.negotiated, "The unpaced loopback pair never opened a video transport");
+
+    // Pacing off constructs no pacer at all: no queue, no counters, no thread, in
+    // the video chain or anywhere else. The send below therefore takes the path
+    // that shipped before this feature -- straight out through the transport --
+    // and the stats read can only report zeros.
+    QCOMPARE(Access::pacerCount(*pair.offerer), std::size_t{0});
+    QVERIFY(!Access::videoChainEndsWithPacer(*pair.offerer));
+    QVERIFY(!Access::audioChainContainsPacer(*pair.offerer));
+    QVERIFY(!Access::alphaChainContainsPacer(*pair.offerer));
+    QVERIFY(!pair.offerer->sendPacingEnabled());
+
+    QVERIFY(pair.offerer->sendVideo(pacingVideoPacket()));
+
+    const auto stats = pair.offerer->sendPacingStats();
+    QCOMPARE(stats.queuedPackets, uint64_t{0});
+    QCOMPARE(stats.queuedBytes, uint64_t{0});
+    QCOMPARE(stats.releasedPackets, uint64_t{0});
+    QCOMPARE(stats.overflowPackets, uint64_t{0});
+    QCOMPARE(stats.droppedPackets, uint64_t{0});
+    QCOMPARE(stats.sendFailures, uint64_t{0});
+
+    pair.shutdown();
+}
+
+void TestWebRtcClient::testTeardownWithQueuedPacketsDoesNotStrand() {
+    using Access = versus::webrtc::WebRtcClientTestAccess;
+    auto pair = negotiatePacedLoopback();
+    QVERIFY2(pair.negotiated, "The paced loopback pair never opened a video transport");
+    // The pacing thread is deliberately left running: the hazard this case covers
+    // is a teardown racing a drain, so the packet may still be queued or may
+    // already have been released when the reset starts.
+    QVERIFY(pair.offerer->sendVideo(pacingVideoPacket()));
+
+    const auto started = std::chrono::steady_clock::now();
+    QVERIFY(pair.offerer->resetPeerConnection(true, false, false));
+    const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - started).count();
+    QVERIFY2(elapsedMs < 5000,
+             qPrintable(QString("Teardown with a queued packet took %1 ms").arg(elapsedMs)));
+
+    // Still usable, and the replacement transport inherited pacing. The counters
+    // of the pacer that was torn down are deliberately not read: it is destroyed
+    // with its transport, and its queued packet was released by close() rather
+    // than stranded.
+    QVERIFY(Access::videoPacerEnabled(*pair.offerer));
+    QCOMPARE(Access::pacerCount(*pair.offerer), std::size_t{1});
+    QVERIFY(Access::videoChainEndsWithPacer(*pair.offerer));
+    QVERIFY(pair.offerer->hasConfiguredVideoTrack());
+
+    pair.shutdown();
+}
+
+void TestWebRtcClient::testSendPacingIsNotInstalledForVp9() {
+    using Access = versus::webrtc::WebRtcClientTestAccess;
+    {
+        // A VP9 primary with pacing on, alpha enabled: neither the video chain nor
+        // the alpha chain may gain a pacer, and a renegotiation must keep it that
+        // way rather than inheriting one from the sticky pacing flag.
+        versus::webrtc::WebRtcClient client;
+        auto config = pacingPeerConfig(true);
+        config.videoCodec = versus::webrtc::PeerConfig::VideoCodec::VP9;
+        config.enableAlphaTrack = true;
+        QVERIFY(client.initialize(config));
+        QVERIFY(client.ensureMediaTracks(true, true, true).changed);
+
+        QCOMPARE(Access::pacerCount(client), std::size_t{0});
+        QVERIFY(!Access::videoChainEndsWithPacer(client));
+        QVERIFY2(!Access::audioChainContainsPacer(client),
+                 "The audio chain gained a pacer in the VP9 case");
+        QVERIFY2(!Access::alphaChainContainsPacer(client),
+                 "The VP9 alpha chain gained a pacer in the VP9 case");
+        QVERIFY(client.resetPeerConnection(true, true, true));
+        QCOMPARE(Access::pacerCount(client), std::size_t{0});
+        QVERIFY(!Access::videoChainEndsWithPacer(client));
+
+        client.shutdown();
+    }
+    {
+        // An H264 primary with the alpha track enabled: the alpha chain is VP9 by
+        // construction, so it stays unpaced and the count stays at one.
+        versus::webrtc::WebRtcClient client;
+        QVERIFY(client.initialize(pacingPeerConfig(true)));
+        client.setVideoCodec(versus::webrtc::PeerConfig::VideoCodec::H264, true);
+        QVERIFY(client.resetPeerConnection(true, true, true));
+
+        QCOMPARE(Access::pacerCount(client), std::size_t{1});
+        QVERIFY(Access::videoChainEndsWithPacer(client));
+        QVERIFY2(!Access::alphaChainContainsPacer(client),
+                 "The VP9 alpha chain gained a pacer beside an H264 primary");
+
+        // A mid-stream switch to VP9 rebuilds the transport from the stored codec.
+        // The pacer must be dropped on the rebuilt chain even though the sticky
+        // pacing flag is still on.
+        client.setVideoCodec(versus::webrtc::PeerConfig::VideoCodec::VP9, true);
+        QVERIFY(client.resetPeerConnection(true, true, true));
+
+        QCOMPARE(Access::pacerCount(client), std::size_t{0});
+        QVERIFY2(!Access::videoChainEndsWithPacer(client),
+                 "A transport rebuilt for VP9 still carries the pacer");
+
+        client.shutdown();
+    }
 }
 
 void TestWebRtcClient::testAlphaCapabilityRequiresExactPluginField_data() {
