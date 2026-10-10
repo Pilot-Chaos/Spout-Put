@@ -82,26 +82,30 @@ class GpuAlphaPacker {
     // a second device: a texture is only usable by the device that made it.
     ID3D11Device *device() const { return device_.Get(); }
 
-    // The packed NV12 output for the last successful pack, as an R8_UINT
-    // texture of width 2W and height H + H/2 whose rows concatenate to exactly
-    // the byte layout of the NV12 frame (row y is packed luma row y; row H + c
-    // is packed chroma row c). It carries BIND_SHADER_RESOURCE so an encoder or
-    // a blit can read it.
+    // The packed NV12 output for the last successful pack: a real
+    // DXGI_FORMAT_NV12 resource, 2W wide, carrying BIND_SHADER_RESOURCE so an
+    // encoder can take it directly.
     //
-    // R8_UINT rather than R8_UNORM because the shader's UAV is a
-    // RWTexture2D<uint>: the view's resource return type has to match, and a
-    // mismatch is silent outside the debug layer - the driver drops every write
-    // and the dispatch still returns success. The bytes are identical either
-    // way, one byte per texel.
-    //
-    // It is NOT a DXGI_FORMAT_NV12 resource. That format cannot carry a UAV in
-    // D3D11 - CreateUnorderedAccessView rejects typed planar formats at every
-    // feature level - so a dispatch can never write one, and this single-R8
-    // layout is what the write path can actually produce. An encoder hand-off
-    // would therefore need one GPU-to-GPU repack, not zero; see the task report.
+    // This is the zero-repack hand-off the texture-accessor requirement exists
+    // for. It is written through two PLANE-SPECIFIC UAVs - an R8 view is the
+    // luminance plane and an R8G8 view at half width and height is the
+    // chrominance plane - because D3D11 has no plane index (`PlaneSlice` appears
+    // nowhere in d3d11.h; it is D3D12-only) and a view whose format is NV12 is
+    // rejected with E_INVALIDARG. R8_UINT/R8G8_UINT rather than UNORM because the
+    // shader's UAVs are RWTexture2D<uint> and RWTexture2D<uint2>: a view whose
+    // resource return type does not match is silently dropped by the driver
+    // outside the debug layer.
     //
     // Borrowed, not owned; null before the first successful pack.
     ID3D11Texture2D *outputTexture() const { return outputTexture_.Get(); }
+
+    // The resource's height, which is the packed height ROUNDED UP TO EVEN. An
+    // NV12 resource requires BOTH dimensions even, so an odd packed height costs
+    // one extra luma row and one extra chroma row. Those rows are not part of the
+    // frame: `lastBytesOut()` stays packedNv12Bytes() and the readback drops them,
+    // but a consumer sizing a copy from this accessor must not assume the
+    // resource is H rows tall.
+    int outputResourceHeight() const { return resourceHeight_; }
 
     // Per-phase timings of the last successful pack, in microseconds, for
     // versus::diag instrumentation.
@@ -155,7 +159,12 @@ class GpuAlphaPacker {
     Microsoft::WRL::ComPtr<ID3D11Buffer> sourceBuffer_;
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> sourceView_;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> outputTexture_;
-    Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> outputView_;
+    // Two PLANE-SPECIFIC views over the one NV12 resource: an R8 view is the
+    // luminance plane and an R8G8 view at half width and height is the
+    // chrominance plane. D3D11 has no plane index field, so the view format is
+    // what selects the plane.
+    Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> lumaView_;
+    Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> chromaView_;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> stagingTexture_;
     Microsoft::WRL::ComPtr<ID3D11Query> disjointQuery_;
     Microsoft::WRL::ComPtr<ID3D11Query> beginQuery_;
@@ -171,10 +180,17 @@ class GpuAlphaPacker {
     std::size_t sourceStride_ = 0;
     int outputWidth_ = 0;
     int outputHeight_ = 0;
+    // The NV12 resource's height, which is the packed height rounded up to even.
+    int resourceHeight_ = 0;
     // Scratch for the readback, so no frame allocates. It is deliberately not
     // the caller's buffer: `nv12Out` is touched exactly once, at the end, which
     // is what keeps a failed pack from modifying it.
     std::vector<uint8_t> stagingBytes_;
+    // The frame itself, `packedBytes_` long, taken from stagingBytes_.
+    std::vector<uint8_t> stagingFrame_;
+    // The packed NV12 frame's exact size, which is what the caller receives and
+    // what the diag line's byte invariant is checked against.
+    std::size_t packedBytes_ = 0;
     int64_t lastUploadUs_ = 0;
     int64_t lastDispatchUs_ = 0;
     int64_t lastReadbackUs_ = 0;

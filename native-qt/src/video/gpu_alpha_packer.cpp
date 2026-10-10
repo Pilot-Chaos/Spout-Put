@@ -55,18 +55,55 @@ cbuffer PackConstants : register(b0) {
 };
 
 ByteAddressBuffer packedSource : register(t0);
-// R8_UINT, matching the R8_UINT resource bound to slot 0. A UINT-returning UAV
-// against an R8_UNORM view is a resource-type mismatch: D3D11 reports it only
-// through the debug layer, and the driver drops every write without failing the
-// dispatch, which reads as an output that is silently all zero.
-RWTexture2D<uint> packedDest : register(u0);
+// The output is ONE DXGI_FORMAT_NV12 resource, written through two
+// PLANE-SPECIFIC views. The plane is selected by the view's FORMAT, because
+// D3D11 has no plane index: PlaneSlice appears nowhere in d3d11.h (it is
+// D3D12-only) and D3D11_UNORDERED_ACCESS_VIEW_DESC carries only Format and
+// ViewDimension. An NV12-format view is rejected with E_INVALIDARG, so R8 and
+// R8G8 are not a workaround - they are the documented way to address the planes.
+//
+// R8_UINT/R8G8_UINT rather than UNORM because the views must match the shader's
+// UAV resource return types: a UINT-returning UAV against a UNORM view is a
+// mismatch D3D11 reports only through the debug layer, and the driver silently
+// drops every write while the dispatch still succeeds.
+RWTexture2D<uint> lumaPlane : register(u0);
+// One texel is one interleaved chroma PAIR, so a thread writes U and V together:
+// R holds U and G holds V - the chroma mapping is U -> R8, V -> G8, verified by
+// writing (100,200), (102,200), (100,202) and reading those exact bytes back -
+// and that is what makes uvRow[x] = u and uvRow[x + 1] = v in the frame's bytes
+// without addressing individual chroma bytes.
+RWTexture2D<uint2> chromaPlane : register(u1);
 
 // The BGRA byte quad of one source pixel. ByteAddressBuffer loads are 4-byte
 // aligned, so the pixel's own 4-byte word is loaded once and unpacked - which is
 // also what makes the row stride free to be any multiple of four.
+//
+// The source is read as raw BYTES rather than through a texture view on purpose.
+// Loading a BGRA surface as a float4 puts the channels in the VIEW's order, not
+// the buffer's, and on the hardware this was measured on the red byte came back
+// in .x while the byte in memory was blue - which silently swaps two of the
+// BT.601 coefficients and produces luma that is wrong by a small amount and
+// looks plausible. A byte read has no channel order to get wrong.
 uint4 sourcePixel(int column, int row) {
     const uint word = packedSource.Load((uint)(row * srcStride + column * 4));
     return uint4(word & 0xFFu, (word >> 8) & 0xFFu, (word >> 16) & 0xFFu, (word >> 24) & 0xFFu);
+}
+
+// nv12_kernel_detail::packedPixel's colour rule for one packed sample: a fully
+// transparent pixel is black, and premultiplied colour is divided by max(A, 1)
+// with the truncation and the clamp the kernel uses. Returns B, G, R.
+int3 packedColourOf(int column, int row) {
+    const uint4 pixel = sourcePixel(column, row);
+    const int alpha = (int)pixel.w;
+    if (alpha == 0) {
+        return int3(0, 0, 0);
+    }
+    if (association == 0) {
+        return int3((int)pixel.x, (int)pixel.y, (int)pixel.z);
+    }
+    return min(int3((int)pixel.x * 255 / alpha, (int)pixel.y * 255 / alpha,
+                    (int)pixel.z * 255 / alpha),
+               int3(255, 255, 255));
 }
 
 [numthreads(16, 8, 1)]
@@ -77,118 +114,79 @@ void PackNv12(uint3 id : SV_DispatchThreadID) {
         return;
     }
 
-    // The colour half reads base column x; the mask half reads base column
-    // x - baseWidth. One expression, used by every branch below.
-    const int baseColumn = x < baseWidth ? x : x - baseWidth;
-    const uint4 pixel = sourcePixel(baseColumn, y);
-    const int rawB = (int)pixel.x;
-    const int rawG = (int)pixel.y;
-    const int rawR = (int)pixel.z;
-    const int alpha = (int)pixel.w;
-
     if (y < yRows) {
+        // Luma. The colour half reads base column x; the mask half reads base
+        // column x - baseWidth.
         if (x < baseWidth) {
-            // nv12_kernel_detail::packedPixel's colour rule: a fully transparent
-            // pixel is black, and premultiplied colour is divided by max(A, 1)
-            // with the truncation and the clamp the kernel uses.
-            int b = 0;
-            int g = 0;
-            int r = 0;
-            if (alpha != 0) {
-                if (association == 0) {
-                    b = rawB;
-                    g = rawG;
-                    r = rawR;
-                } else {
-                    b = min(rawB * 255 / alpha, 255);
-                    g = min(rawG * 255 / alpha, 255);
-                    r = min(rawR * 255 / alpha, 255);
-                }
-            }
+            const int3 colour = packedColourOf(x, y);
             // nv12_kernel_detail::lumaOf, including its coefficient order. The
             // kernel's clamp is kept even though the weighted sum of three bytes
             // cannot leave [16, 235]: a redundant clamp that matches the shipped
             // code costs nothing, and one that does not is a mismatch nobody
             // looks for.
-            const int luma = ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16;
-            packedDest[int2(x, y)] = (uint)clamp(luma, 0, 255);
+            const int luma = ((66 * colour.z + 129 * colour.y + 25 * colour.x + 128) >> 8) + 16;
+            lumaPlane[int2(x, y)] = (uint)clamp(luma, 0, 255);
         } else {
             // The mask half is R = G = B = alpha, so its luma is a function of
             // the alpha alone.
+            const int alpha = (int)sourcePixel(x - baseWidth, y).w;
             const int luma = ((66 * alpha + 129 * alpha + 25 * alpha + 128) >> 8) + 16;
-            packedDest[int2(x, y)] = (uint)clamp(luma, 0, 255);
+            lumaPlane[int2(x, y)] = (uint)clamp(luma, 0, 255);
         }
         return;
     }
 
-    // Chroma, one thread per byte of the interleaved plane, so every byte is
-    // written and none keeps a stale value from the previous frame.
-    const int chromaRow = y - uvRowBase;
-    const int planeOffset = chromaRow * packedWidth + x;
-    const bool insidePlane = chromaRow >= 0 && planeOffset >= 0 &&
-                             planeOffset < uvBytes;
-    int value = 128;
-    // A pair is computed for every complete 2x2 block of luma rows - the
-    // kernel's loop is `y + 1 < dstH`, so chroma row c covers luma rows 2c and
-    // 2c + 1 and every chroma row of a frame with an even height is written.
-    // What keeps its 128 fill is the odd final LUMA row, which has no following
-    // row to pair with, and the pad rows this texture has and the frame does not.
+    // Chroma. One thread per interleaved PAIR, not per byte: the plane view is
+    // R8G8, so a thread writes U and V together.
     //
-    // This thread owns ONE byte of the interleaved plane: the pair is built from
-    // the block whose top-left packed column is x rounded down to even, and the
-    // column's low bit picks which byte of it this thread is - even columns are U
-    // and odd columns are V, which is uvRow[x] = u and uvRow[x + 1] = v. Gating
-    // the branch on the row or column being even is what silently left bytes at
-    // the fill.
-    const int lumaRow0 = chromaRow * 2;
-    if (insidePlane && lumaRow0 + 1 < baseHeight) {
-        const int blockColumn = x & ~1;
-        if (blockColumn + 1 < packedWidth) {
-            // The kernel clamps the block's right column and bottom row to the
-            // frame edge (`std::min(x + 1, dstW - 1)` and `dstH - 1`), so the
-            // block at the colour/mask boundary reuses the last column of one
-            // half rather than being skipped. Reading the unclamped neighbours is
-            // what left the odd-width case's boundary pair at the fill.
-            const int rightColumn = min(blockColumn + 1, packedWidth - 1);
-            const int bottomLumaRow = min(lumaRow0 + 1, baseHeight - 1);
-            // The four packed samples of the block, each reduced to a B, G, R
-            // triple by the same rules as the luma path. Which half a sample is
-            // in is decided PER SAMPLE, not once for the block: with an odd base
-            // width the boundary pair genuinely spans both halves - its left
-            // column is the last colour pixel and its right column is the first
-            // mask pixel - and the kernel's own packedRow does exactly that.
-            int3 triple[4];
-            for (int i = 0; i < 4; ++i) {
-                const int column = (i & 1) == 0 ? blockColumn : rightColumn;
-                const int row = (i >> 1) == 0 ? lumaRow0 : bottomLumaRow;
-                const int sampleColumn = column < baseWidth ? column : column - baseWidth;
-                const uint4 sample = sourcePixel(sampleColumn, row);
-                const int sampleAlpha = (int)sample.w;
-                if (column < baseWidth) {
-                    if (sampleAlpha == 0) {
-                        triple[i] = int3(0, 0, 0);
-                    } else if (association == 0) {
-                        triple[i] = int3((int)sample.x, (int)sample.y, (int)sample.z);
-                    } else {
-                        triple[i] = min(int3((int)sample.x * 255 / sampleAlpha,
-                                             (int)sample.y * 255 / sampleAlpha,
-                                             (int)sample.z * 255 / sampleAlpha),
-                                        int3(255, 255, 255));
-                    }
-                } else {
-                    // The mask half's colour is R = G = B = alpha on all four.
-                    triple[i] = int3(sampleAlpha, sampleAlpha, sampleAlpha);
-                }
-            }
-            const int b = (triple[0].x + triple[1].x + triple[2].x + triple[3].x + 2) / 4;
-            const int g = (triple[0].y + triple[1].y + triple[2].y + triple[3].y + 2) / 4;
-            const int r = (triple[0].z + triple[1].z + triple[2].z + triple[3].z + 2) / 4;
-            const int u = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
-            const int v = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
-            value = ((x & 1) == 0) ? clamp(u, 0, 255) : clamp(v, 0, 255);
-        }
+    // The block this pair filters is at PACKED COLUMNS 2x and 2x + 1 - that is
+    // where uvRow[x] = u and uvRow[x + 1] = v come from - and NOT at x and x + 1.
+    // Deriving the block from the column INDEX reads a block one packed column
+    // left, which yields plausible chroma that is wrong by a few LSB on every
+    // pair, and that defect can survive a parity gate on a different output
+    // layout. See the task report.
+    const int chromaRow = y - uvRowBase;
+    if (chromaRow < 0 || chromaRow >= uvRows) {
+        return;
     }
-    packedDest[int2(x, y)] = (uint)value;
+
+    // A pair is computed for every complete 2x2 block of luma rows - the kernel's
+    // loop is `y + 1 < dstH`, so chroma row c covers luma rows 2c and 2c + 1.
+    // What keeps its 128 fill is the odd final LUMA row, which has no following
+    // row to pair with, and the pad rows the resource has and the frame does not;
+    // both are already 128 from the clear.
+    const int lumaRow0 = chromaRow * 2;
+    if (lumaRow0 + 1 < baseHeight) {
+        // The kernel clamps the block's bottom row to the frame edge
+        // (`std::min(y + 1, dstH - 1)`) and its right column to the packed
+        // width, so the block at the colour/mask boundary reuses the last column
+        // of one half rather than being skipped. Which half a sample is in is
+        // decided PER SAMPLE: with an odd base width the boundary pair genuinely
+        // spans both halves - its left column is the last colour pixel and its
+        // right column is the first mask pixel, which is what the kernel's own
+        // packedRow does.
+        const int packedColumn0 = 2 * x;
+        const int packedColumn1 = min(2 * x + 1, packedWidth - 1);
+        const int bottomLumaRow = min(lumaRow0 + 1, baseHeight - 1);
+        int3 triple[4];
+        for (int i = 0; i < 4; ++i) {
+            const int column = (i & 1) == 0 ? packedColumn0 : packedColumn1;
+            const int row = (i >> 1) == 0 ? lumaRow0 : bottomLumaRow;
+            if (column < baseWidth) {
+                triple[i] = packedColourOf(column, row);
+            } else {
+                // The mask half's colour is R = G = B = alpha on all four.
+                const int sampleAlpha = (int)sourcePixel(column - baseWidth, row).w;
+                triple[i] = int3(sampleAlpha, sampleAlpha, sampleAlpha);
+            }
+        }
+        const int b = (triple[0].x + triple[1].x + triple[2].x + triple[3].x + 2) / 4;
+        const int g = (triple[0].y + triple[1].y + triple[2].y + triple[3].y + 2) / 4;
+        const int r = (triple[0].z + triple[1].z + triple[2].z + triple[3].z + 2) / 4;
+        const int u = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
+        const int v = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
+        chromaPlane[int2(x, chromaRow)] = uint2((uint)clamp(u, 0, 255), (uint)clamp(v, 0, 255));
+    }
 }
 )HLSL";
 
@@ -374,9 +372,20 @@ bool GpuAlphaPacker::createPipeline() {
 
 bool GpuAlphaPacker::ensureOutputFor(int width, int height, std::size_t sourceStride) {
     const int outputWidth = width * 2;
-    // Chroma is one interleaved row per complete 2x2 block of luma rows. The
-    // rounded-up count is what makes the texture hold every byte of the NV12
-    // frame and no more; for an even height it is exactly half.
+    // An NV12 resource requires BOTH dimensions even. The debug layer states it
+    // exactly: "The dimensions ... must be multiples of (Width: 2, Height: 2)",
+    // and 130x37 fails outright with E_INVALIDARG. Since the packed height IS the
+    // base height, an odd base height cannot be the resource height.
+    //
+    // Rounding up costs one luma row and one extra chroma row, and the BYTE-COUNT
+    // consequence is worth stating plainly: the RESOURCE is then larger than the
+    // FRAME. The encoder's expectation is the frame - `lastBytesOut()` stays
+    // packedNv12Bytes(base) and the readback drops the extra rows - so a consumer
+    // must not size a copy from the resource's own dimensions.
+    // `outputResourceHeight()` is exposed for exactly that reason.
+    const int resourceHeight = height + (height & 1);
+    // Chroma is one interleaved row per complete 2x2 block of luma rows, and the
+    // frame's own chroma plane is H/2 rows.
     const int outputHeight = height + height / 2;
     if (sourceWidth_ == width && sourceHeight_ == height && sourceStride_ == sourceStride &&
         outputTexture_) {
@@ -386,7 +395,8 @@ bool GpuAlphaPacker::ensureOutputFor(int width, int height, std::size_t sourceSt
     sourceBuffer_.Reset();
     sourceView_.Reset();
     outputTexture_.Reset();
-    outputView_.Reset();
+    lumaView_.Reset();
+    chromaView_.Reset();
     stagingTexture_.Reset();
     sourceWidth_ = 0;
     sourceHeight_ = 0;
@@ -417,44 +427,54 @@ bool GpuAlphaPacker::ensureOutputFor(int width, int height, std::size_t sourceSt
         return false;
     }
 
-    // R8_UINT, one byte per texel, laid out so the rows concatenate to the NV12
-    // frame: rows [0, H) are the packed luma plane and rows [H, H + H/2) the
-    // interleaved chroma plane. Each row is exactly packedWidth bytes, so the
-    // pitch inside the readback is the frame's own row pitch.
+    // A real DXGI_FORMAT_NV12 resource, so the packer's output IS an NV12 surface
+    // and the in-process encoder hand-off needs no repack.
     //
-    // A single R8 resource rather than a DXGI_FORMAT_NV12 one on purpose: D3D11
-    // cannot create a UAV for a typed planar format, so a dispatch can never
-    // write NV12 itself. R8_UINT is UAV-bindable on every feature level this
-    // packer accepts.
-    //
-    // UINT rather than UNORM because the shader's UAV is RWTexture2D<uint>: the
-    // resource return type has to match the view's, and the mismatch is silent
-    // apart from a debug-layer message. The bytes are identical either way -
-    // each texel is one byte and the shader writes 0..255.
+    // Two constraints are load-bearing here. First, an NV12 resource requires
+    // BOTH dimensions even - the debug layer says they "must be multiples of
+    // (Width: 2, Height: 2)" - so an odd base height cannot be the resource
+    // height even though it is the packed frame's height. Rounding up costs one
+    // luma row and one chroma row, which the readback drops, so the frame's byte
+    // count stays packedNv12Bytes() while the RESOURCE is larger. Second, the
+    // planes are addressed by view FORMAT, not by an index: D3D11 has no
+    // PlaneSlice.
     D3D11_TEXTURE2D_DESC outputDesc{};
     outputDesc.Width = static_cast<UINT>(outputWidth);
-    outputDesc.Height = static_cast<UINT>(outputHeight);
+    outputDesc.Height = static_cast<UINT>(resourceHeight);
     outputDesc.MipLevels = 1;
     outputDesc.ArraySize = 1;
-    outputDesc.Format = DXGI_FORMAT_R8_UINT;
+    outputDesc.Format = DXGI_FORMAT_NV12;
     outputDesc.SampleDesc.Count = 1;
     outputDesc.Usage = D3D11_USAGE_DEFAULT;
-    // The UAV is the only write path a dispatch has. SRV is kept so the surface
+    // The UAVs are the only write path a dispatch has. SRV is kept so the surface
     // is readable by a later consumer; nothing is ever simultaneously an RTV and
     // a UAV, which is the binding-time rule the earlier render-target-first
     // instruction got wrong.
     outputDesc.BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE;
     if (failed(device_->CreateTexture2D(&outputDesc, nullptr, outputTexture_.GetAddressOf()),
-               "CreateTexture2D(output)")) {
+               "CreateTexture2D(output NV12)")) {
         return false;
     }
-    D3D11_UNORDERED_ACCESS_VIEW_DESC uavDesc{};
-    uavDesc.Format = DXGI_FORMAT_R8_UINT;
-    uavDesc.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
-    uavDesc.Texture2D.MipSlice = 0;
-    if (failed(device_->CreateUnorderedAccessView(outputTexture_.Get(), &uavDesc,
-                                                  outputView_.GetAddressOf()),
-               "CreateUnorderedAccessView(output)")) {
+    // R8_UINT/R8G8_UINT rather than UNORM because the shader's UAVs are
+    // RWTexture2D<uint> and RWTexture2D<uint2>: the view's resource return type
+    // has to match, and a mismatch is silent outside the debug layer - the driver
+    // drops every write and the dispatch still returns success.
+    D3D11_UNORDERED_ACCESS_VIEW_DESC lumaDesc{};
+    lumaDesc.Format = DXGI_FORMAT_R8_UINT;
+    lumaDesc.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
+    lumaDesc.Texture2D.MipSlice = 0;
+    if (failed(device_->CreateUnorderedAccessView(outputTexture_.Get(), &lumaDesc,
+                                                  lumaView_.GetAddressOf()),
+               "CreateUnorderedAccessView(luma)")) {
+        return false;
+    }
+    D3D11_UNORDERED_ACCESS_VIEW_DESC chromaDesc{};
+    chromaDesc.Format = DXGI_FORMAT_R8G8_UINT;
+    chromaDesc.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
+    chromaDesc.Texture2D.MipSlice = 0;
+    if (failed(device_->CreateUnorderedAccessView(outputTexture_.Get(), &chromaDesc,
+                                                  chromaView_.GetAddressOf()),
+               "CreateUnorderedAccessView(chroma)")) {
         return false;
     }
 
@@ -476,8 +496,20 @@ bool GpuAlphaPacker::ensureOutputFor(int width, int height, std::size_t sourceSt
     sourceStride_ = sourceStride;
     outputWidth_ = outputWidth;
     outputHeight_ = outputHeight;
-    // Allocated here, on a geometry change, and never per frame.
-    stagingBytes_.resize(packedNv12Bytes(width, height));
+    resourceHeight_ = resourceHeight;
+    // The frame's exact size, which is what the caller receives and what the diag
+    // byte invariant is checked against. For an odd packed height it is SMALLER
+    // than the resource, which carries one extra luma row and one extra chroma
+    // row; those are dropped by the readback.
+    packedBytes_ = packedNv12Bytes(width, height);
+    // stagingBytes_ holds the frame's rows before the resource-only trailing rows
+    // are dropped. The frame's own size is the luma plane (H rows of 2W) plus
+    // H/2 chroma rows of 2W, which for an odd height is less than
+    // packedNv12Bytes() by the tail the kernel fills with 128.
+    const std::size_t frameRows =
+        static_cast<std::size_t>(outputWidth) * static_cast<std::size_t>(outputHeight);
+    stagingBytes_.resize(std::max(packedBytes_, frameRows));
+    stagingFrame_.resize(packedBytes_);
     return true;
 }
 
@@ -570,18 +602,20 @@ void GpuAlphaPacker::dispatchPacking(int width, int height, AlphaAssociation ass
     context_->Unmap(constants_.Get(), 0);
 
     ID3D11ShaderResourceView *views[] = {sourceView_.Get()};
-    ID3D11UnorderedAccessView *uavs[] = {outputView_.Get()};
+    // Slot 0 is the luminance plane and slot 1 the chrominance plane, matching
+    // the shader's u0/u1. Both views address the SAME NV12 resource.
+    ID3D11UnorderedAccessView *uavs[] = {lumaView_.Get(), chromaView_.Get()};
     ID3D11Buffer *buffers[] = {constants_.Get()};
     context_->CSSetShader(shader_.Get(), nullptr, 0);
     context_->CSSetShaderResources(0, 1, views);
     context_->CSSetConstantBuffers(0, 1, buffers);
-    context_->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
+    context_->CSSetUnorderedAccessViews(0, 2, uavs, nullptr);
 
-    // Fill the whole output with the neutral value BEFORE the dispatch. This is
-    // not tidiness: fuseToPackedNv12 pre-fills its output with 128 and leaves
-    // exactly the positions it does not compute at that value, so a dispatch
-    // without the fill would leave the previous frame's bytes in the 4:2:0 tail
-    // and disagree with the kernel on odd heights.
+    // Fill BOTH planes with the neutral value BEFORE the dispatch. This is not
+    // tidiness: fuseToPackedNv12 pre-fills its output with 128 and leaves exactly
+    // the positions it does not compute at that value, so a dispatch without the
+    // fill would leave the previous frame's bytes in the 4:2:0 tail and disagree
+    // with the kernel on odd heights.
     //
     // The clear value is unsigned 8-bit; D3D11 requires a 4-byte-aligned array.
     union {
@@ -592,7 +626,11 @@ void GpuAlphaPacker::dispatchPacking(int width, int height, AlphaAssociation ass
     clear.bytes[1] = 128;
     clear.bytes[2] = 128;
     clear.bytes[3] = 128;
-    context_->ClearUnorderedAccessViewUint(outputView_.Get(), clear.words);
+    // The luma view is R8, so one word fills four texels; the chroma view is
+    // R8G8, so its two channels are the first two bytes of the word. Every byte
+    // either view exposes gets 0x80, which is the fill the kernel uses.
+    context_->ClearUnorderedAccessViewUint(lumaView_.Get(), clear.words);
+    context_->ClearUnorderedAccessViewUint(chromaView_.Get(), clear.words);
 
     const UINT groupsX =
         (static_cast<UINT>(outputWidth_) + kGpuPackerGroupX - 1u) / kGpuPackerGroupX;
@@ -609,24 +647,67 @@ bool GpuAlphaPacker::readbackOutput() {
                "Map(staging)")) {
         return false;
     }
+    // A mapped NV12 resource holds the luminance plane and then the chroma plane,
+    // and BOTH are RowPitch-strided. RowPitch is not 2W: D3D11 aligns it
+    // (measured on this machine, a 128-wide NV12 staging texture reports 128 but
+    // a 130-wide one reports 256), and the chroma plane is strided identically.
+    // So the only correct addressing is the mapped pitch, and the copy drops the
+    // alignment padding row by row.
+    // A mapped NV12 resource holds the luminance plane and then the chroma plane,
+    // and BOTH are RowPitch-strided. Three measured facts the copy depends on:
+    //
+    // 1. RowPitch is NOT 2W. D3D11 aligns it: measured on this machine a
+    //    128-wide NV12 staging texture reports 128, but a 130-wide one reports
+    //    256 and a 1300-wide one 1408. So the copy must drop the alignment
+    //    padding row by row.
+    // 2. The chroma plane is strided IDENTICALLY, and it begins at the luma
+    //    plane's byte extent, which is `resourceHeight_` rows of RowPitch - not
+    //    of the frame's own row pitch. Using the frame's pitch there reads the
+    //    wrong plane.
+    // 3. The resource may be one luma row and one chroma row taller than the
+    //    frame (see ensureOutputFor: an NV12 resource needs both dimensions
+    //    even). Those rows are not part of the frame and are not copied.
+    // Together these are what made an earlier attempt at this readback appear to
+    // place the chroma plane one row late; the actual cause was the shader's
+    // chroma block addressing, and separating the two is what found it.
     const std::size_t rowBytes = static_cast<std::size_t>(outputWidth_);
+    const std::size_t pitch = static_cast<std::size_t>(mapped.RowPitch);
     const uint8_t *rows = static_cast<const uint8_t *>(mapped.pData);
-    for (int y = 0; y < outputHeight_; ++y) {
+    // The frame's own row counts: H luma rows and H/2 chroma rows, each `2W`
+    // bytes. The resource may carry one extra luma row and one extra chroma row
+    // when the packed height is odd (an NV12 resource needs both dimensions
+    // even); those are not part of the frame and are dropped here.
+    const int lumaRows = sourceHeight_;
+    const int chromaRows = sourceHeight_ / 2;
+    for (int y = 0; y < lumaRows; ++y) {
         std::memcpy(stagingBytes_.data() + static_cast<std::size_t>(y) * rowBytes,
-                    rows + static_cast<std::size_t>(y) * mapped.RowPitch,
-                    rowBytes);
+                    rows + static_cast<std::size_t>(y) * pitch, rowBytes);
+    }
+    for (int y = 0; y < chromaRows; ++y) {
+        // The chroma plane begins at the resource's luma plane, which is
+        // `resourceHeight_` rows of RowPitch - NOT of the frame's row pitch.
+        const std::size_t sourceRow =
+            static_cast<std::size_t>(resourceHeight_) + static_cast<std::size_t>(y);
+        const std::size_t destRow =
+            static_cast<std::size_t>(lumaRows) + static_cast<std::size_t>(y);
+        std::memcpy(stagingBytes_.data() + destRow * rowBytes, rows + sourceRow * pitch, rowBytes);
     }
     context_->Unmap(stagingTexture_.Get(), 0);
-    // packedNv12Bytes is the true NV12 size, and for an odd height it is up to
-    // one packed row larger than the texture this class sizes for chroma:
-    // width * 2 * height * 3 / 2 is not always (width * 2) * (height + height/2).
-    // fuseToPackedNv12 fills every byte of that size with 128 and writes the
-    // frame over it, so the bytes with no texture row behind them stay at the
-    // fill rather than at a stale or zero value.
-    std::fill(stagingBytes_.begin() + static_cast<std::ptrdiff_t>(rowBytes * outputHeight_),
+    // The frame's own layout is the luma plane and then H/2 chroma rows, each
+    // `2W` bytes. An odd packed height carries up to one packed row more than
+    // that, and fuseToPackedNv12 pre-fills its whole output with 128, so the
+    // bytes with no frame row behind them stay at the fill rather than at a
+    // stale or zero value.
+    std::fill(stagingBytes_.begin() +
+                  static_cast<std::ptrdiff_t>(rowBytes * static_cast<std::size_t>(outputHeight_)),
               stagingBytes_.end(),
               static_cast<uint8_t>(128));
-    lastBytesOut_ = stagingBytes_.size();
+    // The caller gets the FRAME, not the resource: an odd packed height rounds
+    // the resource up by one luma row and one chroma row, and neither belongs to
+    // the packed frame the kernel produces.
+    stagingFrame_.assign(stagingBytes_.begin(),
+                         stagingBytes_.begin() + static_cast<std::ptrdiff_t>(packedBytes_));
+    lastBytesOut_ = stagingFrame_.size();
     return true;
 }
 
@@ -743,7 +824,7 @@ bool GpuAlphaPacker::packPixels(const uint8_t *bgra,
     // The only place the caller's buffer is touched, and only after every stage
     // has succeeded. A failure above leaves it exactly as the caller left it, so
     // a fallback to the CPU pass cannot ship a half-filled frame.
-    nv12Out = stagingBytes_;
+    nv12Out = stagingFrame_;
     return true;
 }
 
