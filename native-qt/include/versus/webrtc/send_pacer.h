@@ -68,10 +68,10 @@ struct SendPacerStats {
 // `releasedPackets` counts the packets the pacer released on purpose -- the budget
 // releases in `drain`, and the whole-queue releases in `flush` and `setEnabled(false)`.
 // `overflowPackets` counts the packets released unpaced because the queue was over
-// its bound, and it counts them wherever that trim happens -- `outgoing` AND the
-// re-trim `setKbps` performs, which share `releaseQueueOverBoundLocked` and are
-// therefore the same path. The two counters never count the same packet, so neither
-// hides the other.
+// its bound, and it counts them wherever that trim happens -- `outgoing`, the
+// re-trim `setKbps` performs, and the re-trim `setMaxQueueMs` performs, all three
+// sharing `releaseQueueOverBoundLocked` and therefore the same path. The two
+// counters never count the same packet, so neither hides the other.
 //
 // Placement: append the pacer last in the media chain. The callback the chain
 // hands to `outgoing` is that chain's terminal send, and it is what this class
