@@ -404,6 +404,7 @@ bool SpoutCapture::startCapture(const std::string &senderName, int, int, int fps
             frame.data = impl_->pixelBuffer;
 
             if (frameCallback_) {
+                frame.captureEntryTimestamp = steadyTimestamp100ns();
                 frameCallback_(std::move(frame));
             }
 

@@ -870,6 +870,7 @@ bool VersusApp::startCapture(VideoSourceMode mode, const std::string &sourceId) 
     videoFramesSent_.store(0, std::memory_order_relaxed);
     videoFramesDropped_.store(0, std::memory_order_relaxed);
     videoFramesDroppedExpiredSlot_.store(0, std::memory_order_relaxed);
+    primaryFramesDeliveredToPeers_.store(0, std::memory_order_relaxed);
     audioPacketsSent_.store(0, std::memory_order_relaxed);
     videoEncodeFailures_.store(0, std::memory_order_relaxed);
     videoEncodeTimeouts_.store(0, std::memory_order_relaxed);
@@ -1359,6 +1360,7 @@ bool VersusApp::goLive(const StartOptions &options) {
     videoFramesSent_.store(0, std::memory_order_relaxed);
     videoFramesDropped_.store(0, std::memory_order_relaxed);
     videoFramesDroppedExpiredSlot_.store(0, std::memory_order_relaxed);
+    primaryFramesDeliveredToPeers_.store(0, std::memory_order_relaxed);
     audioPacketsSent_.store(0, std::memory_order_relaxed);
     videoEncodeFailures_.store(0, std::memory_order_relaxed);
     videoEncodeTimeouts_.store(0, std::memory_order_relaxed);
@@ -6456,7 +6458,8 @@ bool VersusApp::packAlphaFrameForHq(const video::CapturedFrame &frame) {
 
 bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
                                         bool forceKeyframe,
-                                        int64_t outputTimestamp) {
+                                        int64_t outputTimestamp,
+                                        versus::diag::FramePhases *phases) {
     if (!live_) {
         return false;
     }
@@ -6470,10 +6473,20 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
     }
 
     const auto totalStart = std::chrono::steady_clock::now();
+    // Microsecond origin for the phase counters. The millisecond values below
+    // stay as they are for the existing [VideoPath] line.
+    const int64_t totalStartUs = std::chrono::duration_cast<std::chrono::microseconds>(
+                                     totalStart.time_since_epoch())
+                                     .count();
     int64_t lockWaitElapsedMs = 0;
     int64_t hqEncodeElapsedMs = 0;
     int64_t lqEncodeElapsedMs = 0;
     int64_t sendElapsedMs = 0;
+    int64_t encodeElapsedUs = 0;
+    int64_t sendElapsedUs = 0;
+    // Fill in when packing ran this frame; the phase record is emitted after the
+    // HQ branch closes, so it has to outlive that block.
+    int64_t fuseUs = 0;
 
     struct VideoPeerCandidate {
         std::string mapKey;
@@ -6632,7 +6645,9 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
         ? activeHqHeight_
         : std::max(2, videoConfig_.height & ~1);
     // What the primary encoder actually emits, which is what a peer received
-    // and what lastSentWidth_/Height_ must therefore record.
+    // and what lastSentWidth_/Height_ must therefore record. Declared outside
+    // the HQ branch below because the phase record is emitted after that branch
+    // closes and checks the NV12 size invariant against this geometry.
     const int primaryWireWidth = packedFrameWidth(videoConfig_, primaryFrameWidth);
     const int primaryWireHeight = packedFrameHeight(videoConfig_, primaryFrameHeight);
     AlphaFrameAdmission alphaFrameAdmission;
@@ -6744,8 +6759,20 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
         // frame trace, the send-side bookkeeping) keeps the original base-width
         // frame.
         const video::CapturedFrame *hqInputFrame = &frame;
+        // Recorded for every HQ frame, so the pack cost is known even when
+        // packing is off.
+        const auto fuseStart = std::chrono::steady_clock::now();
+        const bool packOk = packingPrimaryFrame ? packAlphaFrameForHq(frame) : true;
+        fuseUs = std::chrono::duration_cast<std::chrono::microseconds>(
+                     std::chrono::steady_clock::now() - fuseStart)
+                     .count();
         if (packingPrimaryFrame) {
-            if (!packAlphaFrameForHq(frame)) {
+            // fuseUs brackets the pack alone. The BGRA-to-NV12 conversion
+            // happens later inside encodeWithSourceTimestamp and therefore
+            // lands in the encode bracket below, not in this one. After the
+            // fused shader pass lands, pack and convert have no boundary
+            // between them and both move in here.
+            if (!packOk) {
                 // Dropping the frame is the only safe option: the encoder sizes
                 // its BGRA conversion from its own packed config and would
                 // silently rescale whatever it is handed, so a malformed buffer
@@ -6785,6 +6812,9 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
         hqEncodeElapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
                                  std::chrono::steady_clock::now() - encodeStart)
                                  .count();
+        encodeElapsedUs = std::chrono::duration_cast<std::chrono::microseconds>(
+                              std::chrono::steady_clock::now() - encodeStart)
+                              .count();
         video::EncodeFailureKind encodeFailureKind = videoEncoder_.lastEncodeFailureKind();
         if (!encodeOk && encodeFailureKind == video::EncodeFailureKind::None) {
             encodeFailureKind = video::EncodeFailureKind::Timeout;
@@ -7483,6 +7513,9 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
     sendElapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
                         std::chrono::steady_clock::now() - sendStart)
                         .count();
+    sendElapsedUs = std::chrono::duration_cast<std::chrono::microseconds>(
+                        std::chrono::steady_clock::now() - sendStart)
+                        .count();
 
     if (sentAny) {
         std::sort(primaryPtsSentThisCall.begin(), primaryPtsSentThisCall.end());
@@ -7490,9 +7523,18 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
             std::unique(primaryPtsSentThisCall.begin(), primaryPtsSentThisCall.end()),
             primaryPtsSentThisCall.end());
         videoBytesSent_.fetch_add(videoBytesSentThisCall, std::memory_order_relaxed);
-        videoFramesSent_.fetch_add(
-            std::max<std::size_t>(1, primaryPtsSentThisCall.size()),
+        // Distinct source frames that reached at least one peer this call, after
+        // the dedupe above. This is a frame-count-per-call, not a per-peer
+        // figure: it counts a frame once however many viewers received it, so no
+        // divisor makes it per-peer. videoFramesSent_ keeps counting encodes and
+        // is deliberately left alone; the health line's undercount is answered
+        // by this separate counter and its label.
+        const std::size_t distinctPrimaryFrames =
+            std::max<std::size_t>(1, primaryPtsSentThisCall.size());
+        primaryFramesDeliveredToPeers_.fetch_add(
+            distinctPrimaryFrames,
             std::memory_order_relaxed);
+        videoFramesSent_.fetch_add(1, std::memory_order_relaxed);
         if (sentWidth > 0 && sentHeight > 0) {
             lastSentWidth_.store(sentWidth, std::memory_order_relaxed);
             lastSentHeight_.store(sentHeight, std::memory_order_relaxed);
@@ -7524,6 +7566,30 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
                          sentAny);
         }
         slowVideoPathLogCount++;
+    }
+
+    if (phases) {
+        // Tagged with the settings in force for this frame. The codec is the
+        // one the encoder resolved rather than the one the config requested,
+        // because a runtime fallback changes the answer mid-run.
+        phases->fuseUs = fuseUs;
+        phases->encodeUs = encodeElapsedUs;
+        phases->sendUs = sendElapsedUs;
+        phases->baseWidth = primaryFrameWidth;
+        phases->baseHeight = primaryFrameHeight;
+        phases->wireWidth = primaryWireWidth;
+        phases->wireHeight = primaryWireHeight;
+        phases->frameRate = videoConfig_.frameRate;
+        phases->bitrateKbps = videoConfig_.bitrate;
+        phases->codec = videoEncoder_.activeCodecName();
+        // The NV12 bytes this frame hands the encoder, from the geometry the
+        // encoder was configured with. validate() checks that against the
+        // packed geometry independently. This is the intended size invariant,
+        // not a measurement of the encoder's own input buffer: nothing here can
+        // see how much the encoder allocated, so agreement must not be read as
+        // proof that the pipe depth is right.
+        phases->bytesOut = versus::diag::expectedNv12Bytes(primaryFrameWidth,
+                                                           primaryFrameHeight);
     }
     return sentAny;
 }
@@ -8112,15 +8178,29 @@ void VersusApp::startEncodeThread() {
             const VideoStateSnapshot videoState = videoStateSnapshot();
             const auto frameInterval = outputFrameInterval(
                 std::max(1, videoState.config.frameRate));
+            const int64_t loopIntervalUs =
+                std::chrono::duration_cast<std::chrono::microseconds>(frameInterval).count();
+            pipelineDiag_.setLoopIntervalUs(loopIntervalUs);
             auto scheduledFrameDue = nextFrameDue;
             std::shared_ptr<const video::CapturedFrame> frame;
+            const int64_t waitStartUs = std::chrono::duration_cast<std::chrono::microseconds>(
+                                            Clock::now().time_since_epoch())
+                                            .count();
             frameWaiter.waitUntil(scheduledFrameDue);
+            const int64_t waitEndUs = std::chrono::duration_cast<std::chrono::microseconds>(
+                                          Clock::now().time_since_epoch())
+                                          .count();
+            versus::diag::FramePhases phases;
+            phases.waitUs = waitEndUs - waitStartUs;
             {
                 std::unique_lock<std::mutex> lock(encodeNotifyMutex_);
                 // Independent capture/output clocks can straddle a compositor
                 // update. Briefly wait for that fresh image before replaying the
                 // cached one; static sources still keep the output cadence.
                 if (!encodeFrameReady_ && encodeThreadRunning_.load()) {
+                    const auto graceStartUs = std::chrono::duration_cast<std::chrono::microseconds>(
+                                                  Clock::now().time_since_epoch())
+                                                  .count();
                     const auto grace = std::min(frameInterval / 4,
                         std::chrono::duration_cast<std::chrono::nanoseconds>(
                             std::chrono::milliseconds(4)));
@@ -8130,6 +8210,10 @@ void VersusApp::startEncodeThread() {
                         frameWaiter.waitUntil(std::min(graceDeadline, Clock::now() + std::chrono::milliseconds(1)));
                         lock.lock();
                     }
+                    phases.graceUs = std::chrono::duration_cast<std::chrono::microseconds>(
+                                         Clock::now().time_since_epoch())
+                                         .count() -
+                                     graceStartUs;
                     // Follow the capture phase after a successful fresh-frame
                     // wait. Otherwise every slot can keep landing just before
                     // capture arrives. A timeout must not shift the clock:
@@ -8146,7 +8230,23 @@ void VersusApp::startEncodeThread() {
                 // capture publication. A late notification for an already
                 // consumed image must not suppress the next fresh-frame wait.
                 std::lock_guard<std::mutex> frameLock(latestVideoFrameMutex_);
+                phases.fresh = pendingVideoFrame_ != nullptr;
                 frame = pendingVideoFrame_ ? std::move(pendingVideoFrame_) : cachedVideoFrame_;
+            }
+            // Both frame-age figures are taken at the hand-off above, where the
+            // consumed frame and the clock are both in hand. The frame carries
+            // its own steady-clock stamp in 100 ns units; captureEntryTimestamp
+            // is the callback-entry stamp and can differ from it by the whole
+            // capture pipeline when the source's stamp is a compositor time.
+            const int64_t consumeNowUs = std::chrono::duration_cast<std::chrono::microseconds>(
+                                             Clock::now().time_since_epoch())
+                                             .count();
+            if (frame) {
+                phases.frameAgeUs = consumeNowUs - frame->timestamp / 10;
+                if (frame->captureEntryTimestamp > 0) {
+                    phases.captureToEncodeLagUs =
+                        consumeNowUs - frame->captureEntryTimestamp / 10;
+                }
             }
 
             nextFrameDue = advanceOutputFrameDeadline(
@@ -8175,13 +8275,34 @@ void VersusApp::startEncodeThread() {
 
             const int64_t outputTimestamp = outputFrameTimestamp100ns(
                 scheduledFrameDue);
-            if (!encodeAndSendVideoFrame(
-                    *frame,
-                    false,
-                    outputTimestamp)) {
+            const bool frameMeasured = encodeAndSendVideoFrame(
+                *frame,
+                false,
+                outputTimestamp,
+                &phases);
+            if (!frameMeasured) {
                 static int sendFailCount = 0;
                 if (++sendFailCount % 100 == 1) {
                     spdlog::warn("[EncodeThread] encodeAndSendVideoFrame failed (count={})", sendFailCount);
+                }
+            }
+            if (versus::diag::enabled()) {
+                phases.totalUs = std::chrono::duration_cast<std::chrono::microseconds>(
+                                     Clock::now().time_since_epoch())
+                                     .count() -
+                                 waitStartUs;
+                phases.frameRate = videoState.config.frameRate;
+                phases.bitrateKbps = videoState.config.bitrate;
+                pipelineDiag_.setFramesDeliveredToPeers(
+                    static_cast<std::size_t>(
+                        primaryFramesDeliveredToPeers_.load(std::memory_order_relaxed)));
+                pipelineDiag_.record(phases);
+                // Rate-limited by wall clock inside report(), not by a line cap:
+                // a uniformly slow run and a stalled run must both keep
+                // producing lines.
+                const std::string line = pipelineDiag_.report();
+                if (!line.empty()) {
+                    spdlog::info("{}", line);
                 }
             }
             // Allow one late slot for normal encode jitter. A longer stall

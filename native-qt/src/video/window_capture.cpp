@@ -1314,6 +1314,10 @@ class WindowCapture::Impl {
         }
 
         if (frameCallback_) {
+            frame.captureEntryTimestamp = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                              std::chrono::steady_clock::now().time_since_epoch())
+                                              .count() /
+                                          100;
             frameCallback_(std::move(frame));
         }
     }

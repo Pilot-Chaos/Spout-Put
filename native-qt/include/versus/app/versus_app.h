@@ -25,6 +25,7 @@
 #include "versus/app/peer_operation_executor.h"
 #include "versus/webrtc/webrtc_client.h"
 #include "versus/video/camera_capture.h"
+#include "versus/video/pipeline_diag.h"
 #include "versus/video/spout_capture.h"
 #include "versus/video/video_encoder.h"
 #include "versus/video/window_capture.h"
@@ -545,7 +546,8 @@ class VersusApp {
     bool encodeAndSendVideoFrame(
         const versus::video::CapturedFrame &frame,
         bool forceKeyframe,
-        int64_t outputTimestamp = std::numeric_limits<int64_t>::min());
+        int64_t outputTimestamp = std::numeric_limits<int64_t>::min(),
+        versus::diag::FramePhases *phases = nullptr);
     bool adaptHqEncoderToFrameLocked(const versus::video::CapturedFrame &frame, int64_t nowMs);
     bool packAlphaFrameForHq(const versus::video::CapturedFrame &frame);
     std::shared_ptr<const versus::video::CapturedFrame> getCachedVideoFrame();
@@ -632,6 +634,11 @@ class VersusApp {
     std::atomic<uint64_t> videoFramesSent_{0};
     std::atomic<uint64_t> videoFramesDropped_{0};
     std::atomic<uint64_t> videoFramesDroppedExpiredSlot_{0};
+    // Frames that actually reached at least one peer, counted once per distinct
+    // source PTS per frame cycle. videoFramesSent_ counts encodes, which is a
+    // different number whenever there is more than one viewer or a mailbox
+    // overwrite, so the two must never be reported as the same figure.
+    std::atomic<uint64_t> primaryFramesDeliveredToPeers_{0};
     std::atomic<uint64_t> audioPacketsSent_{0};
     std::atomic<uint64_t> videoEncodeFailures_{0};
     std::atomic<uint64_t> videoEncodeTimeouts_{0};
@@ -673,6 +680,10 @@ class VersusApp {
     std::atomic<bool> encodeThreadRunning_{false};
     std::mutex encodeNotifyMutex_;
     bool encodeFrameReady_ = false;
+    // Per-phase encode-loop counters. Owned by the encode thread; only its
+    // record() and report() are called, and both are no-ops unless
+    // GAME_CAPTURE_PIPELINE_DIAG is set.
+    versus::diag::PipelineDiag pipelineDiag_;
     struct AlphaEncodeJob {
         std::vector<uint8_t> gray;
         int width = 0;

@@ -29,6 +29,11 @@ struct CapturedFrame {
     int height = 0;
     int stride = 0;
     int64_t timestamp = 0;
+    // Steady-clock 100 ns stamp taken where the capture callback is entered.
+    // `timestamp` is the publication time of the image and can predate the
+    // callback by an arbitrary amount (a WGC compositor stamp is the extreme
+    // case), so the callback-to-consume lag needs its own origin.
+    int64_t captureEntryTimestamp = 0;
     enum class Format { BGRA, NV12, I420, Gray } format = Format::BGRA;
 };
 

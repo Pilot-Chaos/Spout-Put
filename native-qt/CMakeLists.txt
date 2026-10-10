@@ -196,6 +196,7 @@ set(VERSUS_HEADERS
     include/versus/video/spout_capture.h
     include/versus/video/window_capture.h
     include/versus/video/video_encoder.h
+    include/versus/video/pipeline_diag.h
     include/versus/audio/audio_format_converter.h
     include/versus/audio/opus_encoder.h
     include/versus/audio/window_audio_capture_core.h
@@ -545,6 +546,14 @@ if(VERSUS_BUILD_TESTS)
     target_link_libraries(test_sbs_alpha_pack PRIVATE versus-lib Qt6::Test)
     add_test(NAME SbsAlphaPackTest COMMAND test_sbs_alpha_pack)
     versus_set_qt_test_environment(SbsAlphaPackTest)
+
+    # Gate: per-phase pipeline counters (pack vs convert split, size invariant,
+    # and the residual rule that separates an idle slot from an untimed gap)
+    add_executable(test_pipeline_diag tests/test_pipeline_diag.cpp)
+    set_target_properties(test_pipeline_diag PROPERTIES AUTOMOC ON)
+    target_link_libraries(test_pipeline_diag PRIVATE versus-lib Qt6::Test)
+    add_test(NAME PipelineDiagTest COMMAND test_pipeline_diag)
+    versus_set_qt_test_environment(PipelineDiagTest)
 
     # Gate: encoder-config derivation, and packing applied exactly once
     add_executable(test_encoder_output_config tests/test_encoder_output_config.cpp)

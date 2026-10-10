@@ -954,6 +954,7 @@ class CameraCapture::Impl {
                     }
 
                     if (callback) {
+                        frame.captureEntryTimestamp = steadyTimestamp100ns();
                         try {
                             callback(std::move(frame));
                         } catch (const std::exception &error) {
