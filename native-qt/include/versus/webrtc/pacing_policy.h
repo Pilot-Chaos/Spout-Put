@@ -38,7 +38,11 @@ inline constexpr double kSendPacingMaxQueueSeconds = 0.05;
 // is what the encoder was told not to exceed, so pacing below it would throttle a
 // stream that is already inside its own limit; taking the higher figure means the
 // pacer never becomes the tighter of the two constraints.
-inline int sendPacingKbps(int configuredMaxBitrateKbps, int configuredBitrateKbps) {
+//
+// Discarding the result is a silent no-op that would leave a pacer at a stale or
+// zero rate, so the return value is load-bearing and marked as such.
+[[nodiscard]] inline int sendPacingKbps(int configuredMaxBitrateKbps,
+                                        int configuredBitrateKbps) {
     const int configuredKbps = std::max(configuredMaxBitrateKbps, configuredBitrateKbps);
     const int withHeadroomKbps =
         static_cast<int>(std::lround(configuredKbps * kSendPacingBitrateHeadroom));
@@ -54,9 +58,10 @@ inline int sendPacingKbps(int configuredMaxBitrateKbps, int configuredBitrateKbp
 // pacer exists to avoid. Capping at a single interval means the worst case on
 // resume is one interval's worth of bytes, so a long stall cannot authorise a
 // burst any larger than a short one.
-inline double sendPacingCreditAfter(double creditBytes, std::chrono::nanoseconds elapsed,
-                                    double bytesPerSecond,
-                                    std::chrono::milliseconds interval) {
+[[nodiscard]] inline double sendPacingCreditAfter(double creditBytes,
+                                                 std::chrono::nanoseconds elapsed,
+                                                 double bytesPerSecond,
+                                                 std::chrono::milliseconds interval) {
     const double elapsedSeconds =
         std::chrono::duration<double>(elapsed).count();
     const double intervalSeconds = std::chrono::duration<double>(interval).count();
@@ -72,7 +77,7 @@ inline double sendPacingCreditAfter(double creditBytes, std::chrono::nanoseconds
 // The packet size itself is deliberately not compared against the credit: a packet
 // larger than a single interval's worth of bytes must still be able to go out, or
 // a rate low enough to make that true would deadlock the stream.
-inline bool sendPacingAllowsSend(double creditBytes, std::size_t packetBytes) {
+[[nodiscard]] inline bool sendPacingAllowsSend(double creditBytes, std::size_t packetBytes) {
     return creditBytes > 0.0 && packetBytes > 0;
 }
 
@@ -81,7 +86,7 @@ inline bool sendPacingAllowsSend(double creditBytes, std::size_t packetBytes) {
 // The bound is a latency bound, not a packet count: it is what the rate can carry
 // in kSendPacingMaxQueueSeconds, so it scales with the rate and keeps added queue
 // delay at roughly that duration regardless of bitrate.
-inline double sendPacingMaxQueuedBytes(double bytesPerSecond) {
+[[nodiscard]] inline double sendPacingMaxQueuedBytes(double bytesPerSecond) {
     return bytesPerSecond * kSendPacingMaxQueueSeconds;
 }
 

@@ -1,7 +1,6 @@
 #include <QtTest/QtTest>
 
 #include <chrono>
-#include <cstddef>
 
 #include "versus/webrtc/pacing_policy.h"
 
@@ -13,7 +12,7 @@ class TestPacingPolicy : public QObject {
     void testBitrateFloorAppliesToTinyConfigurations();
     void testCreditAccruesWithElapsedTime();
     void testCreditIsCappedAtOneInterval();
-    void testOneOverBudgetPacketIsAllowedThenCreditIsExhausted();
+    void testSendRequiresPositiveCreditAndANonEmptyPacket();
     void testQueueBoundIsTimeBasedNotCountBased();
 };
 
@@ -34,10 +33,21 @@ void TestPacingPolicy::testBitrateFloorAppliesToTinyConfigurations() {
     QCOMPARE(versus::webrtc::sendPacingKbps(100, 0), versus::webrtc::kSendPacingMinBitrateKbps);
 }
 
+// Credit accrues at the configured byte rate over the elapsed time. Both cases
+// below are chosen to land strictly under the one-interval cap: an expectation
+// that equals the cap is also the answer a saturating implementation gives, so it
+// would prove nothing about accrual.
 void TestPacingPolicy::testCreditAccruesWithElapsedTime() {
-    const double credit = versus::webrtc::sendPacingCreditAfter(
-        0.0, std::chrono::milliseconds(5), 1000.0, versus::webrtc::kSendPacingInterval);
-    QVERIFY(qFuzzyCompare(credit, 5.0));
+    // 1000 B/s for 2 ms is 2 bytes, with nothing carried over.
+    QVERIFY(qFuzzyCompare(versus::webrtc::sendPacingCreditAfter(
+                              0.0, std::chrono::milliseconds(2), 1000.0,
+                              versus::webrtc::kSendPacingInterval),
+                          2.0));
+    // 1000 B/s for 1 ms is 1 byte, accrued onto the 3 bytes already banked.
+    QVERIFY(qFuzzyCompare(versus::webrtc::sendPacingCreditAfter(
+                              3.0, std::chrono::milliseconds(1), 1000.0,
+                              versus::webrtc::kSendPacingInterval),
+                          4.0));
 }
 
 // After a long stall the pacer must resume as if only one interval had passed.
@@ -52,7 +62,7 @@ void TestPacingPolicy::testCreditIsCappedAtOneInterval() {
 // One packet may exceed the available credit -- the pacer must not deadlock on a
 // packet larger than a single interval's worth of bytes. A zero-byte packet, by
 // contrast, is not a send at all, and no credit means no send either.
-void TestPacingPolicy::testOneOverBudgetPacketIsAllowedThenCreditIsExhausted() {
+void TestPacingPolicy::testSendRequiresPositiveCreditAndANonEmptyPacket() {
     QVERIFY(versus::webrtc::sendPacingAllowsSend(1.0, 1400));
     QVERIFY(!versus::webrtc::sendPacingAllowsSend(0.0, 1400));
     QVERIFY(!versus::webrtc::sendPacingAllowsSend(1.0, 0));
