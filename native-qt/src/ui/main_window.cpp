@@ -41,6 +41,7 @@
 #include <QScrollBar>
 #include <QSaveFile>
 #include <QSignalBlocker>
+#include <QSpinBox>
 #include <QSplitter>
 #include <QStandardPaths>
 #include <QStyle>
@@ -248,6 +249,22 @@ QString sendPacingTooltip() {
     return "Delays outgoing video slightly so each frame's packets are spread over time instead of leaving in "
            "one burst. That smooths the spikes that show up as jitter on long-haul links. It does not reduce "
            "the bitrate or the quality setting, and audio is never affected.";
+}
+
+// The operator-facing half of the latency bound. The honest claim is deliberately
+// smaller than "smooths bursts": at the default the queue releases anything larger
+// than the bound unpaced, so a keyframe burst is not smoothed at all, and raising
+// the bound is what buys that at the cost of holding every packet longer.
+QString sendPacingQueueTooltip() {
+    const int defaultMs = static_cast<int>(versus::webrtc::kSendPacingMaxQueueSeconds * 1000.0);
+    return QString(
+               "How long the pacer may hold video while spreading a burst, as a delay at the configured "
+               "bitrate. %1 ms is the default and changes nothing for existing sessions: it smooths jitter "
+               "shorter than that and releases anything larger immediately and unpaced, so a keyframe burst "
+               "still leaves in one go. Raising it smooths those bursts too, and costs their transmission "
+               "time as added latency for every packet -- roughly 160 ms for a 300 kB keyframe at 15 Mbps. "
+               "Lower values add less delay and smooth less. Audio is never affected.")
+        .arg(defaultMs);
 }
 
 QString sendPacingUnsupportedTooltip() {
@@ -1068,10 +1085,23 @@ void MainWindow::loadPersistedSettings() {
             settings.value("video/packedBitrateAutoScale", false).toBool());
     }
     sendPacingPreference_ = settings.value("video/sendPacing", false).toBool();
+    sendPacingQueueMsPreference_ = settings
+        .value("video/sendPacingQueueMs",
+               static_cast<int>(versus::webrtc::kSendPacingMaxQueueSeconds * 1000.0))
+        .toInt();
+    if (sendPacingQueueSpin_) {
+        // A stored value outside the spin box's range would otherwise be clamped
+        // silently on the way in and then saved back as the clamped figure, losing
+        // the operator's setting without ever saying so.
+        sendPacingQueueSpin_->setValue(sendPacingQueueMsPreference_);
+        sendPacingQueueMsPreference_ = sendPacingQueueSpin_->value();
+    }
     if (core_) {
         // A saved on is in force from the first frame, and the intent is pushed
         // even while the selected codec cannot pace: switching to one that can
-        // then needs no second trip through the UI.
+        // then needs no second trip through the UI. The bound goes first, so the
+        // enable below pushes it rather than the default.
+        core_->setSendPacingMaxQueueMs(sendPacingQueueMsPreference_);
         core_->setSendPacingEnabled(sendPacingPreference_);
     }
     alphaBackgroundColor_ = QColor(settings.value("video/alphaBackgroundColor", "#00FF00").toString());
@@ -1121,6 +1151,7 @@ void MainWindow::savePersistedSettings() {
     // The stored intent, not the checkbox: on a codec that cannot pace the
     // checkbox reads off, and writing that would silently discard the choice.
     settings.setValue("video/sendPacing", sendPacingPreference_);
+    settings.setValue("video/sendPacingQueueMs", sendPacingQueueMsPreference_);
     settings.setValue("video/alphaBackgroundColor", colorToHex(alphaBackgroundColor_));
     settings.setValue("video/ffmpegPath", ffmpegPathInput_ ? ffmpegPathInput_->text().trimmed() : QString());
     settings.setValue("video/ffmpegOptions", ffmpegOptionsInput_ ? ffmpegOptionsInput_->text() : QString());
@@ -1313,6 +1344,19 @@ void MainWindow::connectPersistedSettingSignals() {
             }
             saveNow();
         });
+    }
+    if (sendPacingQueueSpin_) {
+        connect(sendPacingQueueSpin_, QOverload<int>::of(&QSpinBox::valueChanged), this,
+                [this, saveNow](int queueMs) {
+                    sendPacingQueueMsPreference_ = queueMs;
+                    if (core_) {
+                        // Pushed on its own rather than through the toggle: the bound
+                        // is settable while pacing runs, which is the whole point of
+                        // making it an operator setting.
+                        core_->setSendPacingMaxQueueMs(queueMs);
+                    }
+                    saveNow();
+                });
     }
     if (ffmpegPathInput_) {
         connect(ffmpegPathInput_, &QLineEdit::textChanged, this, saveNow);
@@ -1943,6 +1987,26 @@ void MainWindow::setupUI() {
     sendPacingCheck_->setChecked(false);
     sendPacingCheck_->setToolTip(sendPacingTooltip());
     layout->addWidget(sendPacingCheck_);
+    // The latency bound sits with the toggle it belongs to, in the same
+    // always-visible row: the trade only makes sense next to the thing it trades.
+    auto *pacingQueueLayout = new QHBoxLayout();
+    pacingQueueLayout->setContentsMargins(0, 0, 0, 0);
+    pacingQueueLayout->addSpacing(20);
+    auto *pacingQueueLabel = new QLabel("Pacing queue bound:", this);
+    pacingQueueLayout->addWidget(pacingQueueLabel);
+    sendPacingQueueSpin_ = new QSpinBox(this);
+    sendPacingQueueSpin_->setObjectName("sendPacingQueueSpin");
+    sendPacingQueueSpin_->setRange(
+        5, static_cast<int>(versus::webrtc::kSendPacingMaxQueueSeconds * 1000.0) * 10);
+    sendPacingQueueSpin_->setValue(
+        static_cast<int>(versus::webrtc::kSendPacingMaxQueueSeconds * 1000.0));
+    sendPacingQueueSpin_->setSuffix(" ms");
+    sendPacingQueueSpin_->setToolTip(sendPacingQueueTooltip());
+    sendPacingQueueSpin_->setAccessibleName("Send pacing latency bound");
+    installSpinWheelGuard(sendPacingQueueSpin_);
+    pacingQueueLayout->addWidget(sendPacingQueueSpin_);
+    pacingQueueLayout->addStretch();
+    layout->addLayout(pacingQueueLayout);
     // GO LIVE button
     auto *buttonLayout = new QHBoxLayout();
     buttonLayout->addStretch();
@@ -3491,6 +3555,17 @@ void MainWindow::syncCodecUiState() {
         sendPacingCheck_->setEnabled(pacingSupported);
         sendPacingCheck_->setToolTip(pacingSupported
             ? sendPacingTooltip()
+            : sendPacingUnsupportedTooltip());
+    }
+    if (sendPacingQueueSpin_) {
+        // Same rule as the toggle it sits beside, and for the same reason: the
+        // bound is meaningless while no chain is paced, and it must stay settable
+        // for the whole live session, when the trade actually matters.
+        const bool pacingSupported =
+            versus::webrtc::sendPacingSupported(selectedCodec);
+        sendPacingQueueSpin_->setEnabled(pacingSupported);
+        sendPacingQueueSpin_->setToolTip(pacingSupported
+            ? sendPacingQueueTooltip()
             : sendPacingUnsupportedTooltip());
     }
     if (alphaWorkflowCheck_) {

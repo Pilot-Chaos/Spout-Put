@@ -147,6 +147,9 @@ class MainWindow : public QMainWindow {
     QComboBox *alphaPackingSelect_ = nullptr;
     QCheckBox *packedBitrateAutoScaleCheck_ = nullptr;
     QCheckBox *sendPacingCheck_ = nullptr;
+    // The latency bound, in milliseconds, for the queue the pacing toggle above
+    // controls: the operator's trade of added delay for smoothness.
+    QSpinBox *sendPacingQueueSpin_ = nullptr;
     QComboBox *alphaBackgroundModeSelect_ = nullptr;
     QPushButton *alphaBackgroundColorButton_ = nullptr;
     QLabel *ffmpegStatusLabel_ = nullptr;
@@ -221,6 +224,9 @@ class MainWindow : public QMainWindow {
     // cannot pace (VP9) the checkbox reads off and disabled, but the choice
     // survives so it applies again on a codec that does pace.
     bool sendPacingPreference_ = false;
+    // The stored latency bound in milliseconds, kept beside the intent for the same
+    // reason: it applies whether or not the toggle is currently honoured.
+    int sendPacingQueueMsPreference_ = 50;
     bool configControlsEnabled_ = true;
     QString previousSourceMode_ = QStringLiteral("window");
     QString preferredWindowAudioSource_ = QStringLiteral("selected-window");

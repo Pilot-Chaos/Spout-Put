@@ -106,6 +106,12 @@ struct StreamMetrics {
     // looked right, which is the one failure a reader cannot spot otherwise. It is
     // the largest rate among the live pacing peers, and 0 when nothing is paced.
     int sendPacingKbps = 0;
+    // The latency bound the pacers are actually running at, in milliseconds of
+    // their rate, read from the pacers themselves. The largest bound in effect
+    // among the live pacing peers, and 0 when nothing is paced. Like the rate
+    // above this is the applied figure and not the stored setting, so it is what
+    // says whether the operator's queue-bound change reached the pacers at all.
+    int pacerMaxQueueMs = 0;
     // Queue depth at the moment of this snapshot, summed over the peers that
     // currently have a pacer. Depth, not a cumulative total.
     uint64_t pacerQueuedBytes = 0;
@@ -160,11 +166,12 @@ struct ConnectionHealth {
     uint64_t alphaSendFailures = 0;
     uint64_t audioSendFailures = 0;
     // Same numbers and the same distinctions as StreamMetrics above: the request,
-    // the effect, the rate the pacers are really running at, then the pacing
-    // queue's depth and its counters.
+    // the effect, the rate and the latency bound the pacers are really running at,
+    // then the pacing queue's depth and its counters.
     bool sendPacingEnabled = false;
     bool sendPacingActive = false;
     int sendPacingKbps = 0;
+    int pacerMaxQueueMs = 0;
     uint64_t pacerQueuedBytes = 0;
     uint64_t pacerOverflowPackets = 0;
     uint64_t pacerSendFailures = 0;
@@ -250,6 +257,16 @@ class VersusApp {
     void setSendPacingEnabled(bool enabled);
     // The stored request, not the effective state. See setSendPacingEnabled.
     bool sendPacingEnabled() const;
+    // How much added latency the send queue may represent, in milliseconds of the
+    // configured rate, for this and every later peer. The operator's trade of
+    // latency for smoothness: the default smooths jitter shorter than ~50 ms and
+    // releases anything larger unpaced, so a 1080p keyframe is not smoothed at the
+    // default. A non-positive value restores the default. Takes effect on the live
+    // pacers immediately, exactly as the pacing toggle does.
+    void setSendPacingMaxQueueMs(int queueMs);
+    // The stored bound in milliseconds. This is the setting, not proof of what the
+    // live pacers are running at; the diagnostics report the effective figure.
+    int sendPacingMaxQueueMs() const;
 
     void setVideoConfig(const versus::video::EncoderConfig &config);
     void setAudioSourceMode(AudioSourceMode mode);
@@ -630,6 +647,10 @@ class VersusApp {
     // The requested send-pacing state. Stored before it is pushed anywhere so a
     // peer created later inherits it from its PeerConfig rather than from a walk.
     std::atomic<bool> sendPacingEnabled_{false};
+    // The queue's latency bound in milliseconds. Stored beside the toggle it
+    // belongs to, so a peer created later inherits both together.
+    std::atomic<int> sendPacingMaxQueueMs_{
+        static_cast<int>(webrtc::kSendPacingMaxQueueSeconds * 1000.0)};
     std::atomic<int> audioEncoderBitrateKbps_{192};
     std::atomic<int64_t> metricsStartMs_{0};
     std::atomic<int> lastSentWidth_{0};

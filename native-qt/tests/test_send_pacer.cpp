@@ -115,6 +115,10 @@ class TestSendPacer : public QObject {
     void testOverflowFailureRestoresTheBoundAndCountsEveryAttempt();
     void testDisableDiscardsBankedCredit();
     void testDefaultConstructedPacerIsEnabled();
+    void testDefaultLatencyBoundIsThePolicyDefault();
+    void testRaisedLatencyBoundQueuesMoreBeforeOverflowing();
+    void testLoweringTheLatencyBoundTrimsImmediately();
+    void testNonPositiveLatencyBoundKeepsTheDefault();
     void testSchedulerDrainsRegisteredPacers();
     void testStopIsIdempotentAndJoins();
     void testRemovedPacerIsNoLongerDrained();
@@ -494,6 +498,109 @@ void TestSendPacer::testSetKbpsAppliesTheKbpsFloor() {
 
     QCOMPARE(transport.sequence(), QStringLiteral("1,2,3,4"));
     QCOMPARE(pacer.stats().queuedPackets, uint64_t{6});
+}
+
+// The latency bound is now an operator setting, so the one thing that must not
+// move is the default. A pacer built with no argument has to overflow at exactly
+// the byte the policy constant says, or every existing session's added latency
+// changes: ten 1000-byte packets at 1000 kbps (125_000 B/s) leave 6250 bytes =
+// 50 ms, so the four oldest go out unpaced and six stay queued -- the same split
+// testOverflowIsReleasedUnpacedAndCounted pins.
+void TestSendPacer::testDefaultLatencyBoundIsThePolicyDefault() {
+    namespace webrtc = versus::webrtc;
+    QCOMPARE(webrtc::sendPacingMaxQueuedBytes(125000.0),
+             125000.0 * webrtc::kSendPacingMaxQueueSeconds);
+
+    FakeTransport transport;
+    versus::webrtc::SendPacer pacer(1000.0);
+
+    rtc::message_vector messages;
+    for (std::uint8_t marker = 1; marker <= 10; ++marker)
+        messages.push_back(payloadPacket(1000, marker));
+    pacer.outgoing(messages, transport.callback());
+
+    QCOMPARE(transport.sequence(), QStringLiteral("1,2,3,4"));
+    const auto stats = pacer.stats();
+    QCOMPARE(stats.overflowPackets, uint64_t{4});
+    QCOMPARE(stats.queuedBytes, uint64_t{6000});
+    verifyPacketsConserved(stats, 10, "the default bound is the policy default");
+}
+
+// Raising the bound is the operator trading latency for smoothness, and it has to
+// be visible in what the queue holds rather than only in a getter: at 200 ms the
+// same ten packets are all still queued.
+void TestSendPacer::testRaisedLatencyBoundQueuesMoreBeforeOverflowing() {
+    FakeTransport transport;
+    versus::webrtc::SendPacer pacer(1000.0, 200.0);
+
+    rtc::message_vector messages;
+    for (std::uint8_t marker = 1; marker <= 10; ++marker)
+        messages.push_back(payloadPacket(1000, marker));
+    pacer.outgoing(messages, transport.callback());
+
+    QVERIFY(transport.sequence().isEmpty());
+    const auto stats = pacer.stats();
+    QCOMPARE(stats.overflowPackets, uint64_t{0});
+    QCOMPARE(stats.queuedPackets, uint64_t{10});
+    verifyPacketsConserved(stats, 10, "a raised bound queues the burst instead of overflowing");
+}
+
+// And lowering it re-trims on the spot, through the same never-drop release: the
+// packets that no longer fit leave unpaced now rather than waiting for the next
+// frame, and not one of them is discarded.
+void TestSendPacer::testLoweringTheLatencyBoundTrimsImmediately() {
+    FakeTransport transport;
+    versus::webrtc::SendPacer pacer(1000.0);
+    pacer.setEnabled(true);
+
+    rtc::message_vector messages;
+    for (std::uint8_t marker = 1; marker <= 10; ++marker)
+        messages.push_back(payloadPacket(1000, marker));
+    pacer.outgoing(messages, transport.callback());
+    QCOMPARE(pacer.stats().queuedPackets, uint64_t{6});
+
+    // 5 ms at 125_000 B/s is 625 bytes, below even a single packet, so the whole
+    // backlog goes out unpaced, oldest first. A 10 ms bound would leave one
+    // 1000-byte packet queued, because it fits inside 1250 bytes: the bound is a
+    // ceiling the queue is trimmed back to, not a target of zero.
+    pacer.setMaxQueueMs(5.0);
+
+    QCOMPARE(transport.sequence(), QStringLiteral("1,2,3,4,5,6,7,8,9,10"));
+    const auto stats = pacer.stats();
+    QCOMPARE(stats.queuedPackets, uint64_t{0});
+    QCOMPARE(stats.queuedBytes, uint64_t{0});
+    QCOMPARE(stats.overflowPackets, uint64_t{10});
+    verifyPacketsConserved(stats, 10, "lowering the bound trims rather than discarding");
+}
+
+// A zero or negative bound is "unset", not "hold nothing": the floor in the
+// pacer keeps the default, so a caller that passes a value it never validated
+// cannot accidentally make every packet overflow.
+void TestSendPacer::testNonPositiveLatencyBoundKeepsTheDefault() {
+    for (const double bound : {0.0, -5.0}) {
+        FakeTransport transport;
+        versus::webrtc::SendPacer pacer(1000.0, bound);
+
+        rtc::message_vector messages;
+        for (std::uint8_t marker = 1; marker <= 10; ++marker)
+            messages.push_back(payloadPacket(1000, marker));
+        pacer.outgoing(messages, transport.callback());
+
+        QCOMPARE(transport.sequence(), QStringLiteral("1,2,3,4"));
+        QCOMPARE(pacer.stats().queuedBytes, uint64_t{6000});
+    }
+
+    // The same on the live-update path.
+    FakeTransport transport;
+    versus::webrtc::SendPacer pacer(1000.0);
+    pacer.setMaxQueueMs(0.0);
+
+    rtc::message_vector messages;
+    for (std::uint8_t marker = 1; marker <= 10; ++marker)
+        messages.push_back(payloadPacket(1000, marker));
+    pacer.outgoing(messages, transport.callback());
+
+    QCOMPARE(pacer.stats().queuedBytes, uint64_t{6000});
 }
 
 // The library's chain callback is void(message_ptr) and throws away whether the

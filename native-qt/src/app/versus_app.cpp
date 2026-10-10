@@ -1815,6 +1815,11 @@ StreamMetrics VersusApp::buildStreamMetricsSnapshot(
             // reports 0 and does not lower it.
             metrics.sendPacingKbps = std::max(metrics.sendPacingKbps,
                                               peer->client->sendPacingEffectiveKbps());
+            // The bound actually in force, read from the pacers for the same reason
+            // and combined the same way: peers can be configured differently, and a
+            // peer with no pacer reports 0 without lowering the figure.
+            metrics.pacerMaxQueueMs = std::max(metrics.pacerMaxQueueMs,
+                                               peer->client->sendPacingEffectiveQueueMs());
             const webrtc::SendPacerStats stats = peer->client->sendPacingStats();
             metrics.pacerQueuedBytes += stats.queuedBytes;
             metrics.pacerOverflowPackets += stats.overflowPackets;
@@ -2076,6 +2081,7 @@ ConnectionHealth VersusApp::getConnectionHealth() const {
     health.sendPacingEnabled = metrics.sendPacingEnabled;
     health.sendPacingActive = metrics.sendPacingActive;
     health.sendPacingKbps = metrics.sendPacingKbps;
+    health.pacerMaxQueueMs = metrics.pacerMaxQueueMs;
     health.pacerQueuedBytes = metrics.pacerQueuedBytes;
     health.pacerOverflowPackets = metrics.pacerOverflowPackets;
     health.pacerSendFailures = metrics.pacerSendFailures;
@@ -2102,6 +2108,7 @@ void VersusApp::applySendPacingToPeerConfig(webrtc::PeerConfig &config,
                                             const video::EncoderConfig &encoderConfig) const {
     config.enableSendPacing = sendPacingEnabled_.load(std::memory_order_relaxed);
     config.sendPacingKbps = sendPacingKbpsForEncoderConfig(encoderConfig);
+    config.sendPacingMaxQueueMs = sendPacingMaxQueueMs_.load(std::memory_order_relaxed);
 }
 
 void VersusApp::pushSendPacingToPeers(const video::EncoderConfig &encoderConfig) {
@@ -2110,6 +2117,7 @@ void VersusApp::pushSendPacingToPeers(const video::EncoderConfig &encoderConfig)
     // committed, through the one derivation both call sites share.
     const bool enabled = sendPacingEnabled_.load(std::memory_order_relaxed);
     const int kbps = sendPacingKbpsForEncoderConfig(encoderConfig);
+    const int queueMs = sendPacingMaxQueueMs_.load(std::memory_order_relaxed);
 
     // Collect under the map lock, then call each client outside it. The clients
     // are asked with clientOperationMutex held, the same discipline every other
@@ -2134,7 +2142,7 @@ void VersusApp::pushSendPacingToPeers(const video::EncoderConfig &encoderConfig)
         }
         // A transport that cannot pace stores the request and installs nothing;
         // the client reports both states, and nothing here second-guesses it.
-        peer->client->setSendPacingEnabled(enabled, kbps);
+        peer->client->setSendPacingEnabled(enabled, kbps, queueMs);
     }
 }
 
@@ -2159,6 +2167,20 @@ void VersusApp::setSendPacingEnabled(bool enabled) {
 
 bool VersusApp::sendPacingEnabled() const {
     return sendPacingEnabled_.load(std::memory_order_relaxed);
+}
+
+void VersusApp::setSendPacingMaxQueueMs(int queueMs) {
+    // Store first, for the same reason setSendPacingEnabled does: a peer created
+    // between here and the walk below reads this in applySendPacingToPeerConfig,
+    // so the setting can never be half applied.
+    sendPacingMaxQueueMs_.store(
+        queueMs > 0 ? queueMs : static_cast<int>(webrtc::kSendPacingMaxQueueSeconds * 1000.0),
+        std::memory_order_relaxed);
+    pushSendPacingToPeers(videoStateSnapshot().config);
+}
+
+int VersusApp::sendPacingMaxQueueMs() const {
+    return sendPacingMaxQueueMs_.load(std::memory_order_relaxed);
 }
 
 std::string VersusApp::buildDiagnosticsJson() const {
@@ -2449,8 +2471,9 @@ std::string VersusApp::buildDiagnosticsJson() const {
         // whether anything is really paced. Both are reported because a VP9
         // session is legitimately true then false, and a reader that saw only the
         // first would believe a stream is paced when nothing is. send_pacing_kbps
-        // is the rate read from the pacers themselves rather than the configured
-        // rate, so this object alone can show that the two diverged. The two
+        // and pacer_max_queue_ms are the rate and the latency bound read from the
+        // pacers themselves rather than the stored settings, so this object alone
+        // can show that a handoff stopped reaching them. The two
         // cumulative pacer counters reset when a peer renegotiates (its pacer is
         // rebuilt with the transport) and are a sum over the live peers, so they
         // also fall when a peer leaves; pacer_send_failures counts failed send
@@ -2458,6 +2481,7 @@ std::string VersusApp::buildDiagnosticsJson() const {
         {"send_pacing_enabled", metrics.sendPacingEnabled},
         {"send_pacing_active", metrics.sendPacingActive},
         {"send_pacing_kbps", metrics.sendPacingKbps},
+        {"pacer_max_queue_ms", metrics.pacerMaxQueueMs},
         {"pacer_queued_bytes", metrics.pacerQueuedBytes},
         {"pacer_overflow_packets", metrics.pacerOverflowPackets},
         {"pacer_send_failures", metrics.pacerSendFailures}

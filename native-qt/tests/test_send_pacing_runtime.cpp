@@ -244,6 +244,8 @@ class TestSendPacingRuntime : public QObject {
     void testRuntimeBitrateControlReRatesThePacer();
     void testMidSessionRaiseReRatesTheLivePacer();
     void testDisablingIsAlsoPropagated();
+    void testLatencyBoundDefaultsToTodaysBehaviour();
+    void testLatencyBoundReachesANewPeersConfig();
 };
 
 void TestSendPacingRuntime::testToggleReachesExistingPeers() {
@@ -503,11 +505,18 @@ void TestSendPacingRuntime::testMetricsAndHealthReportPacing() {
     const int effectiveKbps = client->sendPacingEffectiveKbps();
     QVERIFY2(effectiveKbps > 0, "The paced client reported no effective rate, so this is vacuous");
     QCOMPARE(metrics.sendPacingKbps, effectiveKbps);
+    // And the latency bound the pacer is really running at, which the stored
+    // setting would not prove: a handoff that stopped reaching the pacer would
+    // leave the setting looking right while the queue kept its old bound.
+    const int effectiveQueueMs = client->sendPacingEffectiveQueueMs();
+    QCOMPARE(effectiveQueueMs, static_cast<int>(versus::webrtc::kSendPacingMaxQueueSeconds * 1000.0));
+    QCOMPARE(metrics.pacerMaxQueueMs, effectiveQueueMs);
 
     const ConnectionHealth health = app.getConnectionHealth();
     QVERIFY2(health.sendPacingEnabled, "The health snapshot lost the pacing request");
     QVERIFY2(health.sendPacingActive, "The health snapshot lost the effective pacing state");
     QCOMPARE(health.sendPacingKbps, metrics.sendPacingKbps);
+    QCOMPARE(health.pacerMaxQueueMs, metrics.pacerMaxQueueMs);
     QCOMPARE(health.pacerQueuedBytes, metrics.pacerQueuedBytes);
     QCOMPARE(health.pacerOverflowPackets, metrics.pacerOverflowPackets);
     QCOMPARE(health.pacerSendFailures, metrics.pacerSendFailures);
@@ -536,6 +545,8 @@ void TestSendPacingRuntime::testDiagnosticsJsonCarriesThePacerKeys() {
     QVERIFY(metrics.contains("send_pacing_enabled"));
     QVERIFY(metrics.contains("send_pacing_active"));
     QVERIFY(metrics.contains("send_pacing_kbps"));
+    QVERIFY2(metrics.contains("pacer_max_queue_ms"),
+             "The diagnostics metrics object has no pacer_max_queue_ms key");
     QVERIFY(metrics.contains("pacer_queued_bytes"));
     QVERIFY(metrics.contains("pacer_overflow_packets"));
     QVERIFY(metrics.contains("pacer_send_failures"));
@@ -574,6 +585,48 @@ void TestSendPacingRuntime::testDisablingIsAlsoPropagated() {
              "Disabling never reached the first peer");
     QVERIFY2(!VersusAppTestAccess::clientOf(second)->sendPacingEnabled(),
              "Disabling never reached the second peer");
+
+    VersusAppTestAccess::clearPeers(app);
+}
+
+// The latency bound is an operator setting, and the one thing that must not move
+// when a setting is added is the default: an app that is never told otherwise has
+// to pace exactly as it did before the setting existed. So every figure on the
+// path is pinned to the policy constant rather than to a literal 50.
+void TestSendPacingRuntime::testLatencyBoundDefaultsToTodaysBehaviour() {
+    const int expected =
+        static_cast<int>(versus::webrtc::kSendPacingMaxQueueSeconds * 1000.0);
+
+    VersusApp app;
+    QCOMPARE(app.sendPacingMaxQueueMs(), expected);
+
+    // A pacer built with no bound argument -- every construction site before this
+    // setting existed -- reports the same bound, so the two cannot drift.
+    const versus::webrtc::SendPacer defaulted(15000.0);
+    QCOMPARE(static_cast<int>(defaulted.maxQueueMs()), expected);
+
+    // A non-positive value restores the default rather than producing a bound that
+    // would release every packet unpaced.
+    app.setSendPacingMaxQueueMs(0);
+    QCOMPARE(app.sendPacingMaxQueueMs(), expected);
+    app.setSendPacingMaxQueueMs(-1);
+    QCOMPARE(app.sendPacingMaxQueueMs(), expected);
+
+    VersusAppTestAccess::clearPeers(app);
+}
+
+// And the setting reaches a peer built afterwards, through the same production
+// derivation the pacing request uses -- so the bound cannot be stored in one place
+// and applied from another.
+void TestSendPacingRuntime::testLatencyBoundReachesANewPeersConfig() {
+    VersusApp app;
+    VersusAppTestAccess::setConfiguredVideo(app, videoConfigWithBitrates(12000, 12000));
+    app.setSendPacingMaxQueueMs(300);
+
+    versus::webrtc::PeerConfig config;
+    VersusAppTestAccess::applySendPacingToPeerConfig(
+        app, config, VersusAppTestAccess::configuredVideo(app));
+    QCOMPARE(config.sendPacingMaxQueueMs, 300);
 
     VersusAppTestAccess::clearPeers(app);
 }

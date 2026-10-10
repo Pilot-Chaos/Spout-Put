@@ -51,8 +51,15 @@ template <typename Codec>
     return codec == Codec::H264 || codec == Codec::H265 || codec == Codec::AV1;
 }
 
-// How much added latency the send queue is allowed to represent. The queue bound
-// below is this duration expressed in bytes at the current rate.
+// How much added latency the send queue is allowed to represent, by default.
+// The queue bound below is this duration expressed in bytes at the current rate.
+//
+// The default is the operator's choice made for them, and it is deliberately
+// small. It smooths jitter shorter than ~50 ms and releases anything larger
+// unpaced, so a 1080p keyframe -- routinely several hundred kB -- is NOT smoothed
+// at this setting. Smoothing one costs its transmission time as added latency
+// (~160 ms for 300 kB at 15 Mbps), which is why raising it is the operator's call
+// and not a new default: every existing session's added latency stays as it is.
 inline constexpr double kSendPacingMaxQueueSeconds = 0.05;
 
 // The rate the pacer is allowed to credit itself, in kbps.
@@ -110,13 +117,17 @@ inline constexpr double kSendPacingMaxQueueSeconds = 0.05;
     return creditBytes > 0.0 && packetBytes > 0;
 }
 
-// The largest number of bytes the send queue may hold at this rate.
+// The largest number of bytes the send queue may hold at this rate, for an
+// operator-configured latency bound.
 //
 // The bound is a latency bound, not a packet count: it is what the rate can carry
-// in kSendPacingMaxQueueSeconds, so it scales with the rate and keeps added queue
-// delay at roughly that duration regardless of bitrate.
-[[nodiscard]] inline double sendPacingMaxQueuedBytes(double bytesPerSecond) {
-    return bytesPerSecond * kSendPacingMaxQueueSeconds;
+// in `maxQueueSeconds`, so it scales with the rate and keeps added queue delay at
+// roughly that duration regardless of bitrate. The argument defaults to
+// kSendPacingMaxQueueSeconds, so a caller that does not care about the setting --
+// every caller before it existed -- gets exactly the behaviour it always had.
+[[nodiscard]] inline double sendPacingMaxQueuedBytes(
+    double bytesPerSecond, double maxQueueSeconds = kSendPacingMaxQueueSeconds) {
+    return bytesPerSecond * maxQueueSeconds;
 }
 
 }  // namespace versus::webrtc

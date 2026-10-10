@@ -58,6 +58,12 @@ struct PeerConfig {
     // encoder configuration this layer does not own. A pacer left at zero does
     // not stall and does not pace -- it releases every packet unpaced.
     int sendPacingKbps = 0;
+    // How much added latency the send queue may represent, in milliseconds of the
+    // configured rate. The operator's latency-versus-smoothness trade; it defaults
+    // to kSendPacingMaxQueueSeconds, so a caller that never sets it keeps the
+    // behaviour this feature shipped with. A non-positive value means the default.
+    int sendPacingMaxQueueMs =
+        static_cast<int>(kSendPacingMaxQueueSeconds * 1000.0);
 };
 
 enum class ConnectionState {
@@ -125,9 +131,10 @@ class WebRtcClient {
     MediaPlanChange ensureMediaTracks(bool enableVideo, bool enableAudio, bool enableAlpha);
 
     // Turn send pacing on or off for the current video and alpha chains, and set
-    // the rate in kbps. Pacing is off until PeerConfig::enableSendPacing or this
-    // call says otherwise; turning it off releases everything still queued rather
-    // than stranding it, so mid-stream disable never costs a packet.
+    // the rate in kbps and the queue's latency bound in milliseconds. Pacing is
+    // off until PeerConfig::enableSendPacing or this call says otherwise; turning
+    // it off releases everything still queued rather than stranding it, so
+    // mid-stream disable never costs a packet.
     //
     // Enabling is not just a flag flip: if the current transport was built while
     // pacing was off it has no pacer, and this call installs one into the live
@@ -139,8 +146,10 @@ class WebRtcClient {
     // keeps pacing; a pacer is only ever installed on a codec that has a
     // packetizer, which excludes VP9 -- there an enable installs nothing and
     // sendPacingActive() stays false while the stored intent is true. A kbps
-    // argument of zero or less keeps the rate that is already configured.
-    void setSendPacingEnabled(bool enabled, int kbps);
+    // argument of zero or less keeps the rate that is already configured, and a
+    // queue-ms argument of zero or less keeps the bound that is already
+    // configured, so a caller that only means to toggle cannot disturb either.
+    void setSendPacingEnabled(bool enabled, int kbps, int queueMs = 0);
     // The stored intent: what PeerConfig::enableSendPacing or the last
     // setSendPacingEnabled call asked for. It stays true across a transport
     // rebuilt for a codec that refuses pacing.
@@ -171,6 +180,12 @@ class WebRtcClient {
     // "is the stream being paced at the rate we think" has to be answerable: the
     // stored rate and the live one are different quantities and can diverge.
     int sendPacingEffectiveKbps() const;
+    // The latency bound the pacers are actually running at, in milliseconds, read
+    // from the pacer itself -- or 0 when this transport has no pacer. The stored
+    // setting and the live bound are different quantities for the same reason the
+    // rate's are: a change that stopped handing the setting over would leave the
+    // stored value looking right while the queue kept the old bound.
+    int sendPacingEffectiveQueueMs() const;
     // Depth and counters with the video and alpha pacers summed. All zeros when
     // the current transport has no pacer.
     //

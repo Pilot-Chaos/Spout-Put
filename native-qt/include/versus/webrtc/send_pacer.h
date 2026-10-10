@@ -119,7 +119,11 @@ struct SendPacerStats {
 // when it means to pace.
 class SendPacer final : public rtc::MediaHandler {
   public:
-    explicit SendPacer(double kbps = 0.0);
+    // `maxQueueMs` is how much added latency the queue is allowed to represent,
+    // defaulting to kSendPacingMaxQueueSeconds. It is the operator's latency
+    // trade: a larger bound smooths longer bursts and holds packets longer.
+    explicit SendPacer(double kbps = 0.0,
+                       double maxQueueMs = kSendPacingMaxQueueSeconds * 1000.0);
 
     void outgoing(rtc::message_vector &messages, const rtc::message_callback &send) override;
 
@@ -139,12 +143,28 @@ class SendPacer final : public rtc::MediaHandler {
     // drained at the slower rate, which would hold the old, larger latency bound.
     void setKbps(double kbps);
 
+    // Change the latency bound, in milliseconds of the current rate. A
+    // non-positive argument keeps the default, exactly as the constructor does.
+    //
+    // The re-trim is here for the same reason setKbps has one: this setter can
+    // only ever tighten the bound in practice (raising it never makes the queue
+    // illegal), and the packets that must now leave unpaced would otherwise sit
+    // until the next frame or the next tick, holding latency the operator has just
+    // asked not to hold. They are released, never dropped.
+    void setMaxQueueMs(double maxQueueMs);
+
     // The rate this pacer is running at, in kbps. It is derived from the stored
     // bytes-per-second value that `drain` and `outgoing` actually spend, so it
     // cannot report a rate the pacer is not using -- there is no second copy to
     // drift from it. Diagnostics and tests only: the pacer is configured through
     // the constructor and setKbps.
     double kbps() const;
+
+    // The latency bound this pacer is running at, in milliseconds of its rate,
+    // derived from the stored value the trim actually uses. Diagnostics and tests
+    // only, exactly like kbps(): the pacer is configured through the constructor
+    // and setMaxQueueMs.
+    double maxQueueMs() const;
 
     // Release everything still queued, now and unpaced.
     void flush();
@@ -178,6 +198,10 @@ class SendPacer final : public rtc::MediaHandler {
     // value is only what the member holds before the constructor body; no pacer
     // observable by a caller can run at zero.
     std::atomic<double> bytesPerSecond_{0.0};
+    // The queue bound, in milliseconds of the current rate. Atomic for the same
+    // reason as bytesPerSecond_: settable while a scheduler thread is draining,
+    // and every mutation still happens under the mutex.
+    std::atomic<double> maxQueueMs_{kSendPacingMaxQueueSeconds * 1000.0};
     uint64_t releasedPackets_ = 0;
     uint64_t overflowPackets_ = 0;
     uint64_t sendFailures_ = 0;

@@ -21,11 +21,19 @@ double bytesPerSecondFromKbps(double kbps) {
 // rate, so what a caller reads is exactly what the credit arithmetic uses.
 double kbpsFromBytesPerSecond(double bytesPerSecond) { return bytesPerSecond * 8.0 / 1000.0; }
 
+// The latency bound in milliseconds, defaulted. A non-positive argument means
+// "unset", so it keeps the default rather than producing a zero bound that would
+// release every packet unpaced.
+double flooredMaxQueueMs(double maxQueueMs) {
+    return maxQueueMs > 0.0 ? maxQueueMs : kSendPacingMaxQueueSeconds * 1000.0;
+}
+
 }  // namespace
 
-SendPacer::SendPacer(double kbps)
+SendPacer::SendPacer(double kbps, double maxQueueMs)
     : lastDrain_(std::chrono::steady_clock::now()),
-      bytesPerSecond_(bytesPerSecondFromKbps(kbps)) {}
+      bytesPerSecond_(bytesPerSecondFromKbps(kbps)),
+      maxQueueMs_(flooredMaxQueueMs(maxQueueMs)) {}
 
 // Releases the oldest queued packets, unpaced, until the queue is back inside the
 // bound for the current rate. Returns the first send failure, or null when every
@@ -41,8 +49,9 @@ SendPacer::SendPacer(double kbps)
 std::exception_ptr SendPacer::releaseQueueOverBoundLocked() {
     // The queue bound is the latency bound: bytes flow out as they are enqueued,
     // with no scheduler here, unpaced. Overflow costs smoothness, never a packet.
-    const double maxQueuedBytes =
-        sendPacingMaxQueuedBytes(bytesPerSecond_.load(std::memory_order_relaxed));
+    const double maxQueuedBytes = sendPacingMaxQueuedBytes(
+        bytesPerSecond_.load(std::memory_order_relaxed),
+        maxQueueMs_.load(std::memory_order_relaxed) / 1000.0);
     std::exception_ptr firstFailure;
     while (!queue_.empty() && static_cast<double>(queuedBytes_) > maxQueuedBytes) {
         rtc::message_ptr message = std::move(queue_.front());
@@ -136,6 +145,21 @@ void SendPacer::setKbps(double kbps) {
 
 double SendPacer::kbps() const {
     return kbpsFromBytesPerSecond(bytesPerSecond_.load(std::memory_order_relaxed));
+}
+
+double SendPacer::maxQueueMs() const {
+    return maxQueueMs_.load(std::memory_order_relaxed);
+}
+
+void SendPacer::setMaxQueueMs(double maxQueueMs) {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    maxQueueMs_.store(flooredMaxQueueMs(maxQueueMs), std::memory_order_relaxed);
+
+    // Same re-trim as setKbps, and for the same reason: this can only tighten the
+    // bound in practice, and nothing else re-checks it until the next frame
+    // arrives. A paused capture would otherwise leave the old, longer backlog
+    // waiting. Never drops; see releaseQueueOverBoundLocked.
+    releaseQueueOverBoundLocked();
 }
 
 void SendPacer::flush() {

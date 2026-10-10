@@ -306,6 +306,8 @@ private slots:
     void testPackedBitrateAutoScaleAppliesAndClamps();
     void testAlphaPackingForcesNoBackgroundCompositing();
     void testSendPacingCheckboxExistsAndDefaultsOff();
+    void testSendPacingQueueBoundControlExistsAndDefaultsToTodaysValue();
+    void testSendPacingQueueBoundControlFollowsCodecSupport();
     void testSendPacingCheckboxPersistsAcrossRestart();
     void testSendPacingIsExemptFromTheConfigControlsGate();
     void testTogglingSendPacingWithoutACoreDoesNotCrash();
@@ -2565,6 +2567,62 @@ void TestMainWindow::testSendPacingCheckboxExistsAndDefaultsOff() {
                             .arg(tooltip)));
     QVERIFY2(tooltip.contains("audio", Qt::CaseInsensitive),
              qPrintable(QString("The tooltip must state that audio is unaffected: %1").arg(tooltip)));
+}
+
+void TestMainWindow::testSendPacingQueueBoundControlExistsAndDefaultsToTodaysValue() {
+    auto *bound = window_->findChild<QSpinBox *>("sendPacingQueueSpin");
+    QVERIFY2(bound != nullptr, "The operator needs a reachable latency-bound control beside the toggle");
+    QVERIFY(bound->isEnabled());
+
+    // The default must be today's behaviour, read from the policy rather than
+    // written out again: an operator who never touches this must pace exactly as
+    // every session did before the control existed.
+    const int expected = static_cast<int>(versus::webrtc::kSendPacingMaxQueueSeconds * 1000.0);
+    QCOMPARE(bound->value(), expected);
+
+    // Same placement rule as the toggle it belongs to: the trade is only settable
+    // during a stream if it lives outside the collapsed advanced panel.
+    QWidget *advancedPanel = versus::ui::MainWindowTestAccess::advancedPanel(*window_);
+    QVERIFY(advancedPanel != nullptr);
+    QVERIFY2(!advancedPanel->isAncestorOf(bound),
+             "The latency bound must not live in the collapsible advanced panel");
+
+    // A non-default value survives a restart, and an out-of-range stored value is
+    // clamped on the way in rather than silently kept on disk.
+    bound->setValue(expected * 2);
+    QCoreApplication::processEvents();
+    QSettings settings(QSettings::IniFormat, QSettings::UserScope, "VDO.Ninja", "Game Capture");
+    settings.sync();
+    QCOMPARE(settings.value("video/sendPacingQueueMs").toInt(), expected * 2);
+
+    delete window_;
+    window_ = new versus::ui::MainWindow(nullptr);
+    bound = window_->findChild<QSpinBox *>("sendPacingQueueSpin");
+    QVERIFY(bound != nullptr);
+    QCOMPARE(bound->value(), expected * 2);
+}
+
+void TestMainWindow::testSendPacingQueueBoundControlFollowsCodecSupport() {
+    auto *bound = window_->findChild<QSpinBox *>("sendPacingQueueSpin");
+    auto *codec = window_->findChild<QComboBox *>("codecSelect");
+    QVERIFY(bound != nullptr);
+    QVERIFY(codec != nullptr);
+
+    // The bound is a parameter of the pacer, so a codec with no pacer has nothing
+    // for it to bound. Disabled-with-a-reason, not a silently inert control.
+    const int vp9Index = codec->findData(QStringLiteral("vp9"));
+    QVERIFY2(vp9Index >= 0, "The codec selector no longer offers VP9");
+    codec->setCurrentIndex(vp9Index);
+    QCoreApplication::processEvents();
+    QVERIFY2(!bound->isEnabled(), "VP9 is never paced, so the bound control must be disabled");
+    QVERIFY2(bound->toolTip().contains("VP9"),
+             qPrintable(QString("The disabled control must say why: %1").arg(bound->toolTip())));
+
+    const int h264Index = codec->findData(QStringLiteral("h264"));
+    QVERIFY(h264Index >= 0);
+    codec->setCurrentIndex(h264Index);
+    QCoreApplication::processEvents();
+    QVERIFY2(bound->isEnabled(), "A paceable codec must offer the latency bound");
 }
 
 void TestMainWindow::testSendPacingCheckboxPersistsAcrossRestart() {

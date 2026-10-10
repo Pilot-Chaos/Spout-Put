@@ -290,6 +290,10 @@ struct WebRtcClient::Impl : std::enable_shared_from_this<WebRtcClient::Impl> {
     // track-build time.
     std::atomic<bool> sendPacingEnabled_{false};
     std::atomic<int> sendPacingKbps_{0};
+    // The queue's latency bound in milliseconds, inherited by every transport the
+    // same way the rate is. Zero means the pacer's own default.
+    std::atomic<int> sendPacingMaxQueueMs_{
+        static_cast<int>(kSendPacingMaxQueueSeconds * 1000.0)};
 
     std::recursive_mutex operationMutex;
     std::atomic<uint64_t> nextGeneration{0};
@@ -392,7 +396,8 @@ struct WebRtcClient::Impl : std::enable_shared_from_this<WebRtcClient::Impl> {
         // frames instead of RTP. RTCP is unaffected either way -- the SR reporter
         // emits it through the chain's own send, which bypasses the queue.
         auto pacer = std::make_shared<SendPacer>(
-            static_cast<double>(sendPacingKbps_.load(std::memory_order_acquire)));
+            static_cast<double>(sendPacingKbps_.load(std::memory_order_acquire)),
+            static_cast<double>(sendPacingMaxQueueMs_.load(std::memory_order_acquire)));
         track->chainMediaHandler(pacer);
         registerPacer(pacer);
         return pacer;
@@ -1113,6 +1118,8 @@ bool WebRtcClient::initialize(const PeerConfig &config) {
         // also carry the current state to every transport built later.
         impl_->sendPacingEnabled_.store(config.enableSendPacing, std::memory_order_release);
         impl_->sendPacingKbps_.store(config.sendPacingKbps, std::memory_order_release);
+        impl_->sendPacingMaxQueueMs_.store(config.sendPacingMaxQueueMs,
+                                          std::memory_order_release);
         impl_->configuredVideoCodec = config.videoCodec;
         impl_->enableAlphaTrack = config.enableAlphaTrack;
         impl_->reserveAlphaTrack = config.reserveAlphaTrack;
@@ -1728,9 +1735,10 @@ bool WebRtcClient::hasConfiguredAlphaVideoTrack() const {
     return static_cast<bool>(target->alphaVideoTrack);
 }
 
-void WebRtcClient::setSendPacingEnabled(bool enabled, int kbps) {
+void WebRtcClient::setSendPacingEnabled(bool enabled, int kbps, int queueMs) {
     std::lock_guard<std::recursive_mutex> operationLock(impl_->operationMutex);
     if (kbps > 0) impl_->sendPacingKbps_.store(kbps, std::memory_order_release);
+    if (queueMs > 0) impl_->sendPacingMaxQueueMs_.store(queueMs, std::memory_order_release);
     impl_->sendPacingEnabled_.store(enabled, std::memory_order_release);
 
     // Only the current transport has pacers. A retired transport's pacers were
@@ -1770,9 +1778,12 @@ void WebRtcClient::setSendPacingEnabled(bool enabled, int kbps) {
 
     const double rate =
         static_cast<double>(impl_->sendPacingKbps_.load(std::memory_order_acquire));
+    const double queueBoundMs =
+        static_cast<double>(impl_->sendPacingMaxQueueMs_.load(std::memory_order_acquire));
     for (const auto &pacer : {video, alpha}) {
         if (!pacer) continue;
         pacer->setKbps(rate);
+        pacer->setMaxQueueMs(queueBoundMs);
         // A disable releases the queue inside setEnabled. An enable finds it
         // empty already: nothing is stranded either way.
         pacer->setEnabled(enabled);
@@ -1839,6 +1850,18 @@ int WebRtcClient::sendPacingEffectiveKbps() const {
     // floor divides evenly by 8, so the round trip is exact for every rate the
     // client configures. lround keeps a fractional rate from silently truncating.
     return static_cast<int>(std::lround(kbps));
+}
+
+int WebRtcClient::sendPacingEffectiveQueueMs() const {
+    // Read from the pacer, for the same reason the rate above is: the stored
+    // setting and the bound actually in force are different quantities, and only
+    // the pacer can tell them apart. The pacer reports the milliseconds the
+    // operator set, shipped at construction and on every update.
+    auto target = impl_->transportSnapshot();
+    if (!target || !impl_->isCurrentTransport(target)) return 0;
+    std::lock_guard<std::mutex> lock(target->videoSendMutex);
+    if (!target->videoPacer) return 0;
+    return static_cast<int>(std::lround(target->videoPacer->maxQueueMs()));
 }
 
 SendPacerStats WebRtcClient::sendPacingStats() const {
