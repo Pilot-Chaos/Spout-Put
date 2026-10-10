@@ -25,6 +25,7 @@
 #include "versus/app/peer_operation_executor.h"
 #include "versus/webrtc/webrtc_client.h"
 #include "versus/video/camera_capture.h"
+#include "versus/video/gpu_alpha_packer.h"
 #include "versus/video/pipeline_diag.h"
 #include "versus/video/spout_capture.h"
 #include "versus/video/video_encoder.h"
@@ -999,6 +1000,12 @@ class VersusApp {
     versus::video::VideoEncoder videoEncoderLq_;
     versus::video::VideoEncoder videoEncoderAlpha_;
     std::vector<uint8_t> alphaGrayBuffer_;
+    // The fused pack-and-convert pass. Held unconditionally: it is cheap to
+    // construct where D3D11 is absent and every method returns false rather than
+    // throwing, so `available()` is the signal to fall back to the fused CPU
+    // kernel. It owns its own ID3D11Device, so one owner per app instance and
+    // one thread at a time - the encode thread, which is the only caller.
+    versus::video::GpuAlphaPacker gpuPacker_;
     // The frame handed to the HQ encoder in packed mode: 2W x H, colour on the
     // left and the greyscale alpha mask on the right.
     //

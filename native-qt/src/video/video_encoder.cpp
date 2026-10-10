@@ -2,6 +2,7 @@
 #include "versus/video/external_ffmpeg_args.h"
 #include "versus/video/h264_color_metadata.h"
 #include "versus/video/aspect_fit.h"
+#include "versus/video/nv12_kernel.h"
 #include "versus/video/pipeline_diag.h"
 #include "versus/video/window_capture.h"
 
@@ -3268,6 +3269,32 @@ class VideoEncoder::Impl {
             return true;
         }
 
+        if (isNv12PassthroughInput(input, externalInputIsNv12_)) {
+            // The FFmpeg FALLBACK path, not the live one: on this machine the
+            // primary encoder resolves to a Media Foundation MFT and this
+            // function is never entered unless that failed and NVENC was
+            // re-requested through ffmpeg. It is here because the fused packer's
+            // output is NV12 and this path rejected every non-BGRA frame
+            // outright, so a fallback would have dropped every packed frame
+            // rather than encoded one. Same guard and same refusal as the MF
+            // branch, for the same reason: there is no resample behind a
+            // passthrough.
+            if (!nv12PassthroughGeometryMatches(input, dstW, dstH)) {
+                spdlog::error(
+                    "[FFmpegEncoder] Refusing an NV12 passthrough: the frame is {}x{} and the encoder "
+                    "is configured {}x{}. A passthrough cannot resample",
+                    input.width,
+                    input.height,
+                    dstW,
+                    dstH);
+                return false;
+            }
+            const size_t frameSize = static_cast<size_t>(dstW) * static_cast<size_t>(dstH) * 3 / 2;
+            resizeExternalInputBuffer(frameSize);
+            std::memcpy(externalInputBuffer_.data(), input.data.data(), frameSize);
+            return true;
+        }
+
         if (input.format != CapturedFrame::Format::BGRA) {
             spdlog::warn("[FFmpegEncoder] Unsupported input pixel format {}", static_cast<int>(input.format));
             return false;
@@ -4552,7 +4579,45 @@ class VideoEncoder::Impl {
                                    out.data(), dstW, dstH);
                 return true;
             }
-        } else if (input.format == CapturedFrame::Format::NV12 && packing == InputPacking::NV12) {
+        } else if (isNv12PassthroughInput(input, packing == InputPacking::NV12)) {
+            // The fused packer's output arrives here already NV12, so the
+            // conversion is skipped outright: `out` is not resized and not
+            // touched, `encode()` memcpys it into the MF sample, and the input
+            // subtype is NV12, so no plane is rewritten on the way through.
+            //
+            // The geometry guard is what makes this safe. This branch used to be
+            // `input.format == NV12 && packing == NV12`, which passed the frame
+            // through whatever its size: for the BGRA branch above,
+            // convertBGRAtoNV12 begins with blitBgraAspectFit and reconciled a
+            // mismatched source and destination by rescaling, but a passthrough
+            // cannot. A capture geometry that disagrees with the encoder's
+            // configured geometry would therefore put a wrongly sized buffer
+            // into an MF sample that declares the CONFIGURED geometry - which a
+            // decoder reads as a truncated or over-long frame, not as an error.
+            // So it is refused, loudly, once per frame.
+            if (!nv12PassthroughGeometryMatches(input, dstW, dstH)) {
+                spdlog::error(
+                    "[VideoEncoder] Refusing an NV12 passthrough: the frame is {}x{} and the encoder "
+                    "is configured {}x{}. The fused pack and convert pass derives its output geometry "
+                    "from the frame and cannot resample, so passing this through would hand the "
+                    "encoder {} bytes for a frame it describes as {} bytes",
+                    input.width,
+                    input.height,
+                    dstW,
+                    dstH,
+                    input.data.size(),
+                    versus::video::nv12FrameBytes(dstW, dstH));
+                return false;
+            }
+            // The measured left-hand side of the size invariant, for THIS branch.
+            // The external FFmpeg path records its own at its enqueue site; until
+            // this call existed the live Media Foundation path recorded nothing,
+            // so `ingestFrames=` and `ingestSizeMismatches=` read 0 on every run
+            // of the shipped backend and 0 meant "not measured" rather than "no
+            // disagreement".
+            if (ingestDiag_) {
+                ingestDiag_->recordIngestBytes(input.data.size(), input.width, input.height);
+            }
             out = input.data;
             return true;
         } else if (input.format == CapturedFrame::Format::I420 &&

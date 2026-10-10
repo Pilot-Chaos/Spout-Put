@@ -168,6 +168,7 @@ set(VERSUS_SOURCES
     src/video/spout_capture.cpp
     src/video/window_capture.cpp
     src/video/video_encoder.cpp
+    src/video/gpu_alpha_packer.cpp
     src/audio/audio_format_converter.cpp
     src/audio/opus_encoder.cpp
     src/audio/window_audio_capture_core.cpp
@@ -576,6 +577,16 @@ if(VERSUS_BUILD_TESTS)
     target_link_libraries(test_pipeline_diag PRIVATE versus-lib Qt6::Test)
     add_test(NAME PipelineDiagTest COMMAND test_pipeline_diag)
     versus_set_qt_test_environment(PipelineDiagTest)
+
+    # Gate: the encoder ingest decision for a fused picked NV12 frame - the
+    # passthrough predicate and the geometry invariant the fused kernel
+    # cannot resample across. A green run here proves the DECISION only:
+    # whether a real frame takes it is measured live as ingestFrames=.
+    add_executable(test_nv12_passthrough tests/test_nv12_passthrough.cpp)
+    set_target_properties(test_nv12_passthrough PROPERTIES AUTOMOC ON)
+    target_link_libraries(test_nv12_passthrough PRIVATE versus-lib Qt6::Test)
+    add_test(NAME Nv12PassthroughTest COMMAND test_nv12_passthrough)
+    versus_set_qt_test_environment(Nv12PassthroughTest)
 
     # Gate: encoder-config derivation, and packing applied exactly once
     add_executable(test_encoder_output_config tests/test_encoder_output_config.cpp)

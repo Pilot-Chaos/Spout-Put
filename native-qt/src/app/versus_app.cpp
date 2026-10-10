@@ -6368,14 +6368,25 @@ void VersusApp::handlePeerDataMessage(const std::shared_ptr<PeerSession> &peer, 
 // HQ encoder is handed: 2W x H, colour on the left, greyscale alpha mask on the
 // right, colour half in the straight (unassociated) alpha wire format.
 //
+// The output is NV12, not packed BGRA. The pack and the encoder's BGRA-to-NV12
+// conversion are fused into one pass, so the 2W x H BGRA intermediate - 16.6 MB
+// per 1080p frame, written and read straight back - is never materialised. The
+// D3D11 compute pass does it when a device is available; the CPU fused kernel is
+// the fallback when it is not, and the oracle the shader is held to.
+//
+// Both paths produce the same downstream shape, which is why the format is set
+// here rather than by each caller: 2W x H NV12, `stride == width` (an NV12
+// frame's rows are exactly its width, unlike the 4-byte BGRA case), so
+// `packedFrame_.data.size() == nv12FrameBytes(width, height)`.
+//
 // The sender's association is decided once - from the first frame that can be
 // classified, not necessarily the first frame captured - and then cached for the
 // stream, so no single ambiguous frame can flip the convention mid-recording.
 //
 // Returns false, having logged, when the frame cannot be packed. The caller
-// must then drop the frame: an unpacked or half-built buffer would still be
-// accepted by the encoder, which sizes its conversion from its own config and
-// would silently rescale the wrong picture rather than reject it.
+// must then drop the frame: a malformed buffer would still be accepted by the
+// encoder, which sizes its sample from its own config and would ship a wrong
+// picture rather than failing.
 bool VersusApp::packAlphaFrameForHq(const video::CapturedFrame &frame) {
     if (frame.format != video::CapturedFrame::Format::BGRA) {
         spdlog::error("[AlphaPack] Cannot pack a non-BGRA frame (format={}); dropping the frame",
@@ -6414,20 +6425,54 @@ bool VersusApp::packAlphaFrameForHq(const video::CapturedFrame &frame) {
             : video::AlphaAssociation::Premultiplied;
     }
 
-    if (!video::packStraightAlphaSideBySideBgra(
+    // The frame's own NV12 size, which is the size the encoder will be handed.
+    // NOT `packedNv12Bytes`, which describes a BASE geometry and would double
+    // the packed width a second time.
+    const std::size_t expectedBytes =
+        video::nv12FrameBytes(frame.width * 2, frame.height);
+
+    // The GPU pass first, then the CPU kernel. `packToNv12` touches its output
+    // only after every stage succeeded, so a failed GPU pack leaves the buffer
+    // untouched and the fallback below fills it from scratch.
+    bool packed = false;
+    if (gpuPacker_.available()) {
+        packed = gpuPacker_.packToNv12(frame, association, packedFrame_.data);
+    }
+    if (!packed) {
+        packed = video::fuseToPackedNv12(
             frame.data.data(),
             frame.data.size(),
             frame.width,
             frame.height,
             static_cast<std::size_t>(frame.stride),
             association,
-            packedFrame_.data)) {
+            packedFrame_.data);
+    }
+    if (!packed) {
         spdlog::error(
-            "[AlphaPack] Side-by-side alpha packing failed for {}x{} (stride={}, bytes={}); dropping the frame",
+            "[AlphaPack] Fused pack-and-convert failed for {}x{} (stride={}, bytes={}); dropping the frame",
             frame.width,
             frame.height,
             frame.stride,
             frame.data.size());
+        return false;
+    }
+
+    // The one place a wrongly sized packed buffer can be caught before the
+    // encoder is handed it, checked BEFORE the association is cached: a failed
+    // pack must not latch the convention the next attempt would otherwise
+    // classify for itself. The two producers derive their geometry from the
+    // frame and so agree by construction, which is exactly why a disagreement -
+    // the GPU pass writing into a resource it did not recreate for this
+    // geometry - would otherwise pass unnoticed all the way to the bitstream.
+    if (packedFrame_.data.size() != expectedBytes) {
+        spdlog::error(
+            "[AlphaPack] Fused pack produced {} bytes for a {}x{} frame, which owes {}; "
+            "dropping the frame rather than handing the encoder a wrongly sized buffer",
+            packedFrame_.data.size(),
+            frame.width * 2,
+            frame.height,
+            expectedBytes);
         return false;
     }
 
@@ -6454,8 +6499,10 @@ bool VersusApp::packAlphaFrameForHq(const video::CapturedFrame &frame) {
 
     packedFrame_.width = frame.width * 2;
     packedFrame_.height = frame.height;
-    packedFrame_.stride = packedFrame_.width * 4;
-    packedFrame_.format = video::CapturedFrame::Format::BGRA;
+    // An NV12 frame's row pitch is its width: the luma rows are `width` bytes and
+    // the chroma plane follows them, so there is no 4-byte pixel to multiply.
+    packedFrame_.stride = packedFrame_.width;
+    packedFrame_.format = video::CapturedFrame::Format::NV12;
     packedFrame_.timestamp = frame.timestamp;
     return true;
 }
@@ -6758,10 +6805,16 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
             videoEncoder_.requestKeyframe();
         }
 
-        // The HQ encoder is handed the packed 2W x H frame when packing is on;
-        // every other consumer of `frame` in this function (the LQ encode, the
-        // frame trace, the send-side bookkeeping) keeps the original base-width
-        // frame.
+        // The HQ encoder is handed the fused packed 2W x H NV12 frame when
+        // packing is on; every other consumer of `frame` in this function (the
+        // LQ encode, the frame trace, the send-side bookkeeping) keeps the
+        // original base-width frame.
+        //
+        // `fuseUs` below is the whole fused pass - pack AND BGRA-to-NV12
+        // conversion, plus the GPU upload, dispatch and readback when the
+        // compute path runs - and the encoder is then handed the bytes with no
+        // conversion left to do. That is why `encodeUs` no longer contains the
+        // conversion it used to.
         const video::CapturedFrame *hqInputFrame = &frame;
         // Recorded for every HQ frame, so the pack cost is known even when
         // packing is off.
@@ -6771,16 +6824,11 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
                      std::chrono::steady_clock::now() - fuseStart)
                      .count();
         if (packingPrimaryFrame) {
-            // fuseUs brackets the pack alone. The BGRA-to-NV12 conversion
-            // happens later inside encodeWithSourceTimestamp and therefore
-            // lands in the encode bracket below, not in this one. After the
-            // fused shader pass lands, pack and convert have no boundary
-            // between them and both move in here.
             if (!packOk) {
-                // Dropping the frame is the only safe option: the encoder sizes
-                // its BGRA conversion from its own packed config and would
-                // silently rescale whatever it is handed, so a malformed buffer
-                // ships a wrong picture rather than failing.
+                // Dropping the frame is the only safe option: an unpacked or
+                // wrongly sized buffer would be accepted by the encoder, which
+                // sizes its sample from its own config, and would ship a wrong
+                // picture rather than failing.
                 return false;
             }
             hqInputFrame = &packedFrame_;

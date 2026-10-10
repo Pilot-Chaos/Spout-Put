@@ -29,14 +29,21 @@ namespace versus::diag {
 // One frame's measured phases, in microseconds. Naming matters here, because
 // the pack and the conversion are timed by different brackets:
 //
-//   fuseUs   - packAlphaFrameForHq only: the side-by-side pack (2W x H BGRA out)
-//   encodeUs - encodeWithSourceTimestamp: the BGRA-to-NV12 conversion, the
-//              aspect-fit blit, and the enqueue into the encoder. The
-//              conversion is inside this bracket, not inside fuseUs.
+//   fuseUs   - packAlphaFrameForHq: the fused pack AND BGRA-to-NV12 conversion,
+//              which since the fused pass landed have no boundary between them.
+//              On the GPU path it also covers the upload, the dispatch and the
+//              readback, because those are that pass's own cost. On the CPU
+//              fallback it is the whole `fuseToPackedNv12` kernel.
+//   encodeUs - encodeWithSourceTimestamp: for a fused NV12 frame, the copy into
+//              the encoder's sample and the transform call. The
+//              BGRA-to-NV12 conversion used to be inside this bracket; it is not
+//              any more, and reading a small encodeUs against a large fuseUs is
+//              the fused path, not a measurement error.
 //
-// After the fused GPU pass lands, pack and convert stop having a boundary
-// between them and both move into fuseUs. Until then the split above is what
-// the numbers mean, and reading fuseUs as "pack plus convert" is wrong.
+// Before the fused pass landed, `fuseUs` was the 2W x H BGRA pack alone and the
+// conversion sat in `encodeUs`. The split above is what the two brackets mean
+// now, and comparing a fused run's numbers against a pre-fusion run's is
+// comparing different brackets.
 struct FramePhases {
     int64_t waitUs = 0;
     int64_t graceUs = 0;
