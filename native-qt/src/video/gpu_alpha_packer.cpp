@@ -518,6 +518,8 @@ bool GpuAlphaPacker::ensureOutputFor(int sourceWidth,
     lumaView_.Reset();
     chromaView_.Reset();
     stagingTexture_.Reset();
+    readbackStagingTexture_.Reset();
+    readbackStagingDesc_ = {};
     sourceWidth_ = 0;
     sourceHeight_ = 0;
     outputBaseWidth_ = 0;
@@ -1222,19 +1224,27 @@ bool GpuAlphaPacker::readbackBgra(ID3D11Texture2D *source,
         return false;
     }
     std::lock_guard<std::mutex> contextLock(contextMutex_);
-    D3D11_TEXTURE2D_DESC stagingDesc = desc;
-    stagingDesc.Usage = D3D11_USAGE_STAGING;
-    stagingDesc.BindFlags = 0;
-    stagingDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-    stagingDesc.MiscFlags = 0;
-    Microsoft::WRL::ComPtr<ID3D11Texture2D> staging;
-    if (failed(device_->CreateTexture2D(&stagingDesc, nullptr, staging.GetAddressOf()),
-               "CreateTexture2D(readback staging)")) {
-        return false;
+    if (!readbackStagingTexture_ ||
+        readbackStagingDesc_.Width != desc.Width ||
+        readbackStagingDesc_.Height != desc.Height ||
+        readbackStagingDesc_.Format != desc.Format) {
+        D3D11_TEXTURE2D_DESC stagingDesc = desc;
+        stagingDesc.Usage = D3D11_USAGE_STAGING;
+        stagingDesc.BindFlags = 0;
+        stagingDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        stagingDesc.MiscFlags = 0;
+        readbackStagingTexture_.Reset();
+        if (failed(device_->CreateTexture2D(&stagingDesc, nullptr, readbackStagingTexture_.GetAddressOf()),
+                   "CreateTexture2D(readback staging)")) {
+            readbackStagingDesc_ = {};
+            return false;
+        }
+        readbackStagingDesc_ = desc;
     }
-    context_->CopyResource(staging.Get(), source);
+    context_->CopyResource(readbackStagingTexture_.Get(), source);
+    // shortcut: synchronous Map stalls the calling encode thread while holding contextMutex_, upgrade to an asynchronous staging ring or separate readback context if LQ latency under contention matters
     D3D11_MAPPED_SUBRESOURCE mapped{};
-    if (failed(context_->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped), "Map(readback)")) {
+    if (failed(context_->Map(readbackStagingTexture_.Get(), 0, D3D11_MAP_READ, 0, &mapped), "Map(readback)")) {
         return false;
     }
     bgraOut.resize(stride * static_cast<std::size_t>(height));
@@ -1246,7 +1256,7 @@ bool GpuAlphaPacker::readbackBgra(ID3D11Texture2D *source,
                         static_cast<std::size_t>(y) * mapped.RowPitch,
                     stride);
     }
-    context_->Unmap(staging.Get(), 0);
+    context_->Unmap(readbackStagingTexture_.Get(), 0);
     return true;
 }
 

@@ -4191,9 +4191,9 @@ void MainWindow::refreshSelectedWindowPreview() {
                     lines << "Transparency detected";
                 } else if (sourceHealth.greenBackgroundLikely) {
                     lines << "Green background detected";
-                } else if (sourceHealth.bgra) {
+                } else if (sourceHealth.sampledFrames > 0 && sourceHealth.bgra) {
                     lines << "No transparency detected";
-                } else {
+                } else if (sourceHealth.sampledFrames > 0) {
                     lines << "Source format does not expose alpha";
                 }
                 if (sourceHealth.largeSource) {

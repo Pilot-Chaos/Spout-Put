@@ -1088,6 +1088,21 @@ void TestGpuAlphaPacker::testReadbackBgraReturnsTheTextureBytesExactly() {
                             .arg(firstBad)
                             .arg(firstBad < readback.size() ? readback[firstBad] : 0)
                             .arg(firstBad < bgra.size() ? bgra[firstBad] : 0)));
+
+    // Second call with same dimensions exercises the cached staging texture reuse path.
+    std::vector<uint8_t> readbackCached;
+    QVERIFY(p.readbackBgra(texture.Get(), width, height, readbackCached));
+    QCOMPARE(readbackCached, readback);
+
+    // Third call with changed dimensions exercises recreation of the cached staging texture.
+    const int width2 = 80;
+    const int height2 = 48;
+    const std::vector<uint8_t> bgra2 = makeAlphaTestPattern(width2, height2);
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> texture2 = makeSourceTexture(p, bgra2, width2, height2);
+    QVERIFY2(texture2 != nullptr, "could not create resized source texture on packer device");
+    std::vector<uint8_t> readbackResized;
+    QVERIFY(p.readbackBgra(texture2.Get(), width2, height2, readbackResized));
+    QCOMPARE(readbackResized, bgra2);
 }
 
 void TestGpuAlphaPacker::testScaledLetterboxPadIsTransparent() {

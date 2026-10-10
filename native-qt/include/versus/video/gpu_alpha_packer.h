@@ -304,6 +304,8 @@ class GpuAlphaPacker {
     Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> lumaView_;
     Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> chromaView_;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> stagingTexture_;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> readbackStagingTexture_;
+    D3D11_TEXTURE2D_DESC readbackStagingDesc_{};
     Microsoft::WRL::ComPtr<ID3D11Query> disjointQuery_;
     Microsoft::WRL::ComPtr<ID3D11Query> beginQuery_;
     Microsoft::WRL::ComPtr<ID3D11Query> endQuery_;

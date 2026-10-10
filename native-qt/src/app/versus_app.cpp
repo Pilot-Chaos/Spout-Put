@@ -1897,6 +1897,14 @@ void VersusApp::updateSourceHealthFromFrame(const video::CapturedFrame &frame) {
         frame.height > 1080 ||
         (static_cast<int64_t>(frame.width) * static_cast<int64_t>(frame.height)) > (1920LL * 1080LL);
 
+    if (frame.texture && frame.data.empty()) {
+        static std::atomic<bool> loggedTexturePathUnsampled{false};
+        if (!loggedTexturePathUnsampled.exchange(true)) {
+            spdlog::info("[VideoPath] Transparency metrics are not sampled on the texture path");
+        }
+        return;
+    }
+
     if (frame.format != video::CapturedFrame::Format::BGRA ||
         frame.stride < frame.width * 4 ||
         frame.data.size() < static_cast<size_t>(frame.stride) * static_cast<size_t>(frame.height)) {
@@ -7447,36 +7455,44 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
                         "encoder; the LQ encode is skipped this frame",
                         frame.width,
                         frame.height);
+                    lqInput = nullptr;
                 }
             }
-            const video::CapturedFrame &lqInputFrame = *lqInput;
-            const auto lqEncodeStart = std::chrono::steady_clock::now();
-            if (videoEncoderLq_.encodeWithSourceTimestamp(
-                    lqInputFrame,
-                    lqPacket,
-                    frameOutputTimestamp)) {
-                lqEncodeElapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                        std::chrono::steady_clock::now() - lqEncodeStart)
-                                        .count();
-                haveLqPacket =
-                    lqPacket.sourceTimestamp != std::numeric_limits<int64_t>::min();
-                if (!haveLqPacket) {
-                    videoEncodeFailures_.fetch_add(1, std::memory_order_relaxed);
-                    pendingGlobalKeyframe_.store(true, std::memory_order_relaxed);
-                    static uint64_t missingLqSourceTimestampCount = 0;
-                    if (++missingLqSourceTimestampCount <= 5 ||
-                        (missingLqSourceTimestampCount % 300) == 0) {
-                        spdlog::error(
-                            "[VideoPath] Dropping encoded LQ packet without a trusted source timestamp (count={})",
-                            missingLqSourceTimestampCount);
+            if (lqInput) {
+                const video::CapturedFrame &lqInputFrame = *lqInput;
+                const auto lqEncodeStart = std::chrono::steady_clock::now();
+                if (videoEncoderLq_.encodeWithSourceTimestamp(
+                        lqInputFrame,
+                        lqPacket,
+                        frameOutputTimestamp)) {
+                    lqEncodeElapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                            std::chrono::steady_clock::now() - lqEncodeStart)
+                                            .count();
+                    haveLqPacket =
+                        lqPacket.sourceTimestamp != std::numeric_limits<int64_t>::min();
+                    if (!haveLqPacket) {
+                        videoEncodeFailures_.fetch_add(1, std::memory_order_relaxed);
+                        pendingGlobalKeyframe_.store(true, std::memory_order_relaxed);
+                        static uint64_t missingLqSourceTimestampCount = 0;
+                        if (++missingLqSourceTimestampCount <= 5 ||
+                            (missingLqSourceTimestampCount % 300) == 0) {
+                            spdlog::error(
+                                "[VideoPath] Dropping encoded LQ packet without a trusted source timestamp (count={})",
+                                missingLqSourceTimestampCount);
+                        }
+                    } else if (requestKeyframe && !lqPacket.isKeyframe) {
+                        pendingGlobalKeyframe_.store(true, std::memory_order_relaxed);
                     }
-                } else if (requestKeyframe && !lqPacket.isKeyframe) {
-                    pendingGlobalKeyframe_.store(true, std::memory_order_relaxed);
+                } else {
+                    lqEncodeElapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                            std::chrono::steady_clock::now() - lqEncodeStart)
+                                            .count();
+                    videoEncodeFailures_.fetch_add(1, std::memory_order_relaxed);
+                    if (requestKeyframe) {
+                        pendingGlobalKeyframe_.store(true, std::memory_order_relaxed);
+                    }
                 }
             } else {
-                lqEncodeElapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                        std::chrono::steady_clock::now() - lqEncodeStart)
-                                        .count();
                 videoEncodeFailures_.fetch_add(1, std::memory_order_relaxed);
                 if (requestKeyframe) {
                     pendingGlobalKeyframe_.store(true, std::memory_order_relaxed);

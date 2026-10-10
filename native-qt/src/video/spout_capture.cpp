@@ -567,6 +567,13 @@ bool SpoutCapture::startCapture(const std::string &senderName, int, int, int fps
             frame.timestampIsSteadyClock = true;
             frame.format = CapturedFrame::Format::BGRA;
             if (receivedTexture) {
+                // The received texture's own geometry is the authority on a
+                // sender resolution change; senderWidth/Height lag by one frame.
+                D3D11_TEXTURE2D_DESC desc{};
+                receivedTexture->GetDesc(&desc);
+                frame.width = static_cast<int>(desc.Width);
+                frame.height = static_cast<int>(desc.Height);
+                frame.stride = frame.width * 4;
                 // This receiver's own copy of the sender's frame, taken on the
                 // packer's device while the sender's access mutex was held.
                 // Shared ownership because the sender's shared texture is
@@ -602,6 +609,10 @@ bool SpoutCapture::startCapture(const std::string &senderName, int, int, int fps
             // Releases the SDK's own DX11 resources and flushes the immediate
             // context. It releases the device only when the SDK created it
             // (spoutDX::CloseDirectX11 checks m_bClassDevice), so ours survives.
+            std::unique_lock<std::mutex> contextLock;
+            if (impl_->gpuPacker) {
+                contextLock = std::unique_lock<std::mutex>(impl_->gpuPacker->contextMutex());
+            }
             receiver->CloseDirectX11();
             impl_->gpuReceiverReady = false;
         }
