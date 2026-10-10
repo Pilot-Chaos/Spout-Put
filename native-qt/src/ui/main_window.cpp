@@ -3337,7 +3337,7 @@ void MainWindow::onStatsTimer() {
         } else {
             stats.encoder = encoderName;
         }
-        stats.rtt = 0;
+        stats.rtt = metrics.roundTripTimeMs;
 
         if (encoderStatusLabel_) {
             const QString requestedEncoder = QString::fromStdString(
@@ -3863,9 +3863,10 @@ void MainWindow::updateOperatorHealthUi(const versus::app::ConnectionHealth &hea
         const QString lastDisconnect = health.lastPeerDisconnectReason.empty()
             ? QStringLiteral("none")
             : QString::fromStdString(health.lastPeerDisconnectReason);
-        QString issueText = QString("Drops/encode/video/audio send: %1 (%2/s) / %3 / %4 / %5 | Last disconnect: %6")
+        QString issueText = QString("Drops/encode/video/audio send: %1 (%2/s, %3 of them stalled) / %4 / %5 / %6 | Last disconnect: %7")
             .arg(static_cast<qulonglong>(health.videoFramesDropped))
             .arg(health.droppedFrameRate, 0, 'f', 1)
+            .arg(static_cast<qulonglong>(health.videoFramesDroppedExpiredSlot))
             .arg(static_cast<qulonglong>(health.videoEncodeFailures + health.videoEncodeTimeouts))
             .arg(static_cast<qulonglong>(health.videoSendFailures))
             .arg(static_cast<qulonglong>(health.audioSendFailures))

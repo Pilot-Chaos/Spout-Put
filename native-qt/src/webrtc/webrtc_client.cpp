@@ -1,5 +1,7 @@
 #include "versus/webrtc/webrtc_client.h"
 
+#include "versus/webrtc/round_trip_time_policy.h"
+
 #include <rtc/common.hpp>
 #include <rtc/configuration.hpp>
 #include <rtc/rtc.hpp>
@@ -1882,13 +1884,6 @@ bool WebRtcClient::videoPacerEnabledForTesting() const {
     return target->videoPacer && target->videoPacer->enabled();
 }
 
-double WebRtcClient::videoPacerKbpsForTesting() const {
-    auto target = impl_->transportSnapshot();
-    if (!target || !impl_->isCurrentTransport(target)) return 0.0;
-    std::lock_guard<std::mutex> lock(target->videoSendMutex);
-    return target->videoPacer ? target->videoPacer->kbps() : 0.0;
-}
-
 std::shared_ptr<SendPacer> WebRtcClient::videoPacerForTesting() const {
     auto target = impl_->transportSnapshot();
     if (!target || !impl_->isCurrentTransport(target)) return {};
@@ -2009,6 +2004,23 @@ SelectedIcePath WebRtcClient::selectedIcePath() const {
         return SelectedIcePath::Host;
     }
     return SelectedIcePath::Unknown;
+}
+
+std::optional<int> WebRtcClient::roundTripTimeMs() const {
+    auto target = impl_->transportSnapshot();
+    if (!target || !target->pc || !impl_->isCurrentTransport(target)) {
+        return std::nullopt;
+    }
+
+    try {
+        const auto rtt = target->pc->rtt();
+        if (!rtt) {
+            return std::nullopt;
+        }
+        return measuredRoundTripTimeMs(static_cast<int>(rtt->count()));
+    } catch (...) {
+        return std::nullopt;
+    }
 }
 
 }  // namespace versus::webrtc

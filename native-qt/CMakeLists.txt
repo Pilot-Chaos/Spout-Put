@@ -188,6 +188,7 @@ set(VERSUS_HEADERS
     include/versus/signaling/vdo_signaling.h
     include/versus/webrtc/webrtc_client.h
     include/versus/webrtc/ice_config.h
+    include/versus/webrtc/round_trip_time_policy.h
     include/versus/webrtc/pacing_policy.h
     include/versus/webrtc/send_pacer.h
     include/versus/video/aspect_fit.h
@@ -511,6 +512,13 @@ if(VERSUS_BUILD_TESTS)
     target_link_libraries(test_send_pacer PRIVATE versus-lib Qt6::Test)
     add_test(NAME SendPacerTest COMMAND test_send_pacer)
     versus_set_qt_test_environment(SendPacerTest)
+
+    # Gate: Round-trip latency sampling and worst-viewer aggregation
+    add_executable(test_round_trip_time_policy tests/test_round_trip_time_policy.cpp)
+    set_target_properties(test_round_trip_time_policy PROPERTIES AUTOMOC ON)
+    target_link_libraries(test_round_trip_time_policy PRIVATE versus-lib Qt6::Test)
+    add_test(NAME RoundTripTimePolicyTest COMMAND test_round_trip_time_policy)
+    versus_set_qt_test_environment(RoundTripTimePolicyTest)
 
     # Gate: Room Quality request/effect policy and runtime state integrity
     add_executable(test_room_quality_runtime tests/test_room_quality_runtime.cpp)

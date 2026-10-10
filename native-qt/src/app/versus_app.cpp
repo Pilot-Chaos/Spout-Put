@@ -9,6 +9,7 @@
 #include "versus/audio/audio_format_converter.h"
 #include "versus/video/aspect_fit.h"
 #include "versus/video/encoder_output_config.h"
+#include "versus/webrtc/round_trip_time_policy.h"
 
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
@@ -868,6 +869,7 @@ bool VersusApp::startCapture(VideoSourceMode mode, const std::string &sourceId) 
     videoFramesCaptured_.store(0, std::memory_order_relaxed);
     videoFramesSent_.store(0, std::memory_order_relaxed);
     videoFramesDropped_.store(0, std::memory_order_relaxed);
+    videoFramesDroppedExpiredSlot_.store(0, std::memory_order_relaxed);
     audioPacketsSent_.store(0, std::memory_order_relaxed);
     videoEncodeFailures_.store(0, std::memory_order_relaxed);
     videoEncodeTimeouts_.store(0, std::memory_order_relaxed);
@@ -1356,6 +1358,7 @@ bool VersusApp::goLive(const StartOptions &options) {
     videoFramesCaptured_.store(0, std::memory_order_relaxed);
     videoFramesSent_.store(0, std::memory_order_relaxed);
     videoFramesDropped_.store(0, std::memory_order_relaxed);
+    videoFramesDroppedExpiredSlot_.store(0, std::memory_order_relaxed);
     audioPacketsSent_.store(0, std::memory_order_relaxed);
     videoEncodeFailures_.store(0, std::memory_order_relaxed);
     videoEncodeTimeouts_.store(0, std::memory_order_relaxed);
@@ -1629,7 +1632,13 @@ void VersusApp::resetMetricsWindow(int64_t nowMs) {
     recentMetricsLastVideoBytes_ = videoBytesSent_.load(std::memory_order_relaxed);
     recentMetricsLastAudioBytes_ = audioBytesSent_.load(std::memory_order_relaxed);
     recentMetricsLastVideoFrames_ = videoFramesSent_.load(std::memory_order_relaxed);
-    recentMetricsLastDroppedFrames_ = videoFramesDropped_.load(std::memory_order_relaxed);
+    // Baseline the same total the delta below is taken from. Kept consistent so a
+    // future reader cannot reintroduce a window that credits prior expiries to the
+    // first delta; the re-baseline at `recentMetricsInitialized_ = false` already
+    // makes the inconsistency unobservable today.
+    recentMetricsLastDroppedFrames_ =
+        videoFramesDropped_.load(std::memory_order_relaxed) +
+        videoFramesDroppedExpiredSlot_.load(std::memory_order_relaxed);
     recentVideoBitrateKbps_ = 0.0;
     recentAudioBitrateKbps_ = 0.0;
     recentFrameRate_ = 0.0;
@@ -1649,7 +1658,13 @@ StreamMetrics VersusApp::buildStreamMetricsSnapshot(
     const uint64_t videoBytes = videoBytesSent_.load(std::memory_order_relaxed);
     const uint64_t audioBytes = audioBytesSent_.load(std::memory_order_relaxed);
     const uint64_t videoFrames = videoFramesSent_.load(std::memory_order_relaxed);
-    const uint64_t droppedFrames = videoFramesDropped_.load(std::memory_order_relaxed);
+    // Both discard mechanisms are frame loss as the operator experiences it, so
+    // the reported total and rate carry their sum; the expiry share is reported
+    // separately so a contended send path is not read as an encoder shortfall.
+    const uint64_t expiredSlotDroppedFrames =
+        videoFramesDroppedExpiredSlot_.load(std::memory_order_relaxed);
+    const uint64_t droppedFrames =
+        videoFramesDropped_.load(std::memory_order_relaxed) + expiredSlotDroppedFrames;
     const double lifetimeVideoKbps = (static_cast<double>(videoBytes) * 8.0) / static_cast<double>(elapsedMs);
     const double lifetimeAudioKbps = (static_cast<double>(audioBytes) * 8.0) / static_cast<double>(elapsedMs);
     const double lifetimeFps = (static_cast<double>(videoFrames) * 1000.0) / static_cast<double>(elapsedMs);
@@ -1753,6 +1768,8 @@ StreamMetrics VersusApp::buildStreamMetricsSnapshot(
     metrics.videoFramesCaptured = videoFramesCaptured_.load(std::memory_order_relaxed);
     metrics.videoFramesSent = videoFrames;
     metrics.videoFramesDropped = droppedFrames;
+    metrics.videoFramesDroppedExpiredSlot = expiredSlotDroppedFrames;
+    metrics.roundTripTimeMs = worstPeerRoundTripTimeMs();
     metrics.audioPacketsSent = audioPacketsSent_.load(std::memory_order_relaxed);
     metrics.videoEncodeFailures = videoEncodeFailures_.load(std::memory_order_relaxed);
     metrics.videoEncodeTimeouts = videoEncodeTimeouts_.load(std::memory_order_relaxed);
@@ -1989,6 +2006,31 @@ webrtc::SelectedIcePath VersusApp::selectedIcePathSnapshot() const {
     return selected;
 }
 
+std::optional<int> VersusApp::worstPeerRoundTripTimeMs() const {
+    std::vector<std::shared_ptr<PeerSession>> peers;
+    {
+        std::lock_guard<std::mutex> lock(peerSessionsMutex_);
+        peers.reserve(peerSessions_.size());
+        for (const auto &[key, peer] : peerSessions_) {
+            (void)key;
+            if (peer) {
+                peers.push_back(peer);
+            }
+        }
+    }
+
+    std::vector<std::optional<int>> samples;
+    samples.reserve(peers.size());
+    for (const auto &peer : peers) {
+        std::lock_guard<std::recursive_mutex> clientLock(peer->clientOperationMutex);
+        if (!peer->client) {
+            continue;
+        }
+        samples.push_back(peer->client->roundTripTimeMs());
+    }
+    return webrtc::worstMeasuredRoundTripTimeMs(samples);
+}
+
 ConnectionHealth VersusApp::getConnectionHealth() const {
     ConnectionHealth health;
     const StreamMetrics metrics = buildStreamMetricsSnapshot(false);
@@ -2012,6 +2054,8 @@ ConnectionHealth VersusApp::getConnectionHealth() const {
     health.videoFramesCaptured = metrics.videoFramesCaptured;
     health.videoFramesSent = metrics.videoFramesSent;
     health.videoFramesDropped = metrics.videoFramesDropped;
+    health.videoFramesDroppedExpiredSlot = metrics.videoFramesDroppedExpiredSlot;
+    health.roundTripTimeMs = metrics.roundTripTimeMs;
     health.videoEncodeFailures = metrics.videoEncodeFailures;
     health.videoEncodeTimeouts = metrics.videoEncodeTimeouts;
     health.videoEncodeHardFailures = metrics.videoEncodeHardFailures;
@@ -2327,7 +2371,8 @@ std::string VersusApp::buildDiagnosticsJson() const {
          protectedAlphaContractRejectionName(alphaContractRecovery_.lastRejection())},
         {"frames_captured", videoFramesCaptured_.load(std::memory_order_relaxed)},
         {"frames_sent", videoFramesSent_.load(std::memory_order_relaxed)},
-        {"frames_dropped", videoFramesDropped_.load(std::memory_order_relaxed)},
+        {"frames_dropped", metrics.videoFramesDropped},
+        {"frames_dropped_expired_slot", metrics.videoFramesDroppedExpiredSlot},
         {"frames_skipped_before_readback", windowCapture_.framesSkippedBeforeReadback()},
         {"dropped_frame_rate", metrics.droppedFrameRate}
     };
@@ -2363,6 +2408,9 @@ std::string VersusApp::buildDiagnosticsJson() const {
         {"height", metrics.height},
         {"codec", metrics.codec},
         {"encoder", metrics.encoder},
+        {"round_trip_time_ms", metrics.roundTripTimeMs
+            ? nlohmann::json(*metrics.roundTripTimeMs)
+            : nlohmann::json(nullptr)},
         {"peer_count", metrics.peerCount},
         {"hq_peer_count", metrics.hqPeerCount},
         {"lq_peer_count", metrics.lqPeerCount},
@@ -2373,6 +2421,7 @@ std::string VersusApp::buildDiagnosticsJson() const {
         {"video_frames_captured", metrics.videoFramesCaptured},
         {"video_frames_sent", metrics.videoFramesSent},
         {"video_frames_dropped", metrics.videoFramesDropped},
+        {"video_frames_dropped_expired_slot", metrics.videoFramesDroppedExpiredSlot},
         {"audio_packets_sent", metrics.audioPacketsSent},
         {"video_encode_failures", metrics.videoEncodeFailures},
         {"video_encode_timeouts", metrics.videoEncodeTimeouts},
@@ -4724,6 +4773,10 @@ void VersusApp::sendPeerDataInfo(const std::shared_ptr<PeerSession> &peer, bool 
     info["video_bytes_sent"] = videoBytesSent_.load(std::memory_order_relaxed);
     info["audio_bytes_sent"] = audioBytesSent_.load(std::memory_order_relaxed);
     info["video_frames_dropped"] = streamMetrics.videoFramesDropped;
+    info["video_frames_dropped_expired_slot"] = streamMetrics.videoFramesDroppedExpiredSlot;
+    info["round_trip_time_ms"] = streamMetrics.roundTripTimeMs
+        ? nlohmann::json(*streamMetrics.roundTripTimeMs)
+        : nlohmann::json(nullptr);
     info["dropped_frame_rate"] = streamMetrics.droppedFrameRate;
     if (!peer->peerLabel.empty()) {
         info["peer_label"] = peer->peerLabel;
@@ -4821,6 +4874,10 @@ void VersusApp::sendPeerRemoteStats(const std::shared_ptr<PeerSession> &peer) {
     stats["video_encoder_input_format"] = videoState.encoderInputFormat;
     stats["fps"] = streamMetrics.frameRate;
     stats["video_frames_dropped"] = streamMetrics.videoFramesDropped;
+    stats["video_frames_dropped_expired_slot"] = streamMetrics.videoFramesDroppedExpiredSlot;
+    stats["round_trip_time_ms"] = streamMetrics.roundTripTimeMs
+        ? nlohmann::json(*streamMetrics.roundTripTimeMs)
+        : nlohmann::json(nullptr);
     stats["dropped_frame_rate"] = streamMetrics.droppedFrameRate;
     stats["room_only_tier"] = roomOnlyTier;
     stats["room_quality_requested"] = roomQuality.requested;
@@ -6446,6 +6503,11 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
         outputFrameSlotExpired(outputTimestamp, std::chrono::steady_clock::now(),
                                outputFrameInterval(videoConfig_.frameRate))) {
         detail::FrameTrace::instance().record("expired", &frame, outputTimestamp);
+        // The frame was discarded rather than encoded late, so it reached neither
+        // the encoder nor the wire. Count it here: the QA frame trace this also
+        // records into is opt-in and closed in ordinary runs, which is why this
+        // loss was previously invisible to the operator.
+        videoFramesDroppedExpiredSlot_.fetch_add(1, std::memory_order_relaxed);
         return true;
     }
     bool renegotiateH264CodecFallback = false;

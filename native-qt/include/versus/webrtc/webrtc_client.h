@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -202,6 +203,14 @@ class WebRtcClient {
     bool hasConfiguredAlphaVideoTrack() const;
     bool hasConfiguredAudioTrack() const;
     SelectedIcePath selectedIcePath() const;
+    // Round-trip time of the SCTP association carried over the selected ICE
+    // candidate pair, in milliseconds. This is a transport measurement of the
+    // same path the media takes, not an RTCP-derived media latency. It is absent
+    // when the association is not connected, and also whenever usrsctp reports a
+    // zero, because a zero is ambiguous at this layer: usrsctp truncates its
+    // microsecond RTT to whole milliseconds and also zeroes the field when no
+    // primary destination exists. See round_trip_time_policy.h.
+    std::optional<int> roundTripTimeMs() const;
 
   private:
     friend class WebRtcClientTestAccess;

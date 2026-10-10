@@ -15,6 +15,7 @@
 #include <utility>
 #include <vector>
 
+#include "versus/app/encoder_recovery_policy.h"
 #include "versus/app/versus_app.h"
 
 namespace versus::app {
@@ -200,6 +201,14 @@ class VersusAppTestAccess {
         app.clearPeerSessions();
     }
 
+    // Drives the scheduled-slot path with an explicit output timestamp, which is
+    // the only way to reach the branch that discards an already-expired slot.
+    static bool invokeScheduledEncodePath(VersusApp &app, int64_t outputTimestamp) {
+        app.live_.store(true, std::memory_order_relaxed);
+        const video::CapturedFrame frame;
+        return app.encodeAndSendVideoFrame(frame, false, outputTimestamp);
+    }
+
     static void forceCommittedCodecMismatchAndRefresh(
         VersusApp &app,
         video::VideoCodec committedCodec) {
@@ -326,6 +335,9 @@ class TestRoomQualityRuntime : public QObject {
     void testLifecycleRoomQualityMutationIsAtomic();
     void testDiagnosticsRoomQualitySnapshotIsCoherent();
     void testExplicitDirectorInitWinsTimeoutFallbackRace();
+    void testExpiredOutputSlotIsCountedAsDroppedFrame();
+    void testCurrentOutputSlotIsNotCountedAsDropped();
+    void testUnmeasuredLatencyIsReportedAsAbsent();
 };
 
 void TestRoomQualityRuntime::testExplicitDirectorInitWinsTimeoutFallbackRace() {
@@ -1199,6 +1211,71 @@ void TestRoomQualityRuntime::testDiagnosticsRoomQualitySnapshotIsCoherent() {
                        .arg(countViewsAgree)
                        .arg(coherentOldState)
                        .arg(coherentNewState)));
+}
+
+void TestRoomQualityRuntime::testExpiredOutputSlotIsCountedAsDroppedFrame() {
+    // A scheduled slot that has already expired by the time the encode path
+    // takes the send lock is a captured frame the operator never sees leave the
+    // machine. It used to be recorded only in the opt-in QA frame trace, so it
+    // reached neither the drop counters nor the reported drop rate.
+    versus::app::VersusApp app;
+    const int64_t staleSlot = versus::app::outputFrameTimestamp100ns(
+        std::chrono::steady_clock::now() - std::chrono::seconds(1));
+    const versus::app::StreamMetrics before = app.getStreamMetrics();
+
+    QVERIFY(versus::app::VersusAppTestAccess::invokeScheduledEncodePath(app, staleSlot));
+
+    const versus::app::StreamMetrics after = app.getStreamMetrics();
+    QCOMPARE(after.videoFramesDropped, before.videoFramesDropped + 1);
+    QCOMPARE(after.videoFramesDroppedExpiredSlot,
+             before.videoFramesDroppedExpiredSlot + 1);
+    QVERIFY2(after.droppedFrameRate > 0.0,
+             "A discarded scheduled slot must reach the reported drop rate");
+
+    versus::app::VersusAppTestAccess::finishEncodeQueryPath(app);
+}
+
+void TestRoomQualityRuntime::testCurrentOutputSlotIsNotCountedAsDropped() {
+    // The negative half of the expiry test: a slot that is still current must not
+    // be counted, so an over-counting regression (the increment moved above the
+    // expiry check) cannot pass.
+    versus::app::VersusApp app;
+    // A deadline in the future cannot be expired, which gives the assertion a full
+    // second of margin instead of the two-interval boundary (33 ms at 60 fps) that
+    // a "now" timestamp would sit against.
+    const int64_t currentSlot = versus::app::outputFrameTimestamp100ns(
+        std::chrono::steady_clock::now() + std::chrono::seconds(1));
+    const versus::app::StreamMetrics before = app.getStreamMetrics();
+
+    versus::app::VersusAppTestAccess::invokeScheduledEncodePath(app, currentSlot);
+
+    const versus::app::StreamMetrics after = app.getStreamMetrics();
+    QCOMPARE(after.videoFramesDroppedExpiredSlot,
+             before.videoFramesDroppedExpiredSlot);
+    QCOMPARE(after.videoFramesDropped, before.videoFramesDropped);
+
+    versus::app::VersusAppTestAccess::finishEncodeQueryPath(app);
+}
+
+void TestRoomQualityRuntime::testUnmeasuredLatencyIsReportedAsAbsent() {
+    // Pins the "never fabricate a reading" contract at the metrics layer, which is
+    // where the original defect lived (a literal 0 reaching the panel). The
+    // positive path needs a live peer connection and is observable only
+    // end-to-end.
+    versus::app::VersusApp app;
+    QVERIFY2(!app.getStreamMetrics().roundTripTimeMs.has_value(),
+             "With no peer and no association, latency must be absent, never 0");
+
+    const auto peer = versus::app::VersusAppTestAccess::registerRoomViewer(app);
+    versus::app::VersusAppTestAccess::attachClientForEncodeQuery(peer);
+    QVERIFY2(!app.getStreamMetrics().roundTripTimeMs.has_value(),
+             "A peer whose association has not completed a round trip is not a measurement");
+
+    versus::webrtc::WebRtcClient unattached;
+    QVERIFY2(!unattached.roundTripTimeMs().has_value(),
+             "A client with no transport must report absent latency");
+
+    versus::app::VersusAppTestAccess::finishEncodeQueryPath(app);
 }
 
 QTEST_MAIN(TestRoomQualityRuntime)

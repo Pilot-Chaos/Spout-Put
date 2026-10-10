@@ -2,6 +2,8 @@
 #include <QApplication>
 #include <QLabel>
 
+#include <optional>
+
 #include "versus/ui/stats_panel.h"
 
 class TestStatsPanel : public QObject {
@@ -19,6 +21,8 @@ private slots:
     void testRttColorGreen();
     void testRttColorYellow();
     void testRttColorRed();
+    void testUnmeasuredRttIsNotRenderedAsLatency();
+    void testZeroRttIsNotRenderedAsLatency();
 
 private:
     versus::ui::StatsPanel *panel_ = nullptr;
@@ -202,6 +206,53 @@ void TestStatsPanel::testRttColorRed() {
         }
     }
     QFAIL("RTT label not found");
+}
+
+void TestStatsPanel::testUnmeasuredRttIsNotRenderedAsLatency() {
+    // Start from a rendered measurement so this cannot pass merely because a fresh
+    // label already reads "-": the point is that updateStats actively withdraws the
+    // reading when there is no measurement behind it.
+    auto *rtt = panel_->findChild<QLabel*>("rttValue");
+    QVERIFY(rtt != nullptr);
+    versus::ui::StreamStats measured;
+    measured.rtt = 45;
+    panel_->updateStats(measured);
+    QVERIFY2(rtt->text().contains("45 ms"),
+             "precondition failed: a measured RTT must render as a duration");
+
+    versus::ui::StreamStats unmeasured;  // A default StreamStats carries no measurement.
+    panel_->updateStats(unmeasured);
+
+    QCOMPARE(rtt->text(), QStringLiteral("-"));
+    QVERIFY2(rtt->styleSheet().isEmpty(),
+             "An unmeasured RTT must not be colour-coded as healthy");
+    QVERIFY2(!rtt->accessibleDescription().contains("Good"),
+             "An unmeasured RTT must not be announced as good");
+}
+
+void TestStatsPanel::testZeroRttIsNotRenderedAsLatency() {
+    // A zero from usrsctp is ambiguous: it is both what a sub-millisecond path
+    // reports after truncation and what an association with nothing to report
+    // returns, so it must not be presented as a latency reading. Render a
+    // measurement first so this cannot pass merely because a fresh label already
+    // reads "-".
+    auto *rtt = panel_->findChild<QLabel*>("rttValue");
+    QVERIFY(rtt != nullptr);
+    versus::ui::StreamStats measured;
+    measured.rtt = 45;
+    panel_->updateStats(measured);
+    QVERIFY2(rtt->text().contains("45 ms"),
+             "precondition failed: a measured RTT must render as a duration");
+
+    versus::ui::StreamStats zero;
+    zero.rtt = 0;
+    panel_->updateStats(zero);
+
+    QCOMPARE(rtt->text(), QStringLiteral("-"));
+    QVERIFY2(rtt->styleSheet().isEmpty(),
+             "An ambiguous zero must not be colour-coded as healthy");
+    QVERIFY2(!rtt->accessibleDescription().contains("Good"),
+             "An ambiguous zero must not be announced as good");
 }
 
 QTEST_MAIN(TestStatsPanel)

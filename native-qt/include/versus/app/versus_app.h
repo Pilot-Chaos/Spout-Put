@@ -11,6 +11,7 @@
 #include <limits>
 #include <mutex>
 #include <memory>
+#include <optional>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -64,6 +65,20 @@ struct StreamMetrics {
     uint64_t videoFramesCaptured = 0;
     uint64_t videoFramesSent = 0;
     uint64_t videoFramesDropped = 0;
+    // The share of videoFramesDropped discarded because a scheduled output slot
+    // had already expired when the send path reached it, rather than because a
+    // newer capture replaced an unencoded one. Kept separate so a contended send
+    // path stays distinguishable from an encode pipeline that cannot keep up.
+    // This counts discarded SCHEDULED SLOTS, not distinct captures: a static or
+    // paused source has its cached frame replayed at full cadence, so repeated
+    // stall episodes can push this above videoFramesCaptured. Read it as a count
+    // of send-path contention events, not as a fraction of captured frames.
+    uint64_t videoFramesDroppedExpiredSlot = 0;
+    // Absent when no peer reports a usable round-trip time. A zero is reported as
+    // absent rather than as a sub-millisecond path; see
+    // versus/webrtc/round_trip_time_policy.h for why the source cannot tell those
+    // two cases apart.
+    std::optional<int> roundTripTimeMs;
     uint64_t audioPacketsSent = 0;
     uint64_t videoEncodeFailures = 0;
     uint64_t videoEncodeTimeouts = 0;
@@ -124,6 +139,8 @@ struct ConnectionHealth {
     uint64_t videoFramesCaptured = 0;
     uint64_t videoFramesSent = 0;
     uint64_t videoFramesDropped = 0;
+    uint64_t videoFramesDroppedExpiredSlot = 0;
+    std::optional<int> roundTripTimeMs;
     uint64_t videoEncodeFailures = 0;
     uint64_t videoEncodeTimeouts = 0;
     uint64_t videoEncodeHardFailures = 0;
@@ -540,6 +557,7 @@ class VersusApp {
     void publishVideoStateSnapshotLocked() const;
     VideoStateSnapshot videoStateSnapshot() const;
     webrtc::SelectedIcePath selectedIcePathSnapshot() const;
+    std::optional<int> worstPeerRoundTripTimeMs() const;
     LifecycleStateSnapshot lifecycleStateSnapshot() const;
 
     std::atomic<bool> live_{false};
@@ -587,6 +605,7 @@ class VersusApp {
     std::atomic<uint64_t> videoFramesCaptured_{0};
     std::atomic<uint64_t> videoFramesSent_{0};
     std::atomic<uint64_t> videoFramesDropped_{0};
+    std::atomic<uint64_t> videoFramesDroppedExpiredSlot_{0};
     std::atomic<uint64_t> audioPacketsSent_{0};
     std::atomic<uint64_t> videoEncodeFailures_{0};
     std::atomic<uint64_t> videoEncodeTimeouts_{0};

@@ -4,6 +4,9 @@
 #include <QLabel>
 #include <QGridLayout>
 
+#include <optional>
+#include <string>
+
 namespace versus::ui {
 
 struct StreamStats {
@@ -14,7 +17,11 @@ struct StreamStats {
     int height = 0;
     std::string codec;
     std::string encoder;
-    double rtt = 0.0;            // ms
+    // Absent when no peer reports a usable round-trip time. An absent reading must
+    // never be rendered as a zero-millisecond one, and a zero sample is treated as
+    // absent rather than as a sub-millisecond path; see
+    // versus/webrtc/round_trip_time_policy.h for why.
+    std::optional<int> rtt;      // ms
     int packetsLost = 0;
 };
 
@@ -29,7 +36,7 @@ class StatsPanel : public QWidget {
 
   private:
     void setupUI();
-    void updateRttColor(double rtt);
+    void updateRttColor(std::optional<int> rtt);
 
     QLabel *videoBitrateValue_ = nullptr;
     QLabel *audioBitrateValue_ = nullptr;

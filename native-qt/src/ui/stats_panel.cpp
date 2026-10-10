@@ -1,5 +1,7 @@
 #include "versus/ui/stats_panel.h"
 
+#include "versus/webrtc/round_trip_time_policy.h"
+
 #include <QVBoxLayout>
 
 namespace versus::ui {
@@ -98,13 +100,28 @@ void StatsPanel::clear() {
     rttValue_->setStyleSheet("");
 }
 
-void StatsPanel::updateRttColor(double rtt) {
+void StatsPanel::updateRttColor(std::optional<int> rtt) {
+    // Normalised here as well as at the source: this label is where an absent
+    // reading was previously shown as a healthy "0 ms (Good)".
+    const std::optional<int> measured = webrtc::measuredRoundTripTimeMs(rtt);
+    if (!measured) {
+        rttValue_->setText("-");
+        rttValue_->setAccessibleDescription(
+            QStringLiteral("Network latency has not been measured yet."));
+        rttValue_->setStyleSheet(QString());
+        return;
+    }
+
+    // A zero can never reach here: the policy reports it as no measurement,
+    // because usrsctp truncates a real sub-millisecond RTT to 0 but also zeroes
+    // the field when it has nothing to report.
+    const int latencyMs = *measured;
     QString color;
     QString severity;
-    if (rtt > 200) {
+    if (latencyMs > 200) {
         color = "#ff6673";
         severity = "Poor";
-    } else if (rtt > 100) {
+    } else if (latencyMs > 100) {
         color = "#f0c95a";
         severity = "Caution";
     } else {
@@ -112,7 +129,7 @@ void StatsPanel::updateRttColor(double rtt) {
         severity = "Good";
     }
     rttValue_->setText(QString("%1 ms (%2)")
-        .arg(static_cast<int>(rtt))
+        .arg(latencyMs)
         .arg(severity));
     rttValue_->setAccessibleDescription(QString("Network latency is %1.").arg(severity));
     rttValue_->setStyleSheet(QString("color: %1;").arg(color));
