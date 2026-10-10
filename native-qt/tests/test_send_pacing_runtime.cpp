@@ -176,7 +176,7 @@ struct PacedPair {
     bool negotiated = false;
 };
 
-PacedPair negotiatePacedPair() {
+PacedPair negotiatePacedPair(int configuredQueueMs = 0) {
     PacedPair pair;
     pair.offerer = std::make_unique<versus::webrtc::WebRtcClient>();
     pair.answerer = std::make_unique<versus::webrtc::WebRtcClient>();
@@ -197,6 +197,11 @@ PacedPair negotiatePacedPair() {
     offererConfig.iceMode = versus::webrtc::IceMode::HostOnly;
     offererConfig.enableSendPacing = true;
     offererConfig.sendPacingKbps = 15000;
+    // Left at the header default unless a case is specifically about the bound, so
+    // every existing caller keeps constructing exactly the config it did before.
+    if (configuredQueueMs != 0) {
+        offererConfig.sendPacingMaxQueueMs = configuredQueueMs;
+    }
     offererConfig.initialVideo = true;
 
     versus::webrtc::PeerConfig answererConfig;
@@ -246,6 +251,7 @@ class TestSendPacingRuntime : public QObject {
     void testDisablingIsAlsoPropagated();
     void testLatencyBoundDefaultsToTodaysBehaviour();
     void testLatencyBoundReachesANewPeersConfig();
+    void testConfiguredBoundReachesThePacer();
 };
 
 void TestSendPacingRuntime::testToggleReachesExistingPeers() {
@@ -618,6 +624,10 @@ void TestSendPacingRuntime::testLatencyBoundDefaultsToTodaysBehaviour() {
 // And the setting reaches a peer built afterwards, through the same production
 // derivation the pacing request uses -- so the bound cannot be stored in one place
 // and applied from another.
+//
+// This case deliberately goes past the struct and through a real
+// WebRtcClient::initialize + transport build: a config field that is set but never
+// read is exactly the defect a struct-only assertion cannot see.
 void TestSendPacingRuntime::testLatencyBoundReachesANewPeersConfig() {
     VersusApp app;
     VersusAppTestAccess::setConfiguredVideo(app, videoConfigWithBitrates(12000, 12000));
@@ -629,6 +639,35 @@ void TestSendPacingRuntime::testLatencyBoundReachesANewPeersConfig() {
     QCOMPARE(config.sendPacingMaxQueueMs, 300);
 
     VersusAppTestAccess::clearPeers(app);
+}
+
+// A PeerConfig value that is zero or negative means "no preference", and the pacer
+// has to end up on the default rather than on a zero bound -- a zero bound would
+// release every packet unpaced. So this builds a real transport and reads the bound
+// off the pacer.
+//
+// The positive half is what makes the case able to fail: if initialize() ignored
+// the field entirely, the positive case would report the default instead of 300, and
+// if it stored a non-positive value verbatim, the zero case would report 0.
+void TestSendPacingRuntime::testConfiguredBoundReachesThePacer() {
+    const int expected =
+        static_cast<int>(versus::webrtc::kSendPacingMaxQueueSeconds * 1000.0);
+
+    auto configured = negotiatePacedPair(300);
+    QVERIFY2(configured.negotiated, "The paced loopback pair never opened a video transport");
+    PacingAccess::pauseSendPacing(*configured.offerer);
+    QVERIFY2(PacingAccess::pacerCount(*configured.offerer) > 0,
+             "No pacer was installed, so the read-back below is vacuous");
+    QCOMPARE(configured.offerer->sendPacingEffectiveQueueMs(), 300);
+
+    // Zero means "no preference", so the pacer must be on the default and not on a
+    // zero bound. Both readings are positive, so only the value distinguishes them.
+    auto unset = negotiatePacedPair(0);
+    QVERIFY2(unset.negotiated, "The unused-bound loopback pair never opened a video transport");
+    PacingAccess::pauseSendPacing(*unset.offerer);
+    QVERIFY2(PacingAccess::pacerCount(*unset.offerer) > 0,
+             "No pacer was installed, so the read-back below is vacuous");
+    QCOMPARE(unset.offerer->sendPacingEffectiveQueueMs(), expected);
 }
 
 QTEST_MAIN(TestSendPacingRuntime)

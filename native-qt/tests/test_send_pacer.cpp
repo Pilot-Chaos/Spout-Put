@@ -526,28 +526,59 @@ void TestSendPacer::testDefaultLatencyBoundIsThePolicyDefault() {
     verifyPacketsConserved(stats, 10, "the default bound is the policy default");
 }
 
-// Raising the bound is the operator trading latency for smoothness, and it has to
-// be visible in what the queue holds rather than only in a getter: at 200 ms the
-// same ten packets are all still queued.
+// Raising the bound is the operator trading latency for smoothness, and it has to be
+// visible in what the queue holds rather than only in a getter.
+//
+// The burst is chosen so the case can actually fail. Ten packets is only 80 ms of
+// backlog at this rate, so a 200 ms bound and an unbounded queue both hold all ten --
+// the assertion would pass against a mutant that ignored the argument entirely. At
+// 30 packets the burst is 240 ms, which is *over* the 200 ms bound: the contrast is
+// then between 200 ms (0 overflowed) and the 50 ms default (24 overflowed), and only
+// the real bound produces both numbers.
 void TestSendPacer::testRaisedLatencyBoundQueuesMoreBeforeOverflowing() {
-    FakeTransport transport;
-    versus::webrtc::SendPacer pacer(1000.0, 200.0);
+    const auto burstOf = [](int count) {
+        rtc::message_vector messages;
+        for (int marker = 1; marker <= count; ++marker)
+            messages.push_back(payloadPacket(1000, static_cast<std::uint8_t>(marker)));
+        return messages;
+    };
 
-    rtc::message_vector messages;
-    for (std::uint8_t marker = 1; marker <= 10; ++marker)
-        messages.push_back(payloadPacket(1000, marker));
-    pacer.outgoing(messages, transport.callback());
+    FakeTransport raisedTransport;
+    versus::webrtc::SendPacer raised(1000.0, 200.0);
+    auto raisedMessages = burstOf(30);
+    raised.outgoing(raisedMessages, raisedTransport.callback());
 
-    QVERIFY(transport.sequence().isEmpty());
-    const auto stats = pacer.stats();
-    QCOMPARE(stats.overflowPackets, uint64_t{0});
-    QCOMPARE(stats.queuedPackets, uint64_t{10});
-    verifyPacketsConserved(stats, 10, "a raised bound queues the burst instead of overflowing");
+    // 200 ms at 125_000 B/s is 25_000 bytes; the 30_000-byte burst is over it, so
+    // the oldest 5_000 bytes go out unpaced and the rest stay queued.
+    QCOMPARE(raisedTransport.sequence(), QStringLiteral("1,2,3,4,5"));
+    const auto raisedStats = raised.stats();
+    QCOMPARE(raisedStats.overflowPackets, uint64_t{5});
+    QCOMPARE(raisedStats.queuedPackets, uint64_t{25});
+    verifyPacketsConserved(raisedStats, 30, "a raised bound holds more of the burst");
+
+    // The same burst against the 50 ms default releases far more of it, so the
+    // figure above is the configured bound doing work and not an unchecked queue.
+    FakeTransport defaultTransport;
+    versus::webrtc::SendPacer defaulted(1000.0);
+    auto defaultMessages = burstOf(30);
+    defaulted.outgoing(defaultMessages, defaultTransport.callback());
+
+    QCOMPARE(defaultTransport.sequence(), QStringLiteral("1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24"));
+    const auto defaultStats = defaulted.stats();
+    QCOMPARE(defaultStats.overflowPackets, uint64_t{24});
+    QCOMPARE(defaultStats.queuedPackets, uint64_t{6});
 }
 
 // And lowering it re-trims on the spot, through the same never-drop release: the
 // packets that no longer fit leave unpaced now rather than waiting for the next
 // frame, and not one of them is discarded.
+//
+// The bound chosen here is load-bearing. At 1000 kbps the rate is 125_000 B/s, so a
+// 10 ms bound is 1250 bytes: trimming 6000 bytes stops with ONE 1000-byte packet
+// still queued, because it fits. That is what makes this case able to tell a real
+// bound from a mutant that ignores the argument and flushes the queue to zero --
+// with a smaller bound (say 5 ms = 625 bytes) both implementations empty the queue
+// and the case cannot fail.
 void TestSendPacer::testLoweringTheLatencyBoundTrimsImmediately() {
     FakeTransport transport;
     versus::webrtc::SendPacer pacer(1000.0);
@@ -557,19 +588,19 @@ void TestSendPacer::testLoweringTheLatencyBoundTrimsImmediately() {
     for (std::uint8_t marker = 1; marker <= 10; ++marker)
         messages.push_back(payloadPacket(1000, marker));
     pacer.outgoing(messages, transport.callback());
+    // The 50 ms default bound is 6250 bytes, so four packets overflowed unpaced.
     QCOMPARE(pacer.stats().queuedPackets, uint64_t{6});
+    QCOMPARE(pacer.stats().overflowPackets, uint64_t{4});
 
-    // 5 ms at 125_000 B/s is 625 bytes, below even a single packet, so the whole
-    // backlog goes out unpaced, oldest first. A 10 ms bound would leave one
-    // 1000-byte packet queued, because it fits inside 1250 bytes: the bound is a
-    // ceiling the queue is trimmed back to, not a target of zero.
-    pacer.setMaxQueueMs(5.0);
+    pacer.setMaxQueueMs(10.0);
 
-    QCOMPARE(transport.sequence(), QStringLiteral("1,2,3,4,5,6,7,8,9,10"));
+    // The five oldest of the six left unpaced, oldest first; the last one fits
+    // inside the new bound and stays queued.
+    QCOMPARE(transport.sequence(), QStringLiteral("1,2,3,4,5,6,7,8,9"));
     const auto stats = pacer.stats();
-    QCOMPARE(stats.queuedPackets, uint64_t{0});
-    QCOMPARE(stats.queuedBytes, uint64_t{0});
-    QCOMPARE(stats.overflowPackets, uint64_t{10});
+    QCOMPARE(stats.queuedPackets, uint64_t{1});
+    QCOMPARE(stats.queuedBytes, uint64_t{1000});
+    QCOMPARE(stats.overflowPackets, uint64_t{9});
     verifyPacketsConserved(stats, 10, "lowering the bound trims rather than discarding");
 }
 

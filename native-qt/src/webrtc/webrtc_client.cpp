@@ -1118,8 +1118,16 @@ bool WebRtcClient::initialize(const PeerConfig &config) {
         // also carry the current state to every transport built later.
         impl_->sendPacingEnabled_.store(config.enableSendPacing, std::memory_order_release);
         impl_->sendPacingKbps_.store(config.sendPacingKbps, std::memory_order_release);
-        impl_->sendPacingMaxQueueMs_.store(config.sendPacingMaxQueueMs,
-                                          std::memory_order_release);
+        // Defaulted here, at the read, so this atomic is never left holding the
+        // non-positive value a caller may pass to mean "no preference". It would
+        // otherwise be handed to the pacers as the bound and floored by
+        // SendPacer's own default, leaving the stored value and the live bound
+        // disagreeing for the life of the transport.
+        impl_->sendPacingMaxQueueMs_.store(
+            config.sendPacingMaxQueueMs > 0
+                ? config.sendPacingMaxQueueMs
+                : static_cast<int>(kSendPacingMaxQueueSeconds * 1000.0),
+            std::memory_order_release);
         impl_->configuredVideoCodec = config.videoCodec;
         impl_->enableAlphaTrack = config.enableAlphaTrack;
         impl_->reserveAlphaTrack = config.reserveAlphaTrack;
