@@ -1863,11 +1863,6 @@ void MainWindow::setupUI() {
     packedBitrateAutoScaleCheck_->setToolTip(packedBitrateAutoScaleTooltip());
     advancedForm->addRow("Packed Bitrate", packedBitrateAutoScaleCheck_);
 
-    sendPacingCheck_ = new QCheckBox("Pace outgoing video (smooths bursts on long-haul links)", this);
-    sendPacingCheck_->setObjectName("sendPacingCheck");
-    sendPacingCheck_->setChecked(false);
-    sendPacingCheck_->setToolTip(sendPacingTooltip());
-    advancedForm->addRow("Send Pacing", sendPacingCheck_);
 
     alphaBackgroundModeSelect_ = new QComboBox(this);
     alphaBackgroundModeSelect_->setObjectName("alphaBackgroundModeSelect");
@@ -1938,6 +1933,15 @@ void MainWindow::setupUI() {
     encoderStatusLabel_->setStyleSheet(QString("color: %1; font-size: 11px;").arg(COLOR_TEXT_DIM));
     layout->addWidget(encoderStatusLabel_);
 
+    // The send-pacing toggle lives in the main form next to GO LIVE, not in the
+    // advanced panel: that panel is collapsed by default and its expand control
+    // is disabled for the whole live session, so a toggle parked in there is
+    // unreachable during a stream -- exactly when pacing needs switching on.
+    sendPacingCheck_ = new QCheckBox("Pace outgoing video (smooths bursts on long-haul links)", this);
+    sendPacingCheck_->setObjectName("sendPacingCheck");
+    sendPacingCheck_->setChecked(false);
+    sendPacingCheck_->setToolTip(sendPacingTooltip());
+    layout->addWidget(sendPacingCheck_);
     // GO LIVE button
     auto *buttonLayout = new QHBoxLayout();
     buttonLayout->addStretch();

@@ -60,6 +60,10 @@ class MainWindowTestAccess {
         return window.advancedToggle_;
     }
 
+    static QWidget *advancedPanel(MainWindow &window) {
+        return window.advancedPanel_;
+    }
+
     static QComboBox *alphaPackingSelect(MainWindow &window) {
         return window.alphaPackingSelect_;
     }
@@ -2588,6 +2592,27 @@ void TestMainWindow::testSendPacingIsExemptFromTheConfigControlsGate() {
     auto *codec = window_->findChild<QComboBox *>("codecSelect");
     QVERIFY(sendPacing != nullptr);
     QVERIFY(codec != nullptr);
+
+    // Placement is part of reachability. The advanced panel is collapsed by
+    // default (ui/advancedVisible defaults false) and its expand control is
+    // disabled for the whole live session, so a toggle parked inside it could
+    // not be reached during a stream -- exactly when an operator needs to turn
+    // pacing on. Pin it outside the panel, and pin that it stays visible while
+    // the panel is collapsed, so the move cannot silently regress.
+    QWidget *advancedPanel = versus::ui::MainWindowTestAccess::advancedPanel(*window_);
+    QVERIFY(advancedPanel != nullptr);
+    QVERIFY2(!advancedPanel->isAncestorOf(sendPacing),
+             "The send-pacing toggle must not live in the collapsible advanced panel");
+
+    auto *advancedToggle = versus::ui::MainWindowTestAccess::advancedToggle(*window_);
+    QVERIFY(advancedToggle != nullptr);
+    advancedToggle->setChecked(false);
+    QCoreApplication::processEvents();
+    QVERIFY2(!advancedPanel->isVisibleTo(window_),
+             "Advanced settings must be collapsed for this visibility check to mean anything");
+    QVERIFY2(sendPacing->isVisibleTo(window_),
+             "With advanced settings collapsed the toggle must stay visible: the main form "
+             "holding GO LIVE cannot be collapsed or disabled");
 
     // The exact state onGoLiveClicked() leaves behind: setConfigControlsEnabled(
     // false) on the "Starting..." path and again once isLive_ is set. Codec and
