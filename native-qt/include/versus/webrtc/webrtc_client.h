@@ -153,11 +153,23 @@ class WebRtcClient {
     // The rate, in kbps, that this client's pacers are configured with: the
     // PeerConfig::sendPacingKbps it was initialized with, or the most recent
     // non-zero argument to setSendPacingEnabled. It is the rate a pacer is
-    // constructed with and the rate it is handed on every update, so it is the
-    // rate actually in use rather than a second copy of an intent. Zero means no
-    // rate has been configured, and a pacer left at zero releases every packet
-    // unpaced. Disabling does not clear it: the pacer persists with its rate.
+    // constructed with and the rate it is handed on every update. Zero means no
+    // rate has been configured; the pacer floors that to
+    // kSendPacingMinBitrateKbps, so a pacer built from a zero stored rate still
+    // paces rather than overflowing every packet. Disabling does not clear it: the
+    // pacer persists with its rate.
+    //
+    // This is the STORED figure, not proof of what a pacer is running at: a change
+    // that stopped handing the rate to the pacer would leave this reporting the new
+    // rate while every pacer kept the old one. Diagnostics that must report the
+    // rate actually in effect read sendPacingEffectiveKbps().
     int sendPacingKbps() const;
+    // The rate the current transport's pacer is actually running at, in kbps, read
+    // from the pacer itself -- or 0 when this transport has no pacer (pacing off,
+    // or a codec sendPacingSupported() refuses). It is the number to report when
+    // "is the stream being paced at the rate we think" has to be answerable: the
+    // stored rate and the live one are different quantities and can diverge.
+    int sendPacingEffectiveKbps() const;
     // Depth and counters with the video and alpha pacers summed. All zeros when
     // the current transport has no pacer.
     //
@@ -183,6 +195,11 @@ class WebRtcClient {
     bool hasActiveAlphaVideoTrack() const;
     bool hasActiveAudioTrack() const;
     bool hasConfiguredVideoTrack() const;
+    // True when this transport has an alpha video track at all, whether or not it
+    // is open. The presence guard for the "the alpha chain carries no pacer" cases:
+    // those walk the chain and are satisfied by a null chain, so a test that asserts
+    // only the absence proves nothing unless it first asserts the chain is there.
+    bool hasConfiguredAlphaVideoTrack() const;
     bool hasConfiguredAudioTrack() const;
     SelectedIcePath selectedIcePath() const;
 
@@ -212,6 +229,16 @@ class WebRtcClient {
     // them through these.
     bool videoPacerEnabledForTesting() const;
     std::size_t pacerCountForTesting() const;
+    // The current transport's video pacer, or null. Video only, and shared: a caller
+    // may hold it across a transport reset -- which is what lets a test observe the
+    // release that happens during teardown, since the client's own stats accessors
+    // deliberately stop reporting a retired transport's pacer the moment it is
+    // retired.
+    std::shared_ptr<SendPacer> videoPacerForTesting() const;
+    // Every pacer of the current transport, video and alpha, in that order. Used to
+    // pin the effective rate against all of them rather than only the one the
+    // accessor happens to read.
+    std::vector<std::shared_ptr<SendPacer>> pacersForTesting() const;
     // The rate the live video pacer is actually running at, in kbps, read from
     // the pacer itself rather than from this client's stored rate. A change that
     // stopped handing the rate to the pacer would leave sendPacingKbps() -- and

@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstddef>
+#include <type_traits>
 
 namespace versus::webrtc {
 
@@ -21,6 +22,34 @@ inline constexpr double kSendPacingBitrateHeadroom = 1.25;
 // A floor, in kbps, for a configuration that is zero, unset or otherwise unusable.
 // Without it a missing rate would pace the stream to a standstill.
 inline constexpr int kSendPacingMinBitrateKbps = 1000;
+
+// Whether a video codec may be paced.
+//
+// This is the ONE definition of the rule. It used to be written three times as
+// `codec != VP9` -- once for the UI's enable control, once for the track-build
+// gate and once, implicitly, for the (dead) alpha pacer -- and three copies is how
+// the latent VP8 divergence appeared: versus::video::VideoCodec has a VP8
+// enumerator and PeerConfig::VideoCodec has none, so a `!= VP9` test said "paceable"
+// for a codec that has no packetizer and no counterpart here.
+//
+// The rule is stated as a positive list, not as a negation. Only codecs with a
+// real packetizer in the media chain are paced: libdatachannel's RTP packetizer
+// handles H264, H265 and AV1. VP9 has none -- the app hand-builds complete RTP
+// packets and the chain is a bare NACK responder, so a pacer there would be handed
+// whole encoded frames. Everything else, including VP8 and any codec added later,
+// is refused by default: a new codec is unpaceable until this list says otherwise,
+// rather than paceable-by-default with no packetizer behind it.
+//
+// The function is a template so that both enums can be *checked by this one
+// definition* -- the UI holds versus::video::VideoCodec, this layer holds
+// PeerConfig::VideoCodec -- without either layer including the other's header and
+// without a second copy of the list. It is constrained to enums so a stray integer
+// cannot silently take the "not in the list" branch.
+template <typename Codec>
+    requires std::is_enum_v<Codec>
+[[nodiscard]] constexpr bool sendPacingSupported(Codec codec) {
+    return codec == Codec::H264 || codec == Codec::H265 || codec == Codec::AV1;
+}
 
 // How much added latency the send queue is allowed to represent. The queue bound
 // below is this duration expressed in bytes at the current rate.

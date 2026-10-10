@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -367,17 +368,19 @@ struct WebRtcClient::Impl : std::enable_shared_from_this<WebRtcClient::Impl> {
     }
 
     // The one place that decides whether a chain may be paced, and the only place
-    // a pacer is appended to one. VP9 is excluded: it is the one codec with no
-    // packetizer (the app hand-builds complete RTP packets in sendVp9FrameRtp and
-    // the chain is a bare NACK responder), so a pacer there would be handed whole
-    // encoded frames rather than RTP packets.
+    // a pacer is appended to one. The codec rule itself is not restated here: it
+    // lives in sendPacingSupported (pacing_policy.h), which the operator UI also
+    // consults, so the gate and the control cannot drift apart. VP9 is refused
+    // there because it has no packetizer -- the app hand-builds complete RTP
+    // packets and the chain is a bare NACK responder, so a pacer would be handed
+    // whole encoded frames rather than RTP packets.
     //
     // The codec is an argument rather than a member read, so each call site names
     // the codec its chain was actually built for: a mid-stream switch to VP9
     // rebuilds the transport and drops the pacer with it.
     std::shared_ptr<SendPacer> appendPacerIfEnabled(const std::shared_ptr<rtc::Track> &track,
                                                     PeerConfig::VideoCodec codec) {
-        if (!track || codec == PeerConfig::VideoCodec::VP9) return {};
+        if (!track || !sendPacingSupported(codec)) return {};
         if (!sendPacingEnabled_.load(std::memory_order_acquire)) return {};
 
         // Appended last, never prepended and never in place of the existing chain:
@@ -1716,6 +1719,13 @@ bool WebRtcClient::hasConfiguredAudioTrack() const {
     return static_cast<bool>(target->audioTrack);
 }
 
+bool WebRtcClient::hasConfiguredAlphaVideoTrack() const {
+    auto target = impl_->transportSnapshot();
+    if (!target || !impl_->isCurrentTransport(target)) return false;
+    std::lock_guard<std::mutex> lock(target->alphaVideoSendMutex);
+    return static_cast<bool>(target->alphaVideoTrack);
+}
+
 void WebRtcClient::setSendPacingEnabled(bool enabled, int kbps) {
     std::lock_guard<std::recursive_mutex> operationLock(impl_->operationMutex);
     if (kbps > 0) impl_->sendPacingKbps_.store(kbps, std::memory_order_release);
@@ -1794,12 +1804,39 @@ bool WebRtcClient::sendPacingActive() const {
 }
 
 int WebRtcClient::sendPacingKbps() const {
-    // The one stored rate: appendPacerIfEnabled constructs each pacer from it and
-    // setSendPacingEnabled hands it to setKbps, so reporting it reports the rate
-    // the pacers are actually running at. A zero argument to setSendPacingEnabled
-    // is ignored there (it means "keep the current rate"), which is exactly why a
-    // caller that pushes a rate needs a way to read it back.
+    // The stored rate: appendPacerIfEnabled constructs each pacer from it and
+    // setSendPacingEnabled hands it to setKbps, so it is what the pacers are
+    // nominally configured with. It is NOT proof of what a pacer is running at --
+    // a change that stopped handing the rate over would leave this reporting the
+    // new figure while every pacer kept the old one. Callers that must know the
+    // live figure read the pacer itself: sendPacingEffectiveKbps().
+    //
+    // A zero argument to setSendPacingEnabled is ignored there (it means "keep the
+    // current rate"), which is exactly why a caller that pushes a rate needs a way
+    // to read it back.
     return impl_->sendPacingKbps_.load(std::memory_order_acquire);
+}
+
+int WebRtcClient::sendPacingEffectiveKbps() const {
+    // Read from the pacer, never from sendPacingKbps_. The stored rate and the
+    // rate a pacer is running at are two different numbers, and the whole point of
+    // this accessor is to be able to tell them apart in the field: a rate wrong by
+    // the 8000x kbps/bytes-per-second confusion would leave the stored figure
+    // looking right while actually-paced traffic ran 8000x slower.
+    //
+    // The video pacer is this client's paced chain for a video send; the alpha
+    // pacer, when a packetized alpha codec ever exists, is paced from the same
+    // rate. Sending is refused on any codec sendPacingSupported rejects, so the
+    // video pacer's rate is the rate the outgoing video is paced at.
+    auto target = impl_->transportSnapshot();
+    if (!target || !impl_->isCurrentTransport(target)) return 0;
+    std::lock_guard<std::mutex> lock(target->videoSendMutex);
+    if (!target->videoPacer) return 0;
+    const double kbps = target->videoPacer->kbps();
+    // The pacer's kbps is derived from its bytes-per-second figure, and the kbps
+    // floor divides evenly by 8, so the round trip is exact for every rate the
+    // client configures. lround keeps a fractional rate from silently truncating.
+    return static_cast<int>(std::lround(kbps));
 }
 
 SendPacerStats WebRtcClient::sendPacingStats() const {
@@ -1831,7 +1868,6 @@ SendPacerStats WebRtcClient::sendPacingStats() const {
         total.queuedBytes += stats.queuedBytes;
         total.releasedPackets += stats.releasedPackets;
         total.overflowPackets += stats.overflowPackets;
-        total.droppedPackets += stats.droppedPackets;
         total.sendFailures += stats.sendFailures;
     };
     accumulate(video);
@@ -1851,6 +1887,28 @@ double WebRtcClient::videoPacerKbpsForTesting() const {
     if (!target || !impl_->isCurrentTransport(target)) return 0.0;
     std::lock_guard<std::mutex> lock(target->videoSendMutex);
     return target->videoPacer ? target->videoPacer->kbps() : 0.0;
+}
+
+std::shared_ptr<SendPacer> WebRtcClient::videoPacerForTesting() const {
+    auto target = impl_->transportSnapshot();
+    if (!target || !impl_->isCurrentTransport(target)) return {};
+    std::lock_guard<std::mutex> lock(target->videoSendMutex);
+    return target->videoPacer;
+}
+
+std::vector<std::shared_ptr<SendPacer>> WebRtcClient::pacersForTesting() const {
+    std::vector<std::shared_ptr<SendPacer>> pacers;
+    auto target = impl_->transportSnapshot();
+    if (!target || !impl_->isCurrentTransport(target)) return pacers;
+    {
+        std::lock_guard<std::mutex> lock(target->videoSendMutex);
+        if (target->videoPacer) pacers.push_back(target->videoPacer);
+    }
+    {
+        std::lock_guard<std::mutex> lock(target->alphaVideoSendMutex);
+        if (target->alphaPacer) pacers.push_back(target->alphaPacer);
+    }
+    return pacers;
 }
 
 std::size_t WebRtcClient::pacerCountForTesting() const {

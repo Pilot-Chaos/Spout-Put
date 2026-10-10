@@ -30,7 +30,14 @@ struct SendPacerStats {
                                    // counted in releasedPackets: the two are disjoint,
                                    // so released + overflow + queued is the number of
                                    // packets the chain has handed over
-    uint64_t droppedPackets = 0;   // must remain 0: the send pacer never drops
+    // There is deliberately no `droppedPackets`, and no counter of any name for a
+    // drop. The pacer has no path that discards a packet: every packet handed to
+    // `outgoing` is queued, released by the budget, released unpaced by the bound,
+    // or released by flush/disable. A counter that no code path can increment is
+    // not evidence of anything -- the earlier `droppedPackets = 0` member was
+    // exactly that, and the assertions built on it could not fail. The property is
+    // asserted instead by conserving packets across the three counters that do
+    // move: queued + released + overflow is the number of packets handed over.
     uint64_t sendFailures = 0;     // failed send *attempts*, not failed outgoing calls:
                                    // a callback can throw once per packet released, so
                                    // this can exceed one per outgoing call, and `drain`
@@ -50,11 +57,18 @@ struct SendPacerStats {
 // The pacer never drops a packet. When the queue would hold more than the latency
 // bound allows, the oldest packets are released immediately and unpaced and are
 // counted in SendPacerStats::overflowPackets. Overflow costs smoothness, never a
-// packet, and `droppedPackets` exists only to assert that it stays zero.
+// packet.
 //
-// `releasedPackets` counts packets released by the budget (drain) and by a
-// deliberate release (flush, disable); the overflow path counts only in
-// `overflowPackets`. The two are disjoint, so neither hides the other.
+// The bound is enforced wherever the queue or the rate can change: `outgoing`
+// trims after enqueueing, and `setKbps` trims after a rate change, because a rate
+// drop lowers the bound under a queue that was legal at the old rate. `drain`
+// enforces it too, so the invariant holds for any queue depth a caller can
+// observe, not only immediately after one of those two calls.
+//
+// `releasedPackets` counts packets released by the budget (drain), by a deliberate
+// release (flush, disable) and by a bound trim outside `outgoing` (setKbps);
+// the overflow path counts only in `overflowPackets`. The two are disjoint, so
+// neither hides the other.
 //
 // Placement: append the pacer last in the media chain. The callback the chain
 // hands to `outgoing` is that chain's terminal send, and it is what this class
@@ -64,9 +78,14 @@ struct SendPacerStats {
 // the transport directly.
 //
 // Units: the public surface is kbps and the queue arithmetic in pacing_policy.h
-// is bytes per second. Bytes per second is the stored value; it is converted from
-// kbps in exactly two places, the constructor and setKbps, and `kbps()` inverts
-// that same conversion to report it back. No other arithmetic here converts units.
+// is bytes per second. Bytes per second is the stored value; it is produced by
+// exactly one conversion in send_pacer.cpp, applied by the constructor and by
+// setKbps, and `kbps()` inverts that same conversion to report it back. No other
+// arithmetic here converts units.
+//
+// The kbps floor (kSendPacingMinBitrateKbps) is a property of this class, not of
+// any caller: the constructor and setKbps both apply it, so no construction path
+// can produce an enabled pacer that runs at a rate too low to pace.
 //
 // Threading: one mutex guards the queue, the credit and the stored send callback.
 // `enabled_` and `bytesPerSecond_` are atomics so a scheduler can read them, but
@@ -89,6 +108,15 @@ class SendPacer final : public rtc::MediaHandler {
     void setEnabled(bool enabled);
     bool enabled() const;
 
+    // Change the rate. A non-positive argument is floored to
+    // sendPacingMinBitrateKbps, exactly as the constructor floors it, so this can
+    // never install a rate the pacer cannot pace at.
+    //
+    // The queue is re-trimmed to the new rate's bound before this returns: a rate
+    // drop lowers the bound, and a queue that was legal at the old rate is not
+    // legal at the new one. The trim releases the oldest packets unpaced -- the
+    // same never-drop path `outgoing` uses -- rather than leaving them to be
+    // drained at the slower rate, which would hold the old, larger latency bound.
     void setKbps(double kbps);
 
     // The rate this pacer is running at, in kbps. It is derived from the stored
@@ -108,6 +136,11 @@ class SendPacer final : public rtc::MediaHandler {
   private:
     // Caller holds the mutex.
     void releaseAllQueuedLocked();
+    // Caller holds the mutex. Releases the oldest queued packets, unpaced, until
+    // the queue is back inside the bound for the current rate. Never discards.
+    // Returns the first send failure, or null when every release succeeded; the
+    // caller decides where that failure goes.
+    std::exception_ptr releaseQueueOverBoundLocked();
     void sendCountingFailuresLocked(const rtc::message_ptr &message);
 
     mutable std::mutex mutex_;
@@ -120,11 +153,10 @@ class SendPacer final : public rtc::MediaHandler {
     // closure, so a stale copy is inert rather than dangerous.
     rtc::message_callback send_;
     std::atomic<bool> enabled_{true};
-    // Bytes per second; zero until the constructor or setKbps says otherwise. A
-    // pacer left at kbps 0 does not stall: sendPacingMaxQueuedBytes(0.0) is 0, so
-    // the overflow loop in `outgoing` releases every packet unpaced as it arrives.
-    // A diagnostics reader seeing inflated overflowPackets must therefore read it
-    // as "no rate configured", not as "the latency bound is too small".
+    // Bytes per second; always at least sendPacingMinBitrateKbps after the
+    // constructor or setKbps has run, because both apply that floor. The initial
+    // value is only what the member holds before the constructor body; no pacer
+    // observable by a caller can run at zero.
     std::atomic<double> bytesPerSecond_{0.0};
     uint64_t releasedPackets_ = 0;
     uint64_t overflowPackets_ = 0;
@@ -152,14 +184,17 @@ class SendPacer final : public rtc::MediaHandler {
 //
 // Exception safety: no exception may escape the timer thread, because an
 // unhandled exception in a std::thread calls std::terminate and takes the whole
-// process with it. The whole per-tick body sits inside one try: the snapshot
-// (reserve, push_back, the registry erase) allocates just as surely as a send
-// does, so a bad_alloc while copying the registry out would be fatal if it were
-// left outside. `drain` swallows its transport's exceptions today, so this is
-// belt and braces: the tick is wrapped as a whole so that a future change cannot
-// turn a transport hiccup into a crash. The cost of being wrong in the other direction
-// -- catching something that would have been fatal anyway -- is a missed
-// release, which the next tick repeats.
+// process with it. `run()`'s entire body sits inside one try, so that covers the
+// wait itself as well as the work: `std::unique_lock::lock`/`unlock` and
+// `condition_variable::wait_until` report failure by throwing std::system_error,
+// and a throw from any of them would otherwise leave the thread function
+// unhandled. The snapshot inside `drainRegistered` (reserve, push_back, the
+// registry erase) allocates just as surely as a send does, so that is wrapped too.
+// `drain` swallows its transport's exceptions today, so this is belt and braces:
+// everything on this thread is wrapped so that a future change cannot turn a
+// transport hiccup or a lock failure into a crash. The cost of being wrong in the
+// other direction -- catching something that would have been fatal anyway -- is a
+// missed release, which the next tick repeats.
 //
 // Lifetime: the constructor starts nothing. A scheduler with no pacers costs a
 // mutex, a condition variable and a flag. `start()` is explicit and idempotent,

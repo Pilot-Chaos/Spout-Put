@@ -1,6 +1,7 @@
 ﻿#include "versus/ui/main_window.h"
 
 #include "versus/ui/update_checker.h"
+#include "versus/webrtc/pacing_policy.h"
 
 #include <QAbstractItemView>
 #include <QAccessible>
@@ -3466,11 +3467,15 @@ void MainWindow::syncCodecUiState() {
         packedBitrateAutoScaleCheck_->setEnabled(configControlsEnabled_ && packingSelected);
     }
     if (sendPacingCheck_) {
-        // WebRtcClient installs a pacer on every video chain except VP9, which
-        // has no packetizer to attach one to. This mirrors that single gate
-        // exactly -- H.264, H.265 and AV1 all pace -- so the two layers
-        // cannot disagree about which codecs are paceable.
-        const bool pacingSupported = selectedCodec != versus::video::VideoCodec::VP9;
+        // The codec rule comes from the pacing layer, not from a second copy here:
+        // sendPacingSupported is the one definition WebRtcClient's own chain gate
+        // consults, so the operator's toggle and the install cannot disagree about
+        // which codecs are paceable. VP9 is refused there because it has no
+        // packetizer; everything else, and every codec a later build adds, follows
+        // that list rather than a `!= VP9` test written out again (which is how the
+        // VP8 divergence appeared: versus::video::VideoCodec has VP8 and
+        // PeerConfig::VideoCodec has none).
+        const bool pacingSupported = versus::webrtc::sendPacingSupported(selectedCodec);
         {
             // A disabled toggle must not still read as on: on VP9 the checkbox
             // goes unchecked even when the operator asked for pacing, while

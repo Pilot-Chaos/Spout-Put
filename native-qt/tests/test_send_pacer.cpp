@@ -44,6 +44,38 @@ QString sequenceOf(const std::vector<std::uint8_t> &markers) {
     return sequence;
 }
 
+// Every packet the chain hands over ends in exactly one of these three places, and
+// the pacer has no fourth place to put one: `queued + released + overflow` is the
+// number of packets it has taken in. This is the instrument the "never drop a
+// packet" claim is asserted with.
+//
+// It replaced `QCOMPARE(stats.droppedPackets, 0)` at every site. That field was a
+// hardcoded zero with no member behind it and no increment anywhere, so those
+// assertions could not fail whatever the pacer did; the conserved total can. A
+// packet discarded on any path -- a drain that skipped the queue, a release that
+// popped without sending -- leaves the sum short of the number handed over, and
+// the sites that can observe the transport also check that what left the queue
+// arrived.
+uint64_t packetsAccountedFor(const versus::webrtc::SendPacerStats &stats) {
+    return stats.queuedPackets + stats.releasedPackets + stats.overflowPackets;
+}
+
+// The assertion form: compares the conserved total against the number of packets
+// the chain handed over, and reports the split when it fails.
+void verifyPacketsConserved(const versus::webrtc::SendPacerStats &stats,
+                            uint64_t handedOver,
+                            const char *where) {
+    QVERIFY2(packetsAccountedFor(stats) == handedOver,
+             qPrintable(QStringLiteral("%1: %2 of %3 packets accounted for (queued=%4 "
+                                       "released=%5 overflow=%6) -- a packet went missing")
+                            .arg(QLatin1String(where))
+                            .arg(packetsAccountedFor(stats))
+                            .arg(handedOver)
+                            .arg(stats.queuedPackets)
+                            .arg(stats.releasedPackets)
+                            .arg(stats.overflowPackets)));
+}
+
 // Stands in for the chain's send callback: records what went out and in which
 // order. Declared before the pacer in every case so it outlives the callback the
 // pacer stores.
@@ -75,6 +107,9 @@ class TestSendPacer : public QObject {
     void testDisablingFlushesTheQueue();
     void testFlushReleasesEverything();
     void testKbpsChangeTakesEffect();
+    void testKbpsDropTrimsTheOverflowedQueueWithNoOutgoing();
+    void testConstructorAppliesTheKbpsFloor();
+    void testSetKbpsAppliesTheKbpsFloor();
     void testSendFailureInDrainIsCountedAndSwallowed();
     void testOverflowSendFailureIsCountedAndRethrows();
     void testOverflowFailureRestoresTheBoundAndCountsEveryAttempt();
@@ -109,7 +144,9 @@ void TestSendPacer::testDisabledPacerForwardsInline() {
     QCOMPARE(stats.queuedBytes, uint64_t{0});
     QCOMPARE(stats.releasedPackets, uint64_t{0});
     QCOMPARE(stats.overflowPackets, uint64_t{0});
-    QCOMPARE(stats.droppedPackets, uint64_t{0});
+    // Forwarded inline: nothing entered the queue, so nothing may be counted as
+    // released or overflowed either.
+    verifyPacketsConserved(stats, 0, "disabled pacer forwarded inline");
     QCOMPARE(stats.sendFailures, uint64_t{0});
 }
 
@@ -160,7 +197,7 @@ void TestSendPacer::testDrainReleasesWithinBudgetInOrder() {
     QCOMPARE(stats.queuedPackets, uint64_t{0});
     QCOMPARE(stats.queuedBytes, uint64_t{0});
     QCOMPARE(stats.releasedPackets, uint64_t{4});
-    QCOMPARE(stats.droppedPackets, uint64_t{0});
+    verifyPacketsConserved(stats, 4, "drain released the whole burst");
 }
 
 // Ten seconds of stall earns at most one interval of credit: the cap in
@@ -187,7 +224,7 @@ void TestSendPacer::testLongStallDoesNotBurst() {
     QCOMPARE(stats.releasedPackets, uint64_t{63});
     QCOMPARE(transport.bytes, uint64_t{63000});
     QCOMPARE(stats.queuedPackets, uint64_t{37});
-    QCOMPARE(stats.droppedPackets, uint64_t{0});
+    verifyPacketsConserved(stats, 100, "long stall released 63 of 100");
 }
 
 // The queue bound is a latency bound: at 1000 kbps it is 125_000 B/s * 50 ms =
@@ -214,7 +251,10 @@ void TestSendPacer::testOverflowIsReleasedUnpacedAndCounted() {
     QCOMPARE(stats.queuedPackets, uint64_t{6});
     QCOMPARE(stats.queuedBytes, uint64_t{6000});
     QCOMPARE(stats.releasedPackets, uint64_t{0});
-    QCOMPARE(stats.droppedPackets, uint64_t{0});
+    // The four oldest left unpaced and the six newest are still queued; the
+    // transport received the four, in order. Nothing was dropped.
+    QCOMPARE(transport.sequence(), QStringLiteral("1,2,3,4"));
+    verifyPacketsConserved(stats, 10, "overflow released the four oldest");
 }
 
 // Disabling mid-stream releases the backlog instead of stranding it: the chain
@@ -292,12 +332,17 @@ void TestSendPacer::testFlushReleasesEverything() {
     QCOMPARE(pacer.stats().releasedPackets, uint64_t{9});
 }
 
-// Changing the rate changes the next interval's budget; it must not release
-// anything by itself, even when the queued bytes now exceed the new rate's queue
-// bound. At 1000 kbps an interval earns 125_000 B/s * 5 ms = 625 bytes, so one
-// 2000-byte packet goes out (the permitted overshoot) and the credit falls to
-// -1375. Raised to 8000 kbps the next interval earns 5000 bytes, which covers
-// that debt and two more packets.
+// Changing the rate changes the NEXT interval's budget. At 1000 kbps an interval
+// earns 125_000 B/s * 5 ms = 625 bytes, so one 2000-byte packet goes out (the
+// permitted overshoot) and the credit falls to -1375. Raised to 8000 kbps the next
+// interval earns 5000 bytes, which covers that debt and two more packets.
+//
+// The 12000-byte queue could hold four times the 1000 kbps bound of 6250 bytes, so
+// a drop to 1000 kbps would trim it -- that is
+// testKbpsDropTrimsTheOverflowedQueueWithNoOutgoing, and it is a separate case on
+// purpose. This one stays on the budget: 12000 bytes is still under the 8000 kbps
+// bound of 93750, so setKbps has nothing to trim and the counts below are the
+// budget's doing alone.
 void TestSendPacer::testKbpsChangeTakesEffect() {
     FakeTransport transport;
     versus::webrtc::SendPacer pacer(8000.0);
@@ -309,20 +354,146 @@ void TestSendPacer::testKbpsChangeTakesEffect() {
     pacer.outgoing(messages, transport.callback());
 
     const auto start = Clock::now();
+
+    // Back to a rate whose bound the queue is still inside: this leaves the rate
+    // stored at 8000 and the queue untouched, so what follows is only about the
+    // budget the rate buys.
+    pacer.setKbps(8000.0);
+    QCOMPARE(pacer.stats().queuedPackets, uint64_t{6});
+    QCOMPARE(pacer.stats().overflowPackets, uint64_t{0});
+
     pacer.setKbps(1000.0);
+    // The drop trims 12000 bytes down to the 6250-byte bound: the oldest three
+    // leave unpaced, which is the repair this case used to lack.
+    QCOMPARE(transport.sequence(), QStringLiteral("1,2,3"));
+    QCOMPARE(pacer.stats().overflowPackets, uint64_t{3});
+    QCOMPARE(pacer.stats().queuedPackets, uint64_t{3});
+
     pacer.drain(start + std::chrono::milliseconds(5));
 
-    QCOMPARE(transport.sequence(), QStringLiteral("1"));
+    // One interval at the new rate is 625 bytes, so one more packet leaves on the
+    // permitted overshoot and no more: a pacer still spending the 8000 kbps budget
+    // would release all of what is left.
+    QCOMPARE(transport.sequence(), QStringLiteral("1,2,3,4"));
     QCOMPARE(pacer.stats().releasedPackets, uint64_t{1});
-    QCOMPARE(pacer.stats().queuedPackets, uint64_t{5});
+    QCOMPARE(pacer.stats().queuedPackets, uint64_t{2});
 
     pacer.setKbps(8000.0);
     pacer.drain(start + std::chrono::milliseconds(10));
 
-    QCOMPARE(transport.sequence(), QStringLiteral("1,2,3"));
+    // Raised again, the next interval earns 5000 bytes, which carries the debt from
+    // the overshoot and releases the rest of what the trim left behind.
+    QCOMPARE(transport.sequence(), QStringLiteral("1,2,3,4,5,6"));
     const auto stats = pacer.stats();
     QCOMPARE(stats.releasedPackets, uint64_t{3});
-    QCOMPARE(stats.queuedPackets, uint64_t{3});
+    QCOMPARE(stats.queuedPackets, uint64_t{0});
+    verifyPacketsConserved(stats, 6, "a rate change moves nothing out of the account");
+}
+
+// A rate drop must re-trim the queue, even when no further frame ever arrives.
+//
+// The bound is only enforced when a frame is enqueued, so a queue that was legal
+// at the old rate survives a drop untouched: the client supports a mid-session rate
+// change (reapplySendPacingRate) and a paused capture calls `outgoing` never, so
+// `drain` would spend the backlog at the new, slower rate and hold the OLD bound's
+// worth of latency -- about 0.94 s of it at 15 Mbps trimmed to 1 Mbps, against the
+// 50 ms the queue bound promises.
+//
+// The pacer is left at 8000 kbps first because that is what makes the queue legal
+// when it arrives; the drop to 1000 kbps then lowers the bound to 6250 bytes under
+// 16000 bytes of queue, and the trim has to release the oldest 10000 bytes of it.
+// Nothing is ever discarded: the released packets arrive at the transport, in
+// order, and every one of the eight is accounted for.
+//
+// The first drain is what proves the trim happened inside setKbps rather than being
+// deferred: at 1000 kbps it earns only 625 bytes of credit, which releases the one
+// packet it overshoots on and no more.
+void TestSendPacer::testKbpsDropTrimsTheOverflowedQueueWithNoOutgoing() {
+    FakeTransport transport;
+    versus::webrtc::SendPacer pacer(8000.0);
+    pacer.setEnabled(true);
+
+    rtc::message_vector messages;
+    for (std::uint8_t marker = 1; marker <= 8; ++marker)
+        messages.push_back(payloadPacket(2000, marker));
+    pacer.outgoing(messages, transport.callback());
+
+    // 16000 bytes at 8000 kbps is inside the 93750-byte bound, so nothing has been
+    // released yet and the drop below is the only thing that can release anything.
+    QVERIFY(transport.markers.empty());
+    QCOMPARE(pacer.stats().queuedPackets, uint64_t{8});
+
+    pacer.setKbps(1000.0);
+
+    // The bound at 1000 kbps is 6250 bytes, so packets 1..5 have to leave now,
+    // unpaced, and count as overflow rather than as paced releases.
+    QCOMPARE(transport.sequence(), QStringLiteral("1,2,3,4,5"));
+    const auto trimmed = pacer.stats();
+    QCOMPARE(trimmed.overflowPackets, uint64_t{5});
+    QCOMPARE(trimmed.releasedPackets, uint64_t{0});
+    QCOMPARE(trimmed.queuedPackets, uint64_t{3});
+    QCOMPARE(trimmed.queuedBytes, uint64_t{6000});
+
+    const auto start = Clock::now();
+    pacer.drain(start + std::chrono::milliseconds(5));
+
+    // One interval at the new rate is 625 bytes, so exactly one more packet leaves
+    // on the permitted overshoot and the queue empties.
+    QCOMPARE(transport.sequence(), QStringLiteral("1,2,3,4,5,6"));
+    const auto afterDrain = pacer.stats();
+    QCOMPARE(afterDrain.releasedPackets, uint64_t{1});
+    QCOMPARE(afterDrain.queuedPackets, uint64_t{2});
+    verifyPacketsConserved(afterDrain, 8, "a rate drop trims rather than stranding");
+}
+
+// The 1000 kbps floor is a property of the pacer, not of the policy function that
+// happens to compute most configurations. A construction path that bypasses
+// sendPacingKbps() must not be able to produce an enabled pacer running at 0 B/s:
+// the queue bound at zero is zero, so every packet would overflow unpaced while
+// sendPacingActive() reported true -- "reports healthy while nothing is paced",
+// which is the failure this feature exists to remove.
+void TestSendPacer::testConstructorAppliesTheKbpsFloor() {
+    const versus::webrtc::SendPacer defaulted;
+    QCOMPARE(defaulted.kbps(), static_cast<double>(versus::webrtc::kSendPacingMinBitrateKbps));
+
+    const versus::webrtc::SendPacer explicitZero(0.0);
+    QCOMPARE(explicitZero.kbps(), static_cast<double>(versus::webrtc::kSendPacingMinBitrateKbps));
+
+    const versus::webrtc::SendPacer negative(-500.0);
+    QCOMPARE(negative.kbps(), static_cast<double>(versus::webrtc::kSendPacingMinBitrateKbps));
+
+    // Above the floor the configured rate is carried through unchanged, so the
+    // floor is a floor and not a clamp.
+    const versus::webrtc::SendPacer configured(15000.0);
+    QCOMPARE(configured.kbps(), 15000.0);
+}
+
+// And the same floor on the live-update path, for the same reason.
+void TestSendPacer::testSetKbpsAppliesTheKbpsFloor() {
+    versus::webrtc::SendPacer pacer(8000.0);
+    QCOMPARE(pacer.kbps(), 8000.0);
+
+    pacer.setKbps(0.0);
+    QCOMPARE(pacer.kbps(), static_cast<double>(versus::webrtc::kSendPacingMinBitrateKbps));
+
+    pacer.setKbps(-1.0);
+    QCOMPARE(pacer.kbps(), static_cast<double>(versus::webrtc::kSendPacingMinBitrateKbps));
+
+    pacer.setKbps(15000.0);
+    QCOMPARE(pacer.kbps(), 15000.0);
+
+    // A floored pacer really does pace rather than overflow every packet: ten
+    // 1000-byte packets at the floor bound of 6250 bytes leave four unpaced and
+    // queue six, exactly as an explicit 1000 kbps pacer does.
+    FakeTransport transport;
+    pacer.setKbps(0.0);
+    rtc::message_vector messages;
+    for (std::uint8_t marker = 1; marker <= 10; ++marker)
+        messages.push_back(payloadPacket(1000, marker));
+    pacer.outgoing(messages, transport.callback());
+
+    QCOMPARE(transport.sequence(), QStringLiteral("1,2,3,4"));
+    QCOMPARE(pacer.stats().queuedPackets, uint64_t{6});
 }
 
 // The library's chain callback is void(message_ptr) and throws away whether the
@@ -353,7 +524,9 @@ void TestSendPacer::testSendFailureInDrainIsCountedAndSwallowed() {
     QCOMPARE(stats.sendFailures, uint64_t{1});
     QCOMPARE(stats.releasedPackets, uint64_t{3});
     QCOMPARE(stats.queuedPackets, uint64_t{0});
-    QCOMPARE(stats.droppedPackets, uint64_t{0});
+    // Packet 2 threw -- counted as a failure -- but it still left the queue: the
+    // pacer releases, it never discards, even when the send fails.
+    verifyPacketsConserved(stats, 3, "a throwing release still leaves the queue");
     QCOMPARE(transport.sequence(), QStringLiteral("1,3"));
 
     auto later = messagesOf({{1000, 4}});
@@ -363,6 +536,7 @@ void TestSendPacer::testSendFailureInDrainIsCountedAndSwallowed() {
     QCOMPARE(transport.sequence(), QStringLiteral("1,3,4"));
     QCOMPARE(pacer.stats().releasedPackets, uint64_t{4});
     QCOMPARE(pacer.stats().sendFailures, uint64_t{1});
+    verifyPacketsConserved(pacer.stats(), 4, "drain after a failed release");
 }
 
 // The overflow release is the one exception: it runs synchronously inside
@@ -410,7 +584,7 @@ void TestSendPacer::testOverflowSendFailureIsCountedAndRethrows() {
     QCOMPARE(overflowed.overflowPackets, uint64_t{4});
     QCOMPARE(overflowed.queuedPackets, uint64_t{6});
     QCOMPARE(overflowed.queuedBytes, uint64_t{6000});
-    QCOMPARE(overflowed.droppedPackets, uint64_t{0});
+    verifyPacketsConserved(overflowed, 10, "two throwing releases still accounted for");
     QCOMPARE(transport.sequence(), QStringLiteral("1,3,4"));
     QVERIFY(messages.empty());
 
@@ -492,7 +666,7 @@ void TestSendPacer::testOverflowFailureRestoresTheBoundAndCountsEveryAttempt() {
     QCOMPARE(stats.overflowPackets, uint64_t{4});
     QCOMPARE(stats.queuedPackets, uint64_t{6});
     QCOMPARE(stats.queuedBytes, uint64_t{6000});
-    QCOMPARE(stats.droppedPackets, uint64_t{0});
+    verifyPacketsConserved(stats, 10, "the overflow loop ran to completion");
     QCOMPARE(transport.sequence(), QStringLiteral("1,3"));
     // Bytes, not just markers: the two refused releases are counted as packets but
     // contribute no bytes, so a pacer that credited a refused send with delivery
@@ -624,6 +798,12 @@ void TestSendPacer::testSchedulerDrainsRegisteredPacers() {
 // to kill, which at ~20 ms elapsed still earns 2500 bytes of credit and still
 // fails the count below.
 void TestSendPacer::testStopIsIdempotentAndJoins() {
+    // The first half is about stop() on a scheduler whose thread this test cannot
+    // see: a scheduler whose start() does nothing and whose stop() returns at once
+    // satisfies every assertion here, so the shutdown bound below proves no join on
+    // its own. What it does prove is worth having -- it turns an unbounded hang into
+    // a named failure -- but the join is pinned by the second half, where a packet
+    // is queued and the thread has to be alive to be stopped.
     versus::webrtc::PacerScheduler scheduler(std::chrono::milliseconds(5));
 
     scheduler.stop();  // before start()
@@ -635,7 +815,7 @@ void TestSendPacer::testStopIsIdempotentAndJoins() {
     shutdown.start();
     scheduler.stop();  // after the first stop, repeatedly
     QVERIFY2(shutdown.elapsed() < kShutdownBoundMs,
-             "a repeated stop() did not return promptly: the tick thread was not joined");
+             "a repeated stop() did not return promptly: a stop that needed to join took too long");
 
     // Now with a live pacer whose packet must survive the stop. The interval is
     // long (see the comment above): the wait parked at start() must not be able
@@ -657,10 +837,13 @@ void TestSendPacer::testStopIsIdempotentAndJoins() {
     QCOMPARE(stopped.releasedPackets, uint64_t{0});
     QCOMPARE(stopped.queuedPackets, uint64_t{1});
 
-    // stop() joined the thread, so a further wait must change nothing. A mutant
-    // that kept ticking (or never joined) would release the packet in this
-    // window; the wait is a settling window, not the interval.
-    QTest::qWait(50);
+    // stop() joined the thread, so a further wait must change nothing. The window
+    // has to be longer than the parked interval to have teeth: the mutant this
+    // catches is a scheduler that never joined and keeps ticking, and a 500 ms tick
+    // cannot fire inside a window shorter than 500 ms. Two intervals plus a margin
+    // means a surviving thread gets two chances to release the packet, so the counts
+    // below can only stay put if the thread really is gone.
+    QTest::qWait(1100);
 
     const auto settled = pacer->stats();
     QCOMPARE(settled.releasedPackets, uint64_t{0});
@@ -723,21 +906,38 @@ void TestSendPacer::testDestructorWithQueuedPacketsDoesNotHang() {
         versus::webrtc::PacerScheduler scheduler(std::chrono::milliseconds(2));
         scheduler.add(pacer);
         scheduler.start();
+
+        // The thread really is running before the destructor: 30 ms is fifteen
+        // intervals, so at least one tick fetches this pacer. Without this the bound
+        // below would pass on a scheduler whose start() never created a thread at
+        // all, and the assertion would be about nothing.
+        QVERIFY2(QTest::qWaitFor([&pacer] { return pacer->stats().releasedPackets > 0; }, 500),
+                 "the destructor case never got a live tick, so it proves no join");
+
+        // Measured across the destructor only: the liveness wait above is the test's
+        // own and must not be charged to shutdown.
+        shutdown.restart();
     }  // destructor runs here, with the queue non-empty
     const auto destroyMs = shutdown.elapsed();
     QVERIFY2(destroyMs < kShutdownBoundMs,
              "the destructor did not join its thread promptly with a non-empty queue");
 
     const auto stats = pacer->stats();
-    QCOMPARE(stats.droppedPackets, uint64_t{0});
-    QCOMPARE(stats.queuedPackets + stats.releasedPackets + stats.overflowPackets, uint64_t{2});
+    verifyPacketsConserved(stats, 2, "destructor with two queued packets");
 
     // Nothing may still be draining. Any packet the thread released after the
-    // destructor returned would land in the transport during this window.
+    // destructor returned would land in the transport during this window, and a
+    // released packet is visible in the transport markers -- which the conservation
+    // sum alone cannot show, because it is invariant under a release. So this
+    // asserts the transport did not grow and the released count did not move.
+    const auto markersAtDestroy = transport.markers.size();
+    const auto releasedAtDestroy = pacer->stats().releasedPackets;
     QTest::qWait(30);
-    QCOMPARE(pacer->stats().queuedPackets + pacer->stats().releasedPackets +
-                 pacer->stats().overflowPackets,
-             uint64_t{2});
+
+    const auto after = pacer->stats();
+    QCOMPARE(transport.markers.size(), markersAtDestroy);
+    QCOMPARE(after.releasedPackets, releasedAtDestroy);
+    verifyPacketsConserved(after, 2, "nothing drained after the destructor returned");
 }
 
 // A pacer destroyed while registered must not be drained: the registry holds a
@@ -784,6 +984,12 @@ void TestSendPacer::testSchedulerDoesNotKeepDestroyedPacersAlive() {
 
 // Nothing registered, nothing to drain, nothing to go wrong: start and stop still
 // have to be safe and must not spin up work that outlives them.
+//
+// `pacerCount() == 0` against an empty registry cannot show that by itself -- an
+// implementation whose start() and stop() never touch a thread passes it just as
+// well, which is what the second half is for. A registered pacer is added and the
+// same start/stop pair has to make it tick; that is the evidence the empty case
+// cannot provide, and it is what "start and stop are safe here" rests on.
 void TestSendPacer::testSchedulerWithNoPacersIsClean() {
     versus::webrtc::PacerScheduler scheduler(std::chrono::milliseconds(2));
     QCOMPARE(scheduler.pacerCount(), std::size_t{0});
@@ -795,6 +1001,22 @@ void TestSendPacer::testSchedulerWithNoPacersIsClean() {
     scheduler.stop();
     scheduler.stop();
     QCOMPARE(scheduler.pacerCount(), std::size_t{0});
+
+    // Same safety with something registered: start() has to make the thread tick,
+    // or "clean" above was clean because nothing ever ran.
+    FakeTransport transport;
+    auto pacer = std::make_shared<versus::webrtc::SendPacer>(8000.0);
+    pacer->setEnabled(true);
+    auto messages = messagesOf({{1000, 1}});
+    pacer->outgoing(messages, transport.callback());
+
+    scheduler.add(pacer);
+    QCOMPARE(scheduler.pacerCount(), std::size_t{1});
+    scheduler.start();
+    QVERIFY2(QTest::qWaitFor([&transport] { return !transport.markers.empty(); }, 500),
+             "start() with a registered pacer never ticked, so the empty-registry case proves nothing");
+    scheduler.stop();
+    QCOMPARE(scheduler.pacerCount(), std::size_t{1});
 }
 
 QTEST_MAIN(TestSendPacer)

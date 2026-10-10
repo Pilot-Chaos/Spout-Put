@@ -3,6 +3,8 @@
 #include <chrono>
 
 #include "versus/webrtc/pacing_policy.h"
+#include "versus/webrtc/webrtc_client.h"
+#include "versus/video/video_encoder.h"
 
 class TestPacingPolicy : public QObject {
     Q_OBJECT
@@ -14,7 +16,68 @@ class TestPacingPolicy : public QObject {
     void testCreditIsCappedAtOneInterval();
     void testSendRequiresPositiveCreditAndANonEmptyPacket();
     void testQueueBoundIsTimeBasedNotCountBased();
+    void testOnlyPacketizedCodecsAreSupported_data();
+    void testOnlyPacketizedCodecsAreSupported();
+    void testThePredicateCoversBothCodecEnums();
 };
+
+// The codec rule has one definition and it is a positive list: a codec is paced
+// only when it has a real packetizer in the media chain. Everything else -- VP9,
+// which has none, and VP8, which has no counterpart in PeerConfig at all -- is
+// refused.
+//
+// The VP8 row is the one that matters most: the rule used to be written `!= VP9`
+// in three places, and against versus::video::VideoCodec that said "paceable" for
+// VP8. Any implementation that restates the rule as a negation fails this row.
+void TestPacingPolicy::testOnlyPacketizedCodecsAreSupported_data() {
+    QTest::addColumn<int>("videoCodec");
+    QTest::addColumn<int>("peerCodec");
+    QTest::addColumn<bool>("supported");
+
+    using Video = versus::video::VideoCodec;
+    using Peer = versus::webrtc::PeerConfig::VideoCodec;
+
+    QTest::newRow("h264") << static_cast<int>(Video::H264) << static_cast<int>(Peer::H264) << true;
+    QTest::newRow("h265") << static_cast<int>(Video::H265) << static_cast<int>(Peer::H265) << true;
+    QTest::newRow("av1") << static_cast<int>(Video::AV1) << static_cast<int>(Peer::AV1) << true;
+    QTest::newRow("vp9") << static_cast<int>(Video::VP9) << static_cast<int>(Peer::VP9) << false;
+    // VP8 has no PeerConfig counterpart; the peer column repeats H264 only because
+    // the column has to hold something, and the peer assertion is skipped below.
+    QTest::newRow("vp8-primary-has-no-peer-counterpart")
+        << static_cast<int>(Video::VP8) << static_cast<int>(Peer::H264) << false;
+}
+
+void TestPacingPolicy::testOnlyPacketizedCodecsAreSupported() {
+    QFETCH(int, videoCodec);
+    QFETCH(int, peerCodec);
+    QFETCH(bool, supported);
+
+    const auto video = static_cast<versus::video::VideoCodec>(videoCodec);
+    const auto peer = static_cast<versus::webrtc::PeerConfig::VideoCodec>(peerCodec);
+
+    QCOMPARE(versus::webrtc::sendPacingSupported(video), supported);
+    if (video != versus::video::VideoCodec::VP8)
+        QCOMPARE(versus::webrtc::sendPacingSupported(peer), supported);
+}
+
+// Both enums are checked by the one definition, so the UI's enum and this layer's
+// enum cannot disagree about what may be paced. The enums are not identical --
+// versus::video::VideoCodec has VP8, PeerConfig::VideoCodec does not -- and this
+// asserts that whatever the peer enum contains is decided by the same rule.
+void TestPacingPolicy::testThePredicateCoversBothCodecEnums() {
+    using Peer = versus::webrtc::PeerConfig::VideoCodec;
+
+    QVERIFY(versus::webrtc::sendPacingSupported(Peer::H264));
+    QVERIFY(versus::webrtc::sendPacingSupported(Peer::H265));
+    QVERIFY(versus::webrtc::sendPacingSupported(Peer::AV1));
+    QVERIFY(!versus::webrtc::sendPacingSupported(Peer::VP9));
+
+    // The rule is not "everything is paceable": a value the list does not name is
+    // refused rather than falling through to true.
+    const auto unknown = static_cast<Peer>(65535);
+    QVERIFY2(!versus::webrtc::sendPacingSupported(unknown),
+             "an unnamed codec must be refused, not paced by default");
+}
 
 // The pacer's budget is a rate in kbps, and the headroom must be taken from
 // whichever of the configured ceiling and the configured bitrate is higher: the

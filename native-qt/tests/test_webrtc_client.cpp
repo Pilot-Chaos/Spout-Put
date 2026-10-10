@@ -102,6 +102,23 @@ class WebRtcClientTestAccess {
         return client.alphaChainContainsPacerForTesting();
     }
 
+    // The live pacer object itself, so a test can still observe it after a transport
+    // reset. The client's stats accessors deliberately stop reporting a retired
+    // transport's pacer the moment it is retired, and the teardown-ordering case
+    // needs exactly that pacer to see whether the release happened while its track
+    // was still alive.
+    static std::shared_ptr<SendPacer> videoPacer(WebRtcClient &client) {
+        return client.videoPacerForTesting();
+    }
+
+    static int effectiveKbps(const WebRtcClient &client) {
+        return client.sendPacingEffectiveKbps();
+    }
+
+    static std::vector<std::shared_ptr<SendPacer>> pacers(WebRtcClient &client) {
+        return client.pacersForTesting();
+    }
+
     // Stops the pacing thread. The queue-depth assertions that use this must not
     // race a 5 ms tick that would release the packet just queued; what they are
     // asserting is that the pacer intercepted it, not that the thread ran.
@@ -960,6 +977,7 @@ class TestWebRtcClient : public QObject {
     void testMidStreamEnableInstallsPacerOnCurrentTransport();
     void testMidStreamEnableOnVp9InstallsNothing();
     void testMidStreamEnableReportsIntentAndEffect();
+    void testSendPacingEffectiveKbpsTracksTheLivePacer();
     void testSharedBitrateDoesNotSuspendCurrentRoute();
     void testAlphaCapabilityRequiresExactPluginField_data();
     void testAlphaCapabilityRequiresExactPluginField();
@@ -1520,7 +1538,6 @@ void TestWebRtcClient::testQueuedPacketIsNotSentInlineWhileEnabled() {
     QCOMPARE(stats.queuedPackets, uint64_t{1});
     QCOMPARE(stats.releasedPackets, uint64_t{0});
     QCOMPARE(stats.overflowPackets, uint64_t{0});
-    QCOMPARE(stats.droppedPackets, uint64_t{0});
 
     pair.shutdown();
 }
@@ -1540,7 +1557,6 @@ void TestWebRtcClient::testMidStreamDisableReleasesTheQueue() {
     QCOMPARE(stats.queuedPackets, uint64_t{0});
     QCOMPARE(stats.releasedPackets, uint64_t{1});
     QCOMPARE(stats.overflowPackets, uint64_t{0});
-    QCOMPARE(stats.droppedPackets, uint64_t{0});
 
     pair.shutdown();
 }
@@ -1552,35 +1568,75 @@ void TestWebRtcClient::testPacingOffIsTheCurrentBehaviour() {
 
     // Pacing off constructs no pacer at all: no queue, no counters, no thread, in
     // the video chain or anywhere else. The send below therefore takes the path
-    // that shipped before this feature -- straight out through the transport --
-    // and the stats read can only report zeros.
+    // that shipped before this feature -- straight out through the transport.
     QCOMPARE(Access::pacerCount(*pair.offerer), std::size_t{0});
     QVERIFY(!Access::videoChainEndsWithPacer(*pair.offerer));
     QVERIFY(!Access::audioChainContainsPacer(*pair.offerer));
     QVERIFY(!Access::alphaChainContainsPacer(*pair.offerer));
     QVERIFY(!pair.offerer->sendPacingEnabled());
 
+    // The effective rate is 0 without a pacer: there is no rate to report, and a
+    // diagnostic that reported the stored 15000 here would be the 8000x-style lie
+    // this accessor exists to prevent.
+    QCOMPARE(Access::effectiveKbps(*pair.offerer), 0);
+
     QVERIFY(pair.offerer->sendVideo(pacingVideoPacket()));
 
+    // These zeros are structural, not evidence: with no pacer the stats have no
+    // object to read and can only be zero, so this is not a case that can fail for
+    // the counters and is not cited as one. What can fail above is the send
+    // succeeding with no pacer in the path.
     const auto stats = pair.offerer->sendPacingStats();
     QCOMPARE(stats.queuedPackets, uint64_t{0});
     QCOMPARE(stats.queuedBytes, uint64_t{0});
     QCOMPARE(stats.releasedPackets, uint64_t{0});
     QCOMPARE(stats.overflowPackets, uint64_t{0});
-    QCOMPARE(stats.droppedPackets, uint64_t{0});
     QCOMPARE(stats.sendFailures, uint64_t{0});
 
     pair.shutdown();
 }
 
+// The never-drop claim depends on teardown releasing the paced backlog rather than
+// letting it go with the transport. `TransportState::close()` disables both pacers
+// before anything else it tears down, and a disabled pacer releases its queue
+// inline instead of dropping it -- so this pins the ordering the claim rests on.
+//
+// It is worth asserting positively because the failure is silent. The pacer holds
+// the chain's terminal callback, which is impl/track.cpp:189-193's
+// `if (auto locked = weak_this.lock()) locked->transportSend(m);` -- a no-op with
+// no exception once that weak reference cannot lock. If the disable moved after the
+// teardown that kills it, or was dropped, the queue would disappear with no counter
+// moving and nothing would ever say so.
+//
+// Pacing is paused first, which parks the scheduler's thread and puts exactly one
+// packet in the queue with the released count still 0; the reset is then the only
+// thing that can release it, so a teardown that does not release leaves
+// releasedPackets at 0 and fails. The pacer is held across the reset because the
+// client's own stats readers stop reporting a retired transport's pacer.
+//
+// Scope, stated rather than implied: this pins that the release happens, not that it
+// happens on a specific side of a specific internal call. The Track object itself
+// outlives the disable (resetCallbacks clears the channel's callback fields and
+// does not destroy the track, and the chain's terminal callback holds the track
+// separately), so a pure reordering of the two blocks in close() would not be
+// distinguishable here. What is distinguishable, and what this case exists for, is
+// a teardown that never releases.
 void TestWebRtcClient::testTeardownWithQueuedPacketsDoesNotStrand() {
     using Access = versus::webrtc::WebRtcClientTestAccess;
     auto pair = negotiatePacedLoopback();
     QVERIFY2(pair.negotiated, "The paced loopback pair never opened a video transport");
-    // The pacing thread is deliberately left running: the hazard this case covers
-    // is a teardown racing a drain, so the packet may still be queued or may
-    // already have been released when the reset starts.
+    Access::pauseSendPacing(*pair.offerer);
+
     QVERIFY(pair.offerer->sendVideo(pacingVideoPacket()));
+
+    QVERIFY2(pair.offerer->hasConfiguredVideoTrack(),
+             "No video track was configured, so nothing below is about a live chain");
+    auto tornDown = Access::videoPacer(*pair.offerer);
+    QVERIFY2(tornDown != nullptr, "The paced transport has no video pacer to observe");
+    const auto queued = tornDown->stats();
+    QCOMPARE(queued.queuedPackets, uint64_t{1});
+    QCOMPARE(queued.releasedPackets, uint64_t{0});
+    QVERIFY(queued.overflowPackets == uint64_t{0});
 
     const auto started = std::chrono::steady_clock::now();
     QVERIFY(pair.offerer->resetPeerConnection(true, false, false));
@@ -1589,10 +1645,20 @@ void TestWebRtcClient::testTeardownWithQueuedPacketsDoesNotStrand() {
     QVERIFY2(elapsedMs < 5000,
              qPrintable(QString("Teardown with a queued packet took %1 ms").arg(elapsedMs)));
 
-    // Still usable, and the replacement transport inherited pacing. The counters
-    // of the pacer that was torn down are deliberately not read: it is destroyed
-    // with its transport, and its queued packet was released by close() rather
-    // than stranded.
+    // The release happened: the packet left the queue. A teardown that disabled the
+    // pacer too late -- or not at all -- leaves it queued here, and the transport
+    // dies with it.
+    const auto released = tornDown->stats();
+    QVERIFY2(released.queuedPackets == uint64_t{0},
+             "teardown stranded a queued packet: the pacer was never released");
+    QVERIFY2(released.releasedPackets == uint64_t{1},
+             "teardown did not release the queued packet through a live chain");
+    QVERIFY2(released.overflowPackets == uint64_t{0},
+             "teardown overflowed the packet instead of releasing it");
+    QVERIFY2(released.sendFailures == uint64_t{0},
+             "the release reached a dead chain: nothing accepted the queued packet");
+
+    // Still usable, and the replacement transport inherited pacing.
     QVERIFY(Access::videoPacerEnabled(*pair.offerer));
     QCOMPARE(Access::pacerCount(*pair.offerer), std::size_t{1});
     QVERIFY(Access::videoChainEndsWithPacer(*pair.offerer));
@@ -1616,6 +1682,16 @@ void TestWebRtcClient::testSendPacingIsNotInstalledForVp9() {
 
         QCOMPARE(Access::pacerCount(client), std::size_t{0});
         QVERIFY(!Access::videoChainEndsWithPacer(client));
+        // Presence guards, as the audio case above has: the chain walks below are
+        // satisfied by a chain that does not exist, so a null track would satisfy
+        // them and they would prove nothing. These assert the chains are there
+        // first.
+        QVERIFY2(client.hasConfiguredVideoTrack(),
+                 "No video chain was configured, so 'the video chain has no pacer' proves nothing");
+        QVERIFY2(client.hasConfiguredAudioTrack(),
+                 "No audio chain was configured, so 'the audio chain has no pacer' proves nothing");
+        QVERIFY2(client.hasConfiguredAlphaVideoTrack(),
+                 "No alpha chain was configured, so 'the alpha chain has no pacer' proves nothing");
         QVERIFY2(!Access::audioChainContainsPacer(client),
                  "The audio chain gained a pacer in the VP9 case");
         QVERIFY2(!Access::alphaChainContainsPacer(client),
@@ -1623,6 +1699,10 @@ void TestWebRtcClient::testSendPacingIsNotInstalledForVp9() {
         QVERIFY(client.resetPeerConnection(true, true, true));
         QCOMPARE(Access::pacerCount(client), std::size_t{0});
         QVERIFY(!Access::videoChainEndsWithPacer(client));
+        // The VP9 reset must not have dropped the video chain wholesale: "the chain
+        // has no pacer" is trivially true of a chain that no longer exists.
+        QVERIFY2(client.hasConfiguredVideoTrack(),
+                 "The VP9 reset left no video chain at all");
 
         client.shutdown();
     }
@@ -1636,6 +1716,8 @@ void TestWebRtcClient::testSendPacingIsNotInstalledForVp9() {
 
         QCOMPARE(Access::pacerCount(client), std::size_t{1});
         QVERIFY(Access::videoChainEndsWithPacer(client));
+        QVERIFY2(client.hasConfiguredAlphaVideoTrack(),
+                 "No alpha chain was configured, so 'the alpha chain has no pacer' proves nothing");
         QVERIFY2(!Access::alphaChainContainsPacer(client),
                  "The VP9 alpha chain gained a pacer beside an H264 primary");
 
@@ -1648,6 +1730,10 @@ void TestWebRtcClient::testSendPacingIsNotInstalledForVp9() {
         QCOMPARE(Access::pacerCount(client), std::size_t{0});
         QVERIFY2(!Access::videoChainEndsWithPacer(client),
                  "A transport rebuilt for VP9 still carries the pacer");
+        // And the chain it is no longer pacing still exists: without this, "drop the
+        // video track entirely on the VP9 reset" would satisfy the line above.
+        QVERIFY2(client.hasConfiguredVideoTrack(),
+                 "The rebuilt-for-VP9 transport has no video chain");
 
         client.shutdown();
     }
@@ -1696,10 +1782,22 @@ void TestWebRtcClient::testMidStreamEnableOnVp9InstallsNothing() {
     QCOMPARE(Access::pacerCount(client), std::size_t{0});
     QVERIFY2(!Access::videoChainEndsWithPacer(client),
              "A mid-stream enable paced a VP9 chain");
+    // Presence first: the walks below are satisfied by a chain that is not there.
+    QVERIFY2(client.hasConfiguredVideoTrack(),
+             "No video chain was configured, so the walk below proves nothing");
+    QVERIFY2(client.hasConfiguredAudioTrack(),
+             "No audio chain was configured, so the walk below proves nothing");
+    QVERIFY2(client.hasConfiguredAlphaVideoTrack(),
+             "No alpha chain was configured, so the walk below proves nothing");
     QVERIFY2(!Access::audioChainContainsPacer(client),
              "The audio chain gained a pacer in the mid-stream VP9 case");
     QVERIFY2(!Access::alphaChainContainsPacer(client),
              "The VP9 alpha chain gained a pacer in the mid-stream case");
+
+    // And the effective rate is 0 while the stored rate is the 15000 the enable
+    // carried: the two quantities differ exactly when pacing is not in effect.
+    QCOMPARE(client.sendPacingKbps(), 15000);
+    QCOMPARE(Access::effectiveKbps(client), 0);
 
     client.shutdown();
 }
@@ -1714,11 +1812,20 @@ void TestWebRtcClient::testMidStreamEnableReportsIntentAndEffect() {
         QVERIFY(client.initialize(pacingPeerConfig(false)));
         QVERIFY(client.ensureMediaTracks(true, false, false).changed);
 
+        // Before the enable there is no pacer, so there is no effective rate -- the
+        // stored 15000 is not a rate anything is running at.
+        QCOMPARE(Access::effectiveKbps(client), 0);
+
         client.setSendPacingEnabled(true, 15000);
 
         QVERIFY2(client.sendPacingEnabled(), "The H264 enable lost its stored intent");
         QVERIFY2(client.sendPacingActive(),
                  "The H264 transport installed no pacer, so pacing is not in effect");
+        // The effective rate agrees with the stored one here, because here the
+        // pacer really exists and was built from it. A regression that stopped
+        // handing the rate over -- or handed 0, or handed kbps where bytes per
+        // second were wanted -- shows up as a mismatch between these two.
+        QCOMPARE(Access::effectiveKbps(client), client.sendPacingKbps());
         client.shutdown();
     }
     {
@@ -1741,8 +1848,57 @@ void TestWebRtcClient::testMidStreamEnableReportsIntentAndEffect() {
     }
 }
 
-void TestWebRtcClient::testAlphaCapabilityRequiresExactPluginField_data() {
-    QTest::addColumn<QString>("payload");
+// The effective rate is the pacer's own number, and it has to be: the stored rate
+// is what a diagnostics surface would otherwise report, and a rate wrong by the
+// 8000x kbps/bytes-per-second confusion leaves the stored figure looking right
+// while the pacer runs 8000x slower. Nothing else on the client can tell those
+// apart.
+void TestWebRtcClient::testSendPacingEffectiveKbpsTracksTheLivePacer() {
+    using Access = versus::webrtc::WebRtcClientTestAccess;
+    versus::webrtc::WebRtcClient client;
+    QVERIFY(client.initialize(pacingPeerConfig(false)));
+    QVERIFY(client.ensureMediaTracks(true, false, false).changed);
+
+    // No pacer: no rate, whatever the stored intent says. This is the case the
+    // stored rate gets wrong.
+    QCOMPARE(Access::pacerCount(client), std::size_t{0});
+    QCOMPARE(Access::effectiveKbps(client), 0);
+
+    client.setSendPacingEnabled(true, 15000);
+    QVERIFY2(client.sendPacingActive(), "The enable did not install a live pacer");
+    QCOMPARE(Access::pacerCount(client), std::size_t{1});
+    QCOMPARE(Access::effectiveKbps(client), 15000);
+    QCOMPARE(Access::effectiveKbps(client), client.sendPacingKbps());
+
+    // The accessor reads the pacer, so every pacer the transport carries has to
+    // agree with it -- and the value has to be kbps, not the stored
+    // bytes-per-second figure that would read 1_875_000 here.
+    const auto pacers = Access::pacers(client);
+    QCOMPARE(pacers.size(), std::size_t{1});
+    for (const auto &pacer : pacers) {
+        QVERIFY(pacer != nullptr);
+        QCOMPARE(static_cast<int>(pacer->kbps()), Access::effectiveKbps(client));
+    }
+    QVERIFY2(Access::effectiveKbps(client) < 1000000,
+             "The effective rate looks like bytes per second rather than kbps");
+
+    // And it follows a live rate change: the number reported is the one the pacer
+    // is running at, not the one it was constructed with.
+    client.setSendPacingEnabled(true, 40000);
+    QCOMPARE(client.sendPacingKbps(), 40000);
+    QCOMPARE(Access::effectiveKbps(client), 40000);
+    QCOMPARE(static_cast<int>(pacers.front()->kbps()), 40000);
+
+    client.shutdown();
+    // The pacer belongs to the transport generation, so a shutdown -- a retired
+    // transport -- has no rate to report even though the shared_ptr above keeps the
+    // object alive. Reported as 0 rather than as the last figure, because "there is
+    // no live pacer" is the truth and a stale non-zero would be the field lie this
+    // accessor exists to remove.
+    QCOMPARE(Access::effectiveKbps(client), 0);
+}
+
+void TestWebRtcClient::testAlphaCapabilityRequiresExactPluginField_data() {    QTest::addColumn<QString>("payload");
     QTest::addColumn<bool>("expectedAllowed");
 
     QTest::newRow("camel-case-alias")

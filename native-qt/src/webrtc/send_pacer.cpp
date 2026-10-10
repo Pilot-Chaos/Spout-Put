@@ -8,8 +8,13 @@ namespace versus::webrtc {
 namespace {
 
 // The only place a kbps figure crosses into the byte-per-second arithmetic of
-// pacing_policy.h. Every other number in this class is bytes.
-double bytesPerSecondFromKbps(double kbps) { return kbps * 1000.0 / 8.0; }
+// pacing_policy.h. Every other number in this class is bytes. Both the constructor
+// and setKbps come through here, so the kbps floor is applied in one place and
+// no construction path can produce an enabled pacer with an unpaceable rate.
+double bytesPerSecondFromKbps(double kbps) {
+    const double flooredKbps = std::max(kbps, static_cast<double>(kSendPacingMinBitrateKbps));
+    return flooredKbps * 1000.0 / 8.0;
+}
 
 // Its inverse, for the `kbps()` accessor alone. That accessor reports the stored
 // bytes-per-second figure back in kbps rather than keeping a second copy of the
@@ -21,6 +26,39 @@ double kbpsFromBytesPerSecond(double bytesPerSecond) { return bytesPerSecond * 8
 SendPacer::SendPacer(double kbps)
     : lastDrain_(std::chrono::steady_clock::now()),
       bytesPerSecond_(bytesPerSecondFromKbps(kbps)) {}
+
+// Releases the oldest queued packets, unpaced, until the queue is back inside the
+// bound for the current rate. Returns the first send failure, or null when every
+// release succeeded -- the caller decides whether it has somewhere to report it.
+//
+// A rethrow from inside the loop would stop at the first throwing send with the
+// queue still above its bound, and on a transport that keeps failing every
+// incoming call would enqueue more than that one release takes out, so the queue
+// would grow without limit and the latency bound -- the whole safety argument for
+// never dropping a packet -- would be gone. So each failed attempt is counted,
+// the first exception is remembered, and the loop finishes bringing the queue back
+// inside its bound.
+std::exception_ptr SendPacer::releaseQueueOverBoundLocked() {
+    // The queue bound is the latency bound: bytes flow out as they are enqueued,
+    // with no scheduler here, unpaced. Overflow costs smoothness, never a packet.
+    const double maxQueuedBytes =
+        sendPacingMaxQueuedBytes(bytesPerSecond_.load(std::memory_order_relaxed));
+    std::exception_ptr firstFailure;
+    while (!queue_.empty() && static_cast<double>(queuedBytes_) > maxQueuedBytes) {
+        rtc::message_ptr message = std::move(queue_.front());
+        queue_.pop_front();
+        queuedBytes_ -= message->size();
+        ++overflowPackets_;
+        try {
+            send_(message);
+        } catch (...) {
+            ++sendFailures_;
+            if (!firstFailure)
+                firstFailure = std::current_exception();
+        }
+    }
+    return firstFailure;
+}
 
 void SendPacer::outgoing(rtc::message_vector &messages, const rtc::message_callback &send) {
     const std::lock_guard<std::mutex> lock(mutex_);
@@ -49,48 +87,23 @@ void SendPacer::outgoing(rtc::message_vector &messages, const rtc::message_callb
     // oldest packets go out now, unpaced, rather than being dropped or delayed
     // further. Overflow is a smoothness cost, never a loss.
     //
-    // This release runs synchronously inside `outgoing`, on the app's own thread,
+    // The release runs synchronously inside `outgoing`, on the app's own thread,
     // where an escaping exception is the only transport-failure signal there is:
     // WebRtcClient::sendVideo discards Track::send's bool, catches the throw and
     // returns false (webrtc_client.cpp:1472-1480), and the app's caller counts
-    // that false in videoSendFailures_ (versus_app.cpp:7047). So a failure here
-    // has to reach that caller.
+    // that false in videoSendFailures_ (versus_app.cpp:7047). So a failure here has
+    // to reach that caller -- which is the one thing that separates this call site
+    // from setKbps and drain. See releaseQueueOverBoundLocked for why the release
+    // itself does not rethrow, and sendCountingFailuresLocked for the swallowing
+    // sites.
     //
-    // It has to reach it without abandoning this loop, though. A rethrow from
-    // inside the loop would stop at the first throwing send with the queue still
-    // above its bound, and on a transport that keeps failing every incoming call
-    // would enqueue more than that one release takes out, so the queue would grow
-    // without limit and the latency bound -- the whole safety argument for never
-    // dropping a packet -- would be gone. So count each failed attempt, remember
-    // the first exception, and let the loop finish bringing the queue back inside
-    // its bound; the exception is rethrown once, afterwards.
-    //
-    // drain and flush below deliberately do not rethrow; see
-    // sendCountingFailuresLocked.
-    const double maxQueuedBytes =
-        sendPacingMaxQueuedBytes(bytesPerSecond_.load(std::memory_order_relaxed));
-    std::exception_ptr firstFailure;
-    while (!queue_.empty() && static_cast<double>(queuedBytes_) > maxQueuedBytes) {
-        rtc::message_ptr message = std::move(queue_.front());
-        queue_.pop_front();
-        queuedBytes_ -= message->size();
-        ++overflowPackets_;
-        try {
-            send_(message);
-        } catch (...) {
-            ++sendFailures_;
-            if (!firstFailure)
-                firstFailure = std::current_exception();
-        }
-    }
-
     // Exactly one exception leaves per call, whichever attempt failed first: the
-    // app-level counter that receives it counts one failed `outgoing` call, not
-    // one failure per packet, and the per-attempt count is already in
-    // sendFailures_. The packet that failed is already out of the queue and off
-    // the byte count, so the pacer's state is consistent as it unwinds.
-    if (firstFailure)
-        std::rethrow_exception(firstFailure);
+    // app-level counter that receives it counts one failed `outgoing` call, not one
+    // failure per packet, and the per-attempt count is already in sendFailures_.
+    // The packet that failed is already out of the queue and off the byte count, so
+    // the pacer's state is consistent as it unwinds.
+    if (const std::exception_ptr failure = releaseQueueOverBoundLocked())
+        std::rethrow_exception(failure);
 }
 
 void SendPacer::setEnabled(bool enabled) {
@@ -112,6 +125,13 @@ bool SendPacer::enabled() const { return enabled_.load(std::memory_order_relaxed
 void SendPacer::setKbps(double kbps) {
     const std::lock_guard<std::mutex> lock(mutex_);
     bytesPerSecond_.store(bytesPerSecondFromKbps(kbps), std::memory_order_relaxed);
+
+    // A rate drop lowers the queue bound under a queue that was legal at the old
+    // rate, and nothing else re-checks it: `outgoing` enforces the bound only when
+    // a frame arrives, so a paused capture would leave the old, larger backlog to
+    // be drained at the new, slower rate -- the old bound's worth of latency, not
+    // this one's. Trim here, through the same never-drop release `outgoing` uses.
+    releaseQueueOverBoundLocked();
 }
 
 double SendPacer::kbps() const {
@@ -161,6 +181,19 @@ void SendPacer::drain(std::chrono::steady_clock::time_point now) {
         ++releasedPackets_;
         sendCountingFailuresLocked(message);
     }
+
+    // Then the latency bound, after the budget has had its say. The two are
+    // separate mechanisms: the loop above spends credit, this releases whatever the
+    // current rate says cannot wait. Doing it here rather than before the loop keeps
+    // a drain from turning the budget's paced release into an unpaced overflow --
+    // the queue is trimmed only if the budget could not bring it inside the bound.
+    //
+    // `setKbps` already trims on every rate change and `outgoing` trims on every
+    // enqueue, so this is normally a no-op; it is here so the invariant holds for
+    // any depth a caller can observe, not only immediately after those two calls.
+    // Unlike `outgoing` this does not rethrow: a missed release is repeated by the
+    // next tick, and a throw here would leave the scheduler's thread.
+    releaseQueueOverBoundLocked();
 }
 
 SendPacerStats SendPacer::stats() const {
@@ -171,7 +204,6 @@ SendPacerStats SendPacer::stats() const {
     stats.queuedBytes = queuedBytes_;
     stats.releasedPackets = releasedPackets_;
     stats.overflowPackets = overflowPackets_;
-    stats.droppedPackets = 0;
     stats.sendFailures = sendFailures_;
     return stats;
 }
@@ -194,15 +226,17 @@ void SendPacer::sendCountingFailuresLocked(const rtc::message_ptr &message) {
         // transport accepted the packet, so a throw is the only failure the pacer
         // can observe. Count it and keep going.
         //
-        // This is the behaviour for drain and for releaseAllQueuedLocked (flush,
-        // setEnabled(false)) only. Neither has an app-level caller to receive the
-        // exception: the scheduler calls drain, and the owner calls flush/disable
-        // after the chain has already handed the packets over. Letting one escape
-        // would abandon the release half-done -- and releaseAllQueuedLocked runs
-        // before enabled_ is cleared, so the pacer would be left reporting enabled
-        // with a part-drained queue and stale credit. The overflow release inside
-        // `outgoing` is the one site with an app-level caller and rethrows (once,
-        // after its loop has restored the bound); see there.
+        // This is the behaviour for releaseQueueOverBoundLocked (the bound trim in
+        // setKbps and drain), for drain's own budget releases and for
+        // releaseAllQueuedLocked (flush, setEnabled(false)). None of them has an
+        // app-level caller to receive the exception: the scheduler calls drain, the
+        // client calls setKbps, and the owner calls flush/disable after the chain
+        // has already handed the packets over. Letting one escape would abandon the
+        // release half-done -- and releaseAllQueuedLocked runs before enabled_ is
+        // cleared, so the pacer would be left reporting enabled with a part-drained
+        // queue and stale credit. The one exception is the bound trim reached from
+        // `outgoing`, whose caller is the app's own send path and does receive a
+        // throw; see there.
         ++sendFailures_;
     }
 }
@@ -292,36 +326,51 @@ std::size_t PacerScheduler::pacerCount() const {
 }
 
 void PacerScheduler::run() {
-    std::unique_lock<std::mutex> lock(mutex_);
-    auto next = std::chrono::steady_clock::now() + interval_;
+    // The whole body is wrapped, not only the tick. An unhandled exception in a
+    // std::thread calls std::terminate and kills the capture process, and this
+    // thread has two failure sources outside `drainRegistered`: locking the mutex
+    // and `wait_until` both report failure by throwing std::system_error. Wrapping
+    // only the per-tick work -- which is what this used to do -- left the loop
+    // itself able to take the process down, and made the header's "no exception may
+    // escape the timer thread" claim describe a narrower guarantee than it stated.
+    try {
+        std::unique_lock<std::mutex> lock(mutex_);
+        auto next = std::chrono::steady_clock::now() + interval_;
 
-    while (!stopping_) {
-        // wait_until on the predicate: a spurious wake re-checks the flag and
-        // waits out the remainder, and stop() cuts the wait short. No busy-wait,
-        // no fixed sleep_for.
-        if (wakeup_.wait_until(lock, next, [this] { return stopping_; }))
-            break;
+        while (!stopping_) {
+            // wait_until on the predicate: a spurious wake re-checks the flag and
+            // waits out the remainder, and stop() cuts the wait short. No busy-wait,
+            // no fixed sleep_for.
+            if (wakeup_.wait_until(lock, next, [this] { return stopping_; }))
+                break;
 
-        lock.unlock();
-        drainRegistered();
-        lock.lock();
+            lock.unlock();
+            drainRegistered();
+            lock.lock();
 
-        // Absolute deadlines, not `now + interval`: a slow tick must not push
-        // every later tick out by its own duration. Once the deadline is in the
-        // past this returns a time already gone, so the tick catches up rather
-        // than sleeping.
-        next += interval_;
+            // Absolute deadlines, not `now + interval`: a slow tick must not push
+            // every later tick out by its own duration. Once the deadline is in the
+            // past this returns a time already gone, so the tick catches up rather
+            // than sleeping.
+            next += interval_;
+        }
+    } catch (...) {
+        // Deliberately swallowed: this is the thread function, so there is no frame
+        // above it to report to, and the alternative to catching is terminating the
+        // process. A missed tick is repeated by the next one; a lock or wait failure
+        // is not recoverable here, but leaving `stopping_`/`running_` alone means a
+        // later stop() still finds the (now returning) thread and joins it.
     }
 }
 
 void PacerScheduler::drainRegistered() {
-    // The whole per-tick body is inside the try, the snapshot included. An
-    // exception that escapes a std::thread calls std::terminate and kills the
-    // process, and building the snapshot allocates (reserve, push_back) just as
-    // surely as drain sends: a bad_alloc from the registry copy would be fatal
-    // here. drain swallows its transport's exceptions today, so this catch is
-    // belt and braces for both halves: the cost of catching something that would
-    // have been fatal anyway is a missed release, which the next tick repeats.
+    // The whole per-tick body is inside the try, the snapshot included: building
+    // the snapshot allocates (reserve, push_back) just as surely as drain sends, so
+    // a bad_alloc from the registry copy would otherwise escape. `run()` wraps this
+    // call as well, so this try is not the last line of defence -- it is kept
+    // because it is what turns one bad tick into a missed release rather than into
+    // the end of the thread's loop. drain swallows its transport's exceptions today;
+    // both layers are belt and braces.
     try {
         // Snapshot under the registry mutex, drain outside it. See the class
         // comment in the header for why the split is load-bearing.
