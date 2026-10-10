@@ -124,6 +124,7 @@ class TestNv12Passthrough : public QObject {
     void testPassthroughPredicateRefusesPaddedRows();
     void testEncoderGeometryPredicateRefusesAMismatch();
     void testPackedFrameGeometryIsTheFramesNotTheEncoders();
+    void testScaledPackDeclaresTheGeometryItProduced();
     void testReconfigurePacksEachGeometryAgainstItsOwnOracle();
     void testIngestBranchAcceptsAMatchingFrameAndCopiesExactly();
     void testIngestBranchRefusesAMismatchedFrameBeforeCopying();
@@ -309,6 +310,65 @@ void TestNv12Passthrough::testPackedFrameGeometryIsTheFramesNotTheEncoders() {
     QVERIFY(versus::video::packedNv12Bytes(kWidth, kHeight) <
             static_cast<std::size_t>(kWidth * 2) *
                 static_cast<std::size_t>(packer.outputResourceHeight()) * 3u / 2u);
+}
+
+// The producer's DECLARATION, which is where the live failure of 2026-10-10 lived:
+// `packAlphaFrameForHq` packed at the encoder's base geometry and then declared
+// `frame.width * 2 x frame.height` - the CAPTURE's geometry. Whenever the pack had
+// to scale (a 1920x1080 capture into a 1280x720 base) the frame described a buffer
+// 2.25x larger than it carried, and both ingest paths size the buffer from the
+// frame's own fields, so every frame was refused: 2 919 x Media Foundation
+// `Unsupported input conversion path frameFormat=1 subtype=NV12` and 7 919 x FFmpeg
+// `Unsupported input pixel format 1`, against ZERO of either whenever the capture
+// and base geometries were equal. Extracted so the declaration is decidable
+// without a VersusApp, the same shape `testOnlyPrepareExternalInputForIngest` uses
+// for the branch.
+//
+// What this cannot pin: WHICH geometry the caller passes. That is one line at the
+// call site, and the helper's size check turns a wrong pair into a loud producer
+// refusal rather than a frame that lies about its own size.
+void TestNv12Passthrough::testScaledPackDeclaresTheGeometryItProduced() {
+    constexpr int kCaptureWidth = 1920;
+    constexpr int kCaptureHeight = 1080;
+    constexpr int kBaseWidth = 1280;
+    constexpr int kBaseHeight = 720;
+
+    // The buffer the scaled pass writes: 2560x720 of packed NV12. The declaration
+    // is the one the old producer left - the capture's doubled width.
+    CapturedFrame scaled =
+        nv12Frame(kBaseWidth * 2, kBaseHeight);
+    scaled.width = kCaptureWidth * 2;
+    scaled.height = kCaptureHeight;
+    scaled.stride = kCaptureWidth * 2;
+    QVERIFY(scaled.data.size() == versus::video::nv12FrameBytes(kBaseWidth * 2, kBaseHeight));
+    QVERIFY(scaled.data.size() < versus::video::nv12FrameBytes(scaled.width, scaled.height));
+
+    // The mechanism, pinned: the predicate sizes the buffer from these fields, so
+    // the mis-declared frame is refused. Fails if the predicate stops reading the
+    // frame's own geometry - which is the check that makes this test's subject a
+    // refusal rather than a comment.
+    QVERIFY(!versus::video::isNv12PassthroughInput(scaled, /*packingIsNv12=*/true));
+
+    // The fix: the declaration is the geometry the pass PRODUCED, and it agrees
+    // with the buffer. Fails if the declaration is taken from anything but the
+    // packed base geometry - the capture's, the encoder's wire geometry, or the
+    // frame's own previous fields (each of which is a different number here:
+    // 3840x1080, 2560x720 and 3840x1080 respectively).
+    QVERIFY(versus::video::declarePackedFrameGeometry(scaled, kBaseWidth, kBaseHeight));
+    QCOMPARE(scaled.width, kBaseWidth * 2);
+    QCOMPARE(scaled.height, kBaseHeight);
+    // NV12's luma row pitch is its width, so the stride must move with it.
+    QCOMPARE(scaled.stride, kBaseWidth * 2);
+    QVERIFY(versus::video::isNv12PassthroughInput(scaled, /*packingIsNv12=*/true));
+    QVERIFY(versus::video::nv12PassthroughGeometryMatches(scaled, kBaseWidth * 2, kBaseHeight));
+
+    // The size check the declaration subsumes, still a check: a buffer that does
+    // not owe the declared geometry is refused rather than declared. Fails if the
+    // declaration became unconditional, which is how a wrongly sized buffer reaches
+    // an encoder whose sample size comes from its own configuration.
+    CapturedFrame truncated = scaled;
+    truncated.data.pop_back();
+    QVERIFY(!versus::video::declarePackedFrameGeometry(truncated, kBaseWidth, kBaseHeight));
 }
 
 void TestNv12Passthrough::testReconfigurePacksEachGeometryAgainstItsOwnOracle() {

@@ -155,6 +155,38 @@ inline bool nv12PassthroughGeometryMatches(const CapturedFrame &frame,
     return frame.width == encoderWidth && frame.height == encoderHeight;
 }
 
+// Declare the packed frame's OWN geometry - the geometry the pack produced, not
+// the geometry it consumed - and answer whether the buffer owes exactly that many
+// bytes. Both in one function, because the live failure of 2026-10-10 was the two
+// disagreeing: `packAlphaFrameForHq` packed at the encoder's base geometry while
+// declaring `sourceFrame.width * 2 x sourceFrame.height`, which differ whenever
+// the pack SCALES (a 1920x1080 capture into a 1280x720 base described a buffer
+// 2.25x larger than it carried).
+//
+// `isNv12PassthroughInput` sizes the buffer from the frame's own fields, so the
+// mis-declared frames were refused on BOTH ingest paths - Media Foundation logged
+// `Unsupported input conversion path frameFormat=1 subtype=NV12` 2 919 times and
+// FFmpeg fell past the passthrough to its BGRA-only guard and logged
+// `Unsupported input pixel format 1` 7 919 times, against zero of either whenever
+// the capture and base geometries were equal. The refusal surfaced at the encoder,
+// a long way from the arithmetic that caused it.
+//
+// `packedBaseWidth`/`packedBaseHeight` are the BASE geometry the pass packed - the
+// same pair `packedNv12Bytes` describes, one half of the wire geometry. A false
+// answer leaves the corrected geometry written so the caller's message can name
+// it, and the caller must drop the frame: a wrong pair here is a loud producer
+// refusal rather than a frame that lies about its own size.
+inline bool declarePackedFrameGeometry(CapturedFrame &frame,
+                                       int packedBaseWidth,
+                                       int packedBaseHeight) {
+    frame.width = packedBaseWidth * 2;
+    frame.height = packedBaseHeight;
+    // An NV12 frame's row pitch is its width: the luma rows are `width` bytes and
+    // the chroma plane follows them, so there is no 4-byte pixel to multiply.
+    frame.stride = frame.width;
+    return frame.data.size() == nv12FrameBytes(frame.width, frame.height);
+}
+
 namespace nv12_kernel_detail {
 
 // The packed BGRA colour quad the packer would have written for one source

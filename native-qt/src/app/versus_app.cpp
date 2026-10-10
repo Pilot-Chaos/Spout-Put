@@ -6512,11 +6512,8 @@ bool VersusApp::packAlphaFrameForHq(const video::CapturedFrame &frame) {
     const bool needsScale =
         outputBaseWidth != frame.width || outputBaseHeight != frame.height;
 
-    // The frame's own NV12 size, which is the size the encoder will be handed.
-    // NOT `packedNv12Bytes`, which describes a BASE geometry and would double
-    // the packed width a second time.
-    const std::size_t expectedBytes =
-        video::nv12FrameBytes(outputBaseWidth * 2, outputBaseHeight);
+    // The frame's own NV12 size is the size the encoder will be handed, and the
+    // declaration below is where it is written down, from these same two numbers.
 
     // The GPU pass first, then the CPU kernel. `packToNv12` touches its output
     // only after every stage succeeded, so a failed GPU pack leaves the buffer
@@ -6617,18 +6614,21 @@ bool VersusApp::packAlphaFrameForHq(const video::CapturedFrame &frame) {
     // The one place a wrongly sized packed buffer can be caught before the
     // encoder is handed it, checked BEFORE the association is cached: a failed
     // pack must not latch the convention the next attempt would otherwise
-    // classify for itself. The two producers derive their geometry from the
-    // frame and so agree by construction, which is exactly why a disagreement -
-    // the GPU pass writing into a resource it did not recreate for this
-    // geometry - would otherwise pass unnoticed all the way to the bitstream.
-    if (packedFrame_.data.size() != expectedBytes) {
+    // classify for itself.
+    //
+    // Declaration AND size check together, from the geometry this pass PRODUCED.
+    // Declaring the frame from the capture instead - which is what this line did
+    // until F146 - describes a buffer the frame does not carry whenever the pack
+    // scales (1920x1080 into a 1280x720 base), and both ingest paths size the
+    // buffer from these two fields, so every such frame was refused far from here.
+    if (!video::declarePackedFrameGeometry(packedFrame_, outputBaseWidth, outputBaseHeight)) {
         spdlog::error(
             "[AlphaPack] Fused pack produced {} bytes for a {}x{} frame, which owes {}; "
             "dropping the frame rather than handing the encoder a wrongly sized buffer",
             packedFrame_.data.size(),
-            frame.width * 2,
-            frame.height,
-            expectedBytes);
+            packedFrame_.width,
+            packedFrame_.height,
+            video::nv12FrameBytes(packedFrame_.width, packedFrame_.height));
         return false;
     }
 
@@ -6653,11 +6653,6 @@ bool VersusApp::packAlphaFrameForHq(const video::CapturedFrame &frame) {
         }
     }
 
-    packedFrame_.width = frame.width * 2;
-    packedFrame_.height = frame.height;
-    // An NV12 frame's row pitch is its width: the luma rows are `width` bytes and
-    // the chroma plane follows them, so there is no 4-byte pixel to multiply.
-    packedFrame_.stride = packedFrame_.width;
     packedFrame_.format = video::CapturedFrame::Format::NV12;
     packedFrame_.timestamp = frame.timestamp;
     return true;
