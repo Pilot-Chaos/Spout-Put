@@ -104,12 +104,19 @@ class GpuAlphaPacker {
     ID3D11Texture2D *outputTexture() const { return outputTexture_.Get(); }
 
     // Per-phase timings of the last successful pack, in microseconds, for
-    // versus::diag instrumentation. 0 means "not measured", never "no work":
-    // dispatchUs/readbackUs need a device that can be timestamped, and a device
-    // that cannot is reported as 0 rather than as a fast frame.
+    // versus::diag instrumentation.
+    //
+    // uploadUs and readbackUs are host-measured copies and are always reported.
+    // dispatchUs needs GPU timestamp queries, which some drivers refuse
+    // outright: when gpuTimingAvailable() is false, dispatchUs is 0 because the
+    // phase was NOT MEASURED, and reading it as "the dispatch is instant" would
+    // be the wrong conclusion from the right number.
     int64_t lastUploadUs() const { return lastUploadUs_; }
     int64_t lastDispatchUs() const { return lastDispatchUs_; }
     int64_t lastReadbackUs() const { return lastReadbackUs_; }
+    // False when this device will not report GPU timestamps, so `lastDispatchUs`
+    // is unmeasured rather than small.
+    bool gpuTimingAvailable() const { return timingQueriesReady_; }
     // The NV12 byte count the last successful pack produced, which the diag line
     // checks against the encoder's wire geometry.
     std::size_t lastBytesOut() const { return lastBytesOut_; }

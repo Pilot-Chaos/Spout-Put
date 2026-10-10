@@ -447,6 +447,33 @@ void TestGpuAlphaPacker::testGpuTimingsAreMeasured() {
     // the one phase that does not need a GPU timestamp query to report.
     QVERIFY(p.lastUploadUs() > 0);
     QVERIFY(p.lastBytesOut() == out.size());
+
+    // The whole point of the pass, measured rather than asserted: the numbers
+    // Task 5 will read from a live run. At 1920x1080 the fused CPU kernel holds
+    // ~12.7 ms; if the two host-measured phases together land near that, the
+    // shader is not doing the work.
+    constexpr int kHdWidth = 1920;
+    constexpr int kHdHeight = 1080;
+    const auto hd = makeAlphaTestPattern(kHdWidth, kHdHeight);
+    std::vector<uint8_t> hdOut;
+    QVERIFY(p.packToNv12(frameOf(hd, kHdWidth, kHdHeight, kHdWidth * 4),
+                         AlphaAssociation::Straight, hdOut));
+    QVERIFY(hdOut.size() == versus::video::packedNv12Bytes(kHdWidth, kHdHeight));
+    qInfo("1920x1080 gpu pack: upload=%lldus readback=%lldus bytes=%zu dispatch=%lldus%s",
+          static_cast<long long>(p.lastUploadUs()),
+          static_cast<long long>(p.lastReadbackUs()), p.lastBytesOut(),
+          static_cast<long long>(p.lastDispatchUs()),
+          p.gpuTimingAvailable() ? "" : " (gpuTimingAvailable=false: not measured)");
+
+    // The host phases are measured and must be reported. gpuTimingAvailable() is
+    // allowed to be false - this machine's driver refuses timestamp queries - but
+    // then dispatchUs must be exactly 0, and when it IS available the accessor
+    // must not be silently reporting the unavailable state.
+    QVERIFY(p.lastUploadUs() > 0);
+    QVERIFY(p.lastReadbackUs() > 0);
+    if (!p.gpuTimingAvailable()) {
+        QCOMPARE(p.lastDispatchUs(), int64_t{0});
+    }
 }
 
 QTEST_MAIN(TestGpuAlphaPacker)

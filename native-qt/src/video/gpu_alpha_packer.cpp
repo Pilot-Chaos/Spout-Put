@@ -346,8 +346,8 @@ bool GpuAlphaPacker::createPipeline() {
                    : hrTiming;
     if (FAILED(hrTiming)) {
         // Timings are diagnostics, not correctness. A device that cannot be
-        // timestamped still packs; its GPU phases report 0, which is "not
-        // measured" rather than "instant".
+        // timestamped still packs; its GPU phase reports 0, and gpuTimingAvailable()
+        // is false so a reader can tell "not measured" from "instant".
         spdlog::warn("[GpuAlphaPacker] timestamp queries unavailable hr=0x{:08x}",
                      static_cast<unsigned>(hrTiming));
         disjointQuery_.Reset();
@@ -356,6 +356,18 @@ bool GpuAlphaPacker::createPipeline() {
         timingQueriesReady_ = false;
     } else {
         timingQueriesReady_ = true;
+        // A device can accept the query objects and still refuse to report them;
+        // that only shows up on the first GetData. Probe it once here so
+        // gpuTimingAvailable() is a verdict rather than a guess.
+        D3D11_QUERY_DATA_TIMESTAMP_DISJOINT probe{};
+        context_->Begin(disjointQuery_.Get());
+        context_->End(disjointQuery_.Get());
+        if (context_->GetData(disjointQuery_.Get(), &probe, sizeof(probe), 0) != S_OK ||
+            probe.Frequency == 0) {
+            spdlog::warn("[GpuAlphaPacker] timestamp queries are accepted but never report; GPU "
+                         "phases will read as unmeasured");
+            timingQueriesReady_ = false;
+        }
     }
     return true;
 }
@@ -627,8 +639,12 @@ void GpuAlphaPacker::measureGpuPhase() {
     D3D11_QUERY_DATA_TIMESTAMP_DISJOINT disjoint{};
     const HRESULT hr = context_->GetData(disjointQuery_.Get(), &disjoint, sizeof(disjoint), 0);
     if (hr != S_OK || disjoint.Disjoint || disjoint.Frequency == 0) {
-        // Disjoint means the GPU clock changed mid-interval, so the tick
-        // difference is meaningless. Unmeasured, not fast.
+        // Either the clock changed mid-interval, so the tick difference is
+        // meaningless, or the driver refuses timestamp queries outright - which
+        // is what the machine this was developed on does, reporting
+        // DXGI_ERROR_INVALID_CALL and a frequency of 0. Either way the phase is
+        // "not measured" and dispatchUs stays 0; gpuTimingAvailable() is what
+        // lets a reader tell that apart from an instant dispatch.
         return;
     }
     UINT64 begin = 0;
@@ -685,20 +701,25 @@ bool GpuAlphaPacker::packPixels(const uint8_t *bgra,
     if (!ensureOutputFor(width, height, bufferStride)) {
         return false;
     }
+    const bool timing = timingQueriesReady_;
+    // The upload is a CPU-side copy into the source buffer, timed on the host.
     if (sourceTexture != nullptr) {
         // The texture overload supplies its own bytes, so its stride is the
         // staging pitch, not the caller's - the caller has no stride to offer.
         if (!uploadTexture(sourceTexture, width, height)) {
             return false;
         }
-    } else {
-        if (!uploadPixels(bgra, width, height, srcStride)) {
-            return false;
-        }
+    } else if (!uploadPixels(bgra, width, height, srcStride)) {
+        return false;
     }
     lastUploadUs_ = steadyNowUs() - uploadStart;
 
-    const bool timing = timingQueriesReady_;
+    // The interval spans the dispatch on the GPU: opened before it and closed
+    // immediately after it is submitted. Its two ends are both GPU timestamps,
+    // so what it reports is the dispatch's execution; an interval opened and
+    // closed around the CPU dispatch CALL alone measures command submission,
+    // which on this class of hardware rounds to zero and reads as "instant"
+    // rather than as "not measured".
     if (timing) {
         context_->Begin(disjointQuery_.Get());
         context_->End(beginQuery_.Get());
@@ -707,9 +728,14 @@ bool GpuAlphaPacker::packPixels(const uint8_t *bgra,
     if (timing) {
         context_->End(endQuery_.Get());
     }
+    // The readback is timed on the CPU, which is where its 6.2 MB copy per
+    // 1080p frame actually happens: the copy and the Map are both host-visible
+    // costs and neither is a GPU interval.
+    const int64_t readbackStart = steadyNowUs();
     if (!readbackOutput()) {
         return false;
     }
+    lastReadbackUs_ = steadyNowUs() - readbackStart;
     if (timing) {
         measureGpuPhase();
     }
