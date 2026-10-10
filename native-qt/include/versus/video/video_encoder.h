@@ -11,6 +11,10 @@
 
 #include "versus/video/sbs_alpha_pack.h"
 
+namespace versus::diag {
+class PipelineDiag;
+}
+
 namespace versus::video {
 
 struct CapturedFrame;
@@ -225,6 +229,13 @@ class VideoEncoder {
     using PacketCallback = std::function<void(const EncodedPacket &)>;
     void setPacketCallback(PacketCallback cb) { packetCallback_ = std::move(cb); }
 
+    // Where the encoder-ingest counters are recorded: backpressure, queue
+    // high-water, the measured buffer size the encoder is handed, and the pipe's
+    // own write throughput. The app owns the instance and hands it in once;
+    // leaving it unset records nothing and costs one null check per site. Not
+    // owned, and it must outlive this object.
+    void setPipelineDiag(versus::diag::PipelineDiag *diag);
+
     // Test-only bridge to Impl::convertBGRAtoNV12, for the fused kernel's
     // parity oracle. Reached only by the test-only free function declared in
     // tests/test_nv12_kernel.cpp and defined in video_encoder.cpp; it exists
@@ -247,6 +258,10 @@ class VideoEncoder {
     uint64_t configurationRevision_ = 0;
     std::string fallbackReason_;
     std::atomic<bool> protectedPacketContractHealthy_{false};
+    // The app's ingest sink, forwarded into impl_ wherever impl_ is (re)created
+    // or swapped. Held here rather than in Impl because swapPipeline moves Impl
+    // to the other object, and the sink belongs to this caller's lifetime.
+    versus::diag::PipelineDiag *pipelineDiag_ = nullptr;
 };
 
 }  // namespace versus::video

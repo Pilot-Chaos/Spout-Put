@@ -2,6 +2,7 @@
 #include "versus/video/external_ffmpeg_args.h"
 #include "versus/video/h264_color_metadata.h"
 #include "versus/video/aspect_fit.h"
+#include "versus/video/pipeline_diag.h"
 #include "versus/video/window_capture.h"
 
 #include <spdlog/spdlog.h>
@@ -1463,6 +1464,11 @@ class VideoEncoder::Impl {
         return tryInitEncoder(config_.preferredHardware);
     }
 
+    // This backend encodes in process: it has no pipe and no enqueue queue, so
+    // there is nothing for the ingest counters to measure. The seam exists
+    // because VideoEncoder::setPipelineDiag forwards to whichever Impl is built.
+    void setIngestDiag(versus::diag::PipelineDiag *) {}
+
     void shutdown() {
         std::lock_guard<std::mutex> lock(mutex_);
         if (codecCtx_) {
@@ -1761,6 +1767,10 @@ class VideoEncoder::Impl {
     EncodeFailureKind lastEncodeFailureKind() const {
         return lastEncodeFailureKind_.load(std::memory_order_relaxed);
     }
+    // The app's ingest sink, forwarded by VideoEncoder::setPipelineDiag. The
+    // ingest counters live on that instance rather than here so they render on
+    // the same line, and in the same 5s window, as the phase breakdown.
+    void setIngestDiag(versus::diag::PipelineDiag *diag) { ingestDiag_ = diag; }
 
     bool primeHandover(const CapturedFrame &frame) {
         if (handoverPrimingFrames_ != 8 || !usingExternalFfmpeg_ ||
@@ -2996,6 +3006,10 @@ class VideoEncoder::Impl {
                 externalIoCv_.notify_all();
             }
 
+            // The pipe figure, measured rather than inferred: `offset` is the sum
+            // of what WriteFile reported, and the bracket is the whole write loop
+            // for this frame including any backpressure inside WriteFile.
+            const auto writeStart = std::chrono::steady_clock::now();
             size_t offset = 0;
             while (offset < frame.size()) {
                 HANDLE stdInHandle = nullptr;
@@ -3034,6 +3048,16 @@ class VideoEncoder::Impl {
                     return;
                 }
                 offset += bytesWritten;
+            }
+
+            // The writer's own byte count for this frame, from WriteFile rather
+            // than from the buffer's size.
+            if (ingestDiag_) {
+                const auto writeUs =
+                    std::chrono::duration_cast<std::chrono::microseconds>(
+                        std::chrono::steady_clock::now() - writeStart)
+                        .count();
+                ingestDiag_->recordWriter(static_cast<int64_t>(offset), writeUs);
             }
 
             {
@@ -3155,6 +3179,12 @@ class VideoEncoder::Impl {
         }
 
         if (externalInputQueue_.size() >= kMaxQueuedFrames) {
+            // Frame depth and byte depth are different walls. Counted where the
+            // refusal happens, before returning, so the counter and the rejection
+            // cannot drift apart.
+            if (ingestDiag_) {
+                ingestDiag_->recordIngestBackpressure(false);
+            }
             return ExternalEnqueueResult::Backpressure;
         }
 
@@ -3162,14 +3192,23 @@ class VideoEncoder::Impl {
             return ExternalEnqueueResult::IoFailure;
         }
         if ((externalPendingInputBytes_ + frame.size()) > kMaxQueuedBytes) {
+            if (ingestDiag_) {
+                ingestDiag_->recordIngestBackpressure(true);
+            }
             return ExternalEnqueueResult::Backpressure;
         }
 
         if (!externalPendingOutputPts_.tryPush(timestamp)) {
+            if (ingestDiag_) {
+                ingestDiag_->recordIngestStall();
+            }
             return ExternalEnqueueResult::OutputStalled;
         }
         externalPendingInputBytes_ += frame.size();
         externalInputQueue_.push_back(std::move(frame));
+        if (ingestDiag_) {
+            ingestDiag_->recordQueueDepth(externalInputQueue_.size(), externalPendingInputBytes_);
+        }
         externalIoCv_.notify_all();
         return ExternalEnqueueResult::Queued;
     }
@@ -3546,6 +3585,18 @@ class VideoEncoder::Impl {
         if (!prepareExternalInputFrame(input)) {
             lastEncodeFailureKind_.store(EncodeFailureKind::InvalidInput, std::memory_order_relaxed);
             return false;
+        }
+
+        // Spec §8.1 row 3 with a measured left-hand side: the bytes the encoder is
+        // actually handed, against the NV12 count the frame it is handed implies.
+        // externalInputBuffer_ is the vector that moves into the pipe queue on the
+        // next statement, and input.width/height are the frame's own dimensions -
+        // the pack has already doubled the width when packing is on, so those two
+        // carry the 2W x H the invariant names. This is the check Task 1's
+        // wire-geometry comparison could not make: there both operands come from
+        // one packing state, so they agree by construction.
+        if (ingestDiag_ && externalInputIsNv12_) {
+            ingestDiag_->recordIngestBytes(externalInputBuffer_.size(), input.width, input.height);
         }
 
         const ExternalEnqueueResult enqueueResult =
@@ -4901,6 +4952,9 @@ class VideoEncoder::Impl {
     mutable std::mutex activeEncoderNameMutex_;
     std::string activeEncoderName_;
     std::atomic<VideoCodec> activeCodec_{VideoCodec::H264};
+    // The app's ingest sink (see VideoEncoder::setPipelineDiag). Null until the
+    // app hands one in, and every recording site checks.
+    versus::diag::PipelineDiag *ingestDiag_ = nullptr;
 };
 
 #else
@@ -4913,6 +4967,7 @@ class VideoEncoder::Impl {
     bool encode(const CapturedFrame &, EncodedPacket &, int64_t) { return false; }
     void setBitrate(int) {}
     void requestKeyframe() {}
+    void setIngestDiag(versus::diag::PipelineDiag *) {}
     VideoCodec activeCodec() const { return VideoCodec::H264; }
     std::string activeCodecName() const { return "H.264"; }
     std::string activeEncoderName() const { return "unavailable"; }
@@ -5152,6 +5207,13 @@ void VideoEncoder::setBitrate(int kbps) {
     config_.bitrate = kbps;
 }
 
+void VideoEncoder::setPipelineDiag(versus::diag::PipelineDiag *diag) {
+    pipelineDiag_ = diag;
+    if (impl_) {
+        impl_->setIngestDiag(diag);
+    }
+}
+
 void VideoEncoder::swapPipeline(VideoEncoder &other) {
     using std::swap;
     swap(impl_, other.impl_);
@@ -5164,6 +5226,11 @@ void VideoEncoder::swapPipeline(VideoEncoder &other) {
         other.protectedPacketContractHealthy_.load(std::memory_order_relaxed),
         std::memory_order_relaxed);
     other.protectedPacketContractHealthy_.store(healthy, std::memory_order_relaxed);
+    // The sink belongs to the caller, not to the pipeline that just moved: the
+    // Impl that arrived here was built on the other object and knows nothing
+    // about this one's diag.
+    impl_->setIngestDiag(pipelineDiag_);
+    other.impl_->setIngestDiag(other.pipelineDiag_);
     ++configurationRevision_;
     ++other.configurationRevision_;
 }

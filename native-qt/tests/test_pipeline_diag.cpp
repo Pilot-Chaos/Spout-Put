@@ -34,6 +34,9 @@ class TestPipelineDiag : public QObject {
     void testZeroFrameWindowStillReports();
     void testIdleSlotsAreDistinctFromFrames();
     void testDeliveredToPeersIsPerWindowDelta();
+    void testIngestBufferSizeIsMeasuredAgainstTheFrame();
+    void testIngestCountersAreDistinct();
+    void testWriterThroughputIsDerived();
     // Declared last because QtTest runs slots in declaration order and this one
     // clears the variable every other slot above depends on.
     void testDisabledRecordsNothing();
@@ -344,6 +347,95 @@ void TestPipelineDiag::testDeliveredToPeersIsPerWindowDelta() {
     const std::string second = d.report();
     QVERIFY(has(second, "deliveredToPeers=30"));
     QVERIFY(!has(second, "deliveredToPeers=150"));
+}
+
+// Spec §8.1 row 3, and the check Task 1's tautological invariant was accepted in
+// lieu of: "Encoder ingest | bytesOut equals 2W x H x 1.5 | mismatch on any
+// frame". The measured side is the buffer the encoder is actually handed; the
+// expected side is the frame it is handed, whose own width carries the doubling
+// when packing is on. Those two come from different places, which is what lets
+// them disagree.
+void TestPipelineDiag::testIngestBufferSizeIsMeasuredAgainstTheFrame() {
+    // The check itself, first. A 1920x1080 frame packed to 3840x1080 owes
+    // 3840 x 1080 x 1.5 = 6 220 800 bytes.
+    QVERIFY(versus::diag::ingestBytesMatchFrameGeometry(3840u * 1080 * 3 / 2, 3840, 1080));
+    // The deliberate wrong size: half the frame it was handed. This is the
+    // half-applied-packing case - the frame packed, the encoder not - which the
+    // two-pass path answers by silently rescaling.
+    QVERIFY(!versus::diag::ingestBytesMatchFrameGeometry(1920u * 1080 * 3 / 2, 3840, 1080));
+    // And four bytes per pixel on an NV12 path is a mismatch, not agreement.
+    QVERIFY(!versus::diag::ingestBytesMatchFrameGeometry(3840u * 1080 * 4, 3840, 1080));
+    // No frame geometry is nothing to justify a buffer with, so it cannot pass.
+    QVERIFY(!versus::diag::ingestBytesMatchFrameGeometry(0, 0, 0));
+    QVERIFY(!versus::diag::ingestBytesMatchFrameGeometry(3110400, 0, 0));
+
+    versus::diag::PipelineDiag d;
+    d.setReportIntervalUs(0);
+    // What the encoder records for the real packed frame: 1920x1080 packed to
+    // 3840x1080, handed over as 2W x H x 1.5 bytes.
+    d.recordIngestBytes(versus::diag::expectedNv12Bytes(1920, 1080), 3840, 1080);
+    QCOMPARE(d.ingestSizeMismatchCount(), 0u);
+
+    // Now the wrong size, through the same entry point the encoder calls.
+    const std::size_t wrong = versus::diag::expectedNv12BytesForGeometry(1920, 1080);
+    d.recordIngestBytes(wrong, 3840, 1080);
+    QCOMPARE(d.ingestSizeMismatchCount(), 1u);
+    // A persistent mismatch is counted for every frame but logged once per
+    // window, so a run in that state reports the rate rather than flooding.
+    d.recordIngestBytes(wrong, 3840, 1080);
+    QCOMPARE(d.ingestSizeMismatchCount(), 2u);
+
+    const std::string line = d.report();
+    QVERIFY(has(line, "ingestBytes=" + std::to_string(wrong)));
+    QVERIFY(has(line, "ingestFrames=3"));
+    QVERIFY(has(line, "ingestSizeMismatches=2"));
+    // A window with no write recorded says so rather than reporting zero
+    // bandwidth, which is the same "not measured" distinction frameAge= makes.
+    QVERIFY(has(line, "writerBytesPerSec=0"));
+    // ...and the window restarted, so the next one does not inherit the count.
+    QCOMPARE(d.ingestSizeMismatchCount(), 0u);
+}
+
+// Backpressure's two walls, the output stall, and the queue high-water are four
+// different findings. Folding them into one counter would hide which wall the
+// encoder hit, which is the only thing an operator can act on.
+void TestPipelineDiag::testIngestCountersAreDistinct() {
+    versus::diag::PipelineDiag d;
+    d.setReportIntervalUs(0);
+    d.recordIngestBackpressure(false);
+    d.recordIngestBackpressure(true);
+    d.recordIngestBackpressure(true);
+    d.recordIngestStall();
+    d.recordQueueDepth(2, 1000);
+    // Frames deepens while bytes does not: the two high-waters are tracked
+    // separately, so a deeper queue of smaller frames stays visible.
+    d.recordQueueDepth(3, 900);
+
+    const std::string line = d.report();
+    QVERIFY(has(line, "backpressureFrames=1"));
+    QVERIFY(has(line, "backpressureBytes=2"));
+    QVERIFY(has(line, "stalled=1"));
+    QVERIFY(has(line, "queueHighWaterFrames=3"));
+    QVERIFY(has(line, "queueHighWaterBytes=1000"));
+}
+
+// The pipe's throughput, from the byte count the writer thread got back from
+// WriteFile rather than from the buffer's size. The app's own CreatePipe plus
+// 64 KB chunk pattern measured 1.49-2.04 GB/s at 1080p60 NV12, so a figure below
+// 1.0 GB/s means the counter is wrong rather than the pipe being slow.
+void TestPipelineDiag::testWriterThroughputIsDerived() {
+    versus::diag::PipelineDiag d;
+    d.setReportIntervalUs(0);
+    d.recordWriter(64 * 1024 * 100, 5000);   // 6.4 MB in 5 ms
+    QVERIFY(d.writerBytesPerSecond() > 1.0e9);
+
+    const std::string line = d.report();
+    QVERIFY(has(line, "writerFrames=1"));
+    QVERIFY(has(line, "writerBytes=6553600"));
+    QVERIFY(has(line, "writerUs=5000"));
+    // The rate is a window figure, not a lifetime average: a running total would
+    // fall towards zero as the run went on and would read as a slow pipe.
+    QCOMPARE(d.writerBytesPerSecond(), 0.0);
 }
 
 void TestPipelineDiag::testDisabledRecordsNothing() {

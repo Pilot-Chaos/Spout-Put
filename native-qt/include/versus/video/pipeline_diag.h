@@ -1,10 +1,14 @@
 #pragma once
 
-#include <QtCore/qglobal.h>
+// qgetenv returns a QByteArray by value, so this needs the definition rather
+// than the forward declaration qglobal.h carries: TUs that included this header
+// first failed on an incomplete type.
+#include <QtCore/QByteArray>
 
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -148,6 +152,25 @@ inline bool validateBytes(int packedWidth, int packedHeight, std::size_t bytesOu
     const std::size_t expected = static_cast<std::size_t>(packedWidth) *
                                  static_cast<std::size_t>(packedHeight) * 3u / 2u;
     return bytesOut == expected;
+}
+
+// Spec §8.1 row 3 ("Encoder ingest | bytesOut equals 2W x H x 1.5 | mismatch on
+// any frame"), as a measurement rather than a re-derivation.
+//
+// `producedBytes` is the byte count of the buffer the encoder is actually
+// handed - the size of the vector that is written to the pipe, read at the
+// ingest site. `frameWidth`/`frameHeight` are that same frame's own dimensions,
+// which the pack has already doubled when packing is on, so the frame carries
+// the 2W x H this row names. The two sides come from independent sources (the
+// encoder's allocation and the captured frame), which is what makes a
+// disagreement possible here. The wire-geometry comparison in validate() cannot
+// disagree with itself: both of its operands are computed from one packing
+// state, so agreement there is self-consistency and nothing more.
+inline bool ingestBytesMatchFrameGeometry(std::size_t producedBytes,
+                                          int frameWidth,
+                                          int frameHeight) {
+    const std::size_t expected = expectedNv12BytesForGeometry(frameWidth, frameHeight);
+    return expected != 0 && producedBytes == expected;
 }
 
 // Phase sum must account for the frame's own wall time, but only when the loop
@@ -347,6 +370,102 @@ class PipelineDiag {
         framesDeliveredToPeers_ += framesThisRecord;
     }
 
+    // --- Encoder ingest. Recorded from the encoder rather than from the loop:
+    // the enqueue side runs on whichever thread is encoding and the writer side
+    // on the writer thread, and priming can reach the same path from a
+    // configuration call, so every one of these is atomic. The phase
+    // accumulators above are not, because the loop is their only caller.
+    //
+    // The two backpressure walls are counted separately on purpose: a full
+    // frame-depth queue and a full byte-depth queue are different causes, and
+    // one counter would hide which wall the encoder hit.
+    void recordIngestBackpressure(bool byteDepth) {
+        if (!enabled()) {
+            return;
+        }
+        if (byteDepth) {
+            ingestBackpressureBytes_.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            ingestBackpressureFrames_.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+
+    // The encoder took the frame's timestamp and produced no packet inside its
+    // budget: the bounded identity pipeline stalled, which is not the same
+    // failure as a full queue.
+    void recordIngestStall() {
+        if (!enabled()) {
+            return;
+        }
+        ingestStalled_.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    // Queue depth high-water, in frames and in bytes. Sampled where a frame is
+    // enqueued, because that is the only point at which the queue grows.
+    void recordQueueDepth(std::size_t frames, std::size_t bytes) {
+        if (!enabled()) {
+            return;
+        }
+        raiseHighWater(queueDepthHighWaterFrames_, frames);
+        raiseHighWater(queueDepthHighWaterBytes_, bytes);
+    }
+
+    // The size invariant with a measured left-hand side. `producedBytes` is the
+    // buffer the encoder is handed; `frameWidth`/`frameHeight` are the frame it
+    // was handed. A mismatch is counted for every frame and logged once per
+    // window: an encoder whose geometry disagrees with the frame it is handed
+    // disagrees on every frame of that run, so logging each one would reproduce
+    // the per-frame flood this instrument exists to remove.
+    void recordIngestBytes(std::size_t producedBytes, int frameWidth, int frameHeight) {
+        if (!enabled()) {
+            return;
+        }
+        lastIngestBytes_.store(producedBytes, std::memory_order_relaxed);
+        ingestFrames_.fetch_add(1, std::memory_order_relaxed);
+        if (ingestBytesMatchFrameGeometry(producedBytes, frameWidth, frameHeight)) {
+            return;
+        }
+        if (ingestSizeMismatches_.fetch_add(1, std::memory_order_relaxed) == 0) {
+            spdlog::error(
+                "[PipelineDiag] encoder ingest produced {} bytes for a {}x{} frame; that frame's "
+                "geometry implies {} - the buffer handed to the encoder is not the NV12 size of "
+                "the frame it was handed",
+                producedBytes,
+                frameWidth,
+                frameHeight,
+                expectedNv12BytesForGeometry(frameWidth, frameHeight));
+        }
+    }
+
+    // One writer-thread write: the bytes the pipe accepted and how long the
+    // write loop took. `bytesWritten` is what WriteFile reported, not the
+    // buffer's size, so this is the pipe's own figure rather than an inference.
+    void recordWriter(int64_t bytesWritten, int64_t usTaken) {
+        if (!enabled()) {
+            return;
+        }
+        writerBytesTotal_.fetch_add(bytesWritten, std::memory_order_relaxed);
+        writerUsTotal_.fetch_add(usTaken, std::memory_order_relaxed);
+        writerFramesTotal_.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    // The pipe's measured throughput over the window. Zero means no write was
+    // recorded in it, which is "not measured", not "zero bandwidth".
+    double writerBytesPerSecond() const {
+        const int64_t us = writerUsTotal_.load(std::memory_order_relaxed);
+        if (us <= 0) {
+            return 0.0;
+        }
+        return static_cast<double>(writerBytesTotal_.load(std::memory_order_relaxed)) * 1.0e6 /
+               static_cast<double>(us);
+    }
+
+    // Mismatches recorded in the window. Non-zero means the encoder was handed a
+    // buffer that is not the NV12 size of the frame it was handed.
+    unsigned ingestSizeMismatchCount() const {
+        return ingestSizeMismatches_.load(std::memory_order_relaxed);
+    }
+
     // The report interval, 5s in the shipped build. Exposed so a gate can
     // reach the wall-clock boundary without sleeping for it; the production
     // path never sets it.
@@ -428,6 +547,32 @@ class PipelineDiag {
         // no total. It must be 0; anything else means violations= is not a
         // verdict the instrument was in a position to give.
         line += " unmeasured=" + std::to_string(unmeasuredFrames_);
+        // Encoder-ingest fields. They sit with the verdicts rather than after
+        // the geometry triple, so the new counters are not orphaned at the end
+        // of a line that already wraps. ingestBytes= is the MEASURED buffer the
+        // encoder was handed, for direct comparison with the geometry's
+        // prediction in bytesOut= at the end of the line; ingestFrames= is how
+        // many frames produced one. writerBytesPerSec=0 means no write was
+        // recorded in this window, which is "not measured", not a stalled pipe.
+        line += " ingestBytes=" + std::to_string(lastIngestBytes_.load(std::memory_order_relaxed));
+        line += " ingestFrames=" + std::to_string(ingestFrames_.load(std::memory_order_relaxed));
+        line += " ingestSizeMismatches=" +
+                std::to_string(ingestSizeMismatches_.load(std::memory_order_relaxed));
+        line += " backpressureFrames=" +
+                std::to_string(ingestBackpressureFrames_.load(std::memory_order_relaxed));
+        line += " backpressureBytes=" +
+                std::to_string(ingestBackpressureBytes_.load(std::memory_order_relaxed));
+        line += " stalled=" + std::to_string(ingestStalled_.load(std::memory_order_relaxed));
+        line += " queueHighWaterFrames=" +
+                std::to_string(queueDepthHighWaterFrames_.load(std::memory_order_relaxed));
+        line += " queueHighWaterBytes=" +
+                std::to_string(queueDepthHighWaterBytes_.load(std::memory_order_relaxed));
+        line += " writerFrames=" +
+                std::to_string(writerFramesTotal_.load(std::memory_order_relaxed));
+        line += " writerBytes=" + std::to_string(writerBytesTotal_.load(std::memory_order_relaxed));
+        line += " writerUs=" + std::to_string(writerUsTotal_.load(std::memory_order_relaxed));
+        line += " writerBytesPerSec=" +
+                std::to_string(static_cast<int64_t>(writerBytesPerSecond()));
         line += " deliveredToPeers=" + std::to_string(framesDeliveredToPeers_);
         line += " avgUs[wait=" + std::to_string(avg(totalWaitUs_));
         line += " grace=" + std::to_string(avg(totalGraceUs_));
@@ -455,6 +600,16 @@ class PipelineDiag {
         return line;
     }
 
+    // std::atomic::fetch_max is C++26; this is the C++20 spelling of the only
+    // operation the high-waters need, and it never lowers the slot.
+    static void raiseHighWater(std::atomic<std::size_t> &slot, std::size_t value) {
+        std::size_t current = slot.load(std::memory_order_relaxed);
+        while (current < value &&
+               !slot.compare_exchange_weak(
+                   current, value, std::memory_order_relaxed, std::memory_order_relaxed)) {
+        }
+    }
+
     // Window accumulators. report() renders them, then restarts the window.
     void resetWindow() const {
         frameCount_ = 0;
@@ -480,6 +635,20 @@ class PipelineDiag {
         maxSendUs_ = 0;
         maxFrameAgeUs_ = 0;
         maxCaptureToEncodeLagUs_ = 0;
+        // exchange() rather than store() throughout: a producer on another
+        // thread may be mid-record, and a store would drop an increment that
+        // happened between the render and the reset.
+        lastIngestBytes_.exchange(0, std::memory_order_relaxed);
+        ingestFrames_.exchange(0, std::memory_order_relaxed);
+        ingestSizeMismatches_.exchange(0, std::memory_order_relaxed);
+        ingestBackpressureFrames_.exchange(0, std::memory_order_relaxed);
+        ingestBackpressureBytes_.exchange(0, std::memory_order_relaxed);
+        ingestStalled_.exchange(0, std::memory_order_relaxed);
+        queueDepthHighWaterFrames_.exchange(0, std::memory_order_relaxed);
+        queueDepthHighWaterBytes_.exchange(0, std::memory_order_relaxed);
+        writerBytesTotal_.exchange(0, std::memory_order_relaxed);
+        writerUsTotal_.exchange(0, std::memory_order_relaxed);
+        writerFramesTotal_.exchange(0, std::memory_order_relaxed);
     }
 
     mutable unsigned frameCount_ = 0;
@@ -520,6 +689,21 @@ class PipelineDiag {
     // The last slot's settings, so a window that recorded nothing still renders
     // the settings it was taken at rather than zeros.
     FramePhases lastSettings_{};
+
+    // Encoder-ingest counters. Producers and reset() are not guaranteed to be on
+    // one thread (the writer thread records, priming can record from a
+    // configuration call), so all of them are atomic and reset by exchange.
+    mutable std::atomic<std::size_t> lastIngestBytes_{0};
+    mutable std::atomic<unsigned> ingestFrames_{0};
+    mutable std::atomic<unsigned> ingestSizeMismatches_{0};
+    mutable std::atomic<unsigned> ingestBackpressureFrames_{0};
+    mutable std::atomic<unsigned> ingestBackpressureBytes_{0};
+    mutable std::atomic<unsigned> ingestStalled_{0};
+    mutable std::atomic<std::size_t> queueDepthHighWaterFrames_{0};
+    mutable std::atomic<std::size_t> queueDepthHighWaterBytes_{0};
+    mutable std::atomic<int64_t> writerBytesTotal_{0};
+    mutable std::atomic<int64_t> writerUsTotal_{0};
+    mutable std::atomic<int64_t> writerFramesTotal_{0};
 };
 
 }  // namespace versus::diag

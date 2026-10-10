@@ -1059,6 +1059,10 @@ bool VersusApp::startCapture(VideoSourceMode mode, const std::string &sourceId) 
                 "which may not hold real time at this width.",
                 false);
         }
+        // The encoder's ingest counters render on this object's [PipelineDiag]
+        // line, so the measured bytes the encoder is handed appear beside the
+        // wire geometry's prediction in the same 5s window.
+        videoEncoder_.setPipelineDiag(&pipelineDiag_);
         if (!videoEncoder_.initialize(primaryConfig)) {
             const std::string requestedEncoder = videoEncoder_.requestedEncoderMode();
             const std::string encoderError =
