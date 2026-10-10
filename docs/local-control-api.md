@@ -125,6 +125,13 @@ has been committed; failed replacements preserve the previous report.
 
 Local tools should show these as plain status, for example: transparency detected, green background detected, large source may lower FPS, or sender resized during capture.
 
+`GET /diagnostics` also reports send pacing under `metrics`:
+
+- `send_pacing_enabled` is the operator's request; `send_pacing_active` is whether any peer transport is really paced. They differ on VP9, which is never paced, so enabled-but-inactive is the expected reading there and not a fault.
+- `pacer_queued_bytes` is the send queue's depth at the moment of the snapshot.
+- `pacer_overflow_packets` counts packets released unpaced because the queue reached its latency bound, and `pacer_send_failures` counts failed send attempts rather than failed send calls, so it is not comparable with `video_send_failures`.
+- The three pacer counters are cumulative for one transport generation and reset when a peer renegotiates.
+
 `GET /diagnostics` also includes video alpha/encoder fields:
 
 - `ffmpeg_resolved`, `ffmpeg_resolved_path`, `ffmpeg_configured_path`

@@ -1,0 +1,413 @@
+#include <QtTest/QtTest>
+
+#include <chrono>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include <nlohmann/json.hpp>
+
+#include "versus/app/versus_app.h"
+#include "versus/webrtc/webrtc_client.h"
+
+// send-pacing-plan-2026-10-09 / Task 5.
+//
+// The app surface under test: the toggle reaches the peers that exist, a peer
+// created afterwards inherits it through its PeerConfig, and the metrics, the
+// connection health and the diagnostics JSON all carry the pacer's numbers.
+//
+// Two numbers are deliberately distinct here and every case keeps them apart:
+// `sendPacingEnabled` is the stored REQUEST (what the operator asked for) and
+// `sendPacingActive` is the EFFECT (true only when a transport really carries an
+// enabled pacer). A VP9 transport legitimately produces request true, effect
+// false, and a metrics layer that collapsed them would report pacing that is not
+// happening.
+namespace versus::webrtc {
+
+// A second definition of this friend class, in this executable only. Task 4 added
+// pauseSendPacingForTesting so a queue-depth assertion cannot race the pacing
+// thread; the app-level metrics read the same queue, so it needs the same
+// determinism.
+class WebRtcClientTestAccess {
+  public:
+    static void pauseSendPacing(WebRtcClient &client) {
+        client.pauseSendPacingForTesting();
+    }
+
+    static std::size_t pacerCount(WebRtcClient &client) {
+        return client.pacerCountForTesting();
+    }
+};
+
+}  // namespace versus::webrtc
+
+namespace versus::app {
+
+class VersusAppTestAccess {
+  public:
+    using OpaquePeer = std::shared_ptr<void>;
+
+    static OpaquePeer createPeer(VersusApp &app, const std::string &key) {
+        auto peer = std::make_shared<VersusApp::PeerSession>();
+        peer->uuid = key;
+        peer->session = key + "-session";
+        peer->activeWireSession = peer->session;
+        peer->streamId = key + "-stream";
+        peer->client = std::make_unique<webrtc::WebRtcClient>();
+        std::lock_guard<std::mutex> lock(app.peerSessionsMutex_);
+        app.peerSessions_.emplace(key, peer);
+        return std::static_pointer_cast<void>(peer);
+    }
+
+    static void adoptClient(const OpaquePeer &opaque,
+                            std::unique_ptr<webrtc::WebRtcClient> client) {
+        const auto peer = cast(opaque);
+        if (peer) {
+            peer->client = std::move(client);
+        }
+    }
+
+    static webrtc::WebRtcClient *clientOf(const OpaquePeer &opaque) {
+        const auto peer = cast(opaque);
+        return peer ? peer->client.get() : nullptr;
+    }
+
+    static bool initializeClient(const OpaquePeer &opaque,
+                                 const webrtc::PeerConfig &config) {
+        const auto peer = cast(opaque);
+        return peer && peer->client && peer->client->initialize(config);
+    }
+
+    static void clearPeers(VersusApp &app) {
+        app.clearPeerSessions();
+    }
+
+    static video::EncoderConfig configuredVideo(VersusApp &app) {
+        std::lock_guard<std::mutex> lock(app.videoSendMutex_);
+        return app.videoConfig_;
+    }
+
+    static void setConfiguredVideo(VersusApp &app,
+                                   const video::EncoderConfig &config) {
+        std::lock_guard<std::mutex> lock(app.videoSendMutex_);
+        app.videoConfig_ = config;
+    }
+
+    // The production derivation a new peer's PeerConfig goes through. The
+    // signaling handler that builds the config is not reachable from a unit test,
+    // so this seam is what keeps the derivation itself testable; see the case for
+    // what that does and does not cover.
+    static void applySendPacingToPeerConfig(VersusApp &app,
+                                            webrtc::PeerConfig &config,
+                                            const video::EncoderConfig &encoderConfig) {
+        app.applySendPacingToPeerConfig(config, encoderConfig);
+    }
+
+  private:
+    static std::shared_ptr<VersusApp::PeerSession> cast(const OpaquePeer &opaque) {
+        return std::static_pointer_cast<VersusApp::PeerSession>(opaque);
+    }
+};
+
+}  // namespace versus::app
+
+namespace {
+
+using versus::app::ConnectionHealth;
+using versus::app::StreamMetrics;
+using versus::app::VersusApp;
+using versus::app::VersusAppTestAccess;
+
+using PacingAccess = versus::webrtc::WebRtcClientTestAccess;
+
+template <typename Predicate>
+bool waitUntil(Predicate &&predicate,
+               std::chrono::milliseconds timeout,
+               std::chrono::milliseconds pollInterval = std::chrono::milliseconds(10)) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (predicate()) return true;
+        std::this_thread::sleep_for(pollInterval);
+    }
+    return predicate();
+}
+
+// Annex-B start code plus one IDR NAL header, padded out. The H264 packetizer
+// turns this into exactly one RTP packet, so a queued-byte assertion is
+// unambiguous. It is far below the pacer's latency bound at 15000 kbps, so it
+// stays queued rather than overflowing.
+versus::webrtc::EncodedVideoPacket videoPacket() {
+    std::vector<uint8_t> payload{0x00, 0x00, 0x00, 0x01, 0x65};
+    payload.resize(64, 0x00);
+    return versus::webrtc::EncodedVideoPacket{std::move(payload), 1000, true};
+}
+
+// A negotiated H264 pair. The queue can only be observed over a real DTLS
+// transport: Track::outgoing runs the handler chain before touching the
+// transport, but the chain's SR reporter sends its first sender report through
+// the chain itself and Track::transportSend throws "Track is not open" while no
+// DTLS transport is attached, which aborts the chain before the pacer -- appended
+// last -- is ever reached. Task 4 hit exactly that and used this shape.
+struct PacedPair {
+    std::unique_ptr<versus::webrtc::WebRtcClient> offerer;
+    std::unique_ptr<versus::webrtc::WebRtcClient> answerer;
+    bool negotiated = false;
+};
+
+PacedPair negotiatePacedPair() {
+    PacedPair pair;
+    pair.offerer = std::make_unique<versus::webrtc::WebRtcClient>();
+    pair.answerer = std::make_unique<versus::webrtc::WebRtcClient>();
+
+    versus::webrtc::WebRtcClient *offerer = pair.offerer.get();
+    versus::webrtc::WebRtcClient *answerer = pair.answerer.get();
+    offerer->setIceCandidateCallback(
+        [answerer](const std::string &candidate, const std::string &mid, int mlineIndex, uint64_t) {
+            answerer->addRemoteCandidate(candidate, mid, mlineIndex);
+        });
+    answerer->setIceCandidateCallback(
+        [offerer](const std::string &candidate, const std::string &mid, int mlineIndex, uint64_t) {
+            offerer->addRemoteCandidate(candidate, mid, mlineIndex);
+        });
+
+    versus::webrtc::PeerConfig offererConfig;
+    offererConfig.enableDataChannel = true;
+    offererConfig.iceMode = versus::webrtc::IceMode::HostOnly;
+    offererConfig.enableSendPacing = true;
+    offererConfig.sendPacingKbps = 15000;
+    offererConfig.initialVideo = true;
+
+    versus::webrtc::PeerConfig answererConfig;
+    answererConfig.enableDataChannel = true;
+    answererConfig.iceMode = versus::webrtc::IceMode::HostOnly;
+    answererConfig.enableSendPacing = false;
+    answererConfig.initialVideo = false;
+
+    if (!offerer->initialize(offererConfig) || !answerer->initialize(answererConfig)) {
+        return pair;
+    }
+
+    const std::string offer = offerer->createOffer();
+    const std::string answer = offer.empty() ? std::string{} : answerer->createAnswer(offer);
+    if (answer.empty() || !offerer->setRemoteDescription(answer, "answer")) {
+        return pair;
+    }
+
+    pair.negotiated = waitUntil(
+        [offerer]() { return offerer->hasActiveVideoTrack(); },
+        std::chrono::seconds(8));
+    return pair;
+}
+
+versus::video::EncoderConfig videoConfigWithBitrates(int maxBitrateKbps, int bitrateKbps) {
+    versus::video::EncoderConfig config;
+    config.maxBitrate = maxBitrateKbps;
+    config.bitrate = bitrateKbps;
+    return config;
+}
+
+}  // namespace
+
+class TestSendPacingRuntime : public QObject {
+    Q_OBJECT
+
+  private slots:
+    void testToggleReachesExistingPeers();
+    void testPeerCreatedAfterTheToggleInheritsIt();
+    void testVp9TransportReportsIntentWithoutEffect();
+    void testMetricsAndHealthReportPacing();
+    void testDiagnosticsJsonCarriesThePacerKeys();
+    void testDisablingIsAlsoPropagated();
+};
+
+void TestSendPacingRuntime::testToggleReachesExistingPeers() {
+    VersusApp app;
+    const auto first = VersusAppTestAccess::createPeer(app, "pacing-peer-a");
+    const auto second = VersusAppTestAccess::createPeer(app, "pacing-peer-b");
+    QVERIFY(VersusAppTestAccess::clientOf(first) != nullptr);
+    QVERIFY2(!VersusAppTestAccess::clientOf(first)->sendPacingEnabled(),
+             "A fresh client claimed pacing before the app asked for it");
+    QVERIFY2(!app.sendPacingEnabled(), "Pacing must be off until it is requested");
+
+    app.setSendPacingEnabled(true);
+
+    QVERIFY2(app.sendPacingEnabled(), "The app did not store the requested pacing state");
+    QVERIFY2(VersusAppTestAccess::clientOf(first)->sendPacingEnabled(),
+             "The toggle never reached the first existing peer");
+    QVERIFY2(VersusAppTestAccess::clientOf(second)->sendPacingEnabled(),
+             "The toggle never reached the second existing peer");
+    // A client with no transport carries no pacer, so the request is stored and
+    // the effect is still absent. Collapsing the two numbers fails here.
+    QVERIFY2(!VersusAppTestAccess::clientOf(first)->sendPacingActive(),
+             "A client with no transport reported pacing in effect");
+
+    VersusAppTestAccess::clearPeers(app);
+}
+
+void TestSendPacingRuntime::testPeerCreatedAfterTheToggleInheritsIt() {
+    // Review Focus 5: a mid-stream toggle must reach peers created afterwards
+    // too. Those peers have no client to walk at toggle time -- their transport
+    // is built later from the PeerConfig this case drives through the production
+    // derivation and then through a real WebRtcClient::initialize.
+    //
+    // What this does NOT cover: the call site inside the signaling handler that
+    // builds a real peer's config. That path needs a live signaling session, so a
+    // change that stopped calling the derivation here would not red this case.
+    VersusApp app;
+    VersusAppTestAccess::setConfiguredVideo(app, videoConfigWithBitrates(12000, 12000));
+    app.setSendPacingEnabled(true);
+
+    const auto late = VersusAppTestAccess::createPeer(app, "pacing-peer-late");
+
+    versus::webrtc::PeerConfig config;
+    VersusAppTestAccess::applySendPacingToPeerConfig(
+        app, config, VersusAppTestAccess::configuredVideo(app));
+
+    QVERIFY2(config.enableSendPacing,
+             "A PeerConfig built after the toggle does not carry the pacing request");
+    QCOMPARE(config.sendPacingKbps, versus::webrtc::sendPacingKbps(12000, 12000));
+    QCOMPARE(config.sendPacingKbps, 15000);
+
+    QVERIFY(VersusAppTestAccess::initializeClient(late, config));
+    QVERIFY2(VersusAppTestAccess::clientOf(late)->sendPacingEnabled(),
+             "A peer created after the toggle did not inherit it");
+
+    VersusAppTestAccess::clearPeers(app);
+}
+
+void TestSendPacingRuntime::testVp9TransportReportsIntentWithoutEffect() {
+    // The dishonesty this plan keeps removing: a VP9 transport correctly installs
+    // no pacer, so the request stays true while nothing is paced. The metrics must
+    // say both, and the diagnostics must not read "pacing on".
+    VersusApp app;
+    const auto peer = VersusAppTestAccess::createPeer(app, "pacing-peer-vp9");
+
+    versus::webrtc::PeerConfig config;
+    config.enableDataChannel = true;
+    config.iceMode = versus::webrtc::IceMode::HostOnly;
+    config.enableSendPacing = true;
+    config.sendPacingKbps = 15000;
+    config.videoCodec = versus::webrtc::PeerConfig::VideoCodec::VP9;
+    QVERIFY(VersusAppTestAccess::initializeClient(peer, config));
+
+    versus::webrtc::WebRtcClient *client = VersusAppTestAccess::clientOf(peer);
+    QVERIFY(client->ensureMediaTracks(true, false, false).changed);
+    QCOMPARE(PacingAccess::pacerCount(*client), std::size_t{0});
+    QVERIFY2(client->sendPacingEnabled(), "The VP9 transport lost the stored intent");
+    QVERIFY2(!client->sendPacingActive(),
+             "A VP9 transport claimed pacing it does not do");
+
+    app.setSendPacingEnabled(true);
+
+    const StreamMetrics metrics = app.getStreamMetrics();
+    QVERIFY2(metrics.sendPacingEnabled, "The request did not reach the metrics");
+    QVERIFY2(!metrics.sendPacingActive,
+             "A VP9 session reported pacing in effect while nothing is paced");
+
+    const auto diagnostics = nlohmann::json::parse(app.buildDiagnosticsJson());
+    QCOMPARE(diagnostics.at("metrics").at("send_pacing_enabled").get<bool>(), true);
+    QCOMPARE(diagnostics.at("metrics").at("send_pacing_active").get<bool>(), false);
+
+    VersusAppTestAccess::clearPeers(app);
+}
+
+void TestSendPacingRuntime::testMetricsAndHealthReportPacing() {
+    VersusApp app;
+
+    app.setSendPacingEnabled(true);
+    const StreamMetrics withoutPeers = app.getStreamMetrics();
+    QVERIFY2(withoutPeers.sendPacingEnabled, "The request must be reported with no peers");
+    QVERIFY2(!withoutPeers.sendPacingActive,
+             "No peer means no pacer, so the effect must stay false");
+    QCOMPARE(withoutPeers.pacerQueuedBytes, uint64_t{0});
+
+    auto pair = negotiatePacedPair();
+    QVERIFY2(pair.negotiated, "The paced loopback pair never opened a video transport");
+    PacingAccess::pauseSendPacing(*pair.offerer);
+
+    const auto peer = VersusAppTestAccess::createPeer(app, "pacing-peer-live");
+    VersusAppTestAccess::adoptClient(peer, std::move(pair.offerer));
+
+    versus::webrtc::WebRtcClient *client = VersusAppTestAccess::clientOf(peer);
+    QVERIFY(client->sendVideo(videoPacket()));
+    const uint64_t queuedBytes = client->sendPacingStats().queuedBytes;
+    QVERIFY2(queuedBytes > 0, "The paced client queued nothing, so the sum below is vacuous");
+
+    const StreamMetrics metrics = app.getStreamMetrics();
+    QVERIFY2(metrics.sendPacingEnabled, "The metrics lost the pacing request");
+    QVERIFY2(metrics.sendPacingActive, "A paced peer was not reported as pacing in effect");
+    QCOMPARE(metrics.pacerQueuedBytes, queuedBytes);
+    QCOMPARE(metrics.pacerOverflowPackets, uint64_t{0});
+    QCOMPARE(metrics.pacerSendFailures, uint64_t{0});
+
+    const ConnectionHealth health = app.getConnectionHealth();
+    QVERIFY2(health.sendPacingEnabled, "The health snapshot lost the pacing request");
+    QVERIFY2(health.sendPacingActive, "The health snapshot lost the effective pacing state");
+    QCOMPARE(health.pacerQueuedBytes, metrics.pacerQueuedBytes);
+    QCOMPARE(health.pacerOverflowPackets, metrics.pacerOverflowPackets);
+    QCOMPARE(health.pacerSendFailures, metrics.pacerSendFailures);
+
+    VersusAppTestAccess::clearPeers(app);
+}
+
+void TestSendPacingRuntime::testDiagnosticsJsonCarriesThePacerKeys() {
+    VersusApp app;
+    app.setSendPacingEnabled(true);
+
+    auto pair = negotiatePacedPair();
+    QVERIFY2(pair.negotiated, "The paced loopback pair never opened a video transport");
+    PacingAccess::pauseSendPacing(*pair.offerer);
+
+    const auto peer = VersusAppTestAccess::createPeer(app, "pacing-peer-json");
+    VersusAppTestAccess::adoptClient(peer, std::move(pair.offerer));
+    versus::webrtc::WebRtcClient *client = VersusAppTestAccess::clientOf(peer);
+    QVERIFY(client->sendVideo(videoPacket()));
+    QVERIFY(client->sendPacingStats().queuedBytes > 0);
+
+    const auto parsed = nlohmann::json::parse(app.buildDiagnosticsJson());
+    QVERIFY2(parsed.contains("metrics"), "The diagnostics object has no metrics section");
+    const auto &metrics = parsed.at("metrics");
+
+    QVERIFY(metrics.contains("send_pacing_enabled"));
+    QVERIFY(metrics.contains("send_pacing_active"));
+    QVERIFY(metrics.contains("pacer_queued_bytes"));
+    QVERIFY(metrics.contains("pacer_overflow_packets"));
+    QVERIFY(metrics.contains("pacer_send_failures"));
+
+    QCOMPARE(metrics.at("send_pacing_enabled").get<bool>(), true);
+    QCOMPARE(metrics.at("send_pacing_active").get<bool>(), true);
+    QVERIFY2(metrics.at("pacer_queued_bytes").get<uint64_t>() > 0,
+             "The diagnostics did not carry the pacer's queue depth from the client");
+    QCOMPARE(metrics.at("pacer_queued_bytes").get<uint64_t>(),
+             client->sendPacingStats().queuedBytes);
+    QCOMPARE(metrics.at("pacer_overflow_packets").get<uint64_t>(), uint64_t{0});
+    QCOMPARE(metrics.at("pacer_send_failures").get<uint64_t>(), uint64_t{0});
+
+    VersusAppTestAccess::clearPeers(app);
+}
+
+void TestSendPacingRuntime::testDisablingIsAlsoPropagated() {
+    VersusApp app;
+    const auto first = VersusAppTestAccess::createPeer(app, "pacing-peer-a");
+    const auto second = VersusAppTestAccess::createPeer(app, "pacing-peer-b");
+
+    app.setSendPacingEnabled(true);
+    QVERIFY(VersusAppTestAccess::clientOf(first)->sendPacingEnabled());
+    QVERIFY(VersusAppTestAccess::clientOf(second)->sendPacingEnabled());
+
+    app.setSendPacingEnabled(false);
+
+    QVERIFY2(!app.sendPacingEnabled(), "The app kept the request after it was withdrawn");
+    QVERIFY2(!VersusAppTestAccess::clientOf(first)->sendPacingEnabled(),
+             "Disabling never reached the first peer");
+    QVERIFY2(!VersusAppTestAccess::clientOf(second)->sendPacingEnabled(),
+             "Disabling never reached the second peer");
+
+    VersusAppTestAccess::clearPeers(app);
+}
+
+QTEST_MAIN(TestSendPacingRuntime)
+#include "test_send_pacing_runtime.moc"

@@ -594,6 +594,15 @@ if(VERSUS_BUILD_TESTS)
     # indefinitely if a future is blocked by a real transport deadlock.
     set_tests_properties(WebRtcClientTest PROPERTIES TIMEOUT 30)
 
+    # Gate: app-level send-pacing plumbing, metrics, health and diagnostics
+    add_executable(test_send_pacing_runtime tests/test_send_pacing_runtime.cpp)
+    set_target_properties(test_send_pacing_runtime PROPERTIES AUTOMOC ON)
+    target_link_libraries(test_send_pacing_runtime PRIVATE versus-lib Qt6::Test)
+    add_test(NAME SendPacingRuntimeTest COMMAND test_send_pacing_runtime)
+    versus_set_qt_test_environment(SendPacingRuntimeTest)
+    # The paced-loopback cases negotiate a real DTLS pair; keep a hang bounded.
+    set_tests_properties(SendPacingRuntimeTest PROPERTIES TIMEOUT 60)
+
     # Test: ICE config helpers
     add_executable(test_ice_config tests/test_ice_config.cpp)
     set_target_properties(test_ice_config PROPERTIES AUTOMOC ON)

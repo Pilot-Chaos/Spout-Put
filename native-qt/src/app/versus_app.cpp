@@ -770,6 +770,13 @@ webrtc::PeerConfig::VideoCodec toPeerVideoCodec(video::VideoCodec codec) {
     }
 }
 
+// The pacer's rate for one encoder configuration, in kbps. sendPacingKbps() owns
+// the headroom, the floor and the only kbps-to-bytes conversion, so this passes
+// the configured rates straight through and adds no unit of its own.
+int sendPacingKbpsForEncoderConfig(const video::EncoderConfig &encoderConfig) {
+    return webrtc::sendPacingKbps(encoderConfig.maxBitrate, encoderConfig.bitrate);
+}
+
 }  // namespace
 
 VersusApp::VersusApp(std::size_t peerOperationMaxQueued)
@@ -1751,6 +1758,39 @@ StreamMetrics VersusApp::buildStreamMetricsSnapshot(
     metrics.alphaFramesDropped = alphaFramesDropped_.load(std::memory_order_relaxed);
     metrics.alphaSendFailures = alphaSendFailures_.load(std::memory_order_relaxed);
     metrics.audioSendFailures = audioSendFailures_.load(std::memory_order_relaxed);
+    metrics.sendPacingEnabled = sendPacingEnabled_.load(std::memory_order_relaxed);
+    // The effect and the pacer's numbers come from the peers, not from the stored
+    // request: a request no transport can honour (VP9) must not read as pacing,
+    // and a pacer's counters belong to the peer that owns it. Summing inside the
+    // count snapshot instead would mean holding peerSessionsMutex_ across calls
+    // into every client, so the peers are collected under the map lock and asked
+    // one at a time outside it, which is how every peer client call here is made.
+    {
+        std::vector<std::shared_ptr<PeerSession>> pacingPeers;
+        {
+            std::lock_guard<std::mutex> lock(peerSessionsMutex_);
+            pacingPeers.reserve(peerSessions_.size());
+            for (const auto &[key, peer] : peerSessions_) {
+                (void)key;
+                if (peer) {
+                    pacingPeers.push_back(peer);
+                }
+            }
+        }
+        for (const auto &peer : pacingPeers) {
+            std::lock_guard<std::recursive_mutex> clientLock(peer->clientOperationMutex);
+            if (!peer->client) {
+                continue;
+            }
+            if (peer->client->sendPacingActive()) {
+                metrics.sendPacingActive = true;
+            }
+            const webrtc::SendPacerStats stats = peer->client->sendPacingStats();
+            metrics.pacerQueuedBytes += stats.queuedBytes;
+            metrics.pacerOverflowPackets += stats.overflowPackets;
+            metrics.pacerSendFailures += stats.sendFailures;
+        }
+    }
     return metrics;
 }
 
@@ -1976,6 +2016,11 @@ ConnectionHealth VersusApp::getConnectionHealth() const {
     health.alphaFramesDropped = metrics.alphaFramesDropped;
     health.alphaSendFailures = metrics.alphaSendFailures;
     health.audioSendFailures = metrics.audioSendFailures;
+    health.sendPacingEnabled = metrics.sendPacingEnabled;
+    health.sendPacingActive = metrics.sendPacingActive;
+    health.pacerQueuedBytes = metrics.pacerQueuedBytes;
+    health.pacerOverflowPackets = metrics.pacerOverflowPackets;
+    health.pacerSendFailures = metrics.pacerSendFailures;
     populateSystemResourceUsage(health);
     {
         std::lock_guard<std::mutex> lock(iceConfigMutex_);
@@ -1993,6 +2038,49 @@ ConnectionHealth VersusApp::getConnectionHealth() const {
         health.candidatePath = webrtc::selectedIcePathName(selectedIcePathSnapshot());
     }
     return health;
+}
+
+void VersusApp::applySendPacingToPeerConfig(webrtc::PeerConfig &config,
+                                            const video::EncoderConfig &encoderConfig) const {
+    config.enableSendPacing = sendPacingEnabled_.load(std::memory_order_relaxed);
+    config.sendPacingKbps = sendPacingKbpsForEncoderConfig(encoderConfig);
+}
+
+void VersusApp::setSendPacingEnabled(bool enabled) {
+    // Store first: a peer created between here and the walk below reads this in
+    // applySendPacingToPeerConfig, so the request can never be half applied.
+    sendPacingEnabled_.store(enabled, std::memory_order_relaxed);
+    const int kbps = sendPacingKbpsForEncoderConfig(videoStateSnapshot().config);
+
+    // Collect under the map lock, then call each client outside it. The clients
+    // are asked with clientOperationMutex held, the same discipline every other
+    // peer client call in this file uses; holding the map lock across them would
+    // serialize unrelated peer teardown.
+    std::vector<std::shared_ptr<PeerSession>> peers;
+    {
+        std::lock_guard<std::mutex> lock(peerSessionsMutex_);
+        peers.reserve(peerSessions_.size());
+        for (const auto &[key, peer] : peerSessions_) {
+            (void)key;
+            if (peer) {
+                peers.push_back(peer);
+            }
+        }
+    }
+
+    for (const auto &peer : peers) {
+        std::lock_guard<std::recursive_mutex> clientLock(peer->clientOperationMutex);
+        if (!peer->client) {
+            continue;
+        }
+        // A transport that cannot pace stores the request and installs nothing;
+        // the client reports both states, and nothing here second-guesses it.
+        peer->client->setSendPacingEnabled(enabled, kbps);
+    }
+}
+
+bool VersusApp::sendPacingEnabled() const {
+    return sendPacingEnabled_.load(std::memory_order_relaxed);
 }
 
 std::string VersusApp::buildDiagnosticsJson() const {
@@ -2273,7 +2361,19 @@ std::string VersusApp::buildDiagnosticsJson() const {
         {"alpha_contract_recovery_attempts", alphaContractRecovery_.recoveryAttemptCount()},
         {"alpha_contract_recovery_successes", alphaContractRecovery_.recoverySuccessCount()},
         {"alpha_contract_recovery_active", alphaContractRecovery_.recoveryActive()},
-        {"audio_send_failures", metrics.audioSendFailures}
+        {"audio_send_failures", metrics.audioSendFailures},
+        // send_pacing_enabled is the operator's request; send_pacing_active is
+        // whether anything is really paced. Both are reported because a VP9
+        // session is legitimately true then false, and a reader that saw only the
+        // first would believe a stream is paced when nothing is. The three pacer
+        // counters reset when a peer renegotiates (its pacer is rebuilt with the
+        // transport), and pacer_send_failures counts failed send ATTEMPTS, which
+        // is not video_send_failures above.
+        {"send_pacing_enabled", metrics.sendPacingEnabled},
+        {"send_pacing_active", metrics.sendPacingActive},
+        {"pacer_queued_bytes", metrics.pacerQueuedBytes},
+        {"pacer_overflow_packets", metrics.pacerOverflowPackets},
+        {"pacer_send_failures", metrics.pacerSendFailures}
     };
     root["system"] = {
         {"cpu_percent", health.systemCpuPercent},
@@ -3486,6 +3586,12 @@ void VersusApp::setupSignalingCallbacks() {
         peerConfig.videoWidth = std::max(1, packedFrameWidth(videoState.config, videoState.hqWidth));
         peerConfig.videoHeight = std::max(1, packedFrameHeight(videoState.config, videoState.hqHeight));
         peerConfig.videoFps = std::max(1, videoState.config.frameRate);
+        // A peer that arrives while pacing is on must inherit it: its client is
+        // constructed here and would otherwise have nothing to walk. The codec is
+        // not consulted -- the client owns that gate and declines to install a
+        // pacer on a chain with no packetizer -- so this layer cannot disagree
+        // with the one place that decides.
+        applySendPacingToPeerConfig(peerConfig, videoState.config);
         if (!peer->client->initialize(peerConfig)) {
             spdlog::error("[WebRTC] Failed to initialize peer session {}:{}", uuid, resolvedSession);
             removePeerSession(peer, "peer-initialize-failed");

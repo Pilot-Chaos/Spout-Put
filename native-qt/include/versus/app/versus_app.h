@@ -76,6 +76,27 @@ struct StreamMetrics {
     uint64_t alphaFramesDropped = 0;
     uint64_t alphaSendFailures = 0;
     uint64_t audioSendFailures = 0;
+    // Send pacing, as two deliberately different numbers. sendPacingEnabled is
+    // the REQUEST -- what the operator asked for -- and it survives a transport
+    // that cannot pace. sendPacingActive is the EFFECT: true only when at least
+    // one peer's current transport really carries an enabled pacer. On a VP9
+    // session they are true and false respectively, which is the honest reading:
+    // VP9 has no packetizer chain to pace and installs nothing.
+    bool sendPacingEnabled = false;
+    bool sendPacingActive = false;
+    // Queue depth at the moment of this snapshot, summed over the peers that
+    // currently have a pacer. Depth, not a cumulative total.
+    uint64_t pacerQueuedBytes = 0;
+    // Cumulative for the life of one pacer, and a pacer belongs to one transport
+    // generation, so these reset on every peer renegotiation: read them as "since
+    // the last rebuild", not as session totals.
+    uint64_t pacerOverflowPackets = 0;
+    // Failed send ATTEMPTS the pacers observed, summed. This is not
+    // videoSendFailures above and the two are not expected to agree: one attempt
+    // is one packet handed to a transport whose send threw, the pacer can count
+    // several per outgoing call, and its drain counts one with no outgoing call at
+    // all. See send_pacer.h.
+    uint64_t pacerSendFailures = 0;
 };
 
 struct ConnectionHealth {
@@ -112,6 +133,13 @@ struct ConnectionHealth {
     uint64_t alphaFramesDropped = 0;
     uint64_t alphaSendFailures = 0;
     uint64_t audioSendFailures = 0;
+    // Same two numbers and the same distinction as StreamMetrics above: the
+    // request, the effect, then the pacing queue's depth and its counters.
+    bool sendPacingEnabled = false;
+    bool sendPacingActive = false;
+    uint64_t pacerQueuedBytes = 0;
+    uint64_t pacerOverflowPackets = 0;
+    uint64_t pacerSendFailures = 0;
     double systemCpuPercent = -1.0;
     double systemMemoryPercent = -1.0;
     uint64_t systemMemoryUsedBytes = 0;
@@ -176,6 +204,20 @@ class VersusApp {
     bool goLive(const StartOptions &options);
     void stopLive();
 
+    // Turn send pacing on or off for the session. The request is stored first, so
+    // it survives this call; then every peer that already has a client is told,
+    // and peers created later inherit it through their PeerConfig. The pacer's
+    // rate is derived from the current video configuration, in kbps.
+    //
+    // Enabling is not a promise that packets are paced. A transport whose codec
+    // has no packetizer chain (VP9) installs nothing, so sendPacingEnabled()
+    // becomes true while sendPacingActive() -- and the matching metrics field --
+    // stays false. Diagnostics that say whether packets are being paced must read
+    // the effective one.
+    void setSendPacingEnabled(bool enabled);
+    // The stored request, not the effective state. See setSendPacingEnabled.
+    bool sendPacingEnabled() const;
+
     void setVideoConfig(const versus::video::EncoderConfig &config);
     void setAudioSourceMode(AudioSourceMode mode);
     void setIncludeMicrophone(bool enabled);
@@ -208,6 +250,12 @@ class VersusApp {
 
   private:
     friend class VersusAppTestAccess;
+    // The pacing fields of a newly built PeerConfig: the stored request and the
+    // rate derived from the encoder configuration the transport will run. Kept as
+    // one function so the one place that decides a fresh transport's pacing is
+    // also reachable without a live signaling session.
+    void applySendPacingToPeerConfig(webrtc::PeerConfig &config,
+                                     const video::EncoderConfig &encoderConfig) const;
     struct PeerSession;
     struct PendingDuplicateOfferRecheck;
     enum class DuplicateOfferRecheckDisposition;
@@ -534,6 +582,9 @@ class VersusApp {
     std::atomic<uint64_t> alphaFramesDropped_{0};
     std::atomic<uint64_t> alphaSendFailures_{0};
     std::atomic<uint64_t> audioSendFailures_{0};
+    // The requested send-pacing state. Stored before it is pushed anywhere so a
+    // peer created later inherits it from its PeerConfig rather than from a walk.
+    std::atomic<bool> sendPacingEnabled_{false};
     std::atomic<int> audioEncoderBitrateKbps_{192};
     std::atomic<int64_t> metricsStartMs_{0};
     std::atomic<int> lastSentWidth_{0};
