@@ -29,6 +29,7 @@ class TestPipelineDiag : public QObject {
     void testBytesOutMatchesPackedNv12();
     void testBytesOutMatchesUnpackedNv12();
     void testResidualViolationIsReported();
+    void testSlotWiringSetsTheObservedTotal();
     void testZeroFrameWindowStillReports();
     void testIdleSlotsAreDistinctFromFrames();
     void testDeliveredToPeersIsPerWindowDelta();
@@ -155,6 +156,68 @@ void TestPipelineDiag::testResidualViolationIsReported() {
     gap.sendUs = 2000;
     gap.totalUs = 24000;
     QVERIFY(!versus::diag::validate(gap, 16700));
+}
+
+// The gate above hands validate() a total by hand, so it cannot notice the
+// caller failing to supply one - which is exactly how the residual check went
+// dead in production while reporting violations=0. This one goes through the
+// wiring the encode loop actually uses.
+void TestPipelineDiag::testSlotWiringSetsTheObservedTotal() {
+    versus::diag::FramePhases f;
+    f.measured = true;
+    f.waitUs = 5000;
+    f.fuseUs = 10000;
+    f.encodeUs = 2000;
+    f.sendUs = 2000;
+    // The loop's wait started 24 ms ago. Phase sum is 19 ms, so 5 ms of the
+    // cycle is on no timer: a measured Frame record with no totalUs would let
+    // validate() pass by comparing the phase sum against itself.
+    versus::diag::prepareSlot(f,
+                              versus::diag::FramePhases::Slot::Frame,
+                              1'000'000,
+                              1'024'000,
+                              60,
+                              12000);
+    QCOMPARE(f.totalUs, int64_t(24000));
+    QCOMPARE(f.frameRate, 60);
+    QCOMPARE(f.bitrateKbps, 12000);
+    QVERIFY(f.totalUs > f.waitUs + f.fuseUs + f.encodeUs + f.sendUs);
+    QVERIFY(!versus::diag::validate(f, 16700));
+
+    // ...and record() carries that total, so a caller that skipped prepareSlot
+    // is visible as a zero rather than as a silent pass.
+    versus::diag::PipelineDiag d;
+    d.setReportIntervalUs(0);
+    d.record(f);
+    QCOMPARE(d.lastObservedTotalUs(), int64_t(24000));
+    QCOMPARE(d.unmeasuredFrameCount(), 0u);
+
+    // A measured frame that arrives with no total is reported rather than judged
+    // with a residual verdict that was never possible. This is the shape the
+    // production regression had: validate() returned true, violations stayed 0,
+    // and nothing in the line said the check had not run.
+    versus::diag::FramePhases untimed;
+    untimed.measured = true;
+    untimed.slot = versus::diag::FramePhases::Slot::Frame;
+    untimed.waitUs = 1000;
+    QCOMPARE(untimed.totalUs, int64_t(0));
+    QVERIFY(versus::diag::validate(untimed, 16700));  // the dead-check behaviour
+    d.record(untimed);
+    QCOMPARE(d.unmeasuredFrameCount(), 1u);
+    QVERIFY(has(d.report(), "unmeasured=1"));
+
+    // The other two kinds get the same interval, which is why the loop can now
+    // set it once for all three instead of only for the slots that could not
+    // encode.
+    versus::diag::FramePhases idle;
+    versus::diag::prepareSlot(idle,
+                              versus::diag::FramePhases::Slot::Idle,
+                              2'000'000,
+                              2'016'700,
+                              60,
+                              12000);
+    QCOMPARE(idle.totalUs, int64_t(16700));
+    QCOMPARE(idle.slot, versus::diag::FramePhases::Slot::Idle);
 }
 
 // A window in which nothing at all was recorded still reports. The loop going

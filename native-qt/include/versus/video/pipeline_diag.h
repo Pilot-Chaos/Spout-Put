@@ -52,9 +52,12 @@ struct FramePhases {
     // the window's averages with zeros and overwrite its settings with 0x0.
     bool measured = false;
     // Wall time this frame's cycle actually took, as the timed region measured
-    // it. This is the interval the phase sum is checked against: the loop owns
-    // wait and grace, the encode path owns fuse, encode and send, and this is
-    // the total both of them are part of.
+    // it: the loop measures it from the wait's start to the end of the encode,
+    // for an encoded frame and for a slot that encoded nothing. It is the
+    // interval the phase sum is checked against - the loop owns wait and grace,
+    // the encode path owns fuse, encode and send, and this is the total both of
+    // them are part of. A zero here means the caller did not measure the slot,
+    // which blinds the residual check, so the loop sets it on every record.
     int64_t totalUs = 0;
     // False when the loop replayed cachedVideoFrame_ instead of consuming a
     // freshly published one.
@@ -65,10 +68,6 @@ struct FramePhases {
     // tell the first from frame loss, and none of them from the loop stopping.
     enum class Slot { Frame, Idle, NoFrame };
     Slot slot = Slot::Frame;
-    // False when no video track was active, so the slot was idle. This is the
-    // discriminator the residual check reads: an idle slot legitimately sums
-    // below the interval because nothing was waiting on it.
-    bool trackActive = false;
     // BASE (unpacked) dimensions of the captured frame.
     int baseWidth = 0;
     int baseHeight = 0;
@@ -161,12 +160,34 @@ inline bool overranInterval(const FramePhases &frame, int64_t loopIntervalUs) {
     return loopIntervalUs > 0 && frame.fuseUs + frame.encodeUs > loopIntervalUs;
 }
 
+// Fills the fields a slot takes from its caller, and is the one place the
+// caller-side wiring can be exercised without an encoder or a live loop.
+//
+// `totalUs` is the whole point: it is the slot's real interval, and
+// validate()'s residual branch can only find untimed work by comparing the
+// phase sum against it. Leaving it at 0 makes observedUs collapse to the phase
+// sum, so the check returns true for a frame that spent 20 ms on nothing - a
+// check that cannot fail while reporting success. The encode path does not set
+// it; the loop does, for every kind, through here and through its lambda.
+inline void prepareSlot(FramePhases &frame,
+                        FramePhases::Slot slot,
+                        int64_t waitStartUs,
+                        int64_t nowUs,
+                        int frameRate,
+                        int bitrateKbps) {
+    frame.slot = slot;
+    frame.totalUs = nowUs - waitStartUs;
+    frame.frameRate = frameRate;
+    frame.bitrateKbps = bitrateKbps;
+}
+
 inline bool validate(const FramePhases &frame, int64_t loopIntervalUs) {
     // The size invariant checks bytesOut against the encoder's on-the-wire
     // geometry, which is the widened geometry when packing is on and the base
-    // geometry when it is off. Both sides descend from the app's own base
-    // dimensions, so agreement proves self-consistency and catches
-    // double-packing; it does NOT prove the encoder allocated a buffer of that
+    // geometry when it is off. `bytesOut` is derived from that same geometry, so
+    // agreement proves the app's own bookkeeping is self-consistent and nothing
+    // more: it cannot catch an encoder configured at a width this frame was not
+    // packed for, and it does NOT prove the encoder allocated a buffer of that
     // size. A real byte count needs the produced buffer, which lives at the
     // encoder's ingest site and is not visible from here.
     if (!validateBytes(frame.wireWidth, frame.wireHeight, frame.bytesOut)) {
@@ -188,10 +209,11 @@ inline bool validate(const FramePhases &frame, int64_t loopIntervalUs) {
     const int64_t toleranceUs = std::max<int64_t>(500, loopIntervalUs / 50);
     const int64_t phaseSumUs = frame.waitUs + frame.graceUs + frame.fuseUs +
                                frame.encodeUs + frame.sendUs;
-    // What one of the two can be trusted to cover: the phases themselves, or
-    // the timed region's own measurement of the cycle. An idle slot has no
-    // total and is covered by its phases, so it cannot be flagged for the wall
-    // time it was not working through.
+    // What the timed region can be trusted to cover, which is the larger of the
+    // phases themselves and the region's own measurement of the cycle. The only
+    // records that reach here are measured frames: PipelineDiag::record returns
+    // early for an idle slot and for a frame that never reached the phase block,
+    // so neither can be flagged for wall time it did not attribute.
     const int64_t observedUs = std::max(phaseSumUs, frame.totalUs);
     const int64_t attributedOverrunUs =
         std::max<int64_t>(0, frame.fuseUs + frame.encodeUs - loopIntervalUs);
@@ -251,6 +273,25 @@ class PipelineDiag {
         }
         ++slotCount_;
         ++frameCount_;
+        // The interval the residual check judges this frame by. Recorded so a
+        // gate can prove the caller supplied one: a record with totalUs left at
+        // 0 makes the check pass on a phase sum alone, which is how a missing
+        // caller-side assignment hides.
+        lastObservedTotalUs_ = frame.totalUs;
+        if (frame.totalUs <= 0) {
+            // validate() would report nothing wrong with this record, because a
+            // zero total collapses it to the phase sum. Say so instead of
+            // printing a residual verdict that was never made: this is the
+            // failure mode where the instrument looks like it checked.
+            ++unmeasuredFrames_;
+            spdlog::error(
+                "[PipelineDiag] frame recorded with no totalUs: the residual check "
+                "cannot judge it (phase sum={} fuse={} encode={})",
+                frame.waitUs + frame.graceUs + frame.fuseUs + frame.encodeUs +
+                    frame.sendUs,
+                frame.fuseUs,
+                frame.encodeUs);
+        }
         totalWaitUs_ += frame.waitUs;
         totalGraceUs_ += frame.graceUs;
         totalFuseUs_ += frame.fuseUs;
@@ -322,6 +363,10 @@ class PipelineDiag {
     }
 
     unsigned frameCount() const { return frameCount_; }
+    // Measured frames in the window that arrived without a total, for which the
+    // residual check could not run. A gate asserts this stays 0 for records the
+    // loop makes.
+    unsigned unmeasuredFrameCount() const { return unmeasuredFrames_; }
     // Slots in the window where the loop ran with no active video track, so
     // nothing could be encoded.
     unsigned idleSlotCount() const { return idleSlots_; }
@@ -331,7 +376,10 @@ class PipelineDiag {
     int64_t totalFuseUs() const { return totalFuseUs_; }
     int64_t maxEncodeUs() const { return maxEncodeUs_; }
     unsigned violations() const { return violations_; }
-
+    // The `totalUs` of the last frame accepted for measurement, which is the
+    // interval the residual check judged it by. Zero means the caller never
+    // supplied one, so the check had nothing to compare the phase sum against.
+    int64_t lastObservedTotalUs() const { return lastObservedTotalUs_; }
   private:
     std::string render(int64_t nowUs) const {
         const auto avg = [this](int64_t total) {
@@ -366,6 +414,10 @@ class PipelineDiag {
         line += " overrunFrames=" + std::to_string(overrunFrames_);
         line += " overrunPct=" + std::to_string(overrunPct);
         line += " violations=" + std::to_string(violations_);
+        // Frames whose residual check could not run because the caller supplied
+        // no total. It must be 0; anything else means violations= is not a
+        // verdict the instrument was in a position to give.
+        line += " unmeasured=" + std::to_string(unmeasuredFrames_);
         line += " deliveredToPeers=" + std::to_string(framesDeliveredToPeers_);
         line += " avgUs[wait=" + std::to_string(avg(totalWaitUs_));
         line += " grace=" + std::to_string(avg(totalGraceUs_));
@@ -399,6 +451,7 @@ class PipelineDiag {
         idleSlots_ = 0;
         noFrameSlots_ = 0;
         slotCount_ = 0;
+        unmeasuredFrames_ = 0;
         replayedFrames_ = 0;
         overrunFrames_ = 0;
         violations_ = 0;
@@ -447,6 +500,11 @@ class PipelineDiag {
     mutable int64_t maxCaptureToEncodeLagUs_ = 0;
     // Follows the configured frame rate, which can change mid-run.
     int64_t frameIntervalUs_ = 0;
+    // The last measured frame's own interval, for lastObservedTotalUs().
+    mutable int64_t lastObservedTotalUs_ = 0;
+    // Measured frames recorded without a totalUs, so no residual verdict was
+    // possible for them. Non-zero means the caller stopped supplying it.
+    mutable unsigned unmeasuredFrames_ = 0;
     int64_t reportIntervalUs_ = 5000000LL;
     mutable int64_t lastReportUs_ = detail::steadyNowUs();
     // The last slot's settings, so a window that recorded nothing still renders

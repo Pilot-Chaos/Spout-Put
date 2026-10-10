@@ -8193,20 +8193,21 @@ void VersusApp::startEncodeThread() {
                 if (!versus::diag::enabled()) {
                     return;
                 }
-                phases.slot = kind;
-                phases.trackActive = kind == versus::diag::FramePhases::Slot::Frame;
-                // For an encoded frame this is the encode path's own total; for
-                // a slot that encoded nothing the timed region is the slot
-                // itself, which is what is left to measure.
-                if (kind != versus::diag::FramePhases::Slot::Frame) {
-                    phases.totalUs =
-                        std::chrono::duration_cast<std::chrono::microseconds>(
-                            Clock::now().time_since_epoch())
-                            .count() -
-                        waitStartUs;
-                }
-                phases.frameRate = videoState.config.frameRate;
-                phases.bitrateKbps = videoState.config.bitrate;
+                // The slot's own interval, set for every kind, the encoded
+                // frame included: the residual check compares the phase sum
+                // against it, and a record that reached validate() without one
+                // would make that check unfailable. This overwrites the encode
+                // path's finer measurement of the same cycle - the two span the
+                // same wait-start to now, and wait/grace belong to the loop.
+                versus::diag::prepareSlot(
+                    phases,
+                    kind,
+                    waitStartUs,
+                    std::chrono::duration_cast<std::chrono::microseconds>(
+                        Clock::now().time_since_epoch())
+                        .count(),
+                    videoState.config.frameRate,
+                    videoState.config.bitrate);
                 // Per-window delta, not the app's running total: the diagnostic
                 // resets its own copy every window and must never reset the
                 // app's counter, so the subtraction happens here.
