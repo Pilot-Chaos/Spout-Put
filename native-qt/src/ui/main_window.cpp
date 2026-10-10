@@ -3464,7 +3464,7 @@ void MainWindow::syncCodecUiState() {
     if (sendPacingCheck_) {
         // WebRtcClient installs a pacer on every video chain except VP9, which
         // has no packetizer to attach one to. This mirrors that single gate
-        // exactly -- H.264, H.265 and AV1 all pace -- so the two layers cannot
+        // exactly -- H.264, H.265 and AV1 all pace -- so the two layers
         // cannot disagree about which codecs are paceable.
         const bool pacingSupported = selectedCodec != versus::video::VideoCodec::VP9;
         {
@@ -3474,7 +3474,12 @@ void MainWindow::syncCodecUiState() {
             QSignalBlocker blocker(sendPacingCheck_);
             sendPacingCheck_->setChecked(pacingSupported && sendPacingPreference_);
         }
-        sendPacingCheck_->setEnabled(configControlsEnabled_ && pacingSupported);
+        // Pacing follows codec support alone, deliberately exempt from the
+        // config-controls lock. Codec and resolution ARE locked for the whole
+        // live session because changing them mid-stream is disruptive; pacing
+        // is live-settable by design (the pacer is installed into the running
+        // chain), so an operator must be able to switch it on while streaming.
+        sendPacingCheck_->setEnabled(pacingSupported);
         sendPacingCheck_->setToolTip(pacingSupported
             ? sendPacingTooltip()
             : sendPacingUnsupportedTooltip());
@@ -3866,11 +3871,18 @@ void MainWindow::updateOperatorHealthUi(const versus::app::ConnectionHealth &hea
                 .arg(static_cast<qulonglong>(health.pacerOverflowPackets));
         }
         connectionIssueLabel_->setText(issueText);
+        // A non-zero unpaced count means the pacer gave up and released
+        // packets unpaced: a real degradation, so this line must not stay dim
+        // in that case. Gated on the effect flag so stale counters from an
+        // inactive pacer cannot colour it.
+        const bool pacerReleasedUnpaced =
+            health.sendPacingActive && health.pacerOverflowPackets > 0;
         const bool hasFailures = health.videoFramesDropped > 0 ||
                                  health.videoEncodeFailures > 0 ||
                                  health.videoEncodeTimeouts > 0 ||
                                  health.videoSendFailures > 0 ||
-                                 health.audioSendFailures > 0;
+                                 health.audioSendFailures > 0 ||
+                                 pacerReleasedUnpaced;
         connectionIssueLabel_->setStyleSheet(QString("color: %1;").arg(hasFailures ? COLOR_YELLOW : COLOR_TEXT_DIM));
     }
 }

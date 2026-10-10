@@ -303,7 +303,7 @@ private slots:
     void testAlphaPackingForcesNoBackgroundCompositing();
     void testSendPacingCheckboxExistsAndDefaultsOff();
     void testSendPacingCheckboxPersistsAcrossRestart();
-    void testSendPacingAvailabilityFollowsConfigControlsWithoutRequiringStop();
+    void testSendPacingIsExemptFromTheConfigControlsGate();
     void testTogglingSendPacingWithoutACoreDoesNotCrash();
     void testOperatorLabelMentionsThePacerOnlyWhenPacingIsInEffect();
     void testSendPacingDisabledForVp9WithAStatedReason();
@@ -2583,27 +2583,70 @@ void TestMainWindow::testSendPacingCheckboxPersistsAcrossRestart() {
     QVERIFY(sendPacing->isEnabled());
 }
 
-void TestMainWindow::testSendPacingAvailabilityFollowsConfigControlsWithoutRequiringStop() {
+void TestMainWindow::testSendPacingIsExemptFromTheConfigControlsGate() {
     auto *sendPacing = window_->findChild<QCheckBox *>("sendPacingCheck");
+    auto *codec = window_->findChild<QComboBox *>("codecSelect");
     QVERIFY(sendPacing != nullptr);
+    QVERIFY(codec != nullptr);
 
-    versus::ui::MainWindowTestAccess::setConfigControlsEnabled(*window_, false);
-    QVERIFY2(!sendPacing->isEnabled(),
-             "Locking the config controls must disable the send-pacing toggle too");
-
-    versus::ui::MainWindowTestAccess::setConfigControlsEnabled(*window_, true);
-    QVERIFY2(sendPacing->isEnabled(),
-             "Unlocking the config controls must re-enable the send-pacing toggle");
-
-    // The rule must follow the config lock alone. Enabling pacing mid-stream is
-    // the entire point of the feature, so a future "gate it on not-live" change
-    // has to fail here: with the config controls unlocked, a live session still
-    // offers the toggle.
+    // The exact state onGoLiveClicked() leaves behind: setConfigControlsEnabled(
+    // false) on the "Starting..." path and again once isLive_ is set. Codec and
+    // resolution controls lock for the whole live session because changing them
+    // mid-stream is disruptive; pacing is live-settable by design (Task 4
+    // installs a pacer into the running chain), so an operator must be able to
+    // turn it on while streaming. Inheriting the config lock here - the rule
+    // this case replaces - made the feature's headline use case unreachable.
     versus::ui::MainWindowTestAccess::setLive(*window_, true);
+    versus::ui::MainWindowTestAccess::setConfigControlsEnabled(*window_, false);
+
+    for (const QString &codecValue :
+         {QStringLiteral("h264"), QStringLiteral("h265"), QStringLiteral("av1")}) {
+        const int index = codec->findData(codecValue);
+        QVERIFY(index >= 0);
+        codec->setCurrentIndex(index);
+        QCoreApplication::processEvents();
+        QCOMPARE(codec->currentData().toString(), codecValue);
+        QVERIFY2(sendPacing->isEnabled(),
+                 qPrintable(QString("%1 is paced by WebRtcClient, so the toggle must stay "
+                                    "clickable while live with the config controls locked")
+                                .arg(codecValue)));
+    }
+
+    // Enabled-looking is not enough: the click must reach the handler while the
+    // session is live and the config controls are locked.
+    const bool wasChecked = sendPacing->isChecked();
+    sendPacing->click();
+    QCoreApplication::processEvents();
+    QVERIFY2(sendPacing->isChecked() != wasChecked,
+             "Clicking the toggle mid-stream must flip it, not silently no-op");
+    sendPacing->click();
+    QCoreApplication::processEvents();
+    QCOMPARE(sendPacing->isChecked(), wasChecked);
+
+    // The exemption is about the config lock alone and must not weaken the VP9
+    // rule: VP9 has no packetizer chain to attach a pacer to, so the toggle
+    // stays disabled for it even with the config controls unlocked.
     versus::ui::MainWindowTestAccess::setConfigControlsEnabled(*window_, true);
+    const int vp9Index = codec->findData(QStringLiteral("vp9"));
+    QVERIFY(vp9Index >= 0);
+    codec->setCurrentIndex(vp9Index);
+    QCoreApplication::processEvents();
+    QCOMPARE(codec->currentData().toString(), QStringLiteral("vp9"));
+    QVERIFY2(!sendPacing->isEnabled(),
+             "VP9 is never paced, so no exemption from the config lock can enable this toggle");
+
+    // And back on a paceable codec with the controls locked again - the live,
+    // locked state - it is clickable once more.
+    const int h264Index = codec->findData(QStringLiteral("h264"));
+    QVERIFY(h264Index >= 0);
+    codec->setCurrentIndex(h264Index);
+    versus::ui::MainWindowTestAccess::setConfigControlsEnabled(*window_, false);
+    QCoreApplication::processEvents();
     QVERIFY2(sendPacing->isEnabled(),
-             "Send pacing must not require the session to be stopped: switching it on mid-stream is the point");
+             "Returning to H.264 mid-stream must offer the toggle again");
+
     versus::ui::MainWindowTestAccess::setLive(*window_, false);
+    versus::ui::MainWindowTestAccess::setConfigControlsEnabled(*window_, true);
 }
 
 void TestMainWindow::testTogglingSendPacingWithoutACoreDoesNotCrash() {
@@ -2651,6 +2694,27 @@ void TestMainWindow::testOperatorLabelMentionsThePacerOnlyWhenPacingIsInEffect()
              qPrintable(QString("The queue depth must be the real one: %1").arg(pacedText)));
     QVERIFY2(pacedText.contains(QStringLiteral("3 unpaced")),
              qPrintable(QString("The overflow count must be the real one: %1").arg(pacedText)));
+    // A non-zero unpaced count means the pacer gave up and released packets
+    // unpaced - a real degradation, so the line must not stay dim. This is the
+    // same active-pacer state as the healthy case above except for the
+    // overflow, so the two colours must differ or the "N unpaced" number is
+    // visually indistinguishable from a healthy zero.
+    QVERIFY2(issueLabel->styleSheet().contains(QStringLiteral("#f0b84d")),
+             qPrintable(QString("Releasing packets unpaced must take the failure colour, not stay dim: %1")
+                            .arg(issueLabel->styleSheet())));
+
+    // The healthy active pacer, for contrast: no overflow, so no yellow.
+    versus::app::ConnectionHealth pacedHealthy;
+    pacedHealthy.sendPacingEnabled = true;
+    pacedHealthy.sendPacingActive = true;
+    pacedHealthy.pacerQueuedBytes = 4096;
+    pacedHealthy.pacerOverflowPackets = 0;
+    versus::ui::MainWindowTestAccess::updateHealth(*window_, pacedHealthy);
+    QVERIFY2(issueLabel->text().contains(QStringLiteral("Pacer:")),
+             "An active pacer with no overflow still reports its queue");
+    QVERIFY2(issueLabel->styleSheet().contains(QStringLiteral("#89a2ba")),
+             qPrintable(QString("A pacer that never gave up must not colour the line like a failure: %1")
+                            .arg(issueLabel->styleSheet())));
 }
 
 void TestMainWindow::testSendPacingDisabledForVp9WithAStatedReason() {
