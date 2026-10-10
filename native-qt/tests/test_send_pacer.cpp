@@ -9,6 +9,7 @@
 #include <utility>
 #include <vector>
 
+#include "versus/webrtc/pacing_policy.h"
 #include "versus/webrtc/send_pacer.h"
 
 namespace {
@@ -76,6 +77,7 @@ class TestSendPacer : public QObject {
     void testKbpsChangeTakesEffect();
     void testSendFailureInDrainIsCountedAndSwallowed();
     void testOverflowSendFailureIsCountedAndRethrows();
+    void testOverflowFailureRestoresTheBoundAndCountsEveryAttempt();
     void testDisableDiscardsBankedCredit();
     void testDefaultConstructedPacerIsEnabled();
 };
@@ -359,17 +361,18 @@ void TestSendPacer::testSendFailureInDrainIsCountedAndSwallowed() {
 
 // The overflow release is the one exception: it runs synchronously inside
 // `outgoing`, on the app's own thread, and an escaping exception is that thread's
-// only transport-failure signal. WebRtcClient::sendVideo ignores Track::send's
-// bool return and returns false only from its catch
-// (webrtc_client.cpp:1475-1480), which is what increments videoSendFailures_. If
-// the pacer swallowed here, a `Track is not open` throw would be invisible with
+// only transport-failure signal. WebRtcClient::sendVideo discards Track::send's
+// bool return, catches the throw and returns false (webrtc_client.cpp:1472-1480);
+// the app's caller counts that false in videoSendFailures_ (versus_app.cpp:7047).
+// If the pacer swallowed here, a `Track is not open` throw would be invisible with
 // pacing on and counted with pacing off -- the same failure reported or not
 // depending only on the switch. So it is counted here too, and then rethrown.
 //
-// At 1000 kbps the queue bound is 6250 bytes, so ten 1000-byte packets overflow:
-// packet 1 goes out, packet 2 throws, and the throw ends `outgoing`. The packet
-// is already out of the queue, so the remaining state is consistent, and the next
-// drain must still release from it.
+// At 1000 kbps the queue bound is 6250 bytes, so ten 1000-byte packets overflow
+// and the four oldest have to go. Packet 2 throws; the loop keeps going, releases
+// packets 3 and 4, and only then does `outgoing` rethrow -- so the packet is out
+// of the queue and the queue is back inside its bound when the exception unwinds,
+// and the next drain must still release from what is left.
 void TestSendPacer::testOverflowSendFailureIsCountedAndRethrows() {
     FakeTransport transport;
     versus::webrtc::SendPacer pacer(1000.0);
@@ -398,22 +401,91 @@ void TestSendPacer::testOverflowSendFailureIsCountedAndRethrows() {
 
     const auto overflowed = pacer.stats();
     QCOMPARE(overflowed.sendFailures, uint64_t{1});
-    QCOMPARE(overflowed.overflowPackets, uint64_t{2});
-    QCOMPARE(overflowed.queuedPackets, uint64_t{8});
-    QCOMPARE(overflowed.queuedBytes, uint64_t{8000});
+    QCOMPARE(overflowed.overflowPackets, uint64_t{4});
+    QCOMPARE(overflowed.queuedPackets, uint64_t{6});
+    QCOMPARE(overflowed.queuedBytes, uint64_t{6000});
     QCOMPARE(overflowed.droppedPackets, uint64_t{0});
-    QCOMPARE(transport.sequence(), QStringLiteral("1"));
+    QCOMPARE(transport.sequence(), QStringLiteral("1,3,4"));
     QVERIFY(messages.empty());
 
-    // The failed packet left the queue before it threw, so the drain that follows
-    // finds an intact queue: at 1000 kbps one interval is 625 bytes, so packet 3
-    // goes out as the permitted overshoot and packet 4 does not.
+    // The failed packet left the queue before it threw and the loop still finished,
+    // so the drain that follows finds an intact, in-bound queue: at 1000 kbps one
+    // interval is 625 bytes, so packet 5 goes out as the permitted overshoot and
+    // packet 6 does not.
     const auto start = Clock::now();
     pacer.drain(start + std::chrono::milliseconds(5));
 
-    QCOMPARE(transport.sequence(), QStringLiteral("1,3"));
-    QCOMPARE(pacer.stats().queuedPackets, uint64_t{7});
+    QCOMPARE(transport.sequence(), QStringLiteral("1,3,4,5"));
+    QCOMPARE(pacer.stats().queuedPackets, uint64_t{5});
     QCOMPARE(pacer.stats().sendFailures, uint64_t{1});
+}
+
+// A throwing overflow release has to do two things at once: report the transport
+// failure to the app, and leave the queue back inside its latency bound. A rethrow
+// from inside the loop does the first and abandons the second -- the loop stops at
+// the first throwing send with the queue still above its bound, so on a transport
+// that keeps failing every incoming call enqueues more than that one release takes
+// out and the queue grows. The bound is the whole safety argument for never
+// dropping a packet, so it cannot be traded away for the signal. The loop must
+// instead count each failed attempt, remember the first exception, run to
+// completion, and rethrow once afterwards.
+//
+// At 1000 kbps the bound is 125_000 B/s * 50 ms = 6250 bytes, so ten 1000-byte
+// packets are 3750 bytes over it and the four oldest have to leave. Markers 2 and
+// 4 both throw, which pins the counting as well: two failed attempts, one escaping
+// exception.
+void TestSendPacer::testOverflowFailureRestoresTheBoundAndCountsEveryAttempt() {
+    constexpr std::size_t kPacketBytes = 1000;
+    constexpr double kKbps = 1000.0;
+
+    FakeTransport transport;
+    versus::webrtc::SendPacer pacer(kKbps);
+    pacer.setEnabled(true);
+
+    rtc::message_callback send = [&transport](rtc::message_ptr message) {
+        const auto marker = static_cast<std::uint8_t>((*message)[0]);
+        if (marker == 2 || marker == 4)
+            throw std::runtime_error("transport refused the packet");
+        transport.markers.push_back(marker);
+        transport.bytes += message->size();
+    };
+
+    rtc::message_vector messages;
+    for (std::uint8_t marker = 1; marker <= 10; ++marker)
+        messages.push_back(payloadPacket(kPacketBytes, marker));
+
+    int escaped = 0;
+    try {
+        pacer.outgoing(messages, send);
+    } catch (const std::exception &) {
+        ++escaped;
+    }
+
+    const auto stats = pacer.stats();
+    const double bound = versus::webrtc::sendPacingMaxQueuedBytes(kKbps * 1000.0 / 8.0);
+
+    // The point of this case. A rethrow from inside the loop stops at marker 2 and
+    // leaves 8000 bytes / 8 packets queued, both above the 6250-byte bound; the
+    // deferred rethrow lets the loop finish and leaves 6000 bytes / 6 packets.
+    QVERIFY2(static_cast<double>(stats.queuedBytes) <= bound,
+             "the overflow loop must run to completion: a throwing release cannot leave the "
+             "queue above its latency bound");
+    QVERIFY2(static_cast<double>(stats.queuedPackets) <= static_cast<double>(bound) / kPacketBytes,
+             "the overflow loop must run to completion: a throwing release cannot leave the "
+             "queue above its latency bound");
+
+    // The app-level signal survives -- and it is one signal per outgoing call, not
+    // one per failed packet.
+    QCOMPARE(escaped, 1);
+    // Every failed attempt is counted, including the ones after the first.
+    QCOMPARE(stats.sendFailures, uint64_t{2});
+    // Every packet the loop released is counted, including the failed releases.
+    QCOMPARE(stats.overflowPackets, uint64_t{4});
+    QCOMPARE(stats.queuedPackets, uint64_t{6});
+    QCOMPARE(stats.queuedBytes, uint64_t{6000});
+    QCOMPARE(stats.droppedPackets, uint64_t{0});
+    QCOMPARE(transport.sequence(), QStringLiteral("1,3"));
+    QVERIFY(messages.empty());
 }
 
 // Disabling mid-stream discards the banked credit as well as the queue. Without

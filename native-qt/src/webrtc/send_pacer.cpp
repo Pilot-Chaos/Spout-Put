@@ -1,5 +1,6 @@
 #include "versus/webrtc/send_pacer.h"
 
+#include <exception>
 #include <utility>
 
 #include "versus/webrtc/pacing_policy.h"
@@ -43,28 +44,49 @@ void SendPacer::outgoing(rtc::message_vector &messages, const rtc::message_callb
     // Bounded queue: anything over the latency bound would only add delay, so the
     // oldest packets go out now, unpaced, rather than being dropped or delayed
     // further. Overflow is a smoothness cost, never a loss.
+    //
+    // This release runs synchronously inside `outgoing`, on the app's own thread,
+    // where an escaping exception is the only transport-failure signal there is:
+    // WebRtcClient::sendVideo discards Track::send's bool, catches the throw and
+    // returns false (webrtc_client.cpp:1472-1480), and the app's caller counts
+    // that false in videoSendFailures_ (versus_app.cpp:7047). So a failure here
+    // has to reach that caller.
+    //
+    // It has to reach it without abandoning this loop, though. A rethrow from
+    // inside the loop would stop at the first throwing send with the queue still
+    // above its bound, and on a transport that keeps failing every incoming call
+    // would enqueue more than that one release takes out, so the queue would grow
+    // without limit and the latency bound -- the whole safety argument for never
+    // dropping a packet -- would be gone. So count each failed attempt, remember
+    // the first exception, and let the loop finish bringing the queue back inside
+    // its bound; the exception is rethrown once, afterwards.
+    //
+    // drain and flush below deliberately do not rethrow; see
+    // sendCountingFailuresLocked.
     const double maxQueuedBytes =
         sendPacingMaxQueuedBytes(bytesPerSecond_.load(std::memory_order_relaxed));
+    std::exception_ptr firstFailure;
     while (!queue_.empty() && static_cast<double>(queuedBytes_) > maxQueuedBytes) {
         rtc::message_ptr message = std::move(queue_.front());
         queue_.pop_front();
         queuedBytes_ -= message->size();
         ++overflowPackets_;
-        // This release runs synchronously inside `outgoing`, on the app's own
-        // thread, where an escaping exception is the only transport-failure signal
-        // there is: WebRtcClient::sendVideo ignores Track::send's bool and returns
-        // false only from its catch (webrtc_client.cpp:1475-1480), which is what
-        // counts videoSendFailures_. So count the failure and let it continue out
-        // of `outgoing` -- the packet is already out of the queue and off the byte
-        // count, so the pacer's state is consistent either way. drain and flush
-        // below deliberately do not do this; see sendCountingFailuresLocked.
         try {
             send_(message);
         } catch (...) {
             ++sendFailures_;
-            throw;
+            if (!firstFailure)
+                firstFailure = std::current_exception();
         }
     }
+
+    // Exactly one exception leaves per call, whichever attempt failed first: the
+    // app-level counter that receives it counts one failed `outgoing` call, not
+    // one failure per packet, and the per-attempt count is already in
+    // sendFailures_. The packet that failed is already out of the queue and off
+    // the byte count, so the pacer's state is consistent as it unwinds.
+    if (firstFailure)
+        std::rethrow_exception(firstFailure);
 }
 
 void SendPacer::setEnabled(bool enabled) {
@@ -171,8 +193,8 @@ void SendPacer::sendCountingFailuresLocked(const rtc::message_ptr &message) {
         // would abandon the release half-done -- and releaseAllQueuedLocked runs
         // before enabled_ is cleared, so the pacer would be left reporting enabled
         // with a part-drained queue and stale credit. The overflow release inside
-        // `outgoing` is the one site with an app-level caller and rethrows; see
-        // there.
+        // `outgoing` is the one site with an app-level caller and rethrows (once,
+        // after its loop has restored the bound); see there.
         ++sendFailures_;
     }
 }
