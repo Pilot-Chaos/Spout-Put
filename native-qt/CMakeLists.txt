@@ -163,6 +163,7 @@ set(VERSUS_SOURCES
     src/signaling/vdo_signaling.cpp
     src/webrtc/webrtc_client.cpp
     src/webrtc/ice_config.cpp
+    src/webrtc/send_pacer.cpp
     src/video/camera_capture.cpp
     src/video/spout_capture.cpp
     src/video/window_capture.cpp
@@ -188,6 +189,7 @@ set(VERSUS_HEADERS
     include/versus/webrtc/webrtc_client.h
     include/versus/webrtc/ice_config.h
     include/versus/webrtc/pacing_policy.h
+    include/versus/webrtc/send_pacer.h
     include/versus/video/aspect_fit.h
     include/versus/video/camera_capture.h
     include/versus/video/spout_capture.h
@@ -378,6 +380,7 @@ if(VERSUS_BUILD_TESTS)
         src/signaling/vdo_signaling.cpp
         src/webrtc/webrtc_client.cpp
         src/webrtc/ice_config.cpp
+    src/webrtc/send_pacer.cpp
         src/video/camera_capture.cpp
         src/video/spout_capture.cpp
         src/video/window_capture.cpp
@@ -501,6 +504,13 @@ if(VERSUS_BUILD_TESTS)
     target_link_libraries(test_pacing_policy PRIVATE versus-lib Qt6::Test)
     add_test(NAME PacingPolicyTest COMMAND test_pacing_policy)
     versus_set_qt_test_environment(PacingPolicyTest)
+
+    # Gate: send-pacer queue, budget, overflow and failure accounting (no thread)
+    add_executable(test_send_pacer tests/test_send_pacer.cpp)
+    set_target_properties(test_send_pacer PROPERTIES AUTOMOC ON)
+    target_link_libraries(test_send_pacer PRIVATE versus-lib Qt6::Test)
+    add_test(NAME SendPacerTest COMMAND test_send_pacer)
+    versus_set_qt_test_environment(SendPacerTest)
 
     # Gate: Room Quality request/effect policy and runtime state integrity
     add_executable(test_room_quality_runtime tests/test_room_quality_runtime.cpp)

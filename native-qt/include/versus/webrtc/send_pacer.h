@@ -1,0 +1,99 @@
+#pragma once
+
+#include <atomic>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <mutex>
+
+#include <rtc/mediahandler.hpp>
+
+namespace versus::webrtc {
+
+// What the pacer reports about itself. The queue fields are current-depth
+// snapshots; every other field is a cumulative counter for the life of the pacer.
+struct SendPacerStats {
+    uint64_t queuedPackets = 0;
+    uint64_t queuedBytes = 0;
+    uint64_t releasedPackets = 0;
+    uint64_t overflowPackets = 0;  // released unpaced because the queue was at its bound
+    uint64_t droppedPackets = 0;   // must remain 0: the send pacer never drops
+    uint64_t sendFailures = 0;     // the send callback threw. This is the ONLY failure the
+                                   // pacer can observe: the library's chain callback is
+                                   // void(message_ptr) and discards transportSend's bool
+                                   // (impl/track.cpp:189-193).
+};
+
+// A bounded, never-dropping send pacer for one outgoing video media chain.
+//
+// Enabled, `outgoing` takes the packets out of the chain and into a FIFO queue;
+// `drain` releases them against a byte budget so that one encoder burst leaves as
+// several intervals' worth of packets. Disabled, `outgoing` forwards inline and
+// the pacer is as transparent as the chain it replaced.
+//
+// The pacer never drops a packet. When the queue would hold more than the latency
+// bound allows, the oldest packets are released immediately and unpaced and are
+// counted in SendPacerStats::overflowPackets. Overflow costs smoothness, never a
+// packet, and `droppedPackets` exists only to assert that it stays zero.
+//
+// `releasedPackets` counts packets released by the budget (drain) and by a
+// deliberate release (flush, disable); the overflow path counts only in
+// `overflowPackets`. The two are disjoint, so neither hides the other.
+//
+// Units: the public surface is kbps and the queue arithmetic in pacing_policy.h
+// is bytes per second. The one conversion between them happens in the constructor
+// and in setKbps; no other arithmetic here converts units.
+//
+// Threading: one mutex guards the queue, the credit and the stored send callback.
+// `enabled_` and `bytesPerSecond_` are atomics so a scheduler can read them, but
+// every mutation of them still happens under the mutex. `outgoing` runs on the
+// encode thread while a scheduler thread calls `drain`, and the send callback is
+// always invoked under the mutex.
+//
+// The pacer owns no thread and no timer: `drain` is public so a scheduler can
+// call it on its interval, and so a test can call it directly with no clock, no
+// scheduler and no sleep. A pacer starts enabled; the owner constructs one only
+// when it means to pace.
+class SendPacer final : public rtc::MediaHandler {
+  public:
+    explicit SendPacer(double kbps = 0.0);
+
+    void outgoing(rtc::message_vector &messages, const rtc::message_callback &send) override;
+
+    // Disabling releases the queue: the chain has already handed those packets
+    // over and nothing else will send them.
+    void setEnabled(bool enabled);
+    bool enabled() const;
+
+    void setKbps(double kbps);
+
+    // Release everything still queued, now and unpaced.
+    void flush();
+
+    void drain(std::chrono::steady_clock::time_point now);
+
+    SendPacerStats stats() const;
+
+  private:
+    // Caller holds the mutex.
+    void releaseAllQueuedLocked();
+    void sendCountingFailuresLocked(const rtc::message_ptr &message);
+
+    mutable std::mutex mutex_;
+    std::deque<rtc::message_ptr> queue_;
+    uint64_t queuedBytes_ = 0;
+    double creditBytes_ = 0.0;
+    std::chrono::steady_clock::time_point lastDrain_;
+    // The most recent chain callback, so drain/flush/disable can release without
+    // being handed one. Outlives the transport as a weak_ptr in the chain's own
+    // closure, so a stale copy is inert rather than dangerous.
+    rtc::message_callback send_;
+    std::atomic<bool> enabled_{true};
+    std::atomic<double> bytesPerSecond_{0.0};
+    uint64_t releasedPackets_ = 0;
+    uint64_t overflowPackets_ = 0;
+    uint64_t sendFailures_ = 0;
+};
+
+}  // namespace versus::webrtc
