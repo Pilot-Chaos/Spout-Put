@@ -1,9 +1,8 @@
 #include "versus/webrtc/send_pacer.h"
 
+#include <algorithm>
 #include <exception>
 #include <utility>
-
-#include "versus/webrtc/pacing_policy.h"
 
 namespace versus::webrtc {
 namespace {
@@ -196,6 +195,126 @@ void SendPacer::sendCountingFailuresLocked(const rtc::message_ptr &message) {
         // `outgoing` is the one site with an app-level caller and rethrows (once,
         // after its loop has restored the bound); see there.
         ++sendFailures_;
+    }
+}
+
+// --- PacerScheduler -------------------------------------------------------
+
+PacerScheduler::PacerScheduler(std::chrono::milliseconds interval)
+    : interval_(interval > std::chrono::milliseconds::zero() ? interval : kSendPacingInterval) {}
+
+PacerScheduler::~PacerScheduler() { stop(); }
+
+void PacerScheduler::add(const std::shared_ptr<SendPacer> &pacer) {
+    if (!pacer)
+        return;
+
+    // Registration is not ownership: the weak_ptr is the point, so a pacer that
+    // dies while registered is skipped rather than drained.
+    const std::lock_guard<std::mutex> lock(mutex_);
+    pacers_.push_back(pacer);
+}
+
+void PacerScheduler::remove(const SendPacer *pacer) {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    std::erase_if(pacers_, [pacer](const std::weak_ptr<SendPacer> &registered) {
+        const auto live = registered.lock();
+        return !live || live.get() == pacer;
+    });
+}
+
+void PacerScheduler::start() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (running_)
+        return;  // idempotent
+
+    // A fresh generation: stop() sets the flag, start() clears it. A plain
+    // std::thread cannot be restarted, so join the previous one first.
+    if (thread_.joinable())
+        thread_.join();
+
+    stopping_ = false;
+    running_ = true;
+    thread_ = std::thread([this] { run(); });
+}
+
+void PacerScheduler::stop() {
+    {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        stopping_ = true;
+        running_ = false;
+        wakeup_.notify_all();
+    }
+
+    // Joined outside the lock: the timer thread takes the lock at the top of
+    // every tick and after every wake, so holding it here would deadlock the
+    // join.
+    if (thread_.joinable())
+        thread_.join();
+}
+
+std::size_t PacerScheduler::pacerCount() const {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    // Counts the live (non-expired) entries without mutating the vector, so the
+    // query stays const; the expired ones are harmless and are pruned by the next
+    // tick.
+    return static_cast<std::size_t>(std::count_if(
+        pacers_.begin(), pacers_.end(),
+        [](const std::weak_ptr<SendPacer> &registered) { return !registered.expired(); }));
+}
+
+void PacerScheduler::run() {
+    std::unique_lock<std::mutex> lock(mutex_);
+    auto next = std::chrono::steady_clock::now() + interval_;
+
+    while (!stopping_) {
+        // wait_until on the predicate: a spurious wake re-checks the flag and
+        // waits out the remainder, and stop() cuts the wait short. No busy-wait,
+        // no fixed sleep_for.
+        if (wakeup_.wait_until(lock, next, [this] { return stopping_; }))
+            break;
+
+        lock.unlock();
+        drainRegistered();
+        lock.lock();
+
+        // Absolute deadlines, not `now + interval`: a slow tick must not push
+        // every later tick out by its own duration. Once the deadline is in the
+        // past this returns a time already gone, so the tick catches up rather
+        // than sleeping.
+        next += interval_;
+    }
+}
+
+void PacerScheduler::drainRegistered() {
+    // Snapshot under the registry mutex, drain outside it. See the class comment
+    // in the header for why the split is load-bearing.
+    std::vector<std::shared_ptr<SendPacer>> snapshot;
+    {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        std::erase_if(pacers_, [](const std::weak_ptr<SendPacer> &registered) {
+            return registered.expired();
+        });
+        snapshot.reserve(pacers_.size());
+        for (const auto &registered : pacers_) {
+            if (auto pacer = registered.lock())
+                snapshot.push_back(std::move(pacer));
+        }
+    }
+
+    const auto now = std::chrono::steady_clock::now();
+    for (const auto &pacer : snapshot) {
+        try {
+            // One clock read for the whole tick, so every pacer is credited from
+            // the same instant, and a slow drain cannot make a later pacer think
+            // its interval was longer than it was.
+            pacer->drain(now);
+        } catch (...) {
+            // Unreachable today: drain swallows its transport's exceptions. It
+            // must stay unreachable, because an exception escaping a std::thread
+            // calls std::terminate and kills the process. Catching here keeps a
+            // future change to drain from doing that.
+        }
     }
 }
 

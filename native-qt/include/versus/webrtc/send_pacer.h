@@ -2,12 +2,18 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <memory>
 #include <mutex>
+#include <thread>
+#include <vector>
 
 #include <rtc/mediahandler.hpp>
+
+#include "versus/webrtc/pacing_policy.h"
 
 namespace versus::webrtc {
 
@@ -18,15 +24,20 @@ struct SendPacerStats {
     uint64_t queuedBytes = 0;
     uint64_t releasedPackets = 0;  // released by the budget (drain) or by a deliberate
                                    // release (flush, disable); excludes overflowPackets
-    uint64_t overflowPackets = 0;  // released unpaced because the queue was at its bound,
-                                   // and NOT counted in releasedPackets: the two are
-                                   // disjoint, so released + overflow + queued is the
-                                   // number of packets the chain has handed over
+    uint64_t overflowPackets = 0;  // handed to the transport whose send threw, so these
+                                   // are NOT evidence of delivery; released unpaced
+                                   // because the queue was at its bound, and NOT
+                                   // counted in releasedPackets: the two are disjoint,
+                                   // so released + overflow + queued is the number of
+                                   // packets the chain has handed over
     uint64_t droppedPackets = 0;   // must remain 0: the send pacer never drops
-    uint64_t sendFailures = 0;     // the send callback threw. This is the ONLY failure the
-                                   // pacer can observe: the library's chain callback is
-                                   // void(message_ptr) and discards transportSend's bool
-                                   // (impl/track.cpp:189-193).
+    uint64_t sendFailures = 0;     // failed send *attempts*, not failed outgoing calls:
+                                   // a callback can throw once per packet released, so
+                                   // this can exceed one per outgoing call, and `drain`
+                                   // increments it with no outgoing call at all. This is
+                                   // the ONLY failure the pacer can observe: the
+                                   // library's chain callback is void(message_ptr) and
+                                   // discards transportSend's bool (impl/track.cpp:189-193).
 };
 
 // A bounded, never-dropping send pacer for one outgoing video media chain.
@@ -110,6 +121,76 @@ class SendPacer final : public rtc::MediaHandler {
     uint64_t releasedPackets_ = 0;
     uint64_t overflowPackets_ = 0;
     uint64_t sendFailures_ = 0;
+};
+
+// The one thread that ticks every registered pacer's `drain`.
+//
+// The pacer holds no clock of its own, so something has to call `drain` for the
+// budget to be spent; this class is that something, and it is the only thread in
+// the pacing layer. It is Qt-free like the rest of versus/webrtc: it owns a
+// std::thread, not a QTimer.
+//
+// Registration holds a weak_ptr. A pacer that is destroyed while registered
+// simply expires, and the tick skips it, so the scheduler can never call into a
+// pacer that no longer exists. The scheduler does not keep pacers alive.
+//
+// Each tick takes the registry mutex, copies the live pacers out, releases the
+// mutex and only then calls `drain`. `drain` runs the terminal send -- DTLS
+// encryption and a socket write -- under the pacer's own mutex, so it can block
+// for the length of that write. Draining under the registry mutex would make
+// every pacer wait behind the slowest one, and would hold this mutex across a
+// socket write; the snapshot is what keeps the interval a floor rather than a
+// promise. Handle no ordering as if ticks arrive on time.
+//
+// Exception safety: no exception may escape the timer thread, because an
+// unhandled exception in a std::thread calls std::terminate and takes the whole
+// process with it. `drain` swallows its transport's exceptions today, so this is
+// belt and braces: each call is wrapped so that a future change cannot turn a
+// transport hiccup into a crash. The cost of being wrong in the other direction
+// -- catching something that would have been fatal anyway -- is a missed
+// release, which the next tick repeats.
+//
+// Lifetime: the constructor starts nothing. A scheduler with no pacers costs a
+// mutex, a condition variable and a flag. `start()` is explicit and idempotent,
+// `add()` does not start anything, and `start()` after `stop()` works. `stop()`
+// is idempotent too, is safe before `start()`, and joins; the destructor calls it.
+// A join waits for the tick in flight, and a tick can be blocked in a socket
+// write, so neither returns until that write finishes. They never wait on the
+// interval, and they never detach: a detached thread outliving the scheduler
+// would read freed state, which is a far worse failure than a bounded wait.
+class PacerScheduler final {
+  public:
+    explicit PacerScheduler(std::chrono::milliseconds interval = kSendPacingInterval);
+    ~PacerScheduler();
+
+    PacerScheduler(const PacerScheduler &) = delete;
+    PacerScheduler &operator=(const PacerScheduler &) = delete;
+
+    void add(const std::shared_ptr<SendPacer> &pacer);
+    void remove(const SendPacer *pacer);
+
+    void start();
+    void stop();
+
+    // The number of live (non-expired) registrations. Expired entries do not
+    // count; they are dropped by the next tick rather than by this query, which
+    // is const and does not mutate the registry.
+    std::size_t pacerCount() const;
+
+  private:
+    void run();
+    // Called on the timer thread. Snapshot, release the mutex, then drain.
+    void drainRegistered();
+
+    // Never zero: a zero interval would make wait_until return at once and spin.
+    const std::chrono::milliseconds interval_;
+    mutable std::mutex mutex_;
+    std::condition_variable wakeup_;
+    std::vector<std::weak_ptr<SendPacer>> pacers_;
+    std::thread thread_;
+    // Guarded by mutex_; set by stop(), read by the timer thread.
+    bool stopping_ = false;
+    bool running_ = false;
 };
 
 }  // namespace versus::webrtc

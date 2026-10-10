@@ -80,6 +80,12 @@ class TestSendPacer : public QObject {
     void testOverflowFailureRestoresTheBoundAndCountsEveryAttempt();
     void testDisableDiscardsBankedCredit();
     void testDefaultConstructedPacerIsEnabled();
+    void testSchedulerDrainsRegisteredPacers();
+    void testStopIsIdempotentAndJoins();
+    void testRemovedPacerIsNoLongerDrained();
+    void testDestructorWithQueuedPacketsDoesNotHang();
+    void testSchedulerDoesNotKeepDestroyedPacersAlive();
+    void testSchedulerWithNoPacersIsClean();
 };
 
 // Pacing off has to be today's behaviour: the packets go out during outgoing, in
@@ -418,6 +424,9 @@ void TestSendPacer::testOverflowSendFailureIsCountedAndRethrows() {
     QCOMPARE(transport.sequence(), QStringLiteral("1,3,4,5"));
     QCOMPARE(pacer.stats().queuedPackets, uint64_t{5});
     QCOMPARE(pacer.stats().sendFailures, uint64_t{1});
+    // Four successful sends of 1000 bytes; the refused packet is counted as a
+    // packet and a failure but never as bytes.
+    QCOMPARE(transport.bytes, uint64_t{4000});
 }
 
 // A throwing overflow release has to do two things at once: report the transport
@@ -485,6 +494,10 @@ void TestSendPacer::testOverflowFailureRestoresTheBoundAndCountsEveryAttempt() {
     QCOMPARE(stats.queuedBytes, uint64_t{6000});
     QCOMPARE(stats.droppedPackets, uint64_t{0});
     QCOMPARE(transport.sequence(), QStringLiteral("1,3"));
+    // Bytes, not just markers: the two refused releases are counted as packets but
+    // contribute no bytes, so a pacer that credited a refused send with delivery
+    // would leave this at 4000.
+    QCOMPARE(transport.bytes, uint64_t{2000});
     QVERIFY(messages.empty());
 }
 
@@ -532,6 +545,235 @@ void TestSendPacer::testDisableDiscardsBankedCredit() {
 void TestSendPacer::testDefaultConstructedPacerIsEnabled() {
     versus::webrtc::SendPacer pacer;
     QVERIFY(pacer.enabled());
+}
+
+// How long stop() and the destructor are allowed to take before a test says so
+// instead of hanging: ctest's own timeout is minutes long, so a shutdown that
+// joins a thread which never wakes would otherwise sit there until the whole
+// suite is killed, with no case named. Ten intervals is 250 ms; the bound is a
+// non-zero allowance for a slow machine, not a performance claim. It cannot
+// rescue a genuinely deadlocked test (nothing runs during the join), but it turns
+// an unbounded hang into a named failure whenever shutdown merely overruns.
+constexpr qint64 kShutdownBoundMs = 250;
+
+// The scheduler exists for exactly this: a queued packet reaches the transport
+// without anyone calling drain by hand. The interval is 2 ms so ten intervals is
+// 20 ms, and the wait is generous enough that a correct thread passes on any
+// machine while a scheduler that never ticks still fails rather than being
+// excused.
+//
+// The assertion is the observable effect -- the packet left, counted as a paced
+// release -- not the timing. Nothing here asserts that a tick happened within an
+// interval: drain blocks for the duration of a socket write, so the interval is
+// a floor and the test must not turn it into a guarantee.
+//
+// The quiet window before start() is the other half: construction and add() must
+// not tick. A scheduler that started in its constructor would release the packet
+// during those 30 ms -- fifteen intervals -- and the first assertion below fails.
+void TestSendPacer::testSchedulerDrainsRegisteredPacers() {
+    FakeTransport transport;
+    auto pacer = std::make_shared<versus::webrtc::SendPacer>(8000.0);
+    pacer->setEnabled(true);
+
+    auto messages = messagesOf({{1000, 1}});
+    pacer->outgoing(messages, transport.callback());
+    QCOMPARE(pacer->stats().queuedPackets, uint64_t{1});
+
+    versus::webrtc::PacerScheduler scheduler(std::chrono::milliseconds(2));
+    scheduler.add(pacer);
+    QCOMPARE(scheduler.pacerCount(), std::size_t{1});
+
+    // Not started yet: nothing may have moved.
+    QTest::qWait(30);
+    QVERIFY(transport.markers.empty());
+    QCOMPARE(pacer->stats().releasedPackets, uint64_t{0});
+    QCOMPARE(pacer->stats().queuedPackets, uint64_t{1});
+
+    scheduler.start();  // idempotent: called more than once on purpose
+    scheduler.start();
+
+    QTRY_COMPARE_WITH_TIMEOUT(transport.sequence(), QStringLiteral("1"), 200);
+    QTRY_COMPARE_WITH_TIMEOUT(pacer->stats().releasedPackets, uint64_t{1}, 200);
+    QCOMPARE(pacer->stats().queuedPackets, uint64_t{0});
+
+    QElapsedTimer shutdown;
+    shutdown.start();
+    scheduler.stop();
+    QVERIFY2(shutdown.elapsed() < kShutdownBoundMs,
+             "stop() did not return promptly: the tick thread was not joined");
+}
+
+// stop() has to be safe to call twice, safe before start(), and safe while the
+// thread is blocked in its wait -- and it has to end the thread's work rather
+// than let it take one last tick.
+//
+// The pacer is queued *after* the thread has had time to enter its wait, so the
+// stop signal is what wakes it. A scheduler that drains once on its way out --
+// treating stop() as "drain now" rather than "shut down" -- releases the packet
+// there, and the count below catches it. The packet is safe to assert on in the
+// other direction too: at 1000 kbps exactly one interval of elapsed time earns
+// 625 bytes, not the 2000 the packet needs, so a correct thread releases nothing
+// in the single tick it is allowed before the stop.
+void TestSendPacer::testStopIsIdempotentAndJoins() {
+    versus::webrtc::PacerScheduler scheduler(std::chrono::milliseconds(5));
+
+    scheduler.stop();  // before start()
+    scheduler.start();
+    QTest::qWait(20);  // long enough for the thread to enter its wait
+    scheduler.stop();
+    scheduler.stop();
+    QElapsedTimer shutdown;
+    shutdown.start();
+    scheduler.stop();  // after the first stop, repeatedly
+    QVERIFY2(shutdown.elapsed() < kShutdownBoundMs,
+             "a repeated stop() did not return promptly: the tick thread was not joined");
+
+    // Now with a live pacer whose packet must survive the stop.
+    versus::webrtc::PacerScheduler running(std::chrono::milliseconds(5));
+    FakeTransport transport;
+    auto pacer = std::make_shared<versus::webrtc::SendPacer>(1000.0);
+    pacer->setEnabled(true);
+
+    running.start();
+    QTest::qWait(20);  // the thread is blocked in wait_until by now
+
+    auto messages = messagesOf({{2000, 1}});
+    pacer->outgoing(messages, transport.callback());
+    running.add(pacer);
+    running.stop();  // this is what wakes the thread; it must not drain
+
+    const auto stopped = pacer->stats();
+    QCOMPARE(stopped.releasedPackets, uint64_t{0});
+    QCOMPARE(stopped.queuedPackets, uint64_t{1});
+
+    // Ten intervals of quiet: longer than the interval itself, so a thread that
+    // is still running has every chance to drain the packet and fail this.
+    QTest::qWait(50);
+
+    const auto settled = pacer->stats();
+    QCOMPARE(settled.releasedPackets, uint64_t{0});
+    QCOMPARE(settled.queuedPackets, uint64_t{1});
+    QVERIFY(transport.markers.empty());
+}
+
+// remove() has to take the pacer out of the rotation. The scheduler is started
+// with the registration in place and then removed, and the wait afterwards is
+// several intervals long: if remove() missed the entry the thread would drain the
+// packet inside that window.
+void TestSendPacer::testRemovedPacerIsNoLongerDrained() {
+    versus::webrtc::PacerScheduler scheduler(std::chrono::milliseconds(2));
+    FakeTransport transport;
+    auto pacer = std::make_shared<versus::webrtc::SendPacer>(8000.0);
+    pacer->setEnabled(true);
+
+    auto messages = messagesOf({{1000, 1}});
+    pacer->outgoing(messages, transport.callback());
+
+    scheduler.add(pacer);
+    scheduler.remove(pacer.get());
+    QCOMPARE(scheduler.pacerCount(), std::size_t{0});
+
+    scheduler.start();
+    QTest::qWait(50);
+    scheduler.stop();
+
+    const auto stats = pacer->stats();
+    QCOMPARE(stats.releasedPackets, uint64_t{0});
+    QCOMPARE(stats.queuedPackets, uint64_t{1});
+    QVERIFY(transport.markers.empty());
+
+    // remove() of something that was never registered is a no-op.
+    scheduler.remove(pacer.get());
+    QCOMPARE(scheduler.pacerCount(), std::size_t{0});
+}
+
+// Destroying the scheduler must join its thread, and it must do so with a
+// non-empty queue: the destructor has to interrupt a thread that would otherwise
+// keep draining. "Did not hang" is "this test finished"; "did not keep draining"
+// is the unchanged queue and the empty transport after the scope closed, which
+// would be non-empty if the thread outlived the object.
+void TestSendPacer::testDestructorWithQueuedPacketsDoesNotHang() {
+    FakeTransport transport;
+    auto pacer = std::make_shared<versus::webrtc::SendPacer>(8000.0);
+    pacer->setEnabled(true);
+
+    auto messages = messagesOf({{1000, 1}, {1000, 2}});
+    pacer->outgoing(messages, transport.callback());
+    QCOMPARE(pacer->stats().queuedPackets, uint64_t{2});
+
+    QElapsedTimer shutdown;
+    shutdown.start();
+    {
+        versus::webrtc::PacerScheduler scheduler(std::chrono::milliseconds(2));
+        scheduler.add(pacer);
+        scheduler.start();
+    }  // destructor runs here, with the queue non-empty
+    const auto destroyMs = shutdown.elapsed();
+    QVERIFY2(destroyMs < kShutdownBoundMs,
+             "the destructor did not join its thread promptly with a non-empty queue");
+
+    const auto stats = pacer->stats();
+    QCOMPARE(stats.droppedPackets, uint64_t{0});
+    QCOMPARE(stats.queuedPackets + stats.releasedPackets + stats.overflowPackets, uint64_t{2});
+
+    // Nothing may still be draining. Any packet the thread released after the
+    // destructor returned would land in the transport during this window.
+    QTest::qWait(30);
+    QCOMPARE(pacer->stats().queuedPackets + pacer->stats().releasedPackets +
+                 pacer->stats().overflowPackets,
+             uint64_t{2});
+}
+
+// A pacer destroyed while registered must not be drained: the registry holds a
+// weak_ptr, so the entry expires with the pacer and the tick has nothing to call.
+// The pacer here dies before the scheduler does, and pacerCount() reports the
+// pruning. Without the weak_ptr the scheduler would hold the pacer alive and
+// drain a queue nobody owns.
+//
+// Honest limit: this case cannot fail against a scheduler that holds no
+// reference at all -- a no-op scheduler passes it -- so read it as a contract
+// test, not as proof of the weak_ptr. The property "the registry does not extend
+// a pacer's lifetime" is only observable while a tick holds the pacer, and no
+// counter survives the pacer's destruction to be asserted on. What it does catch
+// is a registry that owns its pacers (pacerCount() would stay at 1 and the dead
+// pacer would still be in the rotation) and a pacerCount() that reports expired
+// entries. The guard below only exists so that a failure sends the packet
+// instead of reading freed memory and taking the whole binary down.
+void TestSendPacer::testSchedulerDoesNotKeepDestroyedPacersAlive() {
+    FakeTransport transport;
+    versus::webrtc::PacerScheduler scheduler(std::chrono::milliseconds(2));
+    scheduler.start();
+
+    {
+        auto pacer = std::make_shared<versus::webrtc::SendPacer>(8000.0);
+        pacer->setEnabled(true);
+
+        auto messages = messagesOf({{1000, 1}});
+        pacer->outgoing(messages, transport.callback());
+        scheduler.add(pacer);
+        QCOMPARE(scheduler.pacerCount(), std::size_t{1});
+    }  // the only shared_ptr reference dies here
+
+    QTRY_COMPARE_WITH_TIMEOUT(scheduler.pacerCount(), std::size_t{0}, 200);
+    QTest::qWait(30);
+    QVERIFY(transport.markers.empty());  // nothing was drained after the pacer died
+
+    scheduler.stop();
+}
+
+// Nothing registered, nothing to drain, nothing to go wrong: start and stop still
+// have to be safe and must not spin up work that outlives them.
+void TestSendPacer::testSchedulerWithNoPacersIsClean() {
+    versus::webrtc::PacerScheduler scheduler(std::chrono::milliseconds(2));
+    QCOMPARE(scheduler.pacerCount(), std::size_t{0});
+
+    scheduler.start();
+    QTest::qWait(20);
+    QCOMPARE(scheduler.pacerCount(), std::size_t{0});
+
+    scheduler.stop();
+    scheduler.stop();
+    QCOMPARE(scheduler.pacerCount(), std::size_t{0});
 }
 
 QTEST_MAIN(TestSendPacer)
