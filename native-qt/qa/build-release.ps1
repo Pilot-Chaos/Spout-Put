@@ -89,6 +89,12 @@ function Resolve-RuntimeDll([string]$Name) {
         $roots += (Join-Path $env:VCINSTALLDIR "Redist\MSVC")
     }
     $roots += @(
+        # Visual Studio 18 keeps its redistributables under a bare version root,
+        # which the 2022 entries below never match. Same base names, same layout.
+        "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Redist\MSVC",
+        "C:\Program Files\Microsoft Visual Studio\18\Professional\VC\Redist\MSVC",
+        "C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Redist\MSVC",
+        "C:\Program Files\Microsoft Visual Studio\18\BuildTools\VC\Redist\MSVC",
         "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Redist\MSVC",
         "C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Redist\MSVC",
         "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Redist\MSVC",
@@ -560,6 +566,14 @@ if ($ffmpegManifest) {
     $notes += "- FFmpeg LGPL shared bundle ($($ffmpegManifest.ffmpeg_version))"
     $notes += "- FFmpeg source/build info archive: $artifactPrefix-$Version-ffmpeg-source-info.zip"
 }
+$notes += ""
+$notes += "Running this build on a remote machine"
+$notes += "- Run game-capture-setup.exe as administrator: it installs to Program Files"
+$notes += "  and adds one inbound UDP firewall rule for direct viewer connections."
+$notes += "- Setup replaces an existing install: it runs the previous uninstaller and"
+$notes += "  stops a running game-capture.exe, so close the app before starting setup."
+$notes += "- When packed-bitrate auto-scale is on, read the applied bitrate from the log"
+$notes += "  or diagnostics, not the configured field."
 
 Set-Content -Path (Join-Path $stageDir "RELEASE-NOTES.txt") -Value $notes -Encoding UTF8
 

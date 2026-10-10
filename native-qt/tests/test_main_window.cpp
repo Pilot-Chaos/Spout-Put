@@ -22,6 +22,7 @@
 
 #include <algorithm>
 
+#include "versus/app/versus_app.h"
 #include "versus/ui/main_window.h"
 #include "versus/ui/window_list_widget.h"
 #include "versus/ui/stats_panel.h"
@@ -308,6 +309,7 @@ private slots:
     void testSendPacingCheckboxExistsAndDefaultsOff();
     void testSendPacingQueueBoundControlExistsAndDefaultsToTodaysValue();
     void testSendPacingQueueBoundControlFollowsCodecSupport();
+    void testSendPacingQueueBoundControlReachesTheEngine();
     void testSendPacingCheckboxPersistsAcrossRestart();
     void testSendPacingIsExemptFromTheConfigControlsGate();
     void testTogglingSendPacingWithoutACoreDoesNotCrash();
@@ -2623,6 +2625,36 @@ void TestMainWindow::testSendPacingQueueBoundControlFollowsCodecSupport() {
     codec->setCurrentIndex(h264Index);
     QCoreApplication::processEvents();
     QVERIFY2(bound->isEnabled(), "A paceable codec must offer the latency bound");
+}
+
+void TestMainWindow::testSendPacingQueueBoundControlReachesTheEngine() {
+    // Every other case in this file builds the window with a null core, so the
+    // spin box's own `connect` is the one link nothing has ever exercised: the
+    // control would save the new bound and the engine would never hear it, and
+    // no assertion would fail. So this one builds a real core and reads the
+    // bound back off the app.
+    versus::app::VersusApp core;
+
+    // 150 ms is neither the default nor the spin box's minimum, so a wiring bug
+    // that pushed a constant would not land on it by accident.
+    const int requested = 150;
+    QVERIFY(requested != static_cast<int>(versus::webrtc::kSendPacingMaxQueueSeconds * 1000.0));
+
+    auto *window = new versus::ui::MainWindow(&core);
+    auto *bound = window->findChild<QSpinBox *>("sendPacingQueueSpin");
+    QVERIFY(bound != nullptr);
+
+    bound->setValue(requested);
+    QCoreApplication::processEvents();
+    QCOMPARE(core.sendPacingMaxQueueMs(), requested);
+
+    // And the reverse direction cannot be a stub that always returns the
+    // request: a second, different value has to arrive too.
+    bound->setValue(requested + 25);
+    QCoreApplication::processEvents();
+    QCOMPARE(core.sendPacingMaxQueueMs(), requested + 25);
+
+    delete window;
 }
 
 void TestMainWindow::testSendPacingCheckboxPersistsAcrossRestart() {
