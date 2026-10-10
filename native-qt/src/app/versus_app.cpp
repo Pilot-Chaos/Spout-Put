@@ -6534,10 +6534,16 @@ bool VersusApp::packAlphaFrameForHq(const video::CapturedFrame &frame) {
         // of the same arithmetic - two copies of one algorithm can drift
         // silently, which is how a chroma defect survived a green gate here.
         //
-        // The scratch and its two swaps keep this path allocation-free the way
-        // the rest of the frame path is: `CapturedFrame` owns a vector, so
-        // lending it the storage for the pack and taking it back costs pointer
-        // swaps rather than an 8 MB copy per frame.
+        // This is NOT a borrowed buffer, which is why nothing here can dangle:
+        // std::vector::swap TRANSFERS ownership, so at every instant exactly one
+        // of the two vectors owns the storage, and both owners are locals - the
+        // thread_local scratch and `scaled`, whose lifetime is this block. No
+        // path retains the scaled frame: packToNv12 copies the bytes out through
+        // UpdateSubresource (gpu_alpha_packer.cpp:694) before returning, and
+        // fuseToPackedNv12 is a pure function over the pointers it is handed. The
+        // second swap hands the storage back for the next frame; an early return
+        // that skipped it would leave the scratch empty and the storage freed
+        // with `scaled` - a reallocation next frame, never a stale read.
         static thread_local std::vector<uint8_t> scaledBase;
         scaledBase.resize(static_cast<std::size_t>(outputBaseWidth) *
                           static_cast<std::size_t>(outputBaseHeight) * 4u);
