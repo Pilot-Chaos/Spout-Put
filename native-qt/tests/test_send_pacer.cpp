@@ -891,28 +891,49 @@ void TestSendPacer::testRemovedPacerIsNoLongerDrained() {
 // keep draining. "Did not hang" is "this test finished"; "did not keep draining"
 // is the unchanged queue and the empty transport after the scope closed, which
 // would be non-empty if the thread outlived the object.
+//
+// A non-empty queue at the destructor is NOT automatic, and getting it wrong makes
+// the whole case vacuous: a tick credits up to one `kSendPacingInterval` of bytes, so
+// at a high rate a single tick releases the entire backlog and the destructor then
+// runs against an empty queue -- where "nothing drained afterwards" cannot fail,
+// because there is nothing left to drain. The rate here is therefore the floor
+// (125 kB/s, so 625 B per 5 ms credit cap -- less than one 1000-byte packet) and the
+// tick interval is 20 ms: one tick can release at most one packet, and the bounded
+// backlog only empties after several ticks. The explicit non-empty assertion below is
+// what keeps this from silently regressing to the vacuous version.
 void TestSendPacer::testDestructorWithQueuedPacketsDoesNotHang() {
     FakeTransport transport;
-    auto pacer = std::make_shared<versus::webrtc::SendPacer>(8000.0);
+    auto pacer = std::make_shared<versus::webrtc::SendPacer>(1000.0);
     pacer->setEnabled(true);
 
-    auto messages = messagesOf({{1000, 1}, {1000, 2}});
+    // Seven 1000-byte packets at the floor rate: the bound is 6250 B, so one is
+    // released immediately as overflow and six stay queued.
+    auto messages = messagesOf({{1000, 1}, {1000, 2}, {1000, 3}, {1000, 4},
+                                {1000, 5}, {1000, 6}, {1000, 7}});
     pacer->outgoing(messages, transport.callback());
-    QCOMPARE(pacer->stats().queuedPackets, uint64_t{2});
+    verifyPacketsConserved(pacer->stats(), 7, "seven packets handed over");
 
     QElapsedTimer shutdown;
     shutdown.start();
     {
-        versus::webrtc::PacerScheduler scheduler(std::chrono::milliseconds(2));
+        versus::webrtc::PacerScheduler scheduler(std::chrono::milliseconds(20));
         scheduler.add(pacer);
         scheduler.start();
 
-        // The thread really is running before the destructor: 30 ms is fifteen
-        // intervals, so at least one tick fetches this pacer. Without this the bound
-        // below would pass on a scheduler whose start() never created a thread at
-        // all, and the assertion would be about nothing.
+        // The thread really is running before the destructor: this returns once a tick
+        // has released something. Without it the bound below would pass on a scheduler
+        // whose start() never created a thread at all, and the assertion would be about
+        // nothing.
         QVERIFY2(QTest::qWaitFor([&pacer] { return pacer->stats().releasedPackets > 0; }, 500),
                  "the destructor case never got a live tick, so it proves no join");
+
+        // The case is only about teardown if there is still something to strand. One
+        // tick spends 625 B of credit against 1000-byte packets, so five of the six
+        // remain. This is the assertion that fails if a change lets a single tick empty
+        // the backlog -- and it is what makes the checks after the scope meaningful
+        // rather than vacuous.
+        QVERIFY2(pacer->stats().queuedPackets > 0,
+                 "the destructor case has an empty queue, so it proves nothing about teardown");
 
         // Measured across the destructor only: the liveness wait above is the test's
         // own and must not be charged to shutdown.
@@ -923,21 +944,21 @@ void TestSendPacer::testDestructorWithQueuedPacketsDoesNotHang() {
              "the destructor did not join its thread promptly with a non-empty queue");
 
     const auto stats = pacer->stats();
-    verifyPacketsConserved(stats, 2, "destructor with two queued packets");
+    verifyPacketsConserved(stats, 7, "destructor with a queued backlog");
 
-    // Nothing may still be draining. Any packet the thread released after the
-    // destructor returned would land in the transport during this window, and a
-    // released packet is visible in the transport markers -- which the conservation
-    // sum alone cannot show, because it is invariant under a release. So this
-    // asserts the transport did not grow and the released count did not move.
+    // Nothing may still be draining. A packet released after the destructor returned
+    // would land in the transport during this window, and the window spans three tick
+    // intervals so a thread that survived the destructor gets several chances to do it.
+    // `releasedPackets` moving is the signal; the conservation sum alone cannot show
+    // it, because it is invariant under a release.
     const auto markersAtDestroy = transport.markers.size();
     const auto releasedAtDestroy = pacer->stats().releasedPackets;
-    QTest::qWait(30);
+    QTest::qWait(60);
 
     const auto after = pacer->stats();
     QCOMPARE(transport.markers.size(), markersAtDestroy);
     QCOMPARE(after.releasedPackets, releasedAtDestroy);
-    verifyPacketsConserved(after, 2, "nothing drained after the destructor returned");
+    verifyPacketsConserved(after, 7, "nothing drained after the destructor returned");
 }
 
 // A pacer destroyed while registered must not be drained: the registry holds a
