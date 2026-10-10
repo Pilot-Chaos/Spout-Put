@@ -128,14 +128,35 @@ class WebRtcClient {
     // call says otherwise; turning it off releases everything still queued rather
     // than stranding it, so mid-stream disable never costs a packet.
     //
+    // Enabling is not just a flag flip: if the current transport was built while
+    // pacing was off it has no pacer, and this call installs one into the live
+    // video chain through the same path a paced track build uses, under the
+    // chain's own lock. An enable therefore takes effect immediately rather than
+    // at the next renegotiation.
+    //
     // The stored state is inherited by transports built later, so a renegotiation
     // keeps pacing; a pacer is only ever installed on a codec that has a
-    // packetizer, which excludes VP9. A kbps argument of zero or less keeps the
-    // rate that is already configured.
+    // packetizer, which excludes VP9 -- there an enable installs nothing and
+    // sendPacingActive() stays false while the stored intent is true. A kbps
+    // argument of zero or less keeps the rate that is already configured.
     void setSendPacingEnabled(bool enabled, int kbps);
+    // The stored intent: what PeerConfig::enableSendPacing or the last
+    // setSendPacingEnabled call asked for. It stays true across a transport
+    // rebuilt for a codec that refuses pacing.
     bool sendPacingEnabled() const;
+    // The effective state: true only when the current transport actually carries
+    // an enabled pacer, i.e. pacing is genuinely in effect. It differs from
+    // sendPacingEnabled() exactly when the codec refuses pacing -- on a VP9
+    // transport the intent is true and this is false. Diagnostics that report
+    // whether packets are being paced must read this one.
+    bool sendPacingActive() const;
     // Depth and counters with the video and alpha pacers summed. Zeros when the
     // current transport has no pacer, and always zeros while pacing is off.
+    //
+    // Each counter is cumulative for the life of one pacer, and the pacers belong
+    // to a transport generation, so these totals reset on every renegotiation: a
+    // rebuilt transport gets a fresh pacer and the retired one's counters are
+    // destroyed with its transport. They are not totals for the client's lifetime.
     SendPacerStats sendPacingStats() const;
 
     bool sendVideo(const EncodedVideoPacket &packet);

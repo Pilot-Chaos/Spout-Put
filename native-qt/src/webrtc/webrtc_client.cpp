@@ -215,9 +215,11 @@ struct WebRtcClient::Impl : std::enable_shared_from_this<WebRtcClient::Impl> {
             // Release the paced backlog before anything the release touches is
             // torn down. `drain` holds the pacer's mutex across the chain's
             // terminal send and disabling takes that same mutex, so once this
-            // returns the queue is empty and no further packet can leave this
-            // transport's chain. Disabling releases rather than discards: teardown
-            // strands nothing.
+            // returns the queue has been drained and the pacer adds no further
+            // delay. Disabled, `outgoing` forwards inline again -- the pre-existing
+            // path through the chain -- which is the correct behaviour rather than
+            // a leak. Disabling releases rather than discards: teardown strands
+            // nothing.
             try {
                 if (videoPacer) videoPacer->setEnabled(false);
                 if (alphaPacer) alphaPacer->setEnabled(false);
@@ -1723,14 +1725,32 @@ void WebRtcClient::setSendPacingEnabled(bool enabled, int kbps) {
     // disabled by its close(), and a transport built later reads the atomics set
     // above, so there is nothing else to walk.
     auto target = impl_->transportSnapshot();
-    if (!target) return;
+    if (!target || !impl_->isCurrentTransport(target)) return;
 
     std::shared_ptr<SendPacer> video;
-    std::shared_ptr<SendPacer> alpha;
     {
+        // Enabling must install, not merely flip a flag. A transport built while
+        // pacing was off has no pacer at all, so without this the client would
+        // report pacing on -- and sendPacingEnabled() would say true -- while the
+        // chain paced nothing until the next renegotiation. The install goes
+        // through appendPacerIfEnabled, the same single creation path a paced
+        // track build uses, so the append-last position and the codec gate stay in
+        // one place: a VP9 chain still installs nothing.
+        //
+        // videoSendMutex is the chain's lock. sendVideo walks the chain under it,
+        // and chainMediaHandler mutates the chain without a lock of its own
+        // (MediaHandler::addToChain -> last()->setNext(...)), so an install taken
+        // without it would race a concurrent send. The scheduler thread is not a
+        // concern here: it never walks the chain, it calls the terminal callback
+        // the pacer stored, so this mutex is the right and sufficient lock.
         std::lock_guard<std::mutex> lock(target->videoSendMutex);
+        if (enabled && !target->videoPacer && target->videoTrack) {
+            target->videoPacer =
+                impl_->appendPacerIfEnabled(target->videoTrack, target->videoCodec);
+        }
         video = target->videoPacer;
     }
+    std::shared_ptr<SendPacer> alpha;
     {
         std::lock_guard<std::mutex> lock(target->alphaVideoSendMutex);
         alpha = target->alphaPacer;
@@ -1753,6 +1773,24 @@ void WebRtcClient::setSendPacingEnabled(bool enabled, int kbps) {
 
 bool WebRtcClient::sendPacingEnabled() const {
     return impl_->sendPacingEnabled_.load(std::memory_order_acquire);
+}
+
+bool WebRtcClient::sendPacingActive() const {
+    // The effective state, as opposed to the stored intent sendPacingEnabled()
+    // reports. It is true only when this transport really carries an enabled
+    // pacer, so a VP9 transport -- where the codec gate declines to install --
+    // reports intent true and this false rather than claiming pacing it does not do.
+    auto target = impl_->transportSnapshot();
+    if (!target || !impl_->isCurrentTransport(target)) return false;
+    {
+        std::lock_guard<std::mutex> lock(target->videoSendMutex);
+        if (target->videoPacer && target->videoPacer->enabled()) return true;
+    }
+    {
+        std::lock_guard<std::mutex> lock(target->alphaVideoSendMutex);
+        if (target->alphaPacer && target->alphaPacer->enabled()) return true;
+    }
+    return false;
 }
 
 SendPacerStats WebRtcClient::sendPacingStats() const {

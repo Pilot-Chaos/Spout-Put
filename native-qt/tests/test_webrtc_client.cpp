@@ -957,6 +957,9 @@ class TestWebRtcClient : public QObject {
     void testPacingOffIsTheCurrentBehaviour();
     void testTeardownWithQueuedPacketsDoesNotStrand();
     void testSendPacingIsNotInstalledForVp9();
+    void testMidStreamEnableInstallsPacerOnCurrentTransport();
+    void testMidStreamEnableOnVp9InstallsNothing();
+    void testMidStreamEnableReportsIntentAndEffect();
     void testSharedBitrateDoesNotSuspendCurrentRoute();
     void testAlphaCapabilityRequiresExactPluginField_data();
     void testAlphaCapabilityRequiresExactPluginField();
@@ -1473,6 +1476,8 @@ void TestWebRtcClient::testSendPacingLeavesAudioUnpaced() {
     // its own it cannot see a pacer someone added to the audio chain: there is no
     // audio pacer field to become non-null. The chain walk is what makes "never
     // pace audio" observable, and both are asserted.
+    QVERIFY2(client.hasConfiguredAudioTrack(),
+             "No audio chain was configured, so the chain walk below proves nothing");
     QCOMPARE(Access::pacerCount(client), std::size_t{1});
     QVERIFY2(!Access::audioChainContainsPacer(client),
              "The audio chain gained a pacer: audio must never be paced");
@@ -1644,6 +1649,94 @@ void TestWebRtcClient::testSendPacingIsNotInstalledForVp9() {
         QVERIFY2(!Access::videoChainEndsWithPacer(client),
                  "A transport rebuilt for VP9 still carries the pacer");
 
+        client.shutdown();
+    }
+}
+
+void TestWebRtcClient::testMidStreamEnableInstallsPacerOnCurrentTransport() {
+    using Access = versus::webrtc::WebRtcClientTestAccess;
+    versus::webrtc::WebRtcClient client;
+    // Built with pacing off, so the transport really has no pacer and the enable
+    // below is the only thing that can install one. No negotiation is needed: the
+    // chain exists as soon as the track does, and the install is a chain mutation,
+    // not a transport operation.
+    QVERIFY(client.initialize(pacingPeerConfig(false)));
+    QVERIFY(client.ensureMediaTracks(true, false, false).changed);
+    QCOMPARE(Access::pacerCount(client), std::size_t{0});
+    QVERIFY(!Access::videoChainEndsWithPacer(client));
+
+    client.setSendPacingEnabled(true, 15000);
+
+    QVERIFY2(client.sendPacingEnabled(), "The enable did not take");
+    QVERIFY2(Access::pacerCount(client) == std::size_t{1},
+             "Enabling mid-stream did not install a pacer on the live transport");
+    QVERIFY2(Access::videoPacerEnabled(client),
+             "The installed pacer is not enabled");
+    QVERIFY2(Access::videoChainEndsWithPacer(client),
+             "The installed pacer is not the single tail of the video media chain");
+
+    client.shutdown();
+}
+
+void TestWebRtcClient::testMidStreamEnableOnVp9InstallsNothing() {
+    using Access = versus::webrtc::WebRtcClientTestAccess;
+    versus::webrtc::WebRtcClient client;
+    auto config = pacingPeerConfig(false);
+    config.videoCodec = versus::webrtc::PeerConfig::VideoCodec::VP9;
+    config.enableAlphaTrack = true;
+    QVERIFY(client.initialize(config));
+    QVERIFY(client.ensureMediaTracks(true, true, true).changed);
+    QCOMPARE(Access::pacerCount(client), std::size_t{0});
+
+    client.setSendPacingEnabled(true, 15000);
+
+    // The codec gate still governs the install: a VP9 chain has no packetizer and
+    // is never paced, even when the enable arrives mid-stream.
+    QVERIFY(client.sendPacingEnabled());
+    QCOMPARE(Access::pacerCount(client), std::size_t{0});
+    QVERIFY2(!Access::videoChainEndsWithPacer(client),
+             "A mid-stream enable paced a VP9 chain");
+    QVERIFY2(!Access::audioChainContainsPacer(client),
+             "The audio chain gained a pacer in the mid-stream VP9 case");
+    QVERIFY2(!Access::alphaChainContainsPacer(client),
+             "The VP9 alpha chain gained a pacer in the mid-stream case");
+
+    client.shutdown();
+}
+
+void TestWebRtcClient::testMidStreamEnableReportsIntentAndEffect() {
+    using Access = versus::webrtc::WebRtcClientTestAccess;
+    {
+        // H264: an enable installs, so the stored intent and the effective state
+        // agree. sendPacingActive() is what a diagnostics reader must use to say
+        // "packets are being paced".
+        versus::webrtc::WebRtcClient client;
+        QVERIFY(client.initialize(pacingPeerConfig(false)));
+        QVERIFY(client.ensureMediaTracks(true, false, false).changed);
+
+        client.setSendPacingEnabled(true, 15000);
+
+        QVERIFY2(client.sendPacingEnabled(), "The H264 enable lost its stored intent");
+        QVERIFY2(client.sendPacingActive(),
+                 "The H264 transport installed no pacer, so pacing is not in effect");
+        client.shutdown();
+    }
+    {
+        // VP9: the codec gate rightly installs nothing, so the intent is true and
+        // the effective state is false. This is the pair that stops a diagnostics
+        // surface from reporting pacing that is not happening.
+        versus::webrtc::WebRtcClient client;
+        auto config = pacingPeerConfig(false);
+        config.videoCodec = versus::webrtc::PeerConfig::VideoCodec::VP9;
+        QVERIFY(client.initialize(config));
+        QVERIFY(client.ensureMediaTracks(true, false, false).changed);
+
+        client.setSendPacingEnabled(true, 15000);
+
+        QVERIFY2(client.sendPacingEnabled(), "The VP9 enable lost its stored intent");
+        QVERIFY2(!client.sendPacingActive(),
+                 "A VP9 transport claims pacing is in effect while nothing is paced");
+        QCOMPARE(Access::pacerCount(client), std::size_t{0});
         client.shutdown();
     }
 }
