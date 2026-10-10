@@ -1295,6 +1295,13 @@ void VersusApp::setVideoConfig(const versus::video::EncoderConfig &config) {
         enteredCodecUnavailable,
         committedCodec,
         committedGeneration});
+    // The pacer's budget is derived from the bitrate that was just committed, so
+    // it has to be re-pushed: a rate left below the encoder's output would let the
+    // queue outgrow its latency bound and release the excess unpaced while the
+    // metrics still reported pacing. A no-op while pacing is off. videoSendMutex_
+    // is released above, because the walk takes the peer map lock and then each
+    // peer's clientOperationMutex.
+    reapplySendPacingRate();
 }
 
 void VersusApp::setAudioSourceMode(AudioSourceMode mode) {
@@ -2046,11 +2053,12 @@ void VersusApp::applySendPacingToPeerConfig(webrtc::PeerConfig &config,
     config.sendPacingKbps = sendPacingKbpsForEncoderConfig(encoderConfig);
 }
 
-void VersusApp::setSendPacingEnabled(bool enabled) {
-    // Store first: a peer created between here and the walk below reads this in
-    // applySendPacingToPeerConfig, so the request can never be half applied.
-    sendPacingEnabled_.store(enabled, std::memory_order_relaxed);
-    const int kbps = sendPacingKbpsForEncoderConfig(videoStateSnapshot().config);
+void VersusApp::pushSendPacingToPeers(const video::EncoderConfig &encoderConfig) {
+    // The request is read here rather than passed in, so a caller cannot push a
+    // stale copy of it; the rate is derived from the configuration the caller
+    // committed, through the one derivation both call sites share.
+    const bool enabled = sendPacingEnabled_.load(std::memory_order_relaxed);
+    const int kbps = sendPacingKbpsForEncoderConfig(encoderConfig);
 
     // Collect under the map lock, then call each client outside it. The clients
     // are asked with clientOperationMutex held, the same discipline every other
@@ -2077,6 +2085,25 @@ void VersusApp::setSendPacingEnabled(bool enabled) {
         // the client reports both states, and nothing here second-guesses it.
         peer->client->setSendPacingEnabled(enabled, kbps);
     }
+}
+
+void VersusApp::reapplySendPacingRate() {
+    if (!sendPacingEnabled_.load(std::memory_order_relaxed)) {
+        // No pacer is rate-limited while pacing is off, and the next enable
+        // derives the rate from the configuration that is current then, so a
+        // configuration change needs no walk here.
+        return;
+    }
+    pushSendPacingToPeers(videoStateSnapshot().config);
+}
+
+void VersusApp::setSendPacingEnabled(bool enabled) {
+    // Store first: a peer created between here and the walk below reads this in
+    // applySendPacingToPeerConfig, so the request can never be half applied.
+    sendPacingEnabled_.store(enabled, std::memory_order_relaxed);
+    // The same push the mid-session configuration changes use, so the toggle and
+    // those changes cannot derive different rates for the same configuration.
+    pushSendPacingToPeers(videoStateSnapshot().config);
 }
 
 bool VersusApp::sendPacingEnabled() const {
@@ -2367,8 +2394,9 @@ std::string VersusApp::buildDiagnosticsJson() const {
         // session is legitimately true then false, and a reader that saw only the
         // first would believe a stream is paced when nothing is. The three pacer
         // counters reset when a peer renegotiates (its pacer is rebuilt with the
-        // transport), and pacer_send_failures counts failed send ATTEMPTS, which
-        // is not video_send_failures above.
+        // transport) and are a sum over the live peers, so they also fall when a
+        // peer leaves; pacer_send_failures counts failed send ATTEMPTS, which is
+        // not video_send_failures above.
         {"send_pacing_enabled", metrics.sendPacingEnabled},
         {"send_pacing_active", metrics.sendPacingActive},
         {"pacer_queued_bytes", metrics.pacerQueuedBytes},
@@ -3986,6 +4014,11 @@ bool VersusApp::applyRuntimeVideoControl(int bitrateKbps,
             width = videoConfig_.width;
             height = videoConfig_.height;
         }
+        // Released before the walk: reapplySendPacingRate takes the peer map lock
+        // and then each peer's clientOperationMutex, and holding videoSendMutex_
+        // across that would invert with the encode path's video -> peer order.
+        lock.unlock();
+        reapplySendPacingRate();
         return true;
     }
 
@@ -4126,6 +4159,12 @@ bool VersusApp::applyRuntimeVideoControl(int bitrateKbps,
         width = videoConfig_.width;
         height = videoConfig_.height;
     }
+    // A runtime bitrate change is exactly the mid-session change the pacer's rate
+    // has to follow: nextConfig.bitrate/maxBitrate above are what the pacer's
+    // budget is derived from. Unlocked first, because the walk takes the peer map
+    // lock and then each peer's clientOperationMutex; see the other call sites.
+    lock.unlock();
+    reapplySendPacingRate();
     return true;
 }
 

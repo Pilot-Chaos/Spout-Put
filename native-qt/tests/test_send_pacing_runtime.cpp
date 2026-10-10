@@ -96,6 +96,15 @@ class VersusAppTestAccess {
         app.videoConfig_ = config;
     }
 
+    // The data-channel runtime control path. Private, and the one other place a
+    // mid-session bitrate change is committed, so it needs the same reach as the
+    // public setVideoConfig.
+    static bool applyRuntimeVideoControl(VersusApp &app, int bitrateKbps) {
+        int width = 0;
+        int height = 0;
+        return app.applyRuntimeVideoControl(bitrateKbps, width, height, 0);
+    }
+
     // The production derivation a new peer's PeerConfig goes through. The
     // signaling handler that builds the config is not reachable from a unit test,
     // so this seam is what keeps the derivation itself testable; see the case for
@@ -216,10 +225,13 @@ class TestSendPacingRuntime : public QObject {
 
   private slots:
     void testToggleReachesExistingPeers();
+    void testTogglePushesTheRateThatWillBeUsed();
     void testPeerCreatedAfterTheToggleInheritsIt();
     void testVp9TransportReportsIntentWithoutEffect();
     void testMetricsAndHealthReportPacing();
     void testDiagnosticsJsonCarriesThePacerKeys();
+    void testRaisingTheBitrateMidSessionReRatesThePacer();
+    void testRuntimeBitrateControlReRatesThePacer();
     void testDisablingIsAlsoPropagated();
 };
 
@@ -243,6 +255,93 @@ void TestSendPacingRuntime::testToggleReachesExistingPeers() {
     // the effect is still absent. Collapsing the two numbers fails here.
     QVERIFY2(!VersusAppTestAccess::clientOf(first)->sendPacingActive(),
              "A client with no transport reported pacing in effect");
+
+    VersusAppTestAccess::clearPeers(app);
+}
+
+void TestSendPacingRuntime::testTogglePushesTheRateThatWillBeUsed() {
+    // The rate the toggle pushes is what the pacer will actually run at, and a
+    // push of zero is silent at the client: setSendPacingEnabled treats kbps <= 0
+    // as "keep the rate that is already configured", so only reading the rate
+    // back can catch it. The client starts at zero, and the configuration here
+    // derives a rate that is deliberately not the default, so neither a zero push
+    // nor a hardcoded figure can pass.
+    VersusApp app;
+    const auto peer = VersusAppTestAccess::createPeer(app, "pacing-rate-peer");
+    versus::webrtc::WebRtcClient *client = VersusAppTestAccess::clientOf(peer);
+    QVERIFY(client != nullptr);
+    QCOMPARE(client->sendPacingKbps(), 0);
+
+    app.setVideoConfig(videoConfigWithBitrates(8000, 8000));
+
+    app.setSendPacingEnabled(true);
+
+    QCOMPARE(client->sendPacingKbps(), versus::webrtc::sendPacingKbps(8000, 8000));
+    QCOMPARE(client->sendPacingKbps(), 10000);
+    QVERIFY2(client->sendPacingEnabled(), "The toggle never reached the peer");
+
+    VersusAppTestAccess::clearPeers(app);
+}
+
+void TestSendPacingRuntime::testRaisingTheBitrateMidSessionReRatesThePacer() {
+    // A pacer left at the old rate lets the queue outgrow its latency bound once
+    // the encoder outruns it, and the excess is released unpaced while
+    // send_pacing_active still reads true. The rate has to follow the committed
+    // configuration, and re-rating must not move the enabled state.
+    VersusApp app;
+    const auto peer = VersusAppTestAccess::createPeer(app, "pacing-rate-midsession");
+    versus::webrtc::WebRtcClient *client = VersusAppTestAccess::clientOf(peer);
+    QVERIFY(client != nullptr);
+
+    app.setSendPacingEnabled(true);
+    const int defaultRate = client->sendPacingKbps();
+    QCOMPARE(defaultRate, versus::webrtc::sendPacingKbps(20000, 12000));
+    QVERIFY2(client->sendPacingEnabled(), "Pacing was off before the bitrate change");
+
+    app.setVideoConfig(videoConfigWithBitrates(40000, 40000));
+
+    QVERIFY2(client->sendPacingKbps() > defaultRate,
+             "The raised bitrate did not raise the pacer's rate");
+    QCOMPARE(client->sendPacingKbps(), versus::webrtc::sendPacingKbps(40000, 40000));
+    QCOMPARE(client->sendPacingKbps(), 50000);
+    QVERIFY2(client->sendPacingEnabled(),
+             "Re-rating the pacer changed the enabled state");
+
+    // A configuration change while pacing is off must not strand a stale rate:
+    // the next enable derives from the configuration that is current then.
+    app.setSendPacingEnabled(false);
+    app.setVideoConfig(videoConfigWithBitrates(4000, 4000));
+    QVERIFY2(!client->sendPacingEnabled(), "A withdrawn request came back");
+    app.setSendPacingEnabled(true);
+    QCOMPARE(client->sendPacingKbps(), versus::webrtc::sendPacingKbps(4000, 4000));
+    QCOMPARE(client->sendPacingKbps(), 5000);
+
+    VersusAppTestAccess::clearPeers(app);
+}
+
+void TestSendPacingRuntime::testRuntimeBitrateControlReRatesThePacer() {
+    // The data-channel runtime control commits videoConfig_ and the encoder's
+    // bitrate without going through setVideoConfig, so it is the second place a
+    // mid-session bitrate change reaches the pacer's derivation.
+    VersusApp app;
+    const auto peer = VersusAppTestAccess::createPeer(app, "pacing-rate-runtime");
+    versus::webrtc::WebRtcClient *client = VersusAppTestAccess::clientOf(peer);
+    QVERIFY(client != nullptr);
+
+    app.setSendPacingEnabled(true);
+    const int defaultRate = client->sendPacingKbps();
+    QCOMPARE(defaultRate, versus::webrtc::sendPacingKbps(20000, 12000));
+
+    QVERIFY(VersusAppTestAccess::applyRuntimeVideoControl(app, 40000));
+
+    const versus::video::EncoderConfig committed = VersusAppTestAccess::configuredVideo(app);
+    QCOMPARE(committed.bitrate, 40000);
+    QCOMPARE(client->sendPacingKbps(),
+             versus::webrtc::sendPacingKbps(committed.maxBitrate, committed.bitrate));
+    QVERIFY2(client->sendPacingKbps() > defaultRate,
+             "The runtime bitrate change did not raise the pacer's rate");
+    QVERIFY2(client->sendPacingEnabled(),
+             "Re-rating the pacer changed the enabled state");
 
     VersusAppTestAccess::clearPeers(app);
 }
@@ -308,8 +407,16 @@ void TestSendPacingRuntime::testVp9TransportReportsIntentWithoutEffect() {
              "A VP9 session reported pacing in effect while nothing is paced");
 
     const auto diagnostics = nlohmann::json::parse(app.buildDiagnosticsJson());
-    QCOMPARE(diagnostics.at("metrics").at("send_pacing_enabled").get<bool>(), true);
-    QCOMPARE(diagnostics.at("metrics").at("send_pacing_active").get<bool>(), false);
+    // contains() before every at(): a missing key has to fail as an assertion
+    // rather than throw out of the test and take the rest of the run with it.
+    QVERIFY2(diagnostics.contains("metrics"), "The diagnostics object has no metrics section");
+    const auto &vp9Metrics = diagnostics.at("metrics");
+    QVERIFY2(vp9Metrics.contains("send_pacing_enabled"),
+             "The diagnostics metrics object has no send_pacing_enabled key");
+    QVERIFY2(vp9Metrics.contains("send_pacing_active"),
+             "The diagnostics metrics object has no send_pacing_active key");
+    QCOMPARE(vp9Metrics.at("send_pacing_enabled").get<bool>(), true);
+    QCOMPARE(vp9Metrics.at("send_pacing_active").get<bool>(), false);
 
     VersusAppTestAccess::clearPeers(app);
 }

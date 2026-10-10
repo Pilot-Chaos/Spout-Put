@@ -150,8 +150,21 @@ class WebRtcClient {
     // transport the intent is true and this is false. Diagnostics that report
     // whether packets are being paced must read this one.
     bool sendPacingActive() const;
-    // Depth and counters with the video and alpha pacers summed. Zeros when the
-    // current transport has no pacer, and always zeros while pacing is off.
+    // The rate, in kbps, that this client's pacers are configured with: the
+    // PeerConfig::sendPacingKbps it was initialized with, or the most recent
+    // non-zero argument to setSendPacingEnabled. It is the rate a pacer is
+    // constructed with and the rate it is handed on every update, so it is the
+    // rate actually in use rather than a second copy of an intent. Zero means no
+    // rate has been configured, and a pacer left at zero releases every packet
+    // unpaced. Disabling does not clear it: the pacer persists with its rate.
+    int sendPacingKbps() const;
+    // Depth and counters with the video and alpha pacers summed. All zeros when
+    // the current transport has no pacer.
+    //
+    // Disabling does not destroy a pacer, it releases its queue: while pacing is
+    // off the depth above is therefore zero, but releasedPackets, overflowPackets
+    // and sendFailures keep every count the pacer has accumulated and a later
+    // enable continues from those values.
     //
     // Each counter is cumulative for the life of one pacer, and the pacers belong
     // to a transport generation, so these totals reset on every renegotiation: a

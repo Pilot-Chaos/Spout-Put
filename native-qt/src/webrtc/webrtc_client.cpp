@@ -1793,6 +1793,15 @@ bool WebRtcClient::sendPacingActive() const {
     return false;
 }
 
+int WebRtcClient::sendPacingKbps() const {
+    // The one stored rate: appendPacerIfEnabled constructs each pacer from it and
+    // setSendPacingEnabled hands it to setKbps, so reporting it reports the rate
+    // the pacers are actually running at. A zero argument to setSendPacingEnabled
+    // is ignored there (it means "keep the current rate"), which is exactly why a
+    // caller that pushes a rate needs a way to read it back.
+    return impl_->sendPacingKbps_.load(std::memory_order_acquire);
+}
+
 SendPacerStats WebRtcClient::sendPacingStats() const {
     // The counters are cumulative for the life of each pacer, so this reports the
     // pacers of the current transport only: a retired generation's pacer is

@@ -89,7 +89,9 @@ struct StreamMetrics {
     uint64_t pacerQueuedBytes = 0;
     // Cumulative for the life of one pacer, and a pacer belongs to one transport
     // generation, so these reset on every peer renegotiation: read them as "since
-    // the last rebuild", not as session totals.
+    // the last rebuild", not as session totals. They are a sum over the peers
+    // that are live at the moment of the snapshot, so they also fall when a peer
+    // leaves rather than only when one renegotiates.
     uint64_t pacerOverflowPackets = 0;
     // Failed send ATTEMPTS the pacers observed, summed. This is not
     // videoSendFailures above and the two are not expected to agree: one attempt
@@ -209,6 +211,11 @@ class VersusApp {
     // and peers created later inherit it through their PeerConfig. The pacer's
     // rate is derived from the current video configuration, in kbps.
     //
+    // The rate keeps tracking the encoder: whenever the video configuration is
+    // committed with a new bitrate, the same derivation is re-pushed to the
+    // peers, so raising the bitrate mid-session raises the pacer's budget with
+    // it. A re-push never changes whether pacing is on.
+    //
     // Enabling is not a promise that packets are paced. A transport whose codec
     // has no packetizer chain (VP9) installs nothing, so sendPacingEnabled()
     // becomes true while sendPacingActive() -- and the matching metrics field --
@@ -256,6 +263,16 @@ class VersusApp {
     // also reachable without a live signaling session.
     void applySendPacingToPeerConfig(webrtc::PeerConfig &config,
                                      const video::EncoderConfig &encoderConfig) const;
+    // Tell every peer that already has a client the stored request and the rate
+    // `encoderConfig` implies. The app's only call into
+    // WebRtcClient::setSendPacingEnabled: the toggle and every later
+    // encoder-configuration commit come through here, so the rate they push
+    // cannot drift apart. Never called with videoSendMutex_ held.
+    void pushSendPacingToPeers(const video::EncoderConfig &encoderConfig);
+    // Re-push the rate the committed video configuration implies, leaving the
+    // stored request alone. A no-op while pacing is off, because then there is
+    // no pacer to rate-limit and the next enable derives the rate afresh.
+    void reapplySendPacingRate();
     struct PeerSession;
     struct PendingDuplicateOfferRecheck;
     enum class DuplicateOfferRecheckDisposition;
