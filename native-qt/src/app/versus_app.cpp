@@ -1053,7 +1053,15 @@ bool VersusApp::startCapture(VideoSourceMode mode, const std::string &sourceId) 
             // at software H.264, which is very unlikely to hold real time at
             // this width, and a log line alone would leave the operator with a
             // stream that stutters for no visible reason.
-            spdlog::warn("[App] {}", geometryError);
+            //
+            // F105: this is a claim about the REQUESTED size, made before any
+            // capture geometry exists, and it can only be too strict - the output
+            // is clamped to the capture, which can only be smaller. Said as a
+            // verdict it would stand against a configuration that works, so it
+            // names its own basis and the capture-time check re-evaluates it.
+            spdlog::warn("[App] {} (checked against the requested size; if the capture is smaller the "
+                         "output is scaled down to it and this limit may not apply)",
+                         geometryError);
             emitRuntimeEvent(
                 geometryError + " Auto encoder selection will continue and fall back to software H.264, "
                 "which may not hold real time at this width.",
@@ -4093,6 +4101,38 @@ bool VersusApp::applyRuntimeVideoControl(int bitrateKbps,
                 aspectWidth,
                 aspectHeight);
         }
+        // F105: re-evaluate the encoder ceiling against the base that is actually
+        // in force, because the startup check ran before any capture geometry
+        // existed. With outputBase = min(requested, capture) the real output can
+        // only be SMALLER than the request, so that check was never optimistic -
+        // it could only be too strict. Left uncorrected it would warn against a
+        // configuration that works, and a warning that can be false is one users
+        // learn to ignore.
+        {
+            const int packedOutputWidth = packedFrameWidth(nextConfig, nextConfig.width);
+            const bool outputFits =
+                packedWidthFitsEncoder(packedOutputWidth, nextConfig.codec, nextConfig.preferredHardware);
+            const bool reducedFromRequest =
+                nextConfig.width < resolvedResolution.width || nextConfig.height < resolvedResolution.height;
+            if (!outputFits) {
+                // A capture-time claim, not a startup one: this is the geometry in
+                // force, not a size that was asked for.
+                spdlog::warn("[App] At the output in force: {}", packedGeometryErrorText(nextConfig));
+                emitRuntimeEvent(packedGeometryErrorText(nextConfig), false);
+            } else if (reducedFromRequest) {
+                spdlog::info(
+                    "[App] The {}x{} request is reduced to {}x{} by the capture {}x{}; the packed "
+                    "{}x{} fits, so any earlier warning about the requested size does not apply",
+                    resolvedResolution.width,
+                    resolvedResolution.height,
+                    nextConfig.width,
+                    nextConfig.height,
+                    aspectWidth,
+                    aspectHeight,
+                    packedOutputWidth,
+                    packedFrameHeight(nextConfig, nextConfig.height));
+            }
+        }
         if (vdoRequestAtOrAboveCurrent) {
             spdlog::info("[App] Ignoring VDO runtime resolution request {}x{} cover={} because current output is already {}x{}",
                          requestedWidth,
@@ -6489,19 +6529,64 @@ bool VersusApp::packAlphaFrameForHq(const video::CapturedFrame &frame) {
             : gpuPacker_.packToNv12(frame, association, packedFrame_.data);
     }
     if (!packed && needsScale) {
-        // There is no CPU scale to fall back to: blitBgraAspectFit is the only
-        // one in the tree and it is file-local to video_encoder.cpp. A CPU pack
-        // would produce the capture geometry, which the encoder refuses, so the
-        // frame is dropped here with the reason rather than shipped and refused
-        // a layer down.
-        spdlog::error(
-            "[AlphaPack] The capture is {}x{} and the encoder is configured {}x{}; the fused scaled "
-            "pass is unavailable, and the CPU fallback cannot resample. Dropping the frame.",
+        // The fallback chain's CPU-scale step, reached through the accessor for
+        // the ONE scale in the tree rather than through a second implementation
+        // of the same arithmetic - two copies of one algorithm can drift
+        // silently, which is how a chroma defect survived a green gate here.
+        //
+        // The scratch and its two swaps keep this path allocation-free the way
+        // the rest of the frame path is: `CapturedFrame` owns a vector, so
+        // lending it the storage for the pack and taking it back costs pointer
+        // swaps rather than an 8 MB copy per frame.
+        static thread_local std::vector<uint8_t> scaledBase;
+        scaledBase.resize(static_cast<std::size_t>(outputBaseWidth) *
+                          static_cast<std::size_t>(outputBaseHeight) * 4u);
+        video::scaleBgraAspectFit(frame.data.data(),
+                                  frame.width,
+                                  frame.height,
+                                  frame.stride,
+                                  scaledBase.data(),
+                                  outputBaseWidth,
+                                  outputBaseHeight,
+                                  outputBaseWidth * 4,
+                                  videoConfig_);
+
+        video::CapturedFrame scaled;
+        scaled.width = outputBaseWidth;
+        scaled.height = outputBaseHeight;
+        scaled.stride = outputBaseWidth * 4;
+        scaled.format = video::CapturedFrame::Format::BGRA;
+        scaled.data.swap(scaledBase);
+        spdlog::warn(
+            "[AlphaPack] The fused GPU scale pack did not run for a {}x{} capture configured {}x{}; "
+            "scaling on the CPU and packing by whichever step works",
             frame.width,
             frame.height,
             outputBaseWidth,
             outputBaseHeight);
-        return false;
+        if (gpuPacker_.available()) {
+            packed = gpuPacker_.packToNv12(scaled, association, packedFrame_.data);
+        }
+        if (!packed) {
+            packed = video::fuseToPackedNv12(scaled.data.data(),
+                                             scaled.data.size(),
+                                             outputBaseWidth,
+                                             outputBaseHeight,
+                                             static_cast<std::size_t>(scaled.stride),
+                                             association,
+                                             packedFrame_.data);
+        }
+        scaledBase.swap(scaled.data);
+        if (!packed) {
+            spdlog::error(
+                "[AlphaPack] Both the GPU and the CPU pack failed for a {}x{} capture scaled to "
+                "{}x{}; dropping the frame",
+                frame.width,
+                frame.height,
+                outputBaseWidth,
+                outputBaseHeight);
+            return false;
+        }
     }
     if (!packed) {
         packed = video::fuseToPackedNv12(

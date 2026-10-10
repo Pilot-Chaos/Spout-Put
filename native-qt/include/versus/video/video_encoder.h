@@ -188,6 +188,18 @@ bool shouldRetryH264NvencWithFfmpeg(const EncoderConfig &config,
 
 }  // namespace detail
 
+// The one CPU scaling routine in the tree, exposed so the alpha-packing fallback
+// can reach it rather than growing a second implementation of one algorithm: two
+// implementations of the same arithmetic can drift silently, which is how a
+// chroma defect survived a green gate on this task's board.
+//
+// It is `blitBgraAspectFit` itself, which `convertBGRAtoNV12` already calls and
+// which the fused GPU pass was held byte-for-byte against. It is file-local to
+// video_encoder.cpp, so this accessor exists to avoid the second copy.
+void scaleBgraAspectFit(const uint8_t *src, int srcW, int srcH, int srcStride,
+                        uint8_t *dst, int dstW, int dstH, int dstStride,
+                        const EncoderConfig &config);
+
 class VideoEncoder {
   public:
     VideoEncoder();

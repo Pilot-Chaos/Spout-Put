@@ -1212,6 +1212,15 @@ void blitBgraAspectFit(const uint8_t *src, int srcW, int srcH, int srcStride,
 
 }  // namespace
 
+// F102: the accessor, not a second scale. `blitBgraAspectFit` keeps its internal
+// linkage and this forwards to it, so there is exactly one implementation of the
+// arithmetic and the fallback path cannot drift from the fused pass's reference.
+void scaleBgraAspectFit(const uint8_t *src, int srcW, int srcH, int srcStride,
+                        uint8_t *dst, int dstW, int dstH, int dstStride,
+                        const EncoderConfig &config) {
+    blitBgraAspectFit(src, srcW, srcH, srcStride, dst, dstW, dstH, dstStride, config);
+}
+
 namespace detail {
 
 int externalFfmpegBufferSizeKbps(int maxRateKbps) {
