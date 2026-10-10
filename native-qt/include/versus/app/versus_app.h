@@ -684,6 +684,10 @@ class VersusApp {
     // record() and report() are called, and both are no-ops unless
     // GAME_CAPTURE_PIPELINE_DIAG is set.
     versus::diag::PipelineDiag pipelineDiag_;
+    // Last reading of primaryFramesDeliveredToPeers_ taken at the record site,
+    // so the diagnostic reports a per-window delta instead of a running total.
+    // Never written back to the counter itself.
+    uint64_t primaryFramesDeliveredToPeersSeen_ = 0;
     struct AlphaEncodeJob {
         std::vector<uint8_t> gray;
         int width = 0;

@@ -1,6 +1,6 @@
 #pragma once
 
-#include <QtCore/QString>
+#include <QtCore/qglobal.h>
 
 #include <spdlog/spdlog.h>
 
@@ -40,10 +40,17 @@ struct FramePhases {
     int64_t encodeUs = 0;
     int64_t sendUs = 0;
     // frameAgeUs: publication to consume, measured at the latestVideoFrameMutex_
-    // hand-off against the captured frame's own timestamp.
+    // hand-off against the captured frame's own timestamp. Reported only when
+    // that stamp is known to share the steady clock's epoch; 0 otherwise, which
+    // is "not measured" rather than "no latency".
     // captureToEncodeLagUs: capture callback entry to that same consume point.
     int64_t frameAgeUs = 0;
     int64_t captureToEncodeLagUs = 0;
+    // True when this frame's phase block actually ran, i.e. the frame reached
+    // the encode path and carries real geometry. A frame that returned before
+    // that point has no timings and no settings, and recording it would dilute
+    // the window's averages with zeros and overwrite its settings with 0x0.
+    bool measured = false;
     // Wall time this frame's cycle actually took, as the timed region measured
     // it. This is the interval the phase sum is checked against: the loop owns
     // wait and grace, the encode path owns fuse, encode and send, and this is
@@ -52,6 +59,16 @@ struct FramePhases {
     // False when the loop replayed cachedVideoFrame_ instead of consuming a
     // freshly published one.
     bool fresh = false;
+    // What this record represents. The three cases the line has to keep apart
+    // are a frame that was encoded, a loop that ran with no active video track,
+    // and an active loop that had no frame to encode; `frames=` alone cannot
+    // tell the first from frame loss, and none of them from the loop stopping.
+    enum class Slot { Frame, Idle, NoFrame };
+    Slot slot = Slot::Frame;
+    // False when no video track was active, so the slot was idle. This is the
+    // discriminator the residual check reads: an idle slot legitimately sums
+    // below the interval because nothing was waiting on it.
+    bool trackActive = false;
     // BASE (unpacked) dimensions of the captured frame.
     int baseWidth = 0;
     int baseHeight = 0;
@@ -64,9 +81,11 @@ struct FramePhases {
     // What the encoder was configured as, not what the config requested: a
     // codec fallback changes the answer mid-run.
     std::string codec;
-    // The NV12 byte count this frame's encoder geometry implies, checked against
-    // wireWidth/wireHeight. It is the intended size, not a measurement of the
-    // encoder's own input buffer, which nothing here can see.
+    // The NV12 byte count this frame's wire geometry implies, checked against
+    // wireWidth/wireHeight. Both are derived from the app's packing state, so
+    // agreement is self-consistency, NOT a measurement of what the encoder
+    // allocated: nothing in this file can see that buffer. The real byte count
+    // has to come from the encoder's input buffer at the ingest site.
     std::size_t bytesOut = 0;
 };
 
@@ -96,6 +115,17 @@ inline std::size_t expectedNv12Bytes(int baseWidth, int baseHeight) {
     }
     return static_cast<std::size_t>(baseWidth) * 2u *
            static_cast<std::size_t>(baseHeight) * 3u / 2u;
+}
+
+// The NV12 byte count for a frame of exactly width x height: W x H x 1.5. This
+// is what the wire geometry in force owes, whether or not the pack doubled the
+// width, so it is the honest source for bytesOut on the unpacked path too.
+inline std::size_t expectedNv12BytesForGeometry(int width, int height) {
+    if (width <= 0 || height <= 0) {
+        return 0;
+    }
+    return static_cast<std::size_t>(width) * static_cast<std::size_t>(height) *
+           3u / 2u;
 }
 
 // packedWidth/packedHeight are the dimensions the encoder was configured with,
@@ -132,12 +162,13 @@ inline bool overranInterval(const FramePhases &frame, int64_t loopIntervalUs) {
 }
 
 inline bool validate(const FramePhases &frame, int64_t loopIntervalUs) {
-    // The size invariant is checked against the encoder's on-the-wire geometry,
-    // not against the base dimensions it was derived from, so a mismatch
-    // between what a frame was packed to and what the encoder was configured to
-    // receive is a failure rather than a tautology. It proves agreement with the
-    // intended geometry. It does NOT prove the encoder allocated a buffer of
-    // that size, because this cannot see the encoder's own input buffer.
+    // The size invariant checks bytesOut against the encoder's on-the-wire
+    // geometry, which is the widened geometry when packing is on and the base
+    // geometry when it is off. Both sides descend from the app's own base
+    // dimensions, so agreement proves self-consistency and catches
+    // double-packing; it does NOT prove the encoder allocated a buffer of that
+    // size. A real byte count needs the produced buffer, which lives at the
+    // encoder's ingest site and is not visible from here.
     if (!validateBytes(frame.wireWidth, frame.wireHeight, frame.bytesOut)) {
         spdlog::error(
             "[PipelineDiag] bytesOut={} does not equal the encoder geometry {}x{} x 1.5 = {}"
@@ -194,6 +225,31 @@ class PipelineDiag {
         if (!enabled()) {
             return;
         }
+        if (frame.slot == FramePhases::Slot::Idle) {
+            // The loop ran with no active video track, so nothing could be
+            // encoded. Recorded anyway, because a run that encodes nothing and
+            // a loop that is not running at all must not look the same in the
+            // log. It contributes no phase time and no frame, and it carries no
+            // geometry, so it is not a frame's settings.
+            ++idleSlots_;
+            ++slotCount_;
+            return;
+        }
+        if (frame.slot == FramePhases::Slot::NoFrame) {
+            // Active track, but no frame was available to encode. This is the
+            // case that must stay distinct from an idle loop: it is where frame
+            // loss would show, and where the loop was working rather than idling.
+            ++noFrameSlots_;
+            ++slotCount_;
+            return;
+        }
+        if (!frame.measured) {
+            // The frame did not reach the phase block, so it has no timings and
+            // no settings. It is neither a frame nor an idle slot and is not
+            // counted; the wait it consumed shows in the next slot's phases.
+            return;
+        }
+        ++slotCount_;
         ++frameCount_;
         totalWaitUs_ += frame.waitUs;
         totalGraceUs_ += frame.graceUs;
@@ -231,21 +287,32 @@ class PipelineDiag {
     // the send path confirmed. This counts frames delivered, once each, however
     // many viewers received them; it is not a per-peer figure.
     // videoFramesSent_ counts encodes instead, which is a different number.
-    void setFramesDeliveredToPeers(std::size_t frames) {
-        framesDeliveredToPeers_ = frames;
+    //
+    // This takes the DELTA for the frame being recorded, not a running total:
+    // the caller holds the app's monotonic counter and subtracts its own last
+    // reading. A total handed in here would grow without bound and be useless
+    // as a rate, and resetting the app's counter from here would corrupt it.
+    void addFramesDeliveredToPeers(std::size_t framesThisRecord) {
+        framesDeliveredToPeers_ += framesThisRecord;
     }
 
-    // One line per 5s wall-clock window, then the window restarts. Returns an
-    // empty string when the window is not due, when nothing was recorded, or
-    // when the counters are disabled. Deliberately NOT capped by a fixed line
-    // count: a uniformly slow run and a stalled run must both keep producing
-    // lines.
+    // The report interval, 5s in the shipped build. Exposed so a gate can
+    // reach the wall-clock boundary without sleeping for it; the production
+    // path never sets it.
+    void setReportIntervalUs(int64_t intervalUs) { reportIntervalUs_ = intervalUs; }
+
+    // One line per 5s wall-clock window, then the window restarts. The gate is
+    // wall clock ALONE: a window that recorded nothing still reports, because a
+    // stalled loop is the failure this line exists to show and silence is
+    // indistinguishable from a healthy run. Deliberately NOT capped by a fixed
+    // line count: a uniformly slow run and a stalled run must both keep
+    // producing lines.
     std::string report() const {
-        if (!enabled() || frameCount_ == 0) {
+        if (!enabled()) {
             return "";
         }
         const int64_t nowUs = detail::steadyNowUs();
-        if (nowUs - lastReportUs_ < 5000000LL) {
+        if (reportIntervalUs_ > 0 && nowUs - lastReportUs_ < reportIntervalUs_) {
             return "";
         }
         const std::string line = render(nowUs);
@@ -255,14 +322,28 @@ class PipelineDiag {
     }
 
     unsigned frameCount() const { return frameCount_; }
+    // Slots in the window where the loop ran with no active video track, so
+    // nothing could be encoded.
+    unsigned idleSlotCount() const { return idleSlots_; }
+    // Slots in the window where a video track was active but no frame was
+    // available to encode.
+    unsigned noFrameSlotCount() const { return noFrameSlots_; }
     int64_t totalFuseUs() const { return totalFuseUs_; }
     int64_t maxEncodeUs() const { return maxEncodeUs_; }
     unsigned violations() const { return violations_; }
 
   private:
     std::string render(int64_t nowUs) const {
-        const auto avg = [this](int64_t total) { return total / static_cast<int64_t>(frameCount_); };
+        const auto avg = [this](int64_t total) {
+            return frameCount_ == 0 ? int64_t{0}
+                                    : total / static_cast<int64_t>(frameCount_);
+        };
         const int64_t windowMs = (nowUs - lastReportUs_) / 1000;
+        const int overrunPct =
+            frameCount_ == 0
+                ? 0
+                : static_cast<int>(static_cast<double>(overrunFrames_) * 100.0 /
+                                   static_cast<double>(frameCount_));
         std::string line;
         line.reserve(512);
         line += "[PipelineDiag] windowMs=" + std::to_string(windowMs);
@@ -271,12 +352,19 @@ class PipelineDiag {
         line += " fps=" + std::to_string(lastSettings_.frameRate);
         line += " bitrateKbps=" + std::to_string(lastSettings_.bitrateKbps);
         line += " codec=" + lastSettings_.codec;
+        // frames= counts encoded frames only. idleSlots= counts loop slots with
+        // no active video track and noFrameSlots= counts slots with an active
+        // track but no frame to encode; empty= is set when the window recorded
+        // no slot at all, which is a loop that stopped running. The four
+        // together are what make a low frames= readable as frame loss, as an
+        // idle loop, or as a stalled one.
         line += " frames=" + std::to_string(frameCount_);
+        line += " idleSlots=" + std::to_string(idleSlots_);
+        line += " noFrameSlots=" + std::to_string(noFrameSlots_);
+        line += " empty=" + std::string(slotCount_ == 0 ? "true" : "false");
         line += " replayed=" + std::to_string(replayedFrames_);
         line += " overrunFrames=" + std::to_string(overrunFrames_);
-        line += " overrunPct=" + std::to_string(
-            static_cast<int>(static_cast<double>(overrunFrames_) * 100.0 /
-                             static_cast<double>(frameCount_)));
+        line += " overrunPct=" + std::to_string(overrunPct);
         line += " violations=" + std::to_string(violations_);
         line += " deliveredToPeers=" + std::to_string(framesDeliveredToPeers_);
         line += " avgUs[wait=" + std::to_string(avg(totalWaitUs_));
@@ -294,6 +382,9 @@ class PipelineDiag {
         line += " frameAge=" + std::to_string(maxFrameAgeUs_);
         line += " captureLag=" + std::to_string(maxCaptureToEncodeLagUs_) + "]";
         line += " bytesOut=" + std::to_string(lastSettings_.bytesOut);
+        // The packed size the base dimensions imply. It equals bytesOut when
+        // packing is on and is 2x it when packing is off, which is what tells a
+        // reader which geometry the run was in without guessing.
         line += " expectedBytesOut=" +
                 std::to_string(expectedNv12Bytes(lastSettings_.baseWidth,
                                                  lastSettings_.baseHeight));
@@ -305,6 +396,9 @@ class PipelineDiag {
     // Window accumulators. report() renders them, then restarts the window.
     void resetWindow() const {
         frameCount_ = 0;
+        idleSlots_ = 0;
+        noFrameSlots_ = 0;
+        slotCount_ = 0;
         replayedFrames_ = 0;
         overrunFrames_ = 0;
         violations_ = 0;
@@ -326,6 +420,13 @@ class PipelineDiag {
     }
 
     mutable unsigned frameCount_ = 0;
+    // Loop slots in the window where no video track was active.
+    mutable unsigned idleSlots_ = 0;
+    // Loop slots in the window where a track was active but no frame existed.
+    mutable unsigned noFrameSlots_ = 0;
+    // Every recorded slot, encoded or idle. Zero means the loop produced
+    // nothing at all in the window, which is the stall case.
+    mutable unsigned slotCount_ = 0;
     mutable unsigned replayedFrames_ = 0;
     mutable unsigned overrunFrames_ = 0;
     mutable unsigned violations_ = 0;
@@ -346,7 +447,10 @@ class PipelineDiag {
     mutable int64_t maxCaptureToEncodeLagUs_ = 0;
     // Follows the configured frame rate, which can change mid-run.
     int64_t frameIntervalUs_ = 0;
+    int64_t reportIntervalUs_ = 5000000LL;
     mutable int64_t lastReportUs_ = detail::steadyNowUs();
+    // The last slot's settings, so a window that recorded nothing still renders
+    // the settings it was taken at rather than zeros.
     FramePhases lastSettings_{};
 };
 

@@ -7582,14 +7582,20 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
         phases->frameRate = videoConfig_.frameRate;
         phases->bitrateKbps = videoConfig_.bitrate;
         phases->codec = videoEncoder_.activeCodecName();
-        // The NV12 bytes this frame hands the encoder, from the geometry the
-        // encoder was configured with. validate() checks that against the
-        // packed geometry independently. This is the intended size invariant,
-        // not a measurement of the encoder's own input buffer: nothing here can
-        // see how much the encoder allocated, so agreement must not be read as
-        // proof that the pipe depth is right.
-        phases->bytesOut = versus::diag::expectedNv12Bytes(primaryFrameWidth,
-                                                           primaryFrameHeight);
+        // The NV12 bytes this frame's WIRE geometry implies: 2W x H x 1.5 when
+        // the pack is on, W x H x 1.5 when it is off. Derived from the geometry
+        // in force rather than from the base dimensions with a hardcoded x2, so
+        // an unpacked run does not claim twice the encoder's input. It is still
+        // the intended size and not a measurement of the encoder's buffer:
+        // nothing here can see how much the encoder allocated, and the real
+        // byte count belongs to the ingest site that owns that buffer.
+        phases->bytesOut =
+            versus::diag::expectedNv12BytesForGeometry(primaryWireWidth,
+                                                       primaryWireHeight);
+        // Only a frame that reached this block has timings and settings to
+        // record. Frames that returned earlier are not counted, so they cannot
+        // dilute the window's averages or overwrite its geometry with 0x0.
+        phases->measured = true;
     }
     return sentAny;
 }
@@ -8174,6 +8180,53 @@ void VersusApp::startEncodeThread() {
         using Clock = std::chrono::steady_clock;
         video::detail::FrameWaiter frameWaiter;
         auto nextFrameDue = Clock::now();
+        // The single record site for every loop outcome. An encoded frame and an
+        // idle or frame-less slot are recorded through it, so the 5s line is
+        // emitted on wall clock whether or not anything was encoded. `kind`
+        // says which of the three the slot was; only a frame carries phase time
+        // and geometry.
+        const auto recordAndReportSlot =
+            [this](versus::diag::FramePhases &phases,
+                   versus::diag::FramePhases::Slot kind,
+                   int64_t waitStartUs,
+                   const VideoStateSnapshot &videoState) {
+                if (!versus::diag::enabled()) {
+                    return;
+                }
+                phases.slot = kind;
+                phases.trackActive = kind == versus::diag::FramePhases::Slot::Frame;
+                // For an encoded frame this is the encode path's own total; for
+                // a slot that encoded nothing the timed region is the slot
+                // itself, which is what is left to measure.
+                if (kind != versus::diag::FramePhases::Slot::Frame) {
+                    phases.totalUs =
+                        std::chrono::duration_cast<std::chrono::microseconds>(
+                            Clock::now().time_since_epoch())
+                            .count() -
+                        waitStartUs;
+                }
+                phases.frameRate = videoState.config.frameRate;
+                phases.bitrateKbps = videoState.config.bitrate;
+                // Per-window delta, not the app's running total: the diagnostic
+                // resets its own copy every window and must never reset the
+                // app's counter, so the subtraction happens here.
+                const uint64_t deliveredTotal =
+                    primaryFramesDeliveredToPeers_.load(std::memory_order_relaxed);
+                pipelineDiag_.addFramesDeliveredToPeers(
+                    static_cast<std::size_t>(
+                        deliveredTotal > primaryFramesDeliveredToPeersSeen_
+                            ? deliveredTotal - primaryFramesDeliveredToPeersSeen_
+                            : 0));
+                primaryFramesDeliveredToPeersSeen_ = deliveredTotal;
+                pipelineDiag_.record(phases);
+                // Rate-limited by wall clock inside report(), not by a line cap:
+                // a uniformly slow run and a stalled run must both keep
+                // producing lines.
+                const std::string line = pipelineDiag_.report();
+                if (!line.empty()) {
+                    spdlog::info("{}", line);
+                }
+            };
         while (encodeThreadRunning_.load()) {
             const VideoStateSnapshot videoState = videoStateSnapshot();
             const auto frameInterval = outputFrameInterval(
@@ -8234,15 +8287,20 @@ void VersusApp::startEncodeThread() {
                 frame = pendingVideoFrame_ ? std::move(pendingVideoFrame_) : cachedVideoFrame_;
             }
             // Both frame-age figures are taken at the hand-off above, where the
-            // consumed frame and the clock are both in hand. The frame carries
-            // its own steady-clock stamp in 100 ns units; captureEntryTimestamp
-            // is the callback-entry stamp and can differ from it by the whole
-            // capture pipeline when the source's stamp is a compositor time.
+            // consumed frame and the clock are both in hand. captureEntryTimestamp
+            // is a steady-clock callback-entry stamp in 100 ns units, so the lag
+            // is a duration. `timestamp` is a steady-clock stamp only for the
+            // sources that set timestampIsSteadyClock: a camera's Media
+            // Foundation sample time is not, and subtracting it would report an
+            // epoch difference of days as an age. Unmeasured is left at 0 rather
+            // than filled with a plausible wrong number.
             const int64_t consumeNowUs = std::chrono::duration_cast<std::chrono::microseconds>(
                                              Clock::now().time_since_epoch())
                                              .count();
             if (frame) {
-                phases.frameAgeUs = consumeNowUs - frame->timestamp / 10;
+                if (frame->timestampIsSteadyClock) {
+                    phases.frameAgeUs = consumeNowUs - frame->timestamp / 10;
+                }
                 if (frame->captureEntryTimestamp > 0) {
                     phases.captureToEncodeLagUs =
                         consumeNowUs - frame->captureEntryTimestamp / 10;
@@ -8261,6 +8319,15 @@ void VersusApp::startEncodeThread() {
             const bool trackActive = hasAnyActiveVideoTrack();
             const bool wasTrackActive = videoTrackActive_.exchange(trackActive);
             if (!trackActive) {
+                // An idle slot is recorded, not skipped: "no frames this window"
+                // has to be readable as frame loss, as an idle loop, or as a
+                // loop that stopped running, and only the record site can tell
+                // them apart. It still gets one record and one report() call so
+                // the line keeps coming on wall clock even when nothing encodes.
+                recordAndReportSlot(phases,
+                                    versus::diag::FramePhases::Slot::Idle,
+                                    waitStartUs,
+                                    videoState);
                 continue;
             }
 
@@ -8270,6 +8337,12 @@ void VersusApp::startEncodeThread() {
             }
 
             if (!frame || frame->data.empty()) {
+                // Active track, no frame to encode: the case that must not be
+                // confusable with an idle slot.
+                recordAndReportSlot(phases,
+                                    versus::diag::FramePhases::Slot::NoFrame,
+                                    waitStartUs,
+                                    videoState);
                 continue;
             }
 
@@ -8286,25 +8359,10 @@ void VersusApp::startEncodeThread() {
                     spdlog::warn("[EncodeThread] encodeAndSendVideoFrame failed (count={})", sendFailCount);
                 }
             }
-            if (versus::diag::enabled()) {
-                phases.totalUs = std::chrono::duration_cast<std::chrono::microseconds>(
-                                     Clock::now().time_since_epoch())
-                                     .count() -
-                                 waitStartUs;
-                phases.frameRate = videoState.config.frameRate;
-                phases.bitrateKbps = videoState.config.bitrate;
-                pipelineDiag_.setFramesDeliveredToPeers(
-                    static_cast<std::size_t>(
-                        primaryFramesDeliveredToPeers_.load(std::memory_order_relaxed)));
-                pipelineDiag_.record(phases);
-                // Rate-limited by wall clock inside report(), not by a line cap:
-                // a uniformly slow run and a stalled run must both keep
-                // producing lines.
-                const std::string line = pipelineDiag_.report();
-                if (!line.empty()) {
-                    spdlog::info("{}", line);
-                }
-            }
+            recordAndReportSlot(phases,
+                                versus::diag::FramePhases::Slot::Frame,
+                                waitStartUs,
+                                videoState);
             // Allow one late slot for normal encode jitter. A longer stall
             // must not be followed by a backlog of stale scheduled frames.
             nextFrameDue = outputFrameDeadlineAfterEncode(

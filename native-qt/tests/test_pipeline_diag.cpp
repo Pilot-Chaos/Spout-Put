@@ -4,6 +4,16 @@
 #include "versus/video/pipeline_diag.h"
 
 #include <cstddef>
+#include <string>
+
+namespace {
+
+// std::string::contains is not available on this toolchain's library.
+bool has(const std::string &line, const std::string &needle) {
+    return line.find(needle) != std::string::npos;
+}
+
+}  // namespace
 
 // The instrumentation is not trusted until it is shown to measure what it
 // claims. These gates cover the two claims that can be checked without a GPU or
@@ -17,13 +27,19 @@ class TestPipelineDiag : public QObject {
     void initTestCase();
     void testSumsMatchCounts();
     void testBytesOutMatchesPackedNv12();
+    void testBytesOutMatchesUnpackedNv12();
     void testResidualViolationIsReported();
+    void testZeroFrameWindowStillReports();
+    void testIdleSlotsAreDistinctFromFrames();
+    void testDeliveredToPeersIsPerWindowDelta();
+    // Declared last because QtTest runs slots in declaration order and this one
+    // clears the variable every other slot above depends on.
     void testDisabledRecordsNothing();
 };
 
-// The counters are opt-in, and `enabled()` caches its verdict for the process,
-// so the gate turns them on before any recording happens rather than depending
-// on the caller's environment.
+// The counters are opt-in, and `enabled()` reads the environment live rather
+// than caching a verdict, so the gate turns them on before any recording
+// happens rather than depending on the caller's environment.
 void TestPipelineDiag::initTestCase() {
     qputenv("GAME_CAPTURE_PIPELINE_DIAG", "1");
     QVERIFY(versus::diag::enabled());
@@ -38,6 +54,7 @@ void TestPipelineDiag::testSumsMatchCounts() {
     f.baseWidth = 1920;
     f.baseHeight = 1080;
     f.bytesOut = 6220800;
+    f.measured = true;
     d.record(f);
     QCOMPARE(d.frameCount(), 1u);
     QCOMPARE(d.totalFuseUs(), 100);
@@ -74,6 +91,48 @@ void TestPipelineDiag::testBytesOutMatchesPackedNv12() {
     QVERIFY(!versus::diag::validateBytes(doublePackedWireWidth, wireHeight, packedBytes));
 }
 
+// Packing OFF is the default configuration, so the line must not claim twice the
+// encoder's input on it. The invariant used to compare the base geometry against
+// a hardcoded x2 size, which failed on every frame of an unpacked run - the
+// per-frame log flood the task exists to remove, in a branch the packing-on case
+// above cannot reach.
+void TestPipelineDiag::testBytesOutMatchesUnpackedNv12() {
+    versus::video::EncoderConfig config;
+    config.width = 1920;
+    config.height = 1080;
+    config.alphaPacking = versus::video::AlphaPacking::None;
+    const int wireWidth = versus::video::packedFrameWidth(config, config.width);
+    const int wireHeight = versus::video::packedFrameHeight(config, config.height);
+    QCOMPARE(wireWidth, 1920);
+    QCOMPARE(wireHeight, 1080);
+
+    // bytesOut is the wire geometry's NV12 size: W x H x 1.5 when unpacked.
+    const std::size_t unpackedBytes =
+        versus::diag::expectedNv12BytesForGeometry(wireWidth, wireHeight);
+    QCOMPARE(unpackedBytes, size_t(1920) * 1080 * 3 / 2);
+    QVERIFY(versus::diag::validateBytes(wireWidth, wireHeight, unpackedBytes));
+    // The old value: the base dimensions doubled, which overstates the encoder's
+    // input by 2x and made the invariant fail on every unpacked frame.
+    QVERIFY(!versus::diag::validateBytes(
+        wireWidth, wireHeight, versus::diag::expectedNv12Bytes(config.width, config.height)));
+
+    // And the line's own rendering agrees, so the human's reading of `bytesOut=`
+    // is the geometry in force rather than the pack.
+    versus::diag::PipelineDiag d;
+    d.setReportIntervalUs(0);
+    versus::diag::FramePhases f;
+    f.measured = true;
+    f.baseWidth = config.width;
+    f.baseHeight = config.height;
+    f.wireWidth = wireWidth;
+    f.wireHeight = wireHeight;
+    f.bytesOut = unpackedBytes;
+    d.record(f);
+    const std::string line = d.report();
+    QVERIFY(has(line, "frames=1"));
+    QVERIFY(has(line, "bytesOut=" + std::to_string(unpackedBytes)));
+}
+
 void TestPipelineDiag::testResidualViolationIsReported() {
     // Phases summing below the loop interval is the idle case and is tolerated;
     // the violation is phases summing ABOVE the interval with no phase to blame,
@@ -96,6 +155,84 @@ void TestPipelineDiag::testResidualViolationIsReported() {
     gap.sendUs = 2000;
     gap.totalUs = 24000;
     QVERIFY(!versus::diag::validate(gap, 16700));
+}
+
+// A window in which nothing at all was recorded still reports. The loop going
+// silent is the failure this line exists to show, and no line is
+// indistinguishable from a healthy run.
+void TestPipelineDiag::testZeroFrameWindowStillReports() {
+    versus::diag::PipelineDiag d;
+    d.setReportIntervalUs(0);
+    // Nothing recorded: no frame, no idle slot. This is a stalled loop.
+    const std::string line = d.report();
+    QVERIFY(!line.empty());
+    QVERIFY(has(line, "frames=0"));
+    QVERIFY(has(line, "empty=true"));
+    // And the window restarted, so the next one reports on its own wall clock.
+    QVERIFY(!d.report().empty());
+}
+
+// An idle loop is not the same finding as a loop with an active track and no
+// frame, and neither is the same as a frame. idleSlots= must not be folded into
+// frames=.
+void TestPipelineDiag::testIdleSlotsAreDistinctFromFrames() {
+    versus::diag::PipelineDiag d;
+    d.setReportIntervalUs(0);
+    versus::diag::FramePhases f;
+    f.measured = true;
+    f.baseWidth = 1920;
+    f.baseHeight = 1080;
+    f.wireWidth = 3840;
+    f.wireHeight = 1080;
+    f.bytesOut = versus::diag::expectedNv12Bytes(1920, 1080);
+    d.record(f);
+    QCOMPARE(d.idleSlotCount(), 0u);
+
+    versus::diag::FramePhases idle;
+    // Not measured and not a frame: the loop ran with no active video track.
+    idle.slot = versus::diag::FramePhases::Slot::Idle;
+    d.record(idle);
+    QCOMPARE(d.frameCount(), 1u);
+    QCOMPARE(d.idleSlotCount(), 1u);
+
+    versus::diag::FramePhases noFrame;
+    noFrame.slot = versus::diag::FramePhases::Slot::NoFrame;
+    d.record(noFrame);
+    QCOMPARE(d.noFrameSlotCount(), 1u);
+
+    const std::string line = d.report();
+    QVERIFY(has(line, "frames=1"));
+    QVERIFY(has(line, "idleSlots=1"));
+    QVERIFY(has(line, "noFrameSlots=1"));
+    QVERIFY(has(line, "empty=false"));
+}
+
+// deliveredToPeers= is a rate, so it must be the delta for the window rather
+// than the app's running total. Two windows of 120 then 30 must not report
+// 120 then 150.
+void TestPipelineDiag::testDeliveredToPeersIsPerWindowDelta() {
+    versus::diag::PipelineDiag d;
+    d.setReportIntervalUs(0);
+    versus::diag::FramePhases f;
+    f.measured = true;
+    f.baseWidth = 1920;
+    f.baseHeight = 1080;
+    f.wireWidth = 3840;
+    f.wireHeight = 1080;
+    f.bytesOut = versus::diag::expectedNv12Bytes(1920, 1080);
+
+    d.addFramesDeliveredToPeers(120);
+    d.record(f);
+    const std::string first = d.report();
+    QVERIFY(has(first, "deliveredToPeers=120"));
+
+    // The app's counter is monotonic; only the window resets. A cumulative
+    // reading would print 150 here.
+    d.addFramesDeliveredToPeers(30);
+    d.record(f);
+    const std::string second = d.report();
+    QVERIFY(has(second, "deliveredToPeers=30"));
+    QVERIFY(!has(second, "deliveredToPeers=150"));
 }
 
 void TestPipelineDiag::testDisabledRecordsNothing() {
