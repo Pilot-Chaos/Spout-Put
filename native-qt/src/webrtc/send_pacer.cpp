@@ -224,33 +224,52 @@ void PacerScheduler::remove(const SendPacer *pacer) {
 }
 
 void PacerScheduler::start() {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (running_)
-        return;  // idempotent
+    // The old handle is moved out under the lock and joined after it is released.
+    // Joining under the lock would deadlock: the timer thread re-takes this mutex
+    // as it leaves its wait and again at the top of every tick, so it cannot
+    // finish while start() holds the mutex and waits for it to finish.
+    std::thread toJoin;
+    {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        if (running_)
+            return;  // idempotent
 
-    // A fresh generation: stop() sets the flag, start() clears it. A plain
-    // std::thread cannot be restarted, so join the previous one first.
-    if (thread_.joinable())
-        thread_.join();
+        // A fresh generation: stop() sets the flag, start() clears it. A plain
+        // std::thread cannot be restarted, so the previous handle -- already
+        // finished, because stop() joined it -- is taken out here and joined
+        // below.
+        toJoin = std::move(thread_);
 
-    stopping_ = false;
-    running_ = true;
-    thread_ = std::thread([this] { run(); });
+        stopping_ = false;
+        running_ = true;
+        thread_ = std::thread([this] { run(); });
+    }
+
+    if (toJoin.joinable())
+        toJoin.join();
 }
 
 void PacerScheduler::stop() {
+    // Take the handle out under the lock, join outside it. The timer thread must
+    // re-acquire mutex_ to return from wait_until and to leave run(), so a join
+    // performed while holding mutex_ would deadlock both this call and the thread.
+    // Doing the compare-and-move under the lock also makes concurrent stop() calls
+    // safe: exactly one of them takes the handle and joins, the others return
+    // immediately.
+    std::thread toJoin;
     {
         const std::lock_guard<std::mutex> lock(mutex_);
+        if (!thread_.joinable())
+            return;  // idempotent, and safe before start()
+
         stopping_ = true;
         running_ = false;
         wakeup_.notify_all();
+        toJoin = std::move(thread_);
     }
 
-    // Joined outside the lock: the timer thread takes the lock at the top of
-    // every tick and after every wake, so holding it here would deadlock the
-    // join.
-    if (thread_.joinable())
-        thread_.join();
+    if (toJoin.joinable())
+        toJoin.join();
 }
 
 std::size_t PacerScheduler::pacerCount() const {
@@ -287,34 +306,39 @@ void PacerScheduler::run() {
 }
 
 void PacerScheduler::drainRegistered() {
-    // Snapshot under the registry mutex, drain outside it. See the class comment
-    // in the header for why the split is load-bearing.
-    std::vector<std::shared_ptr<SendPacer>> snapshot;
-    {
-        const std::lock_guard<std::mutex> lock(mutex_);
-        std::erase_if(pacers_, [](const std::weak_ptr<SendPacer> &registered) {
-            return registered.expired();
-        });
-        snapshot.reserve(pacers_.size());
-        for (const auto &registered : pacers_) {
-            if (auto pacer = registered.lock())
-                snapshot.push_back(std::move(pacer));
+    // The whole per-tick body is inside the try, the snapshot included. An
+    // exception that escapes a std::thread calls std::terminate and kills the
+    // process, and building the snapshot allocates (reserve, push_back) just as
+    // surely as drain sends: a bad_alloc from the registry copy would be fatal
+    // here. drain swallows its transport's exceptions today, so this catch is
+    // belt and braces for both halves: the cost of catching something that would
+    // have been fatal anyway is a missed release, which the next tick repeats.
+    try {
+        // Snapshot under the registry mutex, drain outside it. See the class
+        // comment in the header for why the split is load-bearing.
+        std::vector<std::shared_ptr<SendPacer>> snapshot;
+        {
+            const std::lock_guard<std::mutex> lock(mutex_);
+            std::erase_if(pacers_, [](const std::weak_ptr<SendPacer> &registered) {
+                return registered.expired();
+            });
+            snapshot.reserve(pacers_.size());
+            for (const auto &registered : pacers_) {
+                if (auto pacer = registered.lock())
+                    snapshot.push_back(std::move(pacer));
+            }
         }
-    }
 
-    const auto now = std::chrono::steady_clock::now();
-    for (const auto &pacer : snapshot) {
-        try {
+        const auto now = std::chrono::steady_clock::now();
+        for (const auto &pacer : snapshot) {
             // One clock read for the whole tick, so every pacer is credited from
             // the same instant, and a slow drain cannot make a later pacer think
             // its interval was longer than it was.
             pacer->drain(now);
-        } catch (...) {
-            // Unreachable today: drain swallows its transport's exceptions. It
-            // must stay unreachable, because an exception escaping a std::thread
-            // calls std::terminate and kills the process. Catching here keeps a
-            // future change to drain from doing that.
         }
+    } catch (...) {
+        // Deliberately swallowed; see above. A missed release is repeated by the
+        // next tick, and there is no frame above this one to report it to.
     }
 }
 

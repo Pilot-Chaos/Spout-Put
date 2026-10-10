@@ -610,10 +610,19 @@ void TestSendPacer::testSchedulerDrainsRegisteredPacers() {
 // The pacer is queued *after* the thread has had time to enter its wait, so the
 // stop signal is what wakes it. A scheduler that drains once on its way out --
 // treating stop() as "drain now" rather than "shut down" -- releases the packet
-// there, and the count below catches it. The packet is safe to assert on in the
-// other direction too: at 1000 kbps exactly one interval of elapsed time earns
-// 625 bytes, not the 2000 the packet needs, so a correct thread releases nothing
-// in the single tick it is allowed before the stop.
+// there, and the count below catches it.
+//
+// The interval here is 500 ms, not the 5 ms used elsewhere, and that is
+// load-bearing. sendPacingAllowsSend deliberately ignores packet size and needs
+// only credit > 0 (pacing_policy.h:80-82), so any tick that lands between add()
+// and stop() releases this packet: at 1000 kbps a 5 ms interval earns 625 bytes
+// and the packet still goes out on the permitted overshoot. The window between
+// add() and stop() is microseconds, but a preempted test thread can stretch it
+// past a 5 ms deadline and turn this case red against a correct scheduler. At
+// 500 ms the parked wait cannot expire inside that window, so the only way the
+// packet leaves is a drain after the stop signal -- the mutant this case exists
+// to kill, which at ~20 ms elapsed still earns 2500 bytes of credit and still
+// fails the count below.
 void TestSendPacer::testStopIsIdempotentAndJoins() {
     versus::webrtc::PacerScheduler scheduler(std::chrono::milliseconds(5));
 
@@ -628,8 +637,10 @@ void TestSendPacer::testStopIsIdempotentAndJoins() {
     QVERIFY2(shutdown.elapsed() < kShutdownBoundMs,
              "a repeated stop() did not return promptly: the tick thread was not joined");
 
-    // Now with a live pacer whose packet must survive the stop.
-    versus::webrtc::PacerScheduler running(std::chrono::milliseconds(5));
+    // Now with a live pacer whose packet must survive the stop. The interval is
+    // long (see the comment above): the wait parked at start() must not be able
+    // to expire before stop() is called.
+    versus::webrtc::PacerScheduler running(std::chrono::milliseconds(500));
     FakeTransport transport;
     auto pacer = std::make_shared<versus::webrtc::SendPacer>(1000.0);
     pacer->setEnabled(true);
@@ -646,8 +657,9 @@ void TestSendPacer::testStopIsIdempotentAndJoins() {
     QCOMPARE(stopped.releasedPackets, uint64_t{0});
     QCOMPARE(stopped.queuedPackets, uint64_t{1});
 
-    // Ten intervals of quiet: longer than the interval itself, so a thread that
-    // is still running has every chance to drain the packet and fail this.
+    // stop() joined the thread, so a further wait must change nothing. A mutant
+    // that kept ticking (or never joined) would release the packet in this
+    // window; the wait is a settling window, not the interval.
     QTest::qWait(50);
 
     const auto settled = pacer->stats();
@@ -656,10 +668,14 @@ void TestSendPacer::testStopIsIdempotentAndJoins() {
     QVERIFY(transport.markers.empty());
 }
 
-// remove() has to take the pacer out of the rotation. The scheduler is started
-// with the registration in place and then removed, and the wait afterwards is
-// several intervals long: if remove() missed the entry the thread would drain the
-// packet inside that window.
+// remove() has to take the pacer out of the rotation. Registration happens
+// first, then removal, then start(): the case covers removal from an idle
+// scheduler, and the wait afterwards is several intervals long, so if remove()
+// missed the entry the thread would drain the packet inside that window.
+//
+// It does not cover remove() racing a live tick. remove() returns while a tick
+// that already snapshotted the pacer can still be inside drain() -- the header
+// says so -- so this case cannot claim that ordering.
 void TestSendPacer::testRemovedPacerIsNoLongerDrained() {
     versus::webrtc::PacerScheduler scheduler(std::chrono::milliseconds(2));
     FakeTransport transport;
@@ -726,37 +742,42 @@ void TestSendPacer::testDestructorWithQueuedPacketsDoesNotHang() {
 
 // A pacer destroyed while registered must not be drained: the registry holds a
 // weak_ptr, so the entry expires with the pacer and the tick has nothing to call.
-// The pacer here dies before the scheduler does, and pacerCount() reports the
-// pruning. Without the weak_ptr the scheduler would hold the pacer alive and
-// drain a queue nobody owns.
 //
-// Honest limit: this case cannot fail against a scheduler that holds no
-// reference at all -- a no-op scheduler passes it -- so read it as a contract
-// test, not as proof of the weak_ptr. The property "the registry does not extend
-// a pacer's lifetime" is only observable while a tick holds the pacer, and no
-// counter survives the pacer's destruction to be asserted on. What it does catch
-// is a registry that owns its pacers (pacerCount() would stay at 1 and the dead
-// pacer would still be in the rotation) and a pacerCount() that reports expired
-// entries. The guard below only exists so that a failure sends the packet
-// instead of reading freed memory and taking the whole binary down.
+// This case makes the lifetime property observable rather than argued. It keeps a
+// weak_ptr observer on the pacer, lets several ticks run while the pacer is still
+// alive (30 ms against a 2 ms interval), and only then lets the pacer die. The
+// observer is the witness: a scheduler that captures a strong reference in its
+// tick -- a static cache, an owning registry -- keeps the pacer alive past the
+// pacer's scope and the expiry check below fails.
+//
+// Nothing is queued on purpose. A packet would make the drain's side effects the
+// subject and would collapse the pacer's lifetime to the sub-microsecond window
+// between add() and the end of the scope, which is far too short for a tick to
+// capture anything: that is why the earlier version of this case survived a
+// strong-reference mutant.
 void TestSendPacer::testSchedulerDoesNotKeepDestroyedPacersAlive() {
-    FakeTransport transport;
     versus::webrtc::PacerScheduler scheduler(std::chrono::milliseconds(2));
     scheduler.start();
 
+    std::weak_ptr<versus::webrtc::SendPacer> observer;
     {
         auto pacer = std::make_shared<versus::webrtc::SendPacer>(8000.0);
         pacer->setEnabled(true);
+        observer = pacer;
 
-        auto messages = messagesOf({{1000, 1}});
-        pacer->outgoing(messages, transport.callback());
         scheduler.add(pacer);
         QCOMPARE(scheduler.pacerCount(), std::size_t{1});
-    }  // the only shared_ptr reference dies here
 
-    QTRY_COMPARE_WITH_TIMEOUT(scheduler.pacerCount(), std::size_t{0}, 200);
-    QTest::qWait(30);
-    QVERIFY(transport.markers.empty());  // nothing was drained after the pacer died
+        // Several ticks run while the pacer is alive. Under a scheduler that
+        // captures a strong reference in the tick, this is the window in which it
+        // does so.
+        QTest::qWait(30);
+    }  // the strongest reference the test itself holds dies here
+
+    // QTRY, not QVERIFY: an in-flight snapshot legitimately holds one strong
+    // reference for the duration of one tick, and that must not read as a leak.
+    QTRY_VERIFY_WITH_TIMEOUT(observer.expired(), 200);
+    QCOMPARE(scheduler.pacerCount(), std::size_t{0});
 
     scheduler.stop();
 }

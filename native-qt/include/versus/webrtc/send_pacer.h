@@ -144,9 +144,12 @@ class SendPacer final : public rtc::MediaHandler {
 //
 // Exception safety: no exception may escape the timer thread, because an
 // unhandled exception in a std::thread calls std::terminate and takes the whole
-// process with it. `drain` swallows its transport's exceptions today, so this is
-// belt and braces: each call is wrapped so that a future change cannot turn a
-// transport hiccup into a crash. The cost of being wrong in the other direction
+// process with it. The whole per-tick body sits inside one try: the snapshot
+// (reserve, push_back, the registry erase) allocates just as surely as a send
+// does, so a bad_alloc while copying the registry out would be fatal if it were
+// left outside. `drain` swallows its transport's exceptions today, so this is
+// belt and braces: the tick is wrapped as a whole so that a future change cannot
+// turn a transport hiccup into a crash. The cost of being wrong in the other direction
 // -- catching something that would have been fatal anyway -- is a missed
 // release, which the next tick repeats.
 //
@@ -158,6 +161,24 @@ class SendPacer final : public rtc::MediaHandler {
 // write, so neither returns until that write finishes. They never wait on the
 // interval, and they never detach: a detached thread outliving the scheduler
 // would read freed state, which is a far worse failure than a bounded wait.
+//
+// Lifecycle contract, which Task 4 must honour:
+//
+//   * `start()` and `stop()` are driven from a single controlling thread and
+//     must not be called concurrently with each other. Each takes the mutex,
+//     swaps the thread handle out there, releases the mutex and only then joins
+//     -- the timer thread re-takes the mutex to leave its wait and to finish a
+//     tick, so joining under it deadlocks both sides. The handle swap under the
+//     mutex is what makes repeated and concurrent `stop()` calls safe: exactly
+//     one caller takes the handle and joins, the others return at once.
+//   * `add()`, `remove()` and `pacerCount()` may be called from any thread; they
+//     take only the registry mutex.
+//   * Only `stop()` -- or destruction, which calls it -- quiesces the scheduler.
+//     `remove()` does not: the tick snapshots the live pacers under the registry
+//     mutex and the snapshot holds a strong reference, so a pacer removed while a
+//     tick is in flight can still be inside `drain()` after `remove()` returns.
+//     Removing a pacer stops future ticks from seeing it; it does not cancel the
+//     tick already running.
 class PacerScheduler final {
   public:
     explicit PacerScheduler(std::chrono::milliseconds interval = kSendPacingInterval);
@@ -166,6 +187,11 @@ class PacerScheduler final {
     PacerScheduler(const PacerScheduler &) = delete;
     PacerScheduler &operator=(const PacerScheduler &) = delete;
 
+    // Registration is not ownership: `add` stores a weak_ptr, so a pacer that
+    // dies while registered expires and is skipped. `remove` unregisters it, but
+    // it does not quiesce: a tick already in flight holds a strong reference from
+    // its snapshot and may still be inside that pacer's `drain` when `remove`
+    // returns. Only `stop()` waits for the tick in flight.
     void add(const std::shared_ptr<SendPacer> &pacer);
     void remove(const SendPacer *pacer);
 
