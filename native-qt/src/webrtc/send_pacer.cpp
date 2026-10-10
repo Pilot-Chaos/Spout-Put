@@ -23,7 +23,7 @@ void SendPacer::outgoing(rtc::message_vector &messages, const rtc::message_callb
     if (!enabled_.load(std::memory_order_relaxed)) {
         // Transparent: forward inline, exactly what the chain would do without a
         // pacer. The packets leave the vector before they are sent because the
-        // library sends whatever the chain leaves behind it (impl/track.cpp:193),
+        // library sends whatever the chain leaves behind it (impl/track.cpp:195-199),
         // so forwarding and leaving them there would send every packet twice.
         // A throwing send propagates here, as it does today.
         rtc::message_vector forwarded = std::move(messages);
@@ -50,7 +50,20 @@ void SendPacer::outgoing(rtc::message_vector &messages, const rtc::message_callb
         queue_.pop_front();
         queuedBytes_ -= message->size();
         ++overflowPackets_;
-        sendCountingFailuresLocked(message);
+        // This release runs synchronously inside `outgoing`, on the app's own
+        // thread, where an escaping exception is the only transport-failure signal
+        // there is: WebRtcClient::sendVideo ignores Track::send's bool and returns
+        // false only from its catch (webrtc_client.cpp:1475-1480), which is what
+        // counts videoSendFailures_. So count the failure and let it continue out
+        // of `outgoing` -- the packet is already out of the queue and off the byte
+        // count, so the pacer's state is consistent either way. drain and flush
+        // below deliberately do not do this; see sendCountingFailuresLocked.
+        try {
+            send_(message);
+        } catch (...) {
+            ++sendFailures_;
+            throw;
+        }
     }
 }
 
@@ -84,7 +97,12 @@ void SendPacer::flush() {
 void SendPacer::drain(std::chrono::steady_clock::time_point now) {
     const std::lock_guard<std::mutex> lock(mutex_);
 
-    // A disabled pacer is transparent, so it neither accrues nor spends credit.
+    // A disabled pacer is transparent: it releases nothing and spends no credit.
+    // It does not advance `lastDrain_` either, so the first drain after a
+    // re-enable sees the whole disabled span as elapsed time and credits it, capped
+    // to a single interval by sendPacingCreditAfter (pacing_policy.h:69). That is
+    // deliberate: a re-enabled pacer starts with one interval of budget, not a
+    // stale one and not a catch-up burst.
     if (!enabled_.load(std::memory_order_relaxed))
         return;
 
@@ -144,8 +162,17 @@ void SendPacer::sendCountingFailuresLocked(const rtc::message_ptr &message) {
     } catch (...) {
         // The chain callback is void(message_ptr) and throws away whether the
         // transport accepted the packet, so a throw is the only failure the pacer
-        // can observe. Count it and keep going: the queue must stay consistent and
-        // the exception must not reach the scheduler thread.
+        // can observe. Count it and keep going.
+        //
+        // This is the behaviour for drain and for releaseAllQueuedLocked (flush,
+        // setEnabled(false)) only. Neither has an app-level caller to receive the
+        // exception: the scheduler calls drain, and the owner calls flush/disable
+        // after the chain has already handed the packets over. Letting one escape
+        // would abandon the release half-done -- and releaseAllQueuedLocked runs
+        // before enabled_ is cleared, so the pacer would be left reporting enabled
+        // with a part-drained queue and stale credit. The overflow release inside
+        // `outgoing` is the one site with an app-level caller and rethrows; see
+        // there.
         ++sendFailures_;
     }
 }

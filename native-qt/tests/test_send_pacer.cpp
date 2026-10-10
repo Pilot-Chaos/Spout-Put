@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
+#include <memory>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -73,7 +74,10 @@ class TestSendPacer : public QObject {
     void testDisablingFlushesTheQueue();
     void testFlushReleasesEverything();
     void testKbpsChangeTakesEffect();
-    void testSendFailureIsCountedAndDoesNotThrow();
+    void testSendFailureInDrainIsCountedAndSwallowed();
+    void testOverflowSendFailureIsCountedAndRethrows();
+    void testDisableDiscardsBankedCredit();
+    void testDefaultConstructedPacerIsEnabled();
 };
 
 // Pacing off has to be today's behaviour: the packets go out during outgoing, in
@@ -315,10 +319,10 @@ void TestSendPacer::testKbpsChangeTakesEffect() {
 
 // The library's chain callback is void(message_ptr) and throws away whether the
 // transport accepted the packet, so a throwing callback is the only send failure
-// the pacer can observe. It has to be counted rather than swallowed, must not
-// escape -- drain runs on the scheduler's thread once Task 3 lands -- and must
-// leave the queue usable.
-void TestSendPacer::testSendFailureIsCountedAndDoesNotThrow() {
+// the pacer can observe. On the drain path it has to be counted rather than
+// swallowed, must not escape -- drain runs on the scheduler's thread once Task 3
+// lands, and nothing there could receive it -- and must leave the queue usable.
+void TestSendPacer::testSendFailureInDrainIsCountedAndSwallowed() {
     FakeTransport transport;
     versus::webrtc::SendPacer pacer(8000.0);
     pacer.setEnabled(true);
@@ -351,6 +355,111 @@ void TestSendPacer::testSendFailureIsCountedAndDoesNotThrow() {
     QCOMPARE(transport.sequence(), QStringLiteral("1,3,4"));
     QCOMPARE(pacer.stats().releasedPackets, uint64_t{4});
     QCOMPARE(pacer.stats().sendFailures, uint64_t{1});
+}
+
+// The overflow release is the one exception: it runs synchronously inside
+// `outgoing`, on the app's own thread, and an escaping exception is that thread's
+// only transport-failure signal. WebRtcClient::sendVideo ignores Track::send's
+// bool return and returns false only from its catch
+// (webrtc_client.cpp:1475-1480), which is what increments videoSendFailures_. If
+// the pacer swallowed here, a `Track is not open` throw would be invisible with
+// pacing on and counted with pacing off -- the same failure reported or not
+// depending only on the switch. So it is counted here too, and then rethrown.
+//
+// At 1000 kbps the queue bound is 6250 bytes, so ten 1000-byte packets overflow:
+// packet 1 goes out, packet 2 throws, and the throw ends `outgoing`. The packet
+// is already out of the queue, so the remaining state is consistent, and the next
+// drain must still release from it.
+void TestSendPacer::testOverflowSendFailureIsCountedAndRethrows() {
+    FakeTransport transport;
+    versus::webrtc::SendPacer pacer(1000.0);
+    pacer.setEnabled(true);
+
+    rtc::message_callback send = [&transport](rtc::message_ptr message) {
+        const auto marker = static_cast<std::uint8_t>((*message)[0]);
+        if (marker == 2)
+            throw std::runtime_error("transport refused the packet");
+        transport.markers.push_back(marker);
+        transport.bytes += message->size();
+    };
+
+    rtc::message_vector messages;
+    for (std::uint8_t marker = 1; marker <= 10; ++marker)
+        messages.push_back(payloadPacket(1000, marker));
+
+    bool threw = false;
+    try {
+        pacer.outgoing(messages, send);
+    } catch (const std::exception &) {
+        threw = true;
+    }
+
+    QVERIFY2(threw, "the overflow release must not swallow the transport's failure");
+
+    const auto overflowed = pacer.stats();
+    QCOMPARE(overflowed.sendFailures, uint64_t{1});
+    QCOMPARE(overflowed.overflowPackets, uint64_t{2});
+    QCOMPARE(overflowed.queuedPackets, uint64_t{8});
+    QCOMPARE(overflowed.queuedBytes, uint64_t{8000});
+    QCOMPARE(overflowed.droppedPackets, uint64_t{0});
+    QCOMPARE(transport.sequence(), QStringLiteral("1"));
+    QVERIFY(messages.empty());
+
+    // The failed packet left the queue before it threw, so the drain that follows
+    // finds an intact queue: at 1000 kbps one interval is 625 bytes, so packet 3
+    // goes out as the permitted overshoot and packet 4 does not.
+    const auto start = Clock::now();
+    pacer.drain(start + std::chrono::milliseconds(5));
+
+    QCOMPARE(transport.sequence(), QStringLiteral("1,3"));
+    QCOMPARE(pacer.stats().queuedPackets, uint64_t{7});
+    QCOMPARE(pacer.stats().sendFailures, uint64_t{1});
+}
+
+// Disabling mid-stream discards the banked credit as well as the queue. Without
+// that, a re-enable could spend the pre-disable interval's leftover budget on top
+// of the burst the disable release just created.
+//
+// The discard is only observable when the queue is empty with credit still
+// banked, so this drains two 1000-byte packets from a 5000-byte interval --
+// emptying the queue with 3000 bytes to spare -- then disables and re-enables and
+// drains again at the *same* instant, where zero elapsed time earns nothing. The
+// queued packet must wait for the next interval; a pacer that kept the 3000 bytes
+// releases it immediately.
+void TestSendPacer::testDisableDiscardsBankedCredit() {
+    FakeTransport transport;
+    versus::webrtc::SendPacer pacer(8000.0);
+    pacer.setEnabled(true);
+
+    auto two = messagesOf({{1000, 1}, {1000, 2}});
+    pacer.outgoing(two, transport.callback());
+
+    const auto start = Clock::now();
+    pacer.drain(start + std::chrono::milliseconds(5));
+    QCOMPARE(transport.sequence(), QStringLiteral("1,2"));
+    QCOMPARE(pacer.stats().queuedPackets, uint64_t{0});
+
+    pacer.setEnabled(false);
+    pacer.setEnabled(true);
+
+    auto one = messagesOf({{1000, 3}});
+    pacer.outgoing(one, transport.callback());
+    pacer.drain(start + std::chrono::milliseconds(5));
+
+    QCOMPARE(transport.sequence(), QStringLiteral("1,2"));
+    QCOMPARE(pacer.stats().queuedPackets, uint64_t{1});
+
+    pacer.drain(start + std::chrono::milliseconds(10));
+    QCOMPARE(transport.sequence(), QStringLiteral("1,2,3"));
+    QCOMPARE(pacer.stats().queuedPackets, uint64_t{0});
+}
+
+// A pacer starts enabled: its whole contract is pacing, and the owner constructs
+// one only when it means to pace. Getting the default wrong would make the pacer
+// a no-op handler that Task 4 could wire in and never notice.
+void TestSendPacer::testDefaultConstructedPacerIsEnabled() {
+    versus::webrtc::SendPacer pacer;
+    QVERIFY(pacer.enabled());
 }
 
 QTEST_MAIN(TestSendPacer)

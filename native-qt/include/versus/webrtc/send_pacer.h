@@ -16,8 +16,12 @@ namespace versus::webrtc {
 struct SendPacerStats {
     uint64_t queuedPackets = 0;
     uint64_t queuedBytes = 0;
-    uint64_t releasedPackets = 0;
-    uint64_t overflowPackets = 0;  // released unpaced because the queue was at its bound
+    uint64_t releasedPackets = 0;  // released by the budget (drain) or by a deliberate
+                                   // release (flush, disable); excludes overflowPackets
+    uint64_t overflowPackets = 0;  // released unpaced because the queue was at its bound,
+                                   // and NOT counted in releasedPackets: the two are
+                                   // disjoint, so released + overflow + queued is the
+                                   // number of packets the chain has handed over
     uint64_t droppedPackets = 0;   // must remain 0: the send pacer never drops
     uint64_t sendFailures = 0;     // the send callback threw. This is the ONLY failure the
                                    // pacer can observe: the library's chain callback is
@@ -40,6 +44,13 @@ struct SendPacerStats {
 // `releasedPackets` counts packets released by the budget (drain) and by a
 // deliberate release (flush, disable); the overflow path counts only in
 // `overflowPackets`. The two are disjoint, so neither hides the other.
+//
+// Placement: append the pacer last in the media chain. The callback the chain
+// hands to `outgoing` is that chain's terminal send, and it is what this class
+// stores to release with later. Prepended, every packet released after `outgoing`
+// returned would bypass all downstream handlers, and clearing the vector would
+// hand those handlers an empty frame while the un-packetized frame would reach
+// the transport directly.
 //
 // Units: the public surface is kbps and the queue arithmetic in pacing_policy.h
 // is bytes per second. The one conversion between them happens in the constructor
@@ -90,6 +101,11 @@ class SendPacer final : public rtc::MediaHandler {
     // closure, so a stale copy is inert rather than dangerous.
     rtc::message_callback send_;
     std::atomic<bool> enabled_{true};
+    // Bytes per second; zero until the constructor or setKbps says otherwise. A
+    // pacer left at kbps 0 does not stall: sendPacingMaxQueuedBytes(0.0) is 0, so
+    // the overflow loop in `outgoing` releases every packet unpaced as it arrives.
+    // A diagnostics reader seeing inflated overflowPackets must therefore read it
+    // as "no rate configured", not as "the latency bound is too small".
     std::atomic<double> bytesPerSecond_{0.0};
     uint64_t releasedPackets_ = 0;
     uint64_t overflowPackets_ = 0;
