@@ -99,6 +99,13 @@ struct StreamMetrics {
     // VP9 has no packetizer chain to pace and installs nothing.
     bool sendPacingEnabled = false;
     bool sendPacingActive = false;
+    // The rate a pacer is actually running at, in kbps, read from the pacers
+    // themselves -- not the rate the app configured, which is what
+    // videoBitrateKbps above reflects. A pacer built from the configured rate but
+    // never handed it would leave this at the floor while the configured figure
+    // looked right, which is the one failure a reader cannot spot otherwise. It is
+    // the largest rate among the live pacing peers, and 0 when nothing is paced.
+    int sendPacingKbps = 0;
     // Queue depth at the moment of this snapshot, summed over the peers that
     // currently have a pacer. Depth, not a cumulative total.
     uint64_t pacerQueuedBytes = 0;
@@ -152,10 +159,12 @@ struct ConnectionHealth {
     uint64_t alphaFramesDropped = 0;
     uint64_t alphaSendFailures = 0;
     uint64_t audioSendFailures = 0;
-    // Same two numbers and the same distinction as StreamMetrics above: the
-    // request, the effect, then the pacing queue's depth and its counters.
+    // Same numbers and the same distinctions as StreamMetrics above: the request,
+    // the effect, the rate the pacers are really running at, then the pacing
+    // queue's depth and its counters.
     bool sendPacingEnabled = false;
     bool sendPacingActive = false;
+    int sendPacingKbps = 0;
     uint64_t pacerQueuedBytes = 0;
     uint64_t pacerOverflowPackets = 0;
     uint64_t pacerSendFailures = 0;

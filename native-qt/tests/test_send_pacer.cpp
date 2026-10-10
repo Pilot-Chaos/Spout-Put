@@ -795,8 +795,16 @@ void TestSendPacer::testSchedulerDrainsRegisteredPacers() {
 // past a 5 ms deadline and turn this case red against a correct scheduler. At
 // 500 ms the parked wait cannot expire inside that window, so the only way the
 // packet leaves is a drain after the stop signal -- the mutant this case exists
-// to kill, which at ~20 ms elapsed still earns 2500 bytes of credit and still
-// fails the count below.
+// to kill, which at ~20 ms elapsed still earns credit and still fails the count
+// below.
+//
+// The arithmetic, so it can be checked rather than trusted: the cap is
+// `intervalSeconds * bytesPerSecond` (pacing_policy.h:98) and this scheduler was
+// built with a 500 ms interval, so at 1000 kbps = 125_000 B/s the cap is
+// 0.5 * 125_000 = 62_500 B. Twenty milliseconds earns ~2_500 B, far under it. The
+// 625 B figure belongs to the 5 ms kSendPacingInterval used elsewhere, which this
+// drain does not use; a reader who assumed the default interval here would get the
+// credit wrong by a factor of a hundred.
 void TestSendPacer::testStopIsIdempotentAndJoins() {
     // The first half is about stop() on a scheduler whose thread this test cannot
     // see: a scheduler whose start() does nothing and whose stop() returns at once

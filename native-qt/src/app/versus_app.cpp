@@ -1809,6 +1809,12 @@ StreamMetrics VersusApp::buildStreamMetricsSnapshot(
             if (peer->client->sendPacingActive()) {
                 metrics.sendPacingActive = true;
             }
+            // The rate read from the pacers, not the configured one. Peers pace at
+            // whatever rate they were configured with, so the honest single figure
+            // for a set of peers is the highest one in effect; a peer with no pacer
+            // reports 0 and does not lower it.
+            metrics.sendPacingKbps = std::max(metrics.sendPacingKbps,
+                                              peer->client->sendPacingEffectiveKbps());
             const webrtc::SendPacerStats stats = peer->client->sendPacingStats();
             metrics.pacerQueuedBytes += stats.queuedBytes;
             metrics.pacerOverflowPackets += stats.overflowPackets;
@@ -2069,6 +2075,7 @@ ConnectionHealth VersusApp::getConnectionHealth() const {
     health.audioSendFailures = metrics.audioSendFailures;
     health.sendPacingEnabled = metrics.sendPacingEnabled;
     health.sendPacingActive = metrics.sendPacingActive;
+    health.sendPacingKbps = metrics.sendPacingKbps;
     health.pacerQueuedBytes = metrics.pacerQueuedBytes;
     health.pacerOverflowPackets = metrics.pacerOverflowPackets;
     health.pacerSendFailures = metrics.pacerSendFailures;
@@ -2441,13 +2448,16 @@ std::string VersusApp::buildDiagnosticsJson() const {
         // send_pacing_enabled is the operator's request; send_pacing_active is
         // whether anything is really paced. Both are reported because a VP9
         // session is legitimately true then false, and a reader that saw only the
-        // first would believe a stream is paced when nothing is. The three pacer
-        // counters reset when a peer renegotiates (its pacer is rebuilt with the
-        // transport) and are a sum over the live peers, so they also fall when a
-        // peer leaves; pacer_send_failures counts failed send ATTEMPTS, which is
-        // not video_send_failures above.
+        // first would believe a stream is paced when nothing is. send_pacing_kbps
+        // is the rate read from the pacers themselves rather than the configured
+        // rate, so this object alone can show that the two diverged. The two
+        // cumulative pacer counters reset when a peer renegotiates (its pacer is
+        // rebuilt with the transport) and are a sum over the live peers, so they
+        // also fall when a peer leaves; pacer_send_failures counts failed send
+        // ATTEMPTS, which is not video_send_failures above.
         {"send_pacing_enabled", metrics.sendPacingEnabled},
         {"send_pacing_active", metrics.sendPacingActive},
+        {"send_pacing_kbps", metrics.sendPacingKbps},
         {"pacer_queued_bytes", metrics.pacerQueuedBytes},
         {"pacer_overflow_packets", metrics.pacerOverflowPackets},
         {"pacer_send_failures", metrics.pacerSendFailures}

@@ -65,10 +65,13 @@ struct SendPacerStats {
 // enforces it too, so the invariant holds for any queue depth a caller can
 // observe, not only immediately after one of those two calls.
 //
-// `releasedPackets` counts packets released by the budget (drain), by a deliberate
-// release (flush, disable) and by a bound trim outside `outgoing` (setKbps);
-// the overflow path counts only in `overflowPackets`. The two are disjoint, so
-// neither hides the other.
+// `releasedPackets` counts the packets the pacer released on purpose -- the budget
+// releases in `drain`, and the whole-queue releases in `flush` and `setEnabled(false)`.
+// `overflowPackets` counts the packets released unpaced because the queue was over
+// its bound, and it counts them wherever that trim happens -- `outgoing` AND the
+// re-trim `setKbps` performs, which share `releaseQueueOverBoundLocked` and are
+// therefore the same path. The two counters never count the same packet, so neither
+// hides the other.
 //
 // Placement: append the pacer last in the media chain. The callback the chain
 // hands to `outgoing` is that chain's terminal send, and it is what this class
@@ -76,6 +79,23 @@ struct SendPacerStats {
 // returned would bypass all downstream handlers, and clearing the vector would
 // hand those handlers an empty frame while the un-packetized frame would reach
 // the transport directly.
+//
+// Two things sit outside this accounting and neither is a defect, but both matter
+// when reading the counters against real egress:
+//
+//   * NACK retransmissions bypass the pacer entirely. `RtcpNackResponder::incoming`
+//     calls the terminal send directly, and the pacer is appended AFTER that
+//     responder, so a retransmission is never queued and never counted here. That is
+//     the right behaviour -- a retransmission is already late -- but it means
+//     effective egress can exceed the configured kbps during loss, which is worth
+//     knowing because this pacer's rate underpins the "the queue cannot grow
+//     unboundedly" argument.
+//   * `Track::outgoing` returns false when the pacer consumes every message: the
+//     library sends whatever the chain leaves in the vector (impl/track.cpp:195-199)
+//     and the vector is empty, so `ret` stays false. Nothing reads that bool today
+//     -- the library's own handler callback is void(message_ptr) -- but a future
+//     caller that checks `track->send()`'s return would read normal pacing as a send
+//     failure.
 //
 // Units: the public surface is kbps and the queue arithmetic in pacing_policy.h
 // is bytes per second. Bytes per second is the stored value; it is produced by

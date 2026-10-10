@@ -129,8 +129,9 @@ Local tools should show these as plain status, for example: transparency detecte
 
 - `send_pacing_enabled` is the operator's request; `send_pacing_active` is whether any peer transport is really paced. They differ on VP9, which is never paced, so enabled-but-inactive is the expected reading there and not a fault.
 - `pacer_queued_bytes` is the depth of the send queues at the moment of the snapshot, summed over the pacing peers and including both the video and the alpha queue.
-- `pacer_overflow_packets` counts packets released unpaced because the queue reached its latency bound, and `pacer_send_failures` counts failed send attempts rather than failed send calls, so it is not comparable with `video_send_failures`.
-- The three pacer counters are cumulative for one transport generation and reset when a peer renegotiates. They are also a sum over the peers that are live at the snapshot, so they fall when a peer leaves, not only when one renegotiates.
+- `pacer_overflow_packets` counts packets released unpaced because the queue reached its latency bound, and `pacer_send_failures` counts failed send attempts rather than failed send calls, so it is not comparable with `video_send_failures`. Unlike `pacer_queued_bytes`, which is a depth, these two are cumulative counters.
+- `send_pacing_kbps` is the rate a pacer is actually running at, read from the pacer itself, summed over the live pacing peers; it is `0` when nothing is paced. It is deliberately not the configured rate: a change that stopped handing the configured rate to the pacers would leave the intent looking correct while paced traffic ran at another rate.
+- The two cumulative pacer counters (`pacer_overflow_packets`, `pacer_send_failures`) are for one transport generation and reset when a peer renegotiates. They are also a sum over the peers that are live at the snapshot, so they fall when a peer leaves, not only when one renegotiates.
 
 `GET /diagnostics` also includes video alpha/encoder fields:
 

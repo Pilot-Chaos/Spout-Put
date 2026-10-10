@@ -310,6 +310,8 @@ private slots:
     void testSendPacingIsExemptFromTheConfigControlsGate();
     void testTogglingSendPacingWithoutACoreDoesNotCrash();
     void testOperatorLabelMentionsThePacerOnlyWhenPacingIsInEffect();
+    void testOperatorLabelColourDoesNotLatchOnCumulativeOverflow();
+    void testOperatorLabelReportsPacerSendFailures();
     void testSendPacingDisabledForVp9WithAStatedReason();
     void testSendPacingPersistedOnSurvivesTheVp9Detour();
     void testOperatorLabelOmitsPacerStatsWhenRequestedButNotInEffect();
@@ -2719,26 +2721,106 @@ void TestMainWindow::testOperatorLabelMentionsThePacerOnlyWhenPacingIsInEffect()
              qPrintable(QString("The queue depth must be the real one: %1").arg(pacedText)));
     QVERIFY2(pacedText.contains(QStringLiteral("3 unpaced")),
              qPrintable(QString("The overflow count must be the real one: %1").arg(pacedText)));
-    // A non-zero unpaced count means the pacer gave up and released packets
-    // unpaced - a real degradation, so the line must not stay dim. This is the
-    // same active-pacer state as the healthy case above except for the
-    // overflow, so the two colours must differ or the "N unpaced" number is
-    // visually indistinguishable from a healthy zero.
+    // A non-zero unpaced count with a queue still backing up means the pacer is
+    // releasing packets unpaced right now - a real degradation, so the line must
+    // not stay dim.
     QVERIFY2(issueLabel->styleSheet().contains(QStringLiteral("#f0b84d")),
-             qPrintable(QString("Releasing packets unpaced must take the failure colour, not stay dim: %1")
+             qPrintable(QString("A pacer holding a backlog while releasing unpaced must take the "
+                                "failure colour, not stay dim: %1")
                             .arg(issueLabel->styleSheet())));
 
-    // The healthy active pacer, for contrast: no overflow, so no yellow.
+    // The healthy active pacer, for contrast: nothing queued, so no yellow.
     versus::app::ConnectionHealth pacedHealthy;
     pacedHealthy.sendPacingEnabled = true;
     pacedHealthy.sendPacingActive = true;
-    pacedHealthy.pacerQueuedBytes = 4096;
+    pacedHealthy.pacerQueuedBytes = 0;
     pacedHealthy.pacerOverflowPackets = 0;
     versus::ui::MainWindowTestAccess::updateHealth(*window_, pacedHealthy);
     QVERIFY2(issueLabel->text().contains(QStringLiteral("Pacer:")),
-             "An active pacer with no overflow still reports its queue");
+             "An active pacer with nothing queued still reports its queue");
     QVERIFY2(issueLabel->styleSheet().contains(QStringLiteral("#89a2ba")),
              qPrintable(QString("A pacer that never gave up must not colour the line like a failure: %1")
+                            .arg(issueLabel->styleSheet())));
+}
+
+// The overflow count is cumulative for the life of a pacer, which belongs to a
+// transport generation. Colouring on it would therefore latch the health line
+// yellow for the rest of the generation after a single keyframe burst -- and the
+// plan is explicit that overflow is a diagnosability signal, not a loss signal.
+// So this pins the negative: draining the backlog returns the line to its dim
+// colour even though the overflow count is unchanged.
+void TestMainWindow::testOperatorLabelColourDoesNotLatchOnCumulativeOverflow() {
+    auto *issueLabel = window_->findChild<QLabel *>("connectionIssueLabel");
+    QVERIFY(issueLabel != nullptr);
+
+    // A burst has been released unpaced and the queue is still draining.
+    versus::app::ConnectionHealth bursting;
+    bursting.sendPacingEnabled = true;
+    bursting.sendPacingActive = true;
+    bursting.pacerQueuedBytes = 4096;
+    bursting.pacerOverflowPackets = 3;
+    versus::ui::MainWindowTestAccess::updateHealth(*window_, bursting);
+    QVERIFY2(issueLabel->styleSheet().contains(QStringLiteral("#f0b84d")),
+             "A pacer currently holding a backlog is worth the failure colour");
+
+    // The same generation, later: the queue has drained, but overflowPackets is
+    // cumulative and is still 3. Colouring on it would keep this yellow forever.
+    versus::app::ConnectionHealth drained = bursting;
+    drained.pacerQueuedBytes = 0;
+    versus::ui::MainWindowTestAccess::updateHealth(*window_, drained);
+    QCOMPARE(drained.pacerOverflowPackets, bursting.pacerOverflowPackets);
+    QVERIFY2(issueLabel->text().contains(QStringLiteral("3 unpaced")),
+             qPrintable(QString("The cumulative count is still reported as history: %1")
+                            .arg(issueLabel->text())));
+    QVERIFY2(issueLabel->styleSheet().contains(QStringLiteral("#89a2ba")),
+             qPrintable(QString("A drained queue must clear the colour: the overflow count is "
+                                "cumulative, so a colour that latched on it would stay yellow for "
+                                "the whole transport generation. Got: %1")
+                            .arg(issueLabel->styleSheet())));
+}
+
+// pacerSendFailures is the only transport-failure count the pacer observes, and
+// with pacing on it is the counter that moves where videoSendFailures does not:
+// a failed release inside drain has no app-level caller at all. It is therefore
+// reported and coloured on its own rather than being left implicit.
+void TestMainWindow::testOperatorLabelReportsPacerSendFailures() {
+    auto *issueLabel = window_->findChild<QLabel *>("connectionIssueLabel");
+    QVERIFY(issueLabel != nullptr);
+
+    // The healthy case stays compact: no failures, so no failures clause.
+    versus::app::ConnectionHealth quietPacer;
+    quietPacer.sendPacingEnabled = true;
+    quietPacer.sendPacingActive = true;
+    quietPacer.pacerQueuedBytes = 0;
+    versus::ui::MainWindowTestAccess::updateHealth(*window_, quietPacer);
+    QVERIFY2(!issueLabel->text().contains(QStringLiteral("send failures")),
+             qPrintable(QString("A healthy pacer must not print a send-failure clause: %1")
+                            .arg(issueLabel->text())));
+    QVERIFY2(issueLabel->styleSheet().contains(QStringLiteral("#89a2ba")),
+             "No failure, no colour");
+
+    // A failed send is a real failure whenever it happened, so it colours the line
+    // even with the queue empty.
+    versus::app::ConnectionHealth failingPacer = quietPacer;
+    failingPacer.pacerSendFailures = 2;
+    versus::ui::MainWindowTestAccess::updateHealth(*window_, failingPacer);
+    QVERIFY2(issueLabel->text().contains(QStringLiteral("2 send failures")),
+             qPrintable(QString("The pacer's own failure count must be visible: %1")
+                            .arg(issueLabel->text())));
+    QVERIFY2(issueLabel->styleSheet().contains(QStringLiteral("#f0b84d")),
+             qPrintable(QString("A failed send must take the failure colour: %1")
+                            .arg(issueLabel->styleSheet())));
+
+    // Still gated on the effect flag: a stale count from an inactive pacer is not
+    // a failure of anything running.
+    versus::app::ConnectionHealth inactiveWithFailures = failingPacer;
+    inactiveWithFailures.sendPacingActive = false;
+    versus::ui::MainWindowTestAccess::updateHealth(*window_, inactiveWithFailures);
+    QVERIFY2(!issueLabel->text().contains(QStringLiteral("send failures")),
+             qPrintable(QString("No pacer is running, so its counters are not reported: %1")
+                            .arg(issueLabel->text())));
+    QVERIFY2(issueLabel->styleSheet().contains(QStringLiteral("#89a2ba")),
+             qPrintable(QString("An inactive pacer must not colour the line: %1")
                             .arg(issueLabel->styleSheet())));
 }
 

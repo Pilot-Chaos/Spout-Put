@@ -248,12 +248,6 @@ class WebRtcClient {
     // pin the effective rate against all of them rather than only the one the
     // accessor happens to read.
     std::vector<std::shared_ptr<SendPacer>> pacersForTesting() const;
-    // The rate the live video pacer is actually running at, in kbps, read from
-    // the pacer itself rather than from this client's stored rate. A change that
-    // stopped handing the rate to the pacer would leave sendPacingKbps() -- and
-    // every metric derived from it -- reporting the new rate while the pacer kept
-    // the old one; only reading the pacer can tell those apart.
-    double videoPacerKbpsForTesting() const;
     // Structural: walks the video chain from its head through MediaHandler::next()
     // to last(), and is true only when that chain contains exactly one pacer and
     // this transport's pacer is its tail. Proves the pacer was appended to the

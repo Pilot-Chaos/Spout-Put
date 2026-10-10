@@ -42,10 +42,13 @@ class WebRtcClientTestAccess {
     }
 
     // The pacer's own rate, not the client's stored copy of it. Reading the
-    // client back cannot prove the rate was handed over: the store happens
-    // before the handoff, so a missing setKbps leaves the read-back correct.
-    static double pacerKbps(WebRtcClient &client) {
-        return client.videoPacerKbpsForTesting();
+    // client's stored rate back cannot prove the rate was handed over: the store
+    // happens before the handoff, so a missing setKbps leaves the read-back
+    // correct. This reads the public accessor, which reads the pacer itself;
+    // there used to be a second, double-returning test seam for the same value,
+    // and two ways to read one quantity is how they drift apart.
+    static int pacerKbps(WebRtcClient &client) {
+        return client.sendPacingEffectiveKbps();
     }
 };
 
@@ -375,12 +378,12 @@ void TestSendPacingRuntime::testMidSessionRaiseReRatesTheLivePacer() {
     // The pair negotiated at 15000 kbps, so the pacer's own starting rate is a
     // number this case would not pass by accident.
     QVERIFY2(client->sendPacingActive(), "The negotiated pair carries no pacer");
-    QCOMPARE(PacingAccess::pacerKbps(*client), 15000.0);
+    QCOMPARE(PacingAccess::pacerKbps(*client), 15000);
 
     app.setVideoConfig(videoConfigWithBitrates(40000, 40000));
 
     QCOMPARE(client->sendPacingKbps(), 50000);
-    QCOMPARE(PacingAccess::pacerKbps(*client), 50000.0);
+    QCOMPARE(PacingAccess::pacerKbps(*client), 50000);
 
     VersusAppTestAccess::clearPeers(app);
 }
@@ -454,8 +457,14 @@ void TestSendPacingRuntime::testVp9TransportReportsIntentWithoutEffect() {
              "The diagnostics metrics object has no send_pacing_enabled key");
     QVERIFY2(vp9Metrics.contains("send_pacing_active"),
              "The diagnostics metrics object has no send_pacing_active key");
+    QVERIFY2(vp9Metrics.contains("send_pacing_kbps"),
+             "The diagnostics metrics object has no send_pacing_kbps key");
     QCOMPARE(vp9Metrics.at("send_pacing_enabled").get<bool>(), true);
     QCOMPARE(vp9Metrics.at("send_pacing_active").get<bool>(), false);
+    // The rate is read from the pacers, and VP9 has none, so this is 0 rather than
+    // the 15000 the config asked for. A reader that cannot tell those apart would
+    // believe a VP9 session is being paced at 15000 kbps.
+    QCOMPARE(vp9Metrics.at("send_pacing_kbps").get<int>(), 0);
 
     VersusAppTestAccess::clearPeers(app);
 }
@@ -488,10 +497,17 @@ void TestSendPacingRuntime::testMetricsAndHealthReportPacing() {
     QCOMPARE(metrics.pacerQueuedBytes, queuedBytes);
     QCOMPARE(metrics.pacerOverflowPackets, uint64_t{0});
     QCOMPARE(metrics.pacerSendFailures, uint64_t{0});
+    // The rate the pacer is really running at, not the configured one -- and
+    // asserted against the client's own live reading, so this fails if the app
+    // ever reports the intent here instead.
+    const int effectiveKbps = client->sendPacingEffectiveKbps();
+    QVERIFY2(effectiveKbps > 0, "The paced client reported no effective rate, so this is vacuous");
+    QCOMPARE(metrics.sendPacingKbps, effectiveKbps);
 
     const ConnectionHealth health = app.getConnectionHealth();
     QVERIFY2(health.sendPacingEnabled, "The health snapshot lost the pacing request");
     QVERIFY2(health.sendPacingActive, "The health snapshot lost the effective pacing state");
+    QCOMPARE(health.sendPacingKbps, metrics.sendPacingKbps);
     QCOMPARE(health.pacerQueuedBytes, metrics.pacerQueuedBytes);
     QCOMPARE(health.pacerOverflowPackets, metrics.pacerOverflowPackets);
     QCOMPARE(health.pacerSendFailures, metrics.pacerSendFailures);
@@ -519,12 +535,19 @@ void TestSendPacingRuntime::testDiagnosticsJsonCarriesThePacerKeys() {
 
     QVERIFY(metrics.contains("send_pacing_enabled"));
     QVERIFY(metrics.contains("send_pacing_active"));
+    QVERIFY(metrics.contains("send_pacing_kbps"));
     QVERIFY(metrics.contains("pacer_queued_bytes"));
     QVERIFY(metrics.contains("pacer_overflow_packets"));
     QVERIFY(metrics.contains("pacer_send_failures"));
 
     QCOMPARE(metrics.at("send_pacing_enabled").get<bool>(), true);
     QCOMPARE(metrics.at("send_pacing_active").get<bool>(), true);
+    // The live rate from the pacer, which the config's own rate would not prove: a
+    // handoff that stopped reaching the pacer would leave the configured figure
+    // looking right while this one tracked the floor.
+    QCOMPARE(metrics.at("send_pacing_kbps").get<int>(), client->sendPacingEffectiveKbps());
+    QVERIFY2(metrics.at("send_pacing_kbps").get<int>() > 0,
+             "The diagnostics reported no effective pacer rate for a paced transport");
     QVERIFY2(metrics.at("pacer_queued_bytes").get<uint64_t>() > 0,
              "The diagnostics did not carry the pacer's queue depth from the client");
     QCOMPARE(metrics.at("pacer_queued_bytes").get<uint64_t>(),

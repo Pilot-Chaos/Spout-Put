@@ -1601,12 +1601,14 @@ void TestWebRtcClient::testPacingOffIsTheCurrentBehaviour() {
 // before anything else it tears down, and a disabled pacer releases its queue
 // inline instead of dropping it -- so this pins the ordering the claim rests on.
 //
-// It is worth asserting positively because the failure is silent. The pacer holds
-// the chain's terminal callback, which is impl/track.cpp:189-193's
-// `if (auto locked = weak_this.lock()) locked->transportSend(m);` -- a no-op with
-// no exception once that weak reference cannot lock. If the disable moved after the
-// teardown that kills it, or was dropped, the queue would disappear with no counter
-// moving and nothing would ever say so.
+// It is worth asserting positively because the failure is silent. The pacer's
+// stored send callback is the chain's terminal one, which is
+// `[weak_this = weak_from_this()]` in impl/track.cpp:189-193 -- a WEAK reference, so
+// it is a no-op with no exception the moment that track is gone. The strong owner of
+// that track is TransportState::videoTrack (webrtc_client.cpp:173), not the callback
+// itself; naming it here because "the transport holds it" is easy to read as "the
+// callback holds it" and then the lifetime reasoning below is wrong. If the disable
+// were dropped, the queue would go out with the track and no counter would ever move.
 //
 // Pacing is paused first, which parks the scheduler's thread and puts exactly one
 // packet in the queue with the released count still 0; the reset is then the only
@@ -1616,11 +1618,12 @@ void TestWebRtcClient::testPacingOffIsTheCurrentBehaviour() {
 //
 // Scope, stated rather than implied: this pins that the release happens, not that it
 // happens on a specific side of a specific internal call. The Track object itself
-// outlives the disable (resetCallbacks clears the channel's callback fields and
-// does not destroy the track, and the chain's terminal callback holds the track
-// separately), so a pure reordering of the two blocks in close() would not be
-// distinguishable here. What is distinguishable, and what this case exists for, is
-// a teardown that never releases.
+// outlives the disable (resetCallbacks clears the channel's callback fields and does
+// not destroy the track, and TransportState::videoTrack above is what keeps it
+// alive), so a pure reordering of the two blocks in close() would not be
+// distinguishable here -- and no assertion on the counters could distinguish it.
+// What is distinguishable, and what this case exists for, is a teardown that never
+// releases.
 void TestWebRtcClient::testTeardownWithQueuedPacketsDoesNotStrand() {
     using Access = versus::webrtc::WebRtcClientTestAccess;
     auto pair = negotiatePacedLoopback();

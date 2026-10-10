@@ -512,6 +512,9 @@ if(VERSUS_BUILD_TESTS)
     target_link_libraries(test_send_pacer PRIVATE versus-lib Qt6::Test)
     add_test(NAME SendPacerTest COMMAND test_send_pacer)
     versus_set_qt_test_environment(SendPacerTest)
+    # A scheduler that deadlocks blocks a join, and the test's own QElapsedTimer guards
+    # cannot fire while that join is blocked, so only ctest can end the run.
+    set_tests_properties(SendPacerTest PROPERTIES TIMEOUT 30)
 
     # Gate: Round-trip latency sampling and worst-viewer aggregation
     add_executable(test_round_trip_time_policy tests/test_round_trip_time_policy.cpp)

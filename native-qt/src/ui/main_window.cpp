@@ -3879,14 +3879,27 @@ void MainWindow::updateOperatorHealthUi(const versus::app::ConnectionHealth &hea
             issueText += QString(" | Pacer: %1 B queued, %2 unpaced")
                 .arg(static_cast<qulonglong>(health.pacerQueuedBytes))
                 .arg(static_cast<qulonglong>(health.pacerOverflowPackets));
+            if (health.pacerSendFailures > 0) {
+                // Shown only when non-zero. This count is separate from
+                // videoSendFailures above and is not implied by it: with pacing on,
+                // a failed release inside the pacer is counted here, while
+                // videoSendFailures only sees the one exception that escapes an
+                // outgoing call. Without this the operator loses a transport-failure
+                // count exactly when pacing is doing the sending.
+                issueText += QString(", %1 send failures")
+                    .arg(static_cast<qulonglong>(health.pacerSendFailures));
+            }
         }
         connectionIssueLabel_->setText(issueText);
-        // A non-zero unpaced count means the pacer gave up and released
-        // packets unpaced: a real degradation, so this line must not stay dim
-        // in that case. Gated on the effect flag so stale counters from an
-        // inactive pacer cannot colour it.
-        const bool pacerReleasedUnpaced =
-            health.sendPacingActive && health.pacerOverflowPackets > 0;
+        // The colour has to answer "is the pacer healthy NOW", so it is driven by
+        // quantities that can return to zero. pacerOverflowPackets deliberately is
+        // NOT one of them: it is cumulative for the life of a pacer, so colouring on
+        // it would latch the line yellow for the rest of the transport generation
+        // after a single keyframe burst -- and overflow is a diagnosability signal,
+        // not a loss signal. Queue depth is depth-now (zero once the backlog drains)
+        // and a failed send is a real failure whenever it happened.
+        const bool pacerReleasedUnpaced = health.sendPacingActive
+            && (health.pacerQueuedBytes > 0 || health.pacerSendFailures > 0);
         const bool hasFailures = health.videoFramesDropped > 0 ||
                                  health.videoEncodeFailures > 0 ||
                                  health.videoEncodeTimeouts > 0 ||
