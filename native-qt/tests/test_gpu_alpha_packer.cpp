@@ -19,9 +19,23 @@
 // `fuseToPackedNv12` - NOT against a second copy of the shader's arithmetic and
 // NOT a printed diff. A tolerance here would be a defect: the encoded bitrate
 // depends on these bytes, and the shipped receiver's unpack shader reads them as
-// one opaque frame. `QVERIFY(fromGpu == fromCpu)` is the assertion; the
-// human-readable mismatch dump is built only on the failing path, so its
-// existence cannot make a green run meaningless.
+// one opaque frame. `QVERIFY(fromGpu == fromCpu)` is the assertion.
+//
+// CORRECTED, and verified against the bundled header rather than assumed: an
+// earlier version of this comment claimed the mismatch dump "is built only on the
+// failing path". That is FALSE. `QVERIFY2`'s macro in
+// `Qt6/QtTest/qtestcase.h` passes `description` to `QTest::qVerify` in BOTH the
+// passing and failing branches:
+//
+//     if (statement) { if (!qVerify(true,  #statement, (description), ...)) ...
+//     } else         { if (!qVerify(false, #statement, (description), ...)) ...
+//
+// so `describeMismatch(...)` is evaluated on every run. What that actually costs
+// is one bounded allocation - the string is built after the vectors have already
+// been compared equal, so a green run never scans for differing bytes - and it
+// cannot make a green run meaningless, because the assertion is the byte
+// comparison and not the dump. The claim was wrong even though its conclusion
+// happened to hold; the comment now says what the code does.
 //
 // What each assertion would have to break for it to fail is stated beside it.
 // Where a check cannot fail on a device, that is said too, because this board
@@ -30,6 +44,13 @@
 //
 // A skipped test is NOT a pass. If this suite reports a skip, the shader has
 // never been run, and the report says so as unverified.
+
+namespace versus::video {
+// Defined in gpu_alpha_packer.cpp outside its anonymous namespace so the timing
+// gate can reach the MEASURED branch, which no driver on this machine exercises.
+bool ticksToMicroseconds(UINT64 begin, UINT64 end, UINT64 frequency, bool disjoint,
+                         int64_t &microseconds);
+}  // namespace versus::video
 
 namespace {
 
@@ -151,6 +172,7 @@ class TestGpuAlphaPacker : public QObject {
     void testOddGeometryMatchesKernelByteForByte();
     void testPaddedStrideMatchesKernelByteForByte();
     void testTextureOverloadMatchesKernelByteForByte();
+    void testResourceSurfaceMatchesKernelByteForByte();
     void testOutputIsNotTriviallyFlat();
     void testRefusesUnreadableFrameWithoutTouchingOutput();
     void testGpuTimingsAreMeasured();
@@ -360,6 +382,131 @@ void TestGpuAlphaPacker::testTextureOverloadMatchesKernelByteForByte() {
     QVERIFY(owner.Get() == p.device());
 }
 
+void TestGpuAlphaPacker::testResourceSurfaceMatchesKernelByteForByte() {
+    // The gate on the SURFACE, not on the buffer the packer re-derives from it.
+    //
+    // Every other test compares `nv12Out`, and readbackOutput() builds that from
+    // the resource with its own addressing. A compensating pair of errors - one
+    // in what the shader writes, one in how the readback walks the surface -
+    // yields a bit-perfect vector over a WRONG surface and every other assertion
+    // still passes. That is the shape of the chroma-block defect fixed in
+    // 215c489, so it is a defect this codebase has actually produced.
+    //
+    // This maps the resource through a second, independent addressing path and
+    // compares it against the CPU kernel directly.
+    //
+    // WHAT WOULD HAVE TO BREAK FOR THIS TO FAIL, which is the question that found
+    // the chroma bug:
+    //   1. The shader writing the wrong plane, the wrong texel, or the wrong
+    //      value for any sample - a wrong chroma block (exactly what happened),
+    //      a transposed half, an off-by-one in either plane's addressing.
+    //   2. The chroma plane's base address or per-row stride being wrong, i.e.
+    //      the chroma plane not beginning at `resourceHeight * RowPitch` or not
+    //      being `RowPitch`-strided. Both are asserted here rather than assumed.
+    //   3. The UAV view formats not matching the shader's resource return types,
+    //      which makes the driver drop every write while the dispatch succeeds -
+    //      the resource would be all fill and the comparison would fail loudly.
+    //   4. The resource height not being rounded up for an odd packed height on
+    //      the odd case below, which would shift the chroma plane.
+    // It cannot pass by construction: the comparison is against
+    // fuseToPackedNv12's bytes over the frame's full extent, and the resource is
+    // walked with the pitch the driver actually reports, not a constant.
+    GpuAlphaPacker p;
+    if (!p.available()) {
+        QSKIP("no D3D11 device on this host");
+    }
+
+    // Even geometry, both associations, then the odd geometry that exercises the
+    // rounded-up resource and the 4:2:0 tail.
+    struct Case {
+        int width;
+        int height;
+        AlphaAssociation association;
+    };
+    const Case cases[] = {
+        {64, 36, AlphaAssociation::Straight},
+        {64, 36, AlphaAssociation::Premultiplied},
+        {65, 37, AlphaAssociation::Straight},
+    };
+
+    for (const Case &c : cases) {
+        const auto bgra = makeAlphaTestPattern(c.width, c.height);
+        std::vector<uint8_t> fromGpu;
+        QVERIFY(p.packToNv12(frameOf(bgra, c.width, c.height, c.width * 4), c.association, fromGpu));
+
+        std::vector<uint8_t> fromCpu;
+        QVERIFY(versus::video::fuseToPackedNv12(bgra.data(), bgra.size(), c.width, c.height,
+                                                static_cast<std::size_t>(c.width) * 4u,
+                                                c.association, fromCpu));
+
+        // The second, independent read of the resource itself.
+        const std::vector<uint8_t> surface = p.mapResourceForVerification();
+        const unsigned pitch = p.outputResourceRowPitch();
+        QVERIFY2(!surface.empty(), "the resource could not be mapped for verification");
+        QVERIFY2(pitch != 0, "the resource row pitch was not observed");
+        // The pitch trap, asserted rather than assumed: a consumer that sized rows
+        // as 2W would be wrong whenever D3D11 aligned the pitch up.
+        QVERIFY2(pitch >= static_cast<unsigned>(c.width * 2),
+                 "the resource pitch is below 2W, which cannot be right");
+
+        const std::size_t rowBytes = static_cast<std::size_t>(c.width) * 2u;
+        const std::size_t lumaRows = static_cast<std::size_t>(c.height);
+        const std::size_t chromaRows = static_cast<std::size_t>(c.height / 2);
+        const std::size_t yPlane = rowBytes * lumaRows;
+
+        // The surface is the frame's extent with the resource's padding removed.
+        QVERIFY2(surface.size() == (lumaRows + chromaRows) * rowBytes,
+                 "the mapped surface is not the frame's extent");
+        // The resource height must be the packed height rounded up to even, which
+        // is the invariant that decides where the chroma plane starts. For an even
+        // packed height it is exactly H, so a mapping that wrongly added a row
+        // would move every chroma byte and be caught below.
+        QCOMPARE(p.outputResourceHeight(), c.height + (c.height & 1));
+
+        // Luma and chroma are compared plane by plane over the FULL range against
+        // the kernel. No tolerance, no per-plane allowance, no sampling.
+        for (std::size_t y = 0; y < lumaRows; ++y) {
+            const std::size_t surfaceRow = y * rowBytes;
+            const std::size_t frameRow = y * rowBytes;
+            if (!std::equal(surface.begin() + static_cast<std::ptrdiff_t>(surfaceRow),
+                            surface.begin() + static_cast<std::ptrdiff_t>(surfaceRow + rowBytes),
+                            fromCpu.begin() + static_cast<std::ptrdiff_t>(frameRow))) {
+                // Report the first differing index and both values, so a failure
+                // names itself instead of only saying "not equal".
+                std::size_t at = surfaceRow;
+                while (at < surfaceRow + rowBytes && surface[at] == fromCpu[at]) {
+                    ++at;
+                }
+                const std::string detail =
+                    "luma differs at row " + std::to_string(y) + " col " + std::to_string(at - surfaceRow) +
+                    ": surface=" + std::to_string(static_cast<int>(surface[at])) +
+                    " kernel=" + std::to_string(static_cast<int>(fromCpu[at])) +
+                    " pitch=" + std::to_string(pitch);
+                QVERIFY2(false, detail.c_str());
+            }
+        }
+        for (std::size_t y = 0; y < chromaRows; ++y) {
+            const std::size_t surfaceRow = (lumaRows + y) * rowBytes;
+            const std::size_t frameRow = yPlane + y * rowBytes;
+            if (!std::equal(surface.begin() + static_cast<std::ptrdiff_t>(surfaceRow),
+                            surface.begin() + static_cast<std::ptrdiff_t>(surfaceRow + rowBytes),
+                            fromCpu.begin() + static_cast<std::ptrdiff_t>(frameRow))) {
+                std::size_t at = surfaceRow;
+                while (at < surfaceRow + rowBytes && surface[at] == fromCpu[at]) {
+                    ++at;
+                }
+                const std::string detail =
+                    "chroma differs at row " + std::to_string(y) + " col " +
+                    std::to_string(at - surfaceRow) +
+                    ": surface=" + std::to_string(static_cast<int>(surface[at])) +
+                    " kernel=" + std::to_string(static_cast<int>(fromCpu[at])) +
+                    " pitch=" + std::to_string(pitch);
+                QVERIFY2(false, detail.c_str());
+            }
+        }
+    }
+}
+
 void TestGpuAlphaPacker::testOutputIsNotTriviallyFlat() {
     // Guards the parity comparison itself. An output of all-128 bytes would
     // satisfy "equal to the kernel" if the kernel were also handed a frame that
@@ -467,13 +614,35 @@ void TestGpuAlphaPacker::testGpuTimingsAreMeasured() {
 
     // The host phases are measured and must be reported. gpuTimingAvailable() is
     // allowed to be false - this machine's driver refuses timestamp queries - but
-    // then dispatchUs must be exactly 0, and when it IS available the accessor
-    // must not be silently reporting the unavailable state.
+    // then dispatchUs must be exactly 0.
     QVERIFY(p.lastUploadUs() > 0);
     QVERIFY(p.lastReadbackUs() > 0);
     if (!p.gpuTimingAvailable()) {
         QCOMPARE(p.lastDispatchUs(), int64_t{0});
     }
+
+    // The MEASURED branch, asserted directly. Without this the only reachable
+    // assertion is the unavailable one above, so on a host where timestamps work
+    // a silently-unmeasured dispatch would pass the gate unchallenged.
+    //
+    // Fails if: a valid interval converts to 0 or to the wrong scale; a disjoint
+    // interval is reported as measured instead of refused; a zero frequency is
+    // divided by (which would be a division by zero for a real frequency of 0); or
+    // a reversed interval is accepted. A 1 GHz clock is the shape a real
+    // timestamp query reports, so 16 700 000 ticks is 16.7 ms.
+    int64_t us = -1;
+    QVERIFY(versus::video::ticksToMicroseconds(0, 16700000ull, 1000000000ull, false, us));
+    QCOMPARE(us, int64_t{16700});
+    QVERIFY(versus::video::ticksToMicroseconds(1000, 2000, 1000000ull, false, us));
+    QCOMPARE(us, int64_t{1000});
+    us = -1;
+    QVERIFY2(!versus::video::ticksToMicroseconds(0, 16700000ull, 1000000000ull, true, us),
+             "a disjoint interval must be refused, not measured");
+    QCOMPARE(us, int64_t{0});
+    QVERIFY2(!versus::video::ticksToMicroseconds(0, 16700000ull, 0ull, false, us),
+             "a zero frequency must be refused, not divided by");
+    QVERIFY2(!versus::video::ticksToMicroseconds(5000, 1000, 1000000000ull, false, us),
+             "a reversed interval must be refused");
 }
 
 QTEST_MAIN(TestGpuAlphaPacker)

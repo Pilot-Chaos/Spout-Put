@@ -107,6 +107,46 @@ class GpuAlphaPacker {
     // resource is H rows tall.
     int outputResourceHeight() const { return resourceHeight_; }
 
+    // The resource's row pitch, in bytes, as the LAST mapping observed it. This
+    // exists because the pitch is a trap in two ways and neither is guessable:
+    //
+    //   * It is NOT `2 * baseWidth`. D3D11 aligns it, and the alignment depends on
+    //     the width: measured on this machine a 128-wide NV12 resource reports 128
+    //     but a 130-wide one reports 256 and a 1300-wide one 1408. A consumer that
+    //     copies `2W` bytes per row out of the resource will shear every row after
+    //     the first.
+    //   * The resource's PLANES are strided by it. The chroma plane begins at the
+    //     luma plane's byte extent, which is `outputResourceHeight() * pitch`, and
+    //     each chroma row is `pitch` bytes - not `2W`.
+    //
+    // So anything walking this resource must stride by this value and must not
+    // derive it from the geometry. Zero until the first successful pack. Note this
+    // is the SURFACE's pitch, which is not the frame's row pitch that
+    // `lastBytesOut()` describes.
+    unsigned outputResourceRowPitch() const { return resourceRowPitch_; }
+
+    // The RESOURCE's own bytes from the last successful pack, read by an
+    // independent mapping of the surface that does not go through the vector
+    // path. This is what a texture consumer sees.
+    //
+    // It exists because every other assertion compares `nv12Out`, and that buffer
+    // is re-derived from the resource by this class's own addressing. A
+    // compensating pair of errors - one in what the shader writes and one in how
+    // the readback walks the surface - yields a bit-perfect vector over a WRONG
+    // surface, and a gate that only ever looks at the vector cannot see it. That
+    // is not hypothetical: it is the shape of the chroma-block defect fixed in
+    // 215c489, one layer down.
+    //
+    // The bytes are the FRAME's extent, not the whole resource: for an odd packed
+    // height the resource carries one extra luma row and one extra chroma row
+    // that are not part of the frame and are not included here. Rows are
+    // `outputResourceRowPitch()` apart and the chroma plane begins at
+    // `outputResourceHeight() * pitch`, so this is NOT a tight NV12 frame - walk
+    // it with the pitch accessor. Also NOT the same as `nv12Out`'s layout, which
+    // is the frame's tight layout. Empty if the device is unavailable or the pack
+    // never succeeded.
+    std::vector<uint8_t> mapResourceForVerification();
+
     // Per-phase timings of the last successful pack, in microseconds, for
     // versus::diag instrumentation.
     //
@@ -182,6 +222,10 @@ class GpuAlphaPacker {
     int outputHeight_ = 0;
     // The NV12 resource's height, which is the packed height rounded up to even.
     int resourceHeight_ = 0;
+    // The mapped resource's row pitch from the last readback, and whether it has
+    // ever been observed. Exposed as outputResourceRowPitch(); zero means "not
+    // measured yet", which is distinct from a pitch.
+    unsigned resourceRowPitch_ = 0;
     // Scratch for the readback, so no frame allocates. It is deliberately not
     // the caller's buffer: `nv12Out` is touched exactly once, at the end, which
     // is what keeps a failed pack from modifying it.

@@ -226,6 +226,24 @@ bool failed(HRESULT hr, const char *what) {
 
 }  // namespace
 
+// The tick conversion measureGpuPhase uses, deliberately outside the anonymous
+// namespace so the timing gate can exercise it. It is here because the MEASURED
+// branch is otherwise unreachable on any host whose driver refuses timestamp
+// queries - which is every host this was developed on - leaving only the "not
+// measured" assertion, under which a conversion that silently returned garbage
+// would pass. Returns false when the interval is not usable, which is the same
+// condition the caller treats as "not measured".
+bool ticksToMicroseconds(UINT64 begin, UINT64 end, UINT64 frequency, bool disjoint,
+                         int64_t &microseconds) {
+    microseconds = 0;
+    if (disjoint || frequency == 0 || end < begin) {
+        return false;
+    }
+    const double ticks = static_cast<double>(end - begin);
+    microseconds = static_cast<int64_t>(ticks * 1000000.0 / static_cast<double>(frequency));
+    return true;
+}
+
 GpuAlphaPacker::GpuAlphaPacker() {
     if (!createDevice() || !createPipeline()) {
         // A packer that cannot run must be indistinguishable from one that was
@@ -261,22 +279,16 @@ bool GpuAlphaPacker::createDevice() {
                                    device_.ReleaseAndGetAddressOf(),
                                    &created,
                                    context_.ReleaseAndGetAddressOf());
+    // NO WARP RETRY, deliberately. WARP reports feature level 11.0, so a software
+    // fallback here would pass the guard below, report `available() == true`, and
+    // leave a host whose hardware D3D11 failed silently running a software
+    // rasterizer plus this pass's ~5.3 ms of host copies per frame - instead of
+    // the fused CPU kernel this design designates as THE fallback. Selecting a
+    // software path the design did not choose is worse than an honest refusal, so
+    // a hardware failure returns false and the caller uses the CPU kernel.
+    // The encoder's own device creation has no WARP branch for the same reason.
     if (FAILED(hr)) {
-        spdlog::warn("[GpuAlphaPacker] D3D11CreateDevice(HARDWARE) failed hr=0x{:08x}",
-                     static_cast<unsigned>(hr));
-        hr = D3D11CreateDevice(nullptr,
-                               D3D_DRIVER_TYPE_WARP,
-                               nullptr,
-                               D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                               featureLevels,
-                               ARRAYSIZE(featureLevels),
-                               D3D11_SDK_VERSION,
-                               device_.ReleaseAndGetAddressOf(),
-                               &created,
-                               context_.ReleaseAndGetAddressOf());
-    }
-    if (FAILED(hr)) {
-        spdlog::warn("[GpuAlphaPacker] no D3D11 device, falling back to the CPU kernel "
+        spdlog::warn("[GpuAlphaPacker] no hardware D3D11 device, falling back to the CPU kernel "
                      "hr=0x{:08x}",
                      static_cast<unsigned>(hr));
         return false;
@@ -672,6 +684,7 @@ bool GpuAlphaPacker::readbackOutput() {
     // chroma block addressing, and separating the two is what found it.
     const std::size_t rowBytes = static_cast<std::size_t>(outputWidth_);
     const std::size_t pitch = static_cast<std::size_t>(mapped.RowPitch);
+    resourceRowPitch_ = mapped.RowPitch;
     const uint8_t *rows = static_cast<const uint8_t *>(mapped.pData);
     // The frame's own row counts: H luma rows and H/2 chroma rows, each `2W`
     // bytes. The resource may carry one extra luma row and one extra chroma row
@@ -711,12 +724,58 @@ bool GpuAlphaPacker::readbackOutput() {
     return true;
 }
 
+// Maps the output resource a second time and returns the FRAME's bytes from it,
+// by independent addressing over the resource's own pitch. Deliberately not
+// `readbackOutput`: the point is to check the surface without reusing the code
+// whose correctness is in question. A consumer holding the texture would walk it
+// this way.
+std::vector<uint8_t> GpuAlphaPacker::mapResourceForVerification() {
+    std::vector<uint8_t> out;
+    if (!ready_ || !outputTexture_ || !stagingTexture_ || outputWidth_ <= 0) {
+        return out;
+    }
+    context_->CopyResource(stagingTexture_.Get(), outputTexture_.Get());
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (FAILED(context_->Map(stagingTexture_.Get(), 0, D3D11_MAP_READ, 0, &mapped))) {
+        spdlog::warn("[GpuAlphaPacker] verification mapping of the output resource failed");
+        return out;
+    }
+    const std::size_t rowBytes = static_cast<std::size_t>(outputWidth_);
+    const std::size_t pitch = static_cast<std::size_t>(mapped.RowPitch);
+    resourceRowPitch_ = mapped.RowPitch;
+    const uint8_t *rows = static_cast<const uint8_t *>(mapped.pData);
+    // The frame's extent: H luma rows and H/2 chroma rows, each 2W bytes. The
+    // chroma plane starts at the RESOURCE's luma extent, which is the resource
+    // height times the pitch - not H times 2W.
+    const int lumaRows = sourceHeight_;
+    const int chromaRows = sourceHeight_ / 2;
+    const std::size_t frameBytes = static_cast<std::size_t>(lumaRows + chromaRows) * rowBytes;
+    out.assign(frameBytes, 0);
+    for (int y = 0; y < lumaRows; ++y) {
+        std::memcpy(out.data() + static_cast<std::size_t>(y) * rowBytes,
+                    rows + static_cast<std::size_t>(y) * pitch, rowBytes);
+    }
+    for (int y = 0; y < chromaRows; ++y) {
+        const std::size_t sourceRow =
+            static_cast<std::size_t>(resourceHeight_) + static_cast<std::size_t>(y);
+        const std::size_t destRow =
+            static_cast<std::size_t>(lumaRows) + static_cast<std::size_t>(y);
+        std::memcpy(out.data() + destRow * rowBytes, rows + sourceRow * pitch, rowBytes);
+    }
+    context_->Unmap(stagingTexture_.Get(), 0);
+    return out;
+}
+
 void GpuAlphaPacker::measureGpuPhase() {
     lastDispatchUs_ = 0;
-    // Blocking read, which flushes the queue. The interval it reports covers the
-    // dispatch and the readback, because both are inside it; it is recorded as
-    // the dispatch phase and the readback phase stays 0 rather than claiming a
-    // split this cannot separate honestly.
+    // The interval covers the DISPATCH ONLY, and deliberately: the timestamps are
+    // recorded immediately around the Dispatch call, so that is all it can
+    // honestly report. The readback is timed on the host instead, in
+    // packPixels, which is where its copy actually happens - the two phases are
+    // measured by different means and neither is derived from the other.
+    //
+    // The GetData below is a blocking read that flushes the queue, so by the time
+    // it returns the interval is resolved.
     D3D11_QUERY_DATA_TIMESTAMP_DISJOINT disjoint{};
     const HRESULT hr = context_->GetData(disjointQuery_.Get(), &disjoint, sizeof(disjoint), 0);
     if (hr != S_OK || disjoint.Disjoint || disjoint.Frequency == 0) {
@@ -731,12 +790,16 @@ void GpuAlphaPacker::measureGpuPhase() {
     UINT64 begin = 0;
     UINT64 end = 0;
     if (context_->GetData(beginQuery_.Get(), &begin, sizeof(begin), 0) != S_OK ||
-        context_->GetData(endQuery_.Get(), &end, sizeof(end), 0) != S_OK || end < begin) {
+        context_->GetData(endQuery_.Get(), &end, sizeof(end), 0) != S_OK) {
         return;
     }
-    const double ticks = static_cast<double>(end - begin);
-    lastDispatchUs_ =
-        static_cast<int64_t>(ticks * 1000000.0 / static_cast<double>(disjoint.Frequency));
+    // The same conversion the timing gate exercises directly, so the MEASURED
+    // branch is covered by an assertion rather than only by the unavailable one.
+    int64_t microseconds = 0;
+    if (!ticksToMicroseconds(begin, end, disjoint.Frequency, disjoint.Disjoint, microseconds)) {
+        return;
+    }
+    lastDispatchUs_ = microseconds;
 }
 
 bool GpuAlphaPacker::packPixels(const uint8_t *bgra,

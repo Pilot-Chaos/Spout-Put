@@ -416,6 +416,19 @@ class PipelineDiag {
     // window: an encoder whose geometry disagrees with the frame it is handed
     // disagrees on every frame of that run, so logging each one would reproduce
     // the per-frame flood this instrument exists to remove.
+    //
+    // WHAT A MISMATCH MEANS, and what it does not. The buffer is sized and filled
+    // for the ENCODER CONFIG's geometry, so when the config and the frame agree -
+    // the owner's Gate 4/5 setup - this reads ZERO. When they disagree it reads
+    // EVERY frame, and that is a legitimate configuration rather than a defect:
+    // convertBGRAtoNV12 begins with blitBgraAspectFit, which deliberately
+    // resamples a frame whose geometry differs from the configured destination.
+    // So a non-zero count says "encoder geometry differs from frame geometry" and
+    // is NOT by itself evidence that the buffer is the wrong size - the two cases
+    // are indistinguishable from here, because both operands of the comparison
+    // are derived and neither is the encoder's own allocation. A frame's worth of
+    // bytes is still the only real byte-count check on this board, so it stays
+    // measured and it stays reported; it is reported as a condition.
     void recordIngestBytes(std::size_t producedBytes, int frameWidth, int frameHeight) {
         if (!enabled()) {
             return;
@@ -426,10 +439,12 @@ class PipelineDiag {
             return;
         }
         if (ingestSizeMismatches_.fetch_add(1, std::memory_order_relaxed) == 0) {
-            spdlog::error(
-                "[PipelineDiag] encoder ingest produced {} bytes for a {}x{} frame; that frame's "
-                "geometry implies {} - the buffer handed to the encoder is not the NV12 size of "
-                "the frame it was handed",
+            spdlog::warn(
+                "[PipelineDiag] encoder ingest geometry differs from the frame: sent {} bytes for a "
+                "{}x{} frame, which implies {} for the frame's own NV12 size. A configuration whose "
+                "encoder geometry matches the frame's reads 0 here; one that resamples reads every "
+                "frame. Both operands are derived, so this is NOT proof the buffer is the wrong "
+                "size - it reports that config and frame disagree",
                 producedBytes,
                 frameWidth,
                 frameHeight,
@@ -460,8 +475,11 @@ class PipelineDiag {
                static_cast<double>(us);
     }
 
-    // Mismatches recorded in the window. Non-zero means the encoder was handed a
-    // buffer that is not the NV12 size of the frame it was handed.
+    // Mismatches recorded in the window. Non-zero means the encoder's configured
+    // geometry disagreed with the frame it was handed on that many frames - which
+    // a resampling configuration does on every frame, and a matching one never
+    // does. It is a geometry-disagreement count, not a buffer-size verdict; see
+    // recordIngestBytes for why the two cannot be told apart from here.
     unsigned ingestSizeMismatchCount() const {
         return ingestSizeMismatches_.load(std::memory_order_relaxed);
     }
