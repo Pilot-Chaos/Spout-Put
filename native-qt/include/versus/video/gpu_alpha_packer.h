@@ -77,6 +77,28 @@ class GpuAlphaPacker {
                     AlphaAssociation association,
                     std::vector<uint8_t> &nv12Out);
 
+    // The same pack with the letterbox scale fused into the one dispatch.
+    // `frame` is the CAPTURE geometry and dstBaseWidth/dstBaseHeight are the
+    // OUTPUT base geometry, so the result is the packed 2*dstBaseWidth x
+    // dstBaseHeight NV12 frame - which is what makes a frame whose capture
+    // geometry differs from the encoder's configured geometry encodable at all,
+    // instead of being refused by the NV12 passthrough guard.
+    //
+    // The scale is blitBgraAspectFit's, term for term: the same
+    // computeAspectFitRect, the same lround(frac * 256) axis weights and the same
+    // (top * invWy + bottom * wy + 32768) >> 16 bilinear, all in integer. Byte
+    // equality with the CPU path is the contract; a tolerance is a defect.
+    //
+    // The ONE deliberate difference is the letterbox pad: this path pads with
+    // B = G = R = A = 0 where the CPU path pads opaque. The mask half of the
+    // packed frame derives from the pad pixel, so an opaque pad is an opaque bar
+    // around the picture rather than an absent one.
+    bool packScaledToNv12(const CapturedFrame &frame,
+                          int dstBaseWidth,
+                          int dstBaseHeight,
+                          AlphaAssociation association,
+                          std::vector<uint8_t> &nv12Out);
+
     // The device the output texture belongs to. Exposed so a future in-process
     // encoder can adopt it through MFCreateDXGIDeviceManager instead of creating
     // a second device: a texture is only usable by the device that made it.
@@ -175,17 +197,35 @@ class GpuAlphaPacker {
                     std::size_t srcStride,
                     ID3D11Texture2D *sourceTexture,
                     AlphaAssociation association,
-                    std::vector<uint8_t> &nv12Out);
+                    std::vector<uint8_t> &nv12Out,
+                    int scaleToBaseWidth,
+                    int scaleToBaseHeight);
 
     bool createDevice();
     bool createPipeline();
-    bool ensureOutputFor(int width, int height, std::size_t sourceStride);
+    // Sizes everything the dispatch needs for a source of sourceWidth x
+    // sourceHeight and an OUTPUT base geometry of outputBaseWidth x
+    // outputBaseHeight. The two differ only when the letterbox scale is in use,
+    // and the identity case is expressed as an axis map rather than as a second
+    // code path: x0 == x1 == column with weight 0 reproduces the byte read
+    // exactly, which is what the existing parity gates assert.
+    bool ensureOutputFor(int sourceWidth,
+                         int sourceHeight,
+                         std::size_t sourceStride,
+                         int outputBaseWidth,
+                         int outputBaseHeight);
+    // Builds and uploads the per-column and per-row bilinear taps for a
+    // destination extent, with blitBgraAspectFit's own axis arithmetic.
+    bool buildAxisMap(int sourceExtent,
+                      int targetExtent,
+                      Microsoft::WRL::ComPtr<ID3D11Buffer> &buffer,
+                      Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> &view);
     // The row pitch the source texture's staging copy will report. Zero for a
     // texture that is not BGRA, which the caller treats as a refusal.
     static std::size_t textureRowPitch(ID3D11Texture2D *source);
     bool uploadPixels(const uint8_t *bgra, int width, int height, std::size_t stride);
     bool uploadTexture(ID3D11Texture2D *source, int width, int height);
-    void dispatchPacking(int width, int height, AlphaAssociation association);
+    void dispatchPacking(AlphaAssociation association);
     bool readbackOutput();
     void measureGpuPhase();
 
@@ -198,6 +238,12 @@ class GpuAlphaPacker {
     // unambiguous.
     Microsoft::WRL::ComPtr<ID3D11Buffer> sourceBuffer_;
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> sourceView_;
+    // The letterbox taps, one int4 per output column and one per output row.
+    // Always bound: the identity case is a map, not a branch in the shader.
+    Microsoft::WRL::ComPtr<ID3D11Buffer> xAxisBuffer_;
+    Microsoft::WRL::ComPtr<ID3D11Buffer> yAxisBuffer_;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> xAxisView_;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> yAxisView_;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> outputTexture_;
     // Two PLANE-SPECIFIC views over the one NV12 resource: an R8 view is the
     // luminance plane and an R8G8 view at half width and height is the
@@ -214,6 +260,17 @@ class GpuAlphaPacker {
     bool timingQueriesReady_ = false;
     int sourceWidth_ = 0;
     int sourceHeight_ = 0;
+    // The OUTPUT base geometry, which equals the source geometry on every
+    // identity path and differs only when the letterbox scale is in use.
+    int outputBaseWidth_ = 0;
+    int outputBaseHeight_ = 0;
+    // The fitted rect inside the output base geometry, from
+    // computeAspectFitRect. Full-frame on the identity path, so the pad branch in
+    // the shader is unreachable there.
+    int fitX_ = 0;
+    int fitY_ = 0;
+    int fitW_ = 0;
+    int fitH_ = 0;
     // The row pitch of the source bytes currently in sourceBuffer_. It is the
     // caller's stride on the frame overload, and the staging pitch on the
     // texture overload, and the shader reads it from the constant buffer.

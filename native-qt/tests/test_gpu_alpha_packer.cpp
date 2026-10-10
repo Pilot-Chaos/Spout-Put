@@ -1,6 +1,7 @@
 #include <QtTest/QtTest>
 
 #include "versus/video/gpu_alpha_packer.h"
+#include "versus/video/aspect_fit.h"
 #include "versus/video/nv12_kernel.h"
 #include "versus/video/sbs_alpha_pack.h"
 #include "versus/video/window_capture.h"
@@ -50,6 +51,19 @@ namespace versus::video {
 // gate can reach the MEASURED branch, which no driver on this machine exercises.
 bool ticksToMicroseconds(UINT64 begin, UINT64 end, UINT64 frequency, bool disjoint,
                          int64_t &microseconds);
+
+// The shipped CPU reference, declared here rather than in a product header so no
+// shipped translation unit can call it. It forwards to
+// VideoEncoder::Impl::convertBGRAtoNV12, which begins with blitBgraAspectFit -
+// so the SCALE the fused pass is held to is the one the product actually ships,
+// not a second copy of it. See video_encoder.cpp for the forwarding definition.
+void testOnlyConvertBGRAtoNV12ForOracle(const uint8_t *bgra,
+                                        int srcW,
+                                        int srcH,
+                                        std::size_t srcStride,
+                                        uint8_t *nv12,
+                                        int dstW,
+                                        int dstH);
 }  // namespace versus::video
 
 namespace {
@@ -173,6 +187,9 @@ class TestGpuAlphaPacker : public QObject {
     void testPaddedStrideMatchesKernelByteForByte();
     void testTextureOverloadMatchesKernelByteForByte();
     void testResourceSurfaceMatchesKernelByteForByte();
+    void testScaledColourHalfMatchesCpuReferenceByteForByte();
+    void testScaledMaskHalfMatchesCpuReferenceByteForByte();
+    void testScaledLetterboxPadIsTransparent();
     void testOutputIsNotTriviallyFlat();
     void testRefusesUnreadableFrameWithoutTouchingOutput();
     void testGpuTimingsAreMeasured();
@@ -643,6 +660,249 @@ void TestGpuAlphaPacker::testGpuTimingsAreMeasured() {
              "a zero frequency must be refused, not divided by");
     QVERIFY2(!versus::video::ticksToMicroseconds(5000, 1000, 1000000000ull, false, us),
              "a reversed interval must be refused");
+}
+
+// --- The fused scale and letterbox, held to the shipped CPU reference --------
+//
+// blitBgraAspectFit is file-local to video_encoder.cpp, so the reference is
+// reached the way the Nv12Kernel gate reaches convertBGRAtoNV12: through the
+// test-only oracle hook, which forwards to the real function. The scale, the
+// aspect fit and the 8-bit weight quantisation are therefore the SHIPPED ones
+// rather than a second copy that could be wrong in the same way as the shader.
+//
+// Two comparisons, because they catch different defects:
+//   * the COLOUR half of the packed frame against the oracle's luma and chroma
+//     over the fitted rect - catches a wrong scale weight, a wrong tap, a wrong
+//     fit rect and a swapped channel, since the fixture's B, G and R all differ;
+//   * the MASK half against the same oracle fed B = G = R = A, so the mask - the
+//     entire payload - is compared against the shipped conversion of the same
+//     grey image rather than against the packer's own identity path.
+// Outside the fitted rect the two paths are meant to differ (the pad), so the
+// pad is asserted separately and exactly.
+
+namespace {
+
+// Colour unrestricted, alpha never zero. A zero alpha would be a real,
+// intended disagreement with the oracle rather than a defect: the pack's colour
+// rule forces A == 0 to black while convertBGRAtoNV12 converts the colour it
+// finds.
+std::vector<uint8_t> makeScaledColourPattern(int width, int height) {
+    std::vector<uint8_t> bgra(static_cast<std::size_t>(width) * height * 4u, 0);
+    for (int y = 0; y < height; ++y) {
+        for (int x = 0; x < width; ++x) {
+            const std::size_t i = (static_cast<std::size_t>(y) * width + x) * 4u;
+            bgra[i + 0] = static_cast<uint8_t>((x * 7 + y * 29) % 256);
+            bgra[i + 1] = static_cast<uint8_t>((x * 13 + y * 3) % 256);
+            bgra[i + 2] = static_cast<uint8_t>((x * 5 + y * 17) % 256);
+            bgra[i + 3] = static_cast<uint8_t>(1 + ((x * 3 + y * 11) % 255));
+        }
+    }
+    return bgra;
+}
+
+// B = G = R = A: what the mask half of the packed frame carries.
+std::vector<uint8_t> makeScaledMaskPattern(int width, int height) {
+    std::vector<uint8_t> bgra(static_cast<std::size_t>(width) * height * 4u, 0);
+    for (int y = 0; y < height; ++y) {
+        for (int x = 0; x < width; ++x) {
+            const std::size_t i = (static_cast<std::size_t>(y) * width + x) * 4u;
+            const uint8_t a = static_cast<uint8_t>((x * 7 + y * 13) % 256);
+            bgra[i + 0] = a;
+            bgra[i + 1] = a;
+            bgra[i + 2] = a;
+            bgra[i + 3] = a;
+        }
+    }
+    return bgra;
+}
+
+CapturedFrame scaledFrameFrom(const std::vector<uint8_t> &bytes, int width, int height) {
+    CapturedFrame frame;
+    frame.data = bytes;
+    frame.width = width;
+    frame.height = height;
+    frame.stride = width * 4;
+    frame.format = CapturedFrame::Format::BGRA;
+    return frame;
+}
+
+}  // namespace
+
+void TestGpuAlphaPacker::testScaledColourHalfMatchesCpuReferenceByteForByte() {
+    GpuAlphaPacker p;
+    if (!p.available()) {
+        QSKIP("no D3D11 device on this host");
+    }
+    // A 4:3 capture into a 1:1 output, so there IS a letterbox to keep out of the
+    // compared area. Fails if: a tap or weight is wrong (any scaled pixel
+    // differs); the fit rect is misplaced; B and R are swapped (the fixture's
+    // channels all differ); or the fused pass silently packs at the capture
+    // geometry instead of the requested base.
+    const int srcW = 320;
+    const int srcH = 240;
+    const int dstW = 256;
+    const int dstH = 256;
+    const std::vector<uint8_t> bgra = makeScaledColourPattern(srcW, srcH);
+    const CapturedFrame frame = scaledFrameFrom(bgra, srcW, srcH);
+
+    std::vector<uint8_t> fromGpu;
+    QVERIFY(p.packScaledToNv12(frame, dstW, dstH, AlphaAssociation::Straight, fromGpu));
+    QCOMPARE(fromGpu.size(), versus::video::packedNv12Bytes(dstW, dstH));
+
+    std::vector<uint8_t> fromCpu(versus::video::nv12FrameBytes(dstW, dstH), 0);
+    versus::video::testOnlyConvertBGRAtoNV12ForOracle(
+        bgra.data(), srcW, srcH, static_cast<std::size_t>(srcW) * 4, fromCpu.data(), dstW, dstH);
+
+    const versus::video::AspectFitRect fit =
+        versus::video::computeAspectFitRect(srcW, srcH, dstW, dstH);
+    QVERIFY(fit.width > 0 && fit.height > 0);
+    QVERIFY2(fit.x > 0 || fit.y > 0, "the fixture must letterbox, or the pad is untested");
+
+    const int packedWidth = dstW * 2;
+    int comparedPixels = 0;
+    int firstBadX = -1;
+    int firstBadY = -1;
+    for (int y = fit.y; y < fit.y + fit.height && firstBadX < 0; ++y) {
+        for (int x = fit.x; x < fit.x + fit.width; ++x) {
+            const uint8_t gpu = fromGpu[static_cast<std::size_t>(y) * packedWidth + x];
+            const uint8_t cpu = fromCpu[static_cast<std::size_t>(y) * dstW + x];
+            if (gpu != cpu) {
+                firstBadX = x;
+                firstBadY = y;
+                break;
+            }
+            ++comparedPixels;
+        }
+    }
+    QVERIFY2(firstBadX < 0, qPrintable(QString("luma differs at %1,%2 after %3 pixels")
+                                           .arg(firstBadX)
+                                           .arg(firstBadY)
+                                           .arg(comparedPixels)));
+    QVERIFY(comparedPixels == fit.width * fit.height);
+
+    // Chroma, over the pairs whose whole 2x2 block is inside the fitted rect - a
+    // block straddling the boundary legitimately reads the pad, which is the one
+    // thing the two paths are allowed to disagree about.
+    int comparedPairs = 0;
+    int firstBadPair = -1;
+    int firstBadRow = -1;
+    for (int row = 0; row * 2 + 1 < fit.y + fit.height; ++row) {
+        if (row * 2 < fit.y) {
+            continue;
+        }
+        for (int pair = 0; pair * 2 + 1 < fit.x + fit.width; ++pair) {
+            if (pair * 2 < fit.x) {
+                continue;
+            }
+            const std::size_t gpuIndex = static_cast<std::size_t>(packedWidth) * dstH +
+                                         static_cast<std::size_t>(row) * packedWidth + 2u * pair;
+            const std::size_t cpuIndex = static_cast<std::size_t>(dstW) * dstH +
+                                         static_cast<std::size_t>(row) * dstW + 2u * pair;
+            if (fromGpu[gpuIndex] != fromCpu[cpuIndex] ||
+                fromGpu[gpuIndex + 1] != fromCpu[cpuIndex + 1]) {
+                firstBadPair = pair;
+                firstBadRow = row;
+                break;
+            }
+            ++comparedPairs;
+        }
+        if (firstBadPair >= 0) {
+            break;
+        }
+    }
+    QVERIFY2(firstBadPair < 0, qPrintable(QString("chroma differs at pair %1 row %2 after %3 pairs")
+                                              .arg(firstBadPair)
+                                              .arg(firstBadRow)
+                                              .arg(comparedPairs)));
+    QVERIFY(comparedPairs > 0);
+}
+
+void TestGpuAlphaPacker::testScaledMaskHalfMatchesCpuReferenceByteForByte() {
+    GpuAlphaPacker p;
+    if (!p.available()) {
+        QSKIP("no D3D11 device on this host");
+    }
+    // The mask half is R = G = B = alpha, so a fixture with B = G = R = A makes
+    // the shipped conversion of the same image the mask's reference. This is the
+    // assertion that would catch a scale that destroys or interpolates alpha
+    // wrongly - the failure mode a D3D11 VideoProcessor scale produces.
+    const int srcW = 320;
+    const int srcH = 240;
+    const int dstW = 256;
+    const int dstH = 256;
+    const std::vector<uint8_t> bgra = makeScaledMaskPattern(srcW, srcH);
+    const CapturedFrame frame = scaledFrameFrom(bgra, srcW, srcH);
+
+    std::vector<uint8_t> fromGpu;
+    QVERIFY(p.packScaledToNv12(frame, dstW, dstH, AlphaAssociation::Straight, fromGpu));
+    std::vector<uint8_t> fromCpu(versus::video::nv12FrameBytes(dstW, dstH), 0);
+    versus::video::testOnlyConvertBGRAtoNV12ForOracle(
+        bgra.data(), srcW, srcH, static_cast<std::size_t>(srcW) * 4, fromCpu.data(), dstW, dstH);
+
+    const versus::video::AspectFitRect fit =
+        versus::video::computeAspectFitRect(srcW, srcH, dstW, dstH);
+    const int packedWidth = dstW * 2;
+    int compared = 0;
+    int firstBadX = -1;
+    int firstBadY = -1;
+    for (int y = fit.y; y < fit.y + fit.height && firstBadX < 0; ++y) {
+        for (int x = fit.x; x < fit.x + fit.width; ++x) {
+            const uint8_t gpu = fromGpu[static_cast<std::size_t>(y) * packedWidth + dstW + x];
+            const uint8_t cpu = fromCpu[static_cast<std::size_t>(y) * dstW + x];
+            if (gpu != cpu) {
+                firstBadX = x;
+                firstBadY = y;
+                break;
+            }
+            ++compared;
+        }
+    }
+    QVERIFY2(firstBadX < 0,
+             qPrintable(QString("mask luma differs at %1,%2 after %3 pixels")
+                            .arg(firstBadX)
+                            .arg(firstBadY)
+                            .arg(compared)));
+    QVERIFY(compared == fit.width * fit.height);
+}
+
+void TestGpuAlphaPacker::testScaledLetterboxPadIsTransparent() {
+    GpuAlphaPacker p;
+    if (!p.available()) {
+        QSKIP("no D3D11 device on this host");
+    }
+    // The pad must be B = G = R = A = 0. The mask half derives from the pad pixel,
+    // so an opaque pad would put the opaque luma (235) in the mask bars where the
+    // picture must be absent - the defect this assertion exists for. Fails if: the
+    // pad is left at the CPU path's opaque value, is filled with anything but
+    // black, or the fit rect is so misplaced that the "pad" is picture.
+    const int srcW = 320;
+    const int srcH = 240;
+    const int dstW = 256;
+    const int dstH = 256;
+    const std::vector<uint8_t> bgra = makeScaledColourPattern(srcW, srcH);
+    const CapturedFrame frame = scaledFrameFrom(bgra, srcW, srcH);
+    std::vector<uint8_t> fromGpu;
+    QVERIFY(p.packScaledToNv12(frame, dstW, dstH, AlphaAssociation::Straight, fromGpu));
+
+    const versus::video::AspectFitRect fit =
+        versus::video::computeAspectFitRect(srcW, srcH, dstW, dstH);
+    QVERIFY2(fit.y > 0, "this fixture must letterbox vertically, or there is no pad to check");
+    const int packedWidth = dstW * 2;
+    const int padRow = fit.y / 2;
+
+    // Colour half: black, and its chroma neutral.
+    QCOMPARE(int(fromGpu[static_cast<std::size_t>(padRow) * packedWidth + fit.x]), 16);
+    const std::size_t colourChroma =
+        static_cast<std::size_t>(packedWidth) * dstH +
+        static_cast<std::size_t>(padRow / 2) * packedWidth + 2u * (fit.x / 2);
+    QCOMPARE(int(fromGpu[colourChroma]), 128);
+    QCOMPARE(int(fromGpu[colourChroma + 1]), 128);
+
+    // Mask half: 16 is the luma of alpha == 0. An opaque pad would give 235 here.
+    QCOMPARE(int(fromGpu[static_cast<std::size_t>(padRow) * packedWidth + dstW + fit.x]), 16);
+    // The chroma plane is shared by both halves and a pad pair is neutral either
+    // way; this asserts the pad is black rather than merely transparent.
+    QCOMPARE(int(fromGpu[colourChroma]), 128);
 }
 
 QTEST_MAIN(TestGpuAlphaPacker)

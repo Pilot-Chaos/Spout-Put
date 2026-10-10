@@ -4058,6 +4058,41 @@ bool VersusApp::applyRuntimeVideoControl(int bitrateKbps,
         }
         nextConfig.width = resolvedResolution.width;
         nextConfig.height = resolvedResolution.height;
+        // Never upscale. `aspectWidth`/`aspectHeight` above are the CAPTURE
+        // geometry, and encoding above it invents no detail while costing bitrate
+        // and encode time this pipeline is short of. It is also what makes the
+        // packed frame and the encoder's configured geometry agree: a request
+        // larger than the capture would otherwise produce a frame the NV12
+        // passthrough guard refuses on every frame, which is zero bitrate rather
+        // than a soft failure.
+        //
+        // The ceiling check that follows this block reads nextConfig, so it is
+        // then necessarily taken against the SCALED base - a 2560-wide capture at
+        // a 1920 output packs to 3840 and fits H.264 NVENC, where the capture
+        // base would pack to 5120 and be refused for a configuration that works.
+        if (nextConfig.width > aspectWidth || nextConfig.height > aspectHeight) {
+            spdlog::warn(
+                "[App] Requested output {}x{} exceeds the capture {}x{}; encoding at the capture "
+                "size instead. Upscaling would invent no detail and the encoder cannot resample "
+                "a packed frame.",
+                nextConfig.width,
+                nextConfig.height,
+                aspectWidth,
+                aspectHeight);
+            nextConfig.width = aspectWidth;
+            nextConfig.height = aspectHeight;
+        }
+        // The packed frame is scaled to this base before the pack, so the frame
+        // and the encoder agree even when the capture is larger than the output.
+        if (nextConfig.width != aspectWidth || nextConfig.height != aspectHeight) {
+            spdlog::info(
+                "[App] Output base {}x{} differs from the capture {}x{}; the fused pass scales and "
+                "letterboxes before the pack",
+                nextConfig.width,
+                nextConfig.height,
+                aspectWidth,
+                aspectHeight);
+        }
         if (vdoRequestAtOrAboveCurrent) {
             spdlog::info("[App] Ignoring VDO runtime resolution request {}x{} cover={} because current output is already {}x{}",
                          requestedWidth,
@@ -6425,18 +6460,48 @@ bool VersusApp::packAlphaFrameForHq(const video::CapturedFrame &frame) {
             : video::AlphaAssociation::Premultiplied;
     }
 
+    // The geometry the encoder is configured for, which the packed frame MUST
+    // match: the encoder sizes its sample from its own config and refuses a
+    // passthrough it cannot resample, so a frame packed at the capture geometry
+    // would be refused on every frame. These are BASE dimensions, the same two
+    // numbers the call site derives primaryFrameWidth/Height from.
+    const int outputBaseWidth =
+        activeHqWidth_ > 0 ? activeHqWidth_ : std::max(2, videoConfig_.width & ~1);
+    const int outputBaseHeight =
+        activeHqHeight_ > 0 ? activeHqHeight_ : std::max(2, videoConfig_.height & ~1);
+    const bool needsScale =
+        outputBaseWidth != frame.width || outputBaseHeight != frame.height;
+
     // The frame's own NV12 size, which is the size the encoder will be handed.
     // NOT `packedNv12Bytes`, which describes a BASE geometry and would double
     // the packed width a second time.
     const std::size_t expectedBytes =
-        video::nv12FrameBytes(frame.width * 2, frame.height);
+        video::nv12FrameBytes(outputBaseWidth * 2, outputBaseHeight);
 
     // The GPU pass first, then the CPU kernel. `packToNv12` touches its output
     // only after every stage succeeded, so a failed GPU pack leaves the buffer
     // untouched and the fallback below fills it from scratch.
     bool packed = false;
     if (gpuPacker_.available()) {
-        packed = gpuPacker_.packToNv12(frame, association, packedFrame_.data);
+        packed = needsScale
+            ? gpuPacker_.packScaledToNv12(frame, outputBaseWidth, outputBaseHeight,
+                                          association, packedFrame_.data)
+            : gpuPacker_.packToNv12(frame, association, packedFrame_.data);
+    }
+    if (!packed && needsScale) {
+        // There is no CPU scale to fall back to: blitBgraAspectFit is the only
+        // one in the tree and it is file-local to video_encoder.cpp. A CPU pack
+        // would produce the capture geometry, which the encoder refuses, so the
+        // frame is dropped here with the reason rather than shipped and refused
+        // a layer down.
+        spdlog::error(
+            "[AlphaPack] The capture is {}x{} and the encoder is configured {}x{}; the fused scaled "
+            "pass is unavailable, and the CPU fallback cannot resample. Dropping the frame.",
+            frame.width,
+            frame.height,
+            outputBaseWidth,
+            outputBaseHeight);
+        return false;
     }
     if (!packed) {
         packed = video::fuseToPackedNv12(

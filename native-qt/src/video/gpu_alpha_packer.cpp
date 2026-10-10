@@ -1,10 +1,13 @@
 #include "versus/video/gpu_alpha_packer.h"
 
+#include "versus/video/aspect_fit.h"
+
 #include <spdlog/spdlog.h>
 
 #include <d3dcompiler.h>
 
 #include <chrono>
+#include <cmath>
 #include <cstring>
 
 namespace versus::video {
@@ -49,12 +52,32 @@ cbuffer PackConstants : register(b0) {
     int uvRows;
     int uvRowBase;
     int uvBytes;
+    // The fitted (letterboxed) rect inside the OUTPUT base geometry, which is
+    // blitBgraAspectFit's computeAspectFitRect result. baseWidth/baseHeight are
+    // the output base geometry; the source frame may be a different size, which
+    // is what the axis maps and this rect reconcile.
+    int fitX;
+    int fitY;
+    int fitW;
+    int fitH;
     int pad0;
     int pad1;
     int pad2;
 };
 
 ByteAddressBuffer packedSource : register(t0);
+// Per-output-column and per-output-row bilinear taps and 8-bit weights:
+// int4(x0, x1, weight, 0). Computed on the HOST by the same integer arithmetic
+// blitBgraAspectFit uses (lround(frac * 256), clamped), because the weight
+// quantisation is what byte equality with the CPU path depends on - reproducing
+// it in floating point here would be a different function.
+//
+// The identity case is exact by construction, which is what lets the non-scaled
+// path keep using this read: with x0 == x1 == column and weight 0,
+// (p00 * 256 * 256 + 32768) >> 16 == p00. The existing byte-for-byte parity
+// gates are the proof that it is, so they now guard the scaled shader too.
+StructuredBuffer<int4> xAxis : register(t1);
+StructuredBuffer<int4> yAxis : register(t2);
 // The output is ONE DXGI_FORMAT_NV12 resource, written through two
 // PLANE-SPECIFIC views. The plane is selected by the view's FORMAT, because
 // D3D11 has no plane index: PlaneSlice appears nowhere in d3d11.h (it is
@@ -84,9 +107,45 @@ RWTexture2D<uint2> chromaPlane : register(u1);
 // in .x while the byte in memory was blue - which silently swaps two of the
 // BT.601 coefficients and produces luma that is wrong by a small amount and
 // looks plausible. A byte read has no channel order to get wrong.
-uint4 sourcePixel(int column, int row) {
+uint4 sourceTexel(int column, int row) {
     const uint word = packedSource.Load((uint)(row * srcStride + column * 4));
     return uint4(word & 0xFFu, (word >> 8) & 0xFFu, (word >> 16) & 0xFFu, (word >> 24) & 0xFFu);
+}
+
+// The source pixel AT AN OUTPUT BASE COORDINATE: blitBgraAspectFit's arithmetic,
+// with its aspect fit and its 8-bit fixed-point bilinear, and ONE deliberate
+// difference - outside the fitted rect this returns B = G = R = A = 0 rather
+// than the CPU path's opaque pad. The mask half of the packed frame derives from
+// this pixel, so the CPU's opaque pad would composite as an opaque bar around
+// the picture instead of being absent.
+//
+// The arithmetic is the CPU's term for term, in integer:
+//   top    = p00 * (256 - wx) + p01 * wx
+//   bottom = p10 * (256 - wx) + p11 * wx
+//   out    = (top * (256 - wy) + bottom * wy + 32768) >> 16
+// A tolerance here would be the defect: the encoded bitrate depends on these
+// bytes, and the CPU reference is the shipped one.
+uint4 sourcePixel(int column, int row) {
+    if (column < fitX || column >= fitX + fitW || row < fitY || row >= fitY + fitH) {
+        return uint4(0u, 0u, 0u, 0u);
+    }
+    const int dx = column - fitX;
+    const int dy = row - fitY;
+    const int4 ax = xAxis[dx];
+    const int4 ay = yAxis[dy];
+    const int iwx = 256 - ax.z;
+    const int iwy = 256 - ay.z;
+    const uint4 p00 = sourceTexel(ax.x, ay.x);
+    const uint4 p01 = sourceTexel(ax.y, ay.x);
+    const uint4 p10 = sourceTexel(ax.x, ay.y);
+    const uint4 p11 = sourceTexel(ax.y, ay.y);
+    uint4 result;
+    [unroll] for (int c = 0; c < 4; ++c) {
+        const int top = (int)p00[c] * iwx + (int)p01[c] * ax.z;
+        const int bottom = (int)p10[c] * iwx + (int)p11[c] * ax.z;
+        result[c] = (uint)((top * iwy + bottom * ay.z + 32768) >> 16);
+    }
+    return result;
 }
 
 // nv12_kernel_detail::packedPixel's colour rule for one packed sample: a fully
@@ -203,6 +262,10 @@ struct PackConstants {
     int uvRows;
     int uvRowBase;
     int uvBytes;
+    int fitX;
+    int fitY;
+    int fitW;
+    int fitH;
     int pad0;
     int pad1;
     int pad2;
@@ -382,8 +445,12 @@ bool GpuAlphaPacker::createPipeline() {
     return true;
 }
 
-bool GpuAlphaPacker::ensureOutputFor(int width, int height, std::size_t sourceStride) {
-    const int outputWidth = width * 2;
+bool GpuAlphaPacker::ensureOutputFor(int sourceWidth,
+                                     int sourceHeight,
+                                     std::size_t sourceStride,
+                                     int outputBaseWidth,
+                                     int outputBaseHeight) {
+    const int outputWidth = outputBaseWidth * 2;
     // An NV12 resource requires BOTH dimensions even. The debug layer states it
     // exactly: "The dimensions ... must be multiples of (Width: 2, Height: 2)",
     // and 130x37 fails outright with E_INVALIDARG. Since the packed height IS the
@@ -395,23 +462,30 @@ bool GpuAlphaPacker::ensureOutputFor(int width, int height, std::size_t sourceSt
     // packedNv12Bytes(base) and the readback drops the extra rows - so a consumer
     // must not size a copy from the resource's own dimensions.
     // `outputResourceHeight()` is exposed for exactly that reason.
-    const int resourceHeight = height + (height & 1);
+    const int resourceHeight = outputBaseHeight + (outputBaseHeight & 1);
     // Chroma is one interleaved row per complete 2x2 block of luma rows, and the
     // frame's own chroma plane is H/2 rows.
-    const int outputHeight = height + height / 2;
-    if (sourceWidth_ == width && sourceHeight_ == height && sourceStride_ == sourceStride &&
-        outputTexture_) {
+    const int outputHeight = outputBaseHeight + outputBaseHeight / 2;
+    if (sourceWidth_ == sourceWidth && sourceHeight_ == sourceHeight &&
+        sourceStride_ == sourceStride && outputBaseWidth_ == outputBaseWidth &&
+        outputBaseHeight_ == outputBaseHeight && outputTexture_) {
         return true;
     }
 
     sourceBuffer_.Reset();
     sourceView_.Reset();
+    xAxisBuffer_.Reset();
+    yAxisBuffer_.Reset();
+    xAxisView_.Reset();
+    yAxisView_.Reset();
     outputTexture_.Reset();
     lumaView_.Reset();
     chromaView_.Reset();
     stagingTexture_.Reset();
     sourceWidth_ = 0;
     sourceHeight_ = 0;
+    outputBaseWidth_ = 0;
+    outputBaseHeight_ = 0;
 
     // The source frame as a raw byte buffer: one BGRA pixel per four bytes at
     // sourceStride per row. Readable as bytes and never converted, so no channel
@@ -421,7 +495,7 @@ bool GpuAlphaPacker::ensureOutputFor(int width, int height, std::size_t sourceSt
     // rows are padded, and UpdateSubresource would then be writing past a buffer
     // sized for tight rows.
     D3D11_BUFFER_DESC sourceDesc{};
-    sourceDesc.ByteWidth = static_cast<UINT>(sourceStride * static_cast<std::size_t>(height));
+    sourceDesc.ByteWidth = static_cast<UINT>(sourceStride * static_cast<std::size_t>(sourceHeight));
     sourceDesc.Usage = D3D11_USAGE_DEFAULT;
     sourceDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
     if (failed(device_->CreateBuffer(&sourceDesc, nullptr, sourceBuffer_.GetAddressOf()),
@@ -499,21 +573,42 @@ bool GpuAlphaPacker::ensureOutputFor(int width, int height, std::size_t sourceSt
         return false;
     }
 
-    sourceWidth_ = width;
-    sourceHeight_ = height;
+    sourceWidth_ = sourceWidth;
+    sourceHeight_ = sourceHeight;
     // Assigned here, not only on the cache-miss path: the shader reads this from
     // the constant buffer on every dispatch, and leaving it unassigned gives the
     // shader a stride of zero - which reads the first row for every row and
     // produces output that is horizontal detail repeated down the frame.
     sourceStride_ = sourceStride;
+    outputBaseWidth_ = outputBaseWidth;
+    outputBaseHeight_ = outputBaseHeight;
     outputWidth_ = outputWidth;
     outputHeight_ = outputHeight;
     resourceHeight_ = resourceHeight;
+
+    // The letterbox rect and the per-axis taps, from the same aspect rule the CPU
+    // path asks (computeAspectFitRect) and the same integer weight quantisation
+    // (buildAxisMap). The identity case is not special-cased: equal extents give
+    // x0 == x1 == column with weight 0, which reproduces the source byte exactly,
+    // and the fit rect covers the frame so the pad branch is unreachable.
+    const AspectFitRect fit =
+        computeAspectFitRect(sourceWidth, sourceHeight, outputBaseWidth, outputBaseHeight);
+    if (fit.width <= 0 || fit.height <= 0) {
+        return false;
+    }
+    fitX_ = fit.x;
+    fitY_ = fit.y;
+    fitW_ = fit.width;
+    fitH_ = fit.height;
+    if (!buildAxisMap(sourceWidth, fitW_, xAxisBuffer_, xAxisView_) ||
+        !buildAxisMap(sourceHeight, fitH_, yAxisBuffer_, yAxisView_)) {
+        return false;
+    }
     // The frame's exact size, which is what the caller receives and what the diag
     // byte invariant is checked against. For an odd packed height it is SMALLER
     // than the resource, which carries one extra luma row and one extra chroma
     // row; those are dropped by the readback.
-    packedBytes_ = packedNv12Bytes(width, height);
+    packedBytes_ = packedNv12Bytes(outputBaseWidth, outputBaseHeight);
     // stagingBytes_ holds the frame's rows before the resource-only trailing rows
     // are dropped. The frame's own size is the luma plane (H rows of 2W) plus
     // H/2 chroma rows of 2W, which for an odd height is less than
@@ -522,6 +617,66 @@ bool GpuAlphaPacker::ensureOutputFor(int width, int height, std::size_t sourceSt
         static_cast<std::size_t>(outputWidth) * static_cast<std::size_t>(outputHeight);
     stagingBytes_.resize(std::max(packedBytes_, frameRows));
     stagingFrame_.resize(packedBytes_);
+    return true;
+}
+
+bool GpuAlphaPacker::buildAxisMap(int sourceExtent,
+                                  int targetExtent,
+                                  Microsoft::WRL::ComPtr<ID3D11Buffer> &buffer,
+                                  Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> &view) {
+    if (targetExtent <= 0 || sourceExtent <= 0) {
+        return false;
+    }
+
+    // blitBgraAspectFit's buildAxisMap, term for term: the same centre-of-pixel
+    // source position, the same floor, the same clamp to the last source sample
+    // and the same lround(frac * 256) weight. This is the arithmetic byte
+    // equality depends on, so it is replicated deliberately rather than
+    // re-derived, and the gate holds the GPU to it.
+    std::vector<int> taps(static_cast<std::size_t>(targetExtent) * 4u, 0);
+    const double scale = static_cast<double>(sourceExtent) / std::max(1, targetExtent);
+    const int maxCoord = sourceExtent - 1;
+    for (int i = 0; i < targetExtent; ++i) {
+        double srcPos = ((static_cast<double>(i) + 0.5) * scale) - 0.5;
+        int low = static_cast<int>(std::floor(srcPos));
+        double frac = srcPos - low;
+        if (low < 0) {
+            low = 0;
+            frac = 0.0;
+        } else if (low >= maxCoord) {
+            low = maxCoord;
+            frac = 0.0;
+        }
+        const int high = std::min(low + 1, maxCoord);
+        const int weight = std::clamp(static_cast<int>(std::lround(frac * 256.0)), 0, 256);
+        const std::size_t base = static_cast<std::size_t>(i) * 4u;
+        taps[base + 0] = low;
+        taps[base + 1] = high;
+        taps[base + 2] = weight;
+    }
+
+    D3D11_BUFFER_DESC desc{};
+    desc.ByteWidth = static_cast<UINT>(taps.size() * sizeof(int));
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    desc.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+    // int4 per entry: the shader declares StructuredBuffer<int4>, and a stride
+    // that does not match the declaration reads the wrong entries silently.
+    desc.StructureByteStride = 16;
+    D3D11_SUBRESOURCE_DATA initial{};
+    initial.pSysMem = taps.data();
+    if (failed(device_->CreateBuffer(&desc, &initial, buffer.GetAddressOf()),
+               "CreateBuffer(axis map)")) {
+        return false;
+    }
+    D3D11_SHADER_RESOURCE_VIEW_DESC viewDesc{};
+    viewDesc.Format = DXGI_FORMAT_UNKNOWN;
+    viewDesc.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+    viewDesc.Buffer.NumElements = static_cast<UINT>(targetExtent);
+    if (failed(device_->CreateShaderResourceView(buffer.Get(), &viewDesc, view.GetAddressOf()),
+               "CreateShaderResourceView(axis map)")) {
+        return false;
+    }
     return true;
 }
 
@@ -594,32 +749,44 @@ bool GpuAlphaPacker::uploadTexture(ID3D11Texture2D *source, int width, int heigh
     return true;
 }
 
-void GpuAlphaPacker::dispatchPacking(int width, int height, AlphaAssociation association) {
+void GpuAlphaPacker::dispatchPacking(AlphaAssociation association) {
     D3D11_MAPPED_SUBRESOURCE mapped{};
     if (FAILED(context_->Map(constants_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
         spdlog::warn("[GpuAlphaPacker] could not map the constant buffer");
         return;
     }
     PackConstants pack{};
-    pack.baseWidth = width;
-    pack.baseHeight = height;
+    // The OUTPUT base geometry, not the source's: the pack's geometry is what the
+    // encoder is configured for, and the source is reconciled to it by the axis
+    // maps. On every identity path the two are equal, so this is the same number
+    // it always was.
+    pack.baseWidth = outputBaseWidth_;
+    pack.baseHeight = outputBaseHeight_;
     pack.srcStride = static_cast<int>(sourceStride_);
     pack.association = association == AlphaAssociation::Premultiplied ? 1 : 0;
     pack.packedWidth = outputWidth_;
-    pack.yRows = height;
-    pack.uvRows = outputHeight_ - height;
-    pack.uvRowBase = height;
+    pack.yRows = outputBaseHeight_;
+    pack.uvRows = outputHeight_ - outputBaseHeight_;
+    pack.uvRowBase = outputBaseHeight_;
     pack.uvBytes = outputWidth_ * pack.uvRows;
+    pack.fitX = fitX_;
+    pack.fitY = fitY_;
+    pack.fitW = fitW_;
+    pack.fitH = fitH_;
     std::memcpy(mapped.pData, &pack, sizeof(pack));
     context_->Unmap(constants_.Get(), 0);
 
-    ID3D11ShaderResourceView *views[] = {sourceView_.Get()};
+    // t0 is the source bytes, t1/t2 the letterbox taps. The taps are bound on the
+    // identity path too, where they describe a one-to-one map, so there is one
+    // read path rather than two.
+    ID3D11ShaderResourceView *views[] = {
+        sourceView_.Get(), xAxisView_.Get(), yAxisView_.Get()};
     // Slot 0 is the luminance plane and slot 1 the chrominance plane, matching
     // the shader's u0/u1. Both views address the SAME NV12 resource.
     ID3D11UnorderedAccessView *uavs[] = {lumaView_.Get(), chromaView_.Get()};
     ID3D11Buffer *buffers[] = {constants_.Get()};
     context_->CSSetShader(shader_.Get(), nullptr, 0);
-    context_->CSSetShaderResources(0, 1, views);
+    context_->CSSetShaderResources(0, 3, views);
     context_->CSSetConstantBuffers(0, 1, buffers);
     context_->CSSetUnorderedAccessViews(0, 2, uavs, nullptr);
 
@@ -687,11 +854,16 @@ bool GpuAlphaPacker::readbackOutput() {
     resourceRowPitch_ = mapped.RowPitch;
     const uint8_t *rows = static_cast<const uint8_t *>(mapped.pData);
     // The frame's own row counts: H luma rows and H/2 chroma rows, each `2W`
-    // bytes. The resource may carry one extra luma row and one extra chroma row
-    // when the packed height is odd (an NV12 resource needs both dimensions
-    // even); those are not part of the frame and are dropped here.
-    const int lumaRows = sourceHeight_;
-    const int chromaRows = sourceHeight_ / 2;
+    // bytes, where H is the OUTPUT base height - not the source's. Those two are
+    // equal on every identity path, which is why the source's height read as the
+    // frame's here until the fused scale made them differ: with a 240-row source
+    // and a 256-row output the luma copy stopped 16 rows early and the whole
+    // chroma plane landed 16 rows up, which is the scrambling this gate caught.
+    // The resource may carry one extra luma row and one extra chroma row when the
+    // packed height is odd (an NV12 resource needs both dimensions even); those
+    // are not part of the frame and are dropped here.
+    const int lumaRows = outputBaseHeight_;
+    const int chromaRows = outputBaseHeight_ / 2;
     for (int y = 0; y < lumaRows; ++y) {
         std::memcpy(stagingBytes_.data() + static_cast<std::size_t>(y) * rowBytes,
                     rows + static_cast<std::size_t>(y) * pitch, rowBytes);
@@ -744,11 +916,13 @@ std::vector<uint8_t> GpuAlphaPacker::mapResourceForVerification() {
     const std::size_t pitch = static_cast<std::size_t>(mapped.RowPitch);
     resourceRowPitch_ = mapped.RowPitch;
     const uint8_t *rows = static_cast<const uint8_t *>(mapped.pData);
-    // The frame's extent: H luma rows and H/2 chroma rows, each 2W bytes. The
-    // chroma plane starts at the RESOURCE's luma extent, which is the resource
-    // height times the pitch - not H times 2W.
-    const int lumaRows = sourceHeight_;
-    const int chromaRows = sourceHeight_ / 2;
+    // The frame's extent: H luma rows and H/2 chroma rows, each 2W bytes, where H
+    // is the OUTPUT base height - the source's only coincides on identity paths,
+    // and reading it here is the same defect readbackOutput had. The chroma plane
+    // starts at the RESOURCE's luma extent, which is the resource height times the
+    // pitch - not H times 2W.
+    const int lumaRows = outputBaseHeight_;
+    const int chromaRows = outputBaseHeight_ / 2;
     const std::size_t frameBytes = static_cast<std::size_t>(lumaRows + chromaRows) * rowBytes;
     out.assign(frameBytes, 0);
     for (int y = 0; y < lumaRows; ++y) {
@@ -809,7 +983,9 @@ bool GpuAlphaPacker::packPixels(const uint8_t *bgra,
                                 std::size_t srcStride,
                                 ID3D11Texture2D *sourceTexture,
                                 AlphaAssociation association,
-                                std::vector<uint8_t> &nv12Out) {
+                                std::vector<uint8_t> &nv12Out,
+                                int scaleToBaseWidth,
+                                int scaleToBaseHeight) {
     lastUploadUs_ = 0;
     lastDispatchUs_ = 0;
     lastReadbackUs_ = 0;
@@ -831,6 +1007,13 @@ bool GpuAlphaPacker::packPixels(const uint8_t *bgra,
     if (width > (1 << 23) || height > (1 << 23)) {
         return false;
     }
+    // The output base geometry: the caller's when the scale is in use, and the
+    // source's own when it is not, so every identity path is unchanged.
+    const int outputBaseWidth = scaleToBaseWidth > 0 ? scaleToBaseWidth : width;
+    const int outputBaseHeight = scaleToBaseHeight > 0 ? scaleToBaseHeight : height;
+    if (outputBaseWidth > (1 << 23) || outputBaseHeight > (1 << 23)) {
+        return false;
+    }
 
     const int64_t uploadStart = steadyNowUs();
     // The stride the buffer has to hold is the caller's stride on the frame
@@ -842,7 +1025,7 @@ bool GpuAlphaPacker::packPixels(const uint8_t *bgra,
     if (bufferStride == 0) {
         return false;
     }
-    if (!ensureOutputFor(width, height, bufferStride)) {
+    if (!ensureOutputFor(width, height, bufferStride, outputBaseWidth, outputBaseHeight)) {
         return false;
     }
     const bool timing = timingQueriesReady_;
@@ -868,7 +1051,7 @@ bool GpuAlphaPacker::packPixels(const uint8_t *bgra,
         context_->Begin(disjointQuery_.Get());
         context_->End(beginQuery_.Get());
     }
-    dispatchPacking(width, height, association);
+    dispatchPacking(association);
     if (timing) {
         context_->End(endQuery_.Get());
     }
@@ -901,7 +1084,29 @@ bool GpuAlphaPacker::packToNv12(const CapturedFrame &frame,
                       static_cast<std::size_t>(frame.stride),
                       nullptr,
                       association,
-                      nv12Out);
+                      nv12Out,
+                      0,
+                      0);
+}
+
+bool GpuAlphaPacker::packScaledToNv12(const CapturedFrame &frame,
+                                      int dstBaseWidth,
+                                      int dstBaseHeight,
+                                      AlphaAssociation association,
+                                      std::vector<uint8_t> &nv12Out) {
+    if (dstBaseWidth <= 0 || dstBaseHeight <= 0) {
+        return false;
+    }
+    return packPixels(frame.data.empty() ? nullptr : frame.data.data(),
+                      frame.data.size(),
+                      frame.width,
+                      frame.height,
+                      static_cast<std::size_t>(frame.stride),
+                      nullptr,
+                      association,
+                      nv12Out,
+                      dstBaseWidth,
+                      dstBaseHeight);
 }
 
 bool GpuAlphaPacker::packToNv12(ID3D11Texture2D *source,
@@ -912,7 +1117,7 @@ bool GpuAlphaPacker::packToNv12(ID3D11Texture2D *source,
     if (source == nullptr) {
         return false;
     }
-    return packPixels(nullptr, 0, width, height, 0, source, association, nv12Out);
+    return packPixels(nullptr, 0, width, height, 0, source, association, nv12Out, 0, 0);
 }
 
 }  // namespace versus::video
