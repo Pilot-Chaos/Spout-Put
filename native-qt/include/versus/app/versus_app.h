@@ -993,6 +993,16 @@ class VersusApp {
     uint32_t additionalAudioSampleRate_ = 0;
     uint32_t additionalAudioChannels_ = 0;
 
+    // The fused pack-and-convert pass. Held unconditionally: it is cheap to
+    // construct where D3D11 is absent and every method returns false rather than
+    // throwing, so `available()` is the signal to fall back to the fused CPU
+    // kernel. It owns its own ID3D11Device.
+    //
+    // Declared BEFORE every member that submits to it, which is what makes it
+    // outlive them: members are destroyed in reverse declaration order, and the
+    // Spout receiver keeps this device adopted and its contextMutex() taken on
+    // its capture thread until ~SpoutCapture joins that thread.
+    versus::video::GpuAlphaPacker gpuPacker_;
     versus::video::WindowCapture windowCapture_;
     versus::video::SpoutCapture spoutCapture_;
     versus::video::CameraCapture cameraCapture_;
@@ -1000,12 +1010,6 @@ class VersusApp {
     versus::video::VideoEncoder videoEncoderLq_;
     versus::video::VideoEncoder videoEncoderAlpha_;
     std::vector<uint8_t> alphaGrayBuffer_;
-    // The fused pack-and-convert pass. Held unconditionally: it is cheap to
-    // construct where D3D11 is absent and every method returns false rather than
-    // throwing, so `available()` is the signal to fall back to the fused CPU
-    // kernel. It owns its own ID3D11Device, so one owner per app instance and
-    // one thread at a time - the encode thread, which is the only caller.
-    versus::video::GpuAlphaPacker gpuPacker_;
     // The frame handed to the HQ encoder in packed mode: 2W x H, colour on the
     // left and the greyscale alpha mask on the right.
     //

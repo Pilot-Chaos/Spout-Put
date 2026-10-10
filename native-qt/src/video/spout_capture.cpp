@@ -14,6 +14,11 @@
 #ifdef _WIN32
 #ifdef VERSUS_USE_SPOUT
 #include <SpoutLibrary.h>
+#include <d3d11.h>
+#include <dxgi.h>
+#include <wrl/client.h>
+
+#include "versus/video/gpu_alpha_packer.h"
 #endif
 #endif
 
@@ -29,6 +34,12 @@ int64_t steadyTimestamp100ns() {
 }
 
 #if defined(_WIN32) && defined(VERSUS_USE_SPOUT)
+// Spout's own receiver waits this long for the sender's access mutex
+// (spoutFrameCount.cpp:900 WaitForSingleObject(m_hAccessMutex, 67)) and for the
+// keyed mutex (CheckKeyedAccess, AcquireSync(0, 67)). About four frames at
+// 60 fps, so a slow sender costs a dropped frame rather than a stall.
+constexpr DWORD kSpoutAccessTimeoutMs = 67;
+
 bool parseSpoutDuplicateSuffix(
     const std::string &name,
     const std::string &baseName,
@@ -75,6 +86,62 @@ WindowInfo makeSenderInfo(SPOUTLIBRARY *spout, const char *name) {
     info.processId = 0;
     return info;
 }
+
+// The sender's shared texture must not be read while the sender is writing it.
+// Spout does this on its own receiver path (spoutFrameCount::CheckTextureAccess
+// / AllowTextureAccess) but the SpoutLibrary interface does not expose it, so
+// the pattern is replicated: a keyed mutex when the sender published one -
+// QueryInterface succeeding IS that test, which is how Spout's IsKeyedMutex
+// decides - otherwise the named access mutex this receiver created itself in
+// InitReceiver ("<Sender>_SpoutAccessMutex", SpoutFrameCount.cpp:828).
+//
+// Acquire and release both happen inside this call, on this one thread: a named
+// mutex is owned by the thread that acquired it, so this cannot be split across
+// threads.
+//
+// A texture with neither mutex is copied anyway, which is what Spout's
+// CheckAccess() does when m_hAccessMutex is null.
+bool copySenderTexture(ID3D11DeviceContext *context,
+                       ID3D11Texture2D *senderTexture,
+                       ID3D11Texture2D *target,
+                       const std::string &senderName) {
+    if (!context || !senderTexture || !target) {
+        return false;
+    }
+
+    Microsoft::WRL::ComPtr<IDXGIKeyedMutex> keyedMutex;
+    if (SUCCEEDED(senderTexture->QueryInterface(IID_PPV_ARGS(keyedMutex.GetAddressOf())))) {
+        const HRESULT acquired = keyedMutex->AcquireSync(0, kSpoutAccessTimeoutMs);
+        if (acquired != S_OK) {
+            spdlog::warn("[SpoutCapture] Sender keyed-mutex acquire failed hr=0x{:08x}",
+                         static_cast<unsigned int>(acquired));
+            return false;
+        }
+        context->CopyResource(target, senderTexture);
+        keyedMutex->ReleaseSync(0);
+        return true;
+    }
+
+    const std::string mutexName = senderName + "_SpoutAccessMutex";
+    HANDLE accessMutex = OpenMutexA(SYNCHRONIZE, FALSE, mutexName.c_str());
+    if (!accessMutex) {
+        context->CopyResource(target, senderTexture);
+        return true;
+    }
+
+    const DWORD waitResult = WaitForSingleObject(accessMutex, kSpoutAccessTimeoutMs);
+    if (waitResult != WAIT_OBJECT_0) {
+        spdlog::warn("[SpoutCapture] Sender access mutex wait failed result={} name='{}'",
+                     waitResult,
+                     mutexName);
+        CloseHandle(accessMutex);
+        return false;
+    }
+    context->CopyResource(target, senderTexture);
+    ReleaseMutex(accessMutex);
+    CloseHandle(accessMutex);
+    return true;
+}
 #endif
 
 }  // namespace
@@ -92,6 +159,15 @@ struct SpoutCapture::Impl {
     std::atomic<int> targetFps{60};
     bool initDone = false;
     bool initSucceeded = false;
+    // Set by setGpuPacker() before the capture thread starts and read by that
+    // thread only: the packer whose device the receive adopts, and the question
+    // that decides the route for each frame.
+    GpuAlphaPacker *gpuPacker = nullptr;
+    std::function<bool()> textureRouteAllowed;
+    // True once OpenDirectX11 adopted the packer's device. From then on every
+    // receive - the GPU route and the CPU route alike - submits on that device's
+    // immediate context, so both routes need its lock.
+    bool gpuReceiverReady = false;
 #endif
 };
 
@@ -184,6 +260,17 @@ bool SpoutCapture::startCapture(const std::string &senderName, int, int, int fps
             spdlog::warn("[SpoutCapture] CreateOpenGL failed");
         } else {
             receiver->SetReceiverName(impl_->activeSenderName.c_str());
+            if (impl_->gpuPacker && impl_->gpuPacker->device()) {
+                // Adopting our device makes the SDK's device AND its immediate
+                // context this device's own (spoutDX::OpenDirectX11 stores the
+                // passed device and does GetImmediateContext on it), which is
+                // why the receive below takes the packer's context lock.
+                impl_->gpuReceiverReady =
+                    receiver->OpenDirectX11(static_cast<void *>(impl_->gpuPacker->device()));
+                if (!impl_->gpuReceiverReady) {
+                    spdlog::warn("[SpoutCapture] OpenDirectX11 failed; receiving on the CPU route");
+                }
+            }
             initSucceeded = true;
         }
 
@@ -209,6 +296,7 @@ bool SpoutCapture::startCapture(const std::string &senderName, int, int, int fps
                      impl_->senderFormat);
 
         int receiveFailureCount = 0;
+        int textureRouteFailureCount = 0;
         int previousFps = 0;
         long lastSenderFrame = -1;
         auto nextCaptureDue = std::chrono::steady_clock::now();
@@ -315,6 +403,7 @@ bool SpoutCapture::startCapture(const std::string &senderName, int, int, int fps
             const int reconnectThreshold = std::max(10, targetFps / 2);
             if (targetFps != previousFps) {
                 receiveFailureCount = 0;
+                textureRouteFailureCount = 0;
                 nextCaptureDue = std::chrono::steady_clock::now();
                 lastFreshFrame = nextCaptureDue;
                 previousFps = targetFps;
@@ -364,8 +453,83 @@ bool SpoutCapture::startCapture(const std::string &senderName, int, int, int fps
                 continue;
             }
 
-            const bool received = receiver &&
-                receiver->ReceiveImage(impl_->pixelBuffer.data(), GL_BGRA, false);
+            // The route is chosen per frame, before anything is received. The
+            // texture route publishes the sender's pixels on the packer's device
+            // and no host bytes at all; the pixel route is the one every build
+            // before this used, and stays the fallback.
+            const bool textureRoute = receiver && impl_->gpuReceiverReady &&
+                impl_->textureRouteAllowed && impl_->textureRouteAllowed();
+
+            Microsoft::WRL::ComPtr<ID3D11Texture2D> receivedTexture;
+            bool received = false;
+            {
+                // Every receive submits on the packer's immediate context once
+                // OpenDirectX11 has adopted its device - the GPU route through
+                // ReceiveTexture, and the CPU route through the SDK's own DX11
+                // staging copy - and an immediate context is not free-threaded.
+                // The packer takes this same lock for its own dispatch.
+                std::unique_lock<std::mutex> contextLock;
+                if (impl_->gpuReceiverReady && impl_->gpuPacker) {
+                    contextLock = std::unique_lock<std::mutex>(impl_->gpuPacker->contextMutex());
+                }
+
+                if (textureRoute) {
+                    // IsUpdated() only reports the flag a previous receive set;
+                    // it does not receive, so this is the receive.
+                    received = receiver->ReceiveTexture();
+                    ID3D11Texture2D *senderTexture =
+                        received ? receiver->GetSenderTexture() : nullptr;
+                    if (senderTexture) {
+                        // A copy we own: the sender's shared texture is released
+                        // and reopened whenever the sender changes, and this
+                        // frame outlives the copy below.
+                        D3D11_TEXTURE2D_DESC desc{};
+                        senderTexture->GetDesc(&desc);
+                        desc.Usage = D3D11_USAGE_DEFAULT;
+                        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+                        desc.CPUAccessFlags = 0;
+                        desc.MiscFlags = 0;
+                        desc.MipLevels = 1;
+                        desc.ArraySize = 1;
+                        desc.SampleDesc.Count = 1;
+                        desc.SampleDesc.Quality = 0;
+                        ID3D11Device *device = impl_->gpuPacker->device();
+                        Microsoft::WRL::ComPtr<ID3D11Texture2D> target;
+                        if (device &&
+                            SUCCEEDED(device->CreateTexture2D(&desc, nullptr, target.GetAddressOf())) &&
+                            copySenderTexture(
+                                static_cast<ID3D11DeviceContext *>(receiver->GetDX11Context()),
+                                senderTexture,
+                                target.Get(),
+                                impl_->activeSenderName)) {
+                            receivedTexture = std::move(target);
+                        } else {
+                            received = false;
+                        }
+                    } else {
+                        received = false;
+                    }
+
+                    if (!received) {
+                        ++textureRouteFailureCount;
+                        if (textureRouteFailureCount >= reconnectThreshold) {
+                            // Stop paying for a receive that cannot deliver. The
+                            // CPU route serves from here on, so the frame counter
+                            // below stays the reconnect signal it always was.
+                            impl_->gpuReceiverReady = false;
+                            spdlog::warn("[SpoutCapture] GPU receive failed {} times in a row; "
+                                         "using the CPU route for the rest of this capture",
+                                         textureRouteFailureCount);
+                        }
+                        received = receiver->ReceiveImage(impl_->pixelBuffer.data(), GL_BGRA, false);
+                    } else {
+                        textureRouteFailureCount = 0;
+                    }
+                } else {
+                    received = receiver &&
+                        receiver->ReceiveImage(impl_->pixelBuffer.data(), GL_BGRA, false);
+                }
+            }
             if (!received) {
                 receiveFailureCount++;
                 if (receiveFailureCount >= reconnectThreshold) {
@@ -402,7 +566,24 @@ bool SpoutCapture::startCapture(const std::string &senderName, int, int, int fps
             frame.timestamp = steadyTimestamp100ns();
             frame.timestampIsSteadyClock = true;
             frame.format = CapturedFrame::Format::BGRA;
-            frame.data = impl_->pixelBuffer;
+            if (receivedTexture) {
+                // This receiver's own copy of the sender's frame, taken on the
+                // packer's device while the sender's access mutex was held.
+                // Shared ownership because the sender's shared texture is
+                // dropped and reopened whenever the sender changes and this
+                // frame is value-copied through the frame queue. `data` stays
+                // empty: a consumer that needs the bytes reads them back with
+                // GpuAlphaPacker::readbackBgra().
+                frame.texture = std::shared_ptr<ID3D11Texture2D>(
+                    receivedTexture.Detach(),
+                    [](ID3D11Texture2D *texture) {
+                        if (texture) {
+                            texture->Release();
+                        }
+                    });
+            } else {
+                frame.data = impl_->pixelBuffer;
+            }
 
             if (frameCallback_) {
                 frame.captureEntryTimestamp = steadyTimestamp100ns();
@@ -417,6 +598,13 @@ bool SpoutCapture::startCapture(const std::string &senderName, int, int, int fps
         }
 
         receiver->ReleaseReceiver();
+        if (impl_->gpuReceiverReady) {
+            // Releases the SDK's own DX11 resources and flushes the immediate
+            // context. It releases the device only when the SDK created it
+            // (spoutDX::CloseDirectX11 checks m_bClassDevice), so ours survives.
+            receiver->CloseDirectX11();
+            impl_->gpuReceiverReady = false;
+        }
         receiver->CloseOpenGL();
         receiver->Release();
         spdlog::info("[SpoutCapture] Stopped");
@@ -462,6 +650,7 @@ void SpoutCapture::stopCapture() {
     impl_->senderWidth = 0;
     impl_->senderHeight = 0;
     impl_->senderFormat = 0;
+    impl_->gpuReceiverReady = false;
 #endif
 }
 
@@ -480,6 +669,18 @@ void SpoutCapture::setFrameRate(int fps) {
 
 void SpoutCapture::setFrameCallback(FrameCallback cb) {
     frameCallback_ = std::move(cb);
+}
+
+void SpoutCapture::setGpuPacker(GpuAlphaPacker *packer, std::function<bool()> textureRouteAllowed) {
+#if defined(_WIN32) && defined(VERSUS_USE_SPOUT)
+    // Set before startCapture(): the capture thread reads both without a lock,
+    // ordered by the thread's creation.
+    impl_->gpuPacker = packer;
+    impl_->textureRouteAllowed = std::move(textureRouteAllowed);
+#else
+    (void)packer;
+    (void)textureRouteAllowed;
+#endif
 }
 
 }  // namespace versus::video

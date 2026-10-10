@@ -21,6 +21,7 @@ class TestWindowCapture : public QObject {
     void testFramePacerDoesNotBurstAfterDelay();
     void testFramePacerToleratesCallbackJitterWithoutIncreasingAverageRate();
     void testFrameAdmissionCallbackCanRejectBeforeReadback();
+    void testCapturedFrameTextureOutlivesThePublishingFrame();
 };
 
 void TestWindowCapture::testFindBestWindowMatchPrefersTitleMatchOverExecutableOnly() {
@@ -160,6 +161,40 @@ void TestWindowCapture::testFrameAdmissionCallbackCanRejectBeforeReadback() {
     QVERIFY(!versus::video::detail::frameAdmissionAllowed(reject));
     QCOMPARE(calls, 1);
     QVERIFY(versus::video::detail::frameAdmissionAllowed({}));
+}
+
+// The Spout receiver publishes the frame it copied the sender texture into, and
+// the frame queue holds that frame by value, so the pixels must be owned by the
+// frame and not borrowed from the publishing scope. A null ID3D11Texture2D* is
+// enough to prove the ownership: the deleter runs on the last shared_ptr and
+// never dereferences the pointer, so this test needs no D3D11 device and can run
+// on a host that has none.
+//
+// What each assertion would have to break for it to fail is stated beside it.
+void TestWindowCapture::testCapturedFrameTextureOutlivesThePublishingFrame() {
+    int releases = 0;
+    versus::video::CapturedFrame published;
+    published.width = 4;
+    published.height = 4;
+    published.stride = published.width * 4;
+    published.texture = std::shared_ptr<ID3D11Texture2D>(reinterpret_cast<ID3D11Texture2D *>(uintptr_t{0x10}),
+                                                         [&releases](ID3D11Texture2D *) { ++releases; });
+    QVERIFY(published.texture != nullptr);
+
+    // What the frame queue does with the published frame.
+    versus::video::CapturedFrame queued = published;
+
+    // The publisher goes away first, exactly as the capture thread's frame does
+    // once the callback has returned.
+    published = versus::video::CapturedFrame{};
+    // Would be 1 here if the copy had borrowed the texture rather than shared
+    // it, which is the dangling pointer this member exists to prevent.
+    QCOMPARE(releases, 0);
+
+    queued = versus::video::CapturedFrame{};
+    // Would be 0 here if the copy had not shared the ownership at all, which
+    // would leak the receiver's texture instead.
+    QCOMPARE(releases, 1);
 }
 
 QTEST_MAIN(TestWindowCapture)

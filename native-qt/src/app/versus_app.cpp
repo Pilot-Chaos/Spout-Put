@@ -972,6 +972,20 @@ bool VersusApp::startCapture(VideoSourceMode mode, const std::string &sourceId) 
             std::lock_guard<std::mutex> lock(videoSendMutex_);
             captureConfig = videoConfig_;
         }
+        // Hand the receive this packer's device, so a Spout frame can stay on the
+        // GPU. This must precede startCapture(), which opens the receiver's own
+        // device. The predicate is asked once per frame on the capture thread and
+        // keeps the texture route only while the frame is a packer input: that
+        // route publishes no host bytes, and with packing off the bytes ARE the
+        // payload. A separate VP9 alpha track is the other byte consumer of the
+        // base frame, so it turns the route off too.
+        spoutCapture_.setGpuPacker(
+            gpuPacker_.available() ? &gpuPacker_ : nullptr,
+            [this]() {
+                const video::EncoderConfig config = videoStateSnapshot().config;
+                return config.alphaPacking == video::AlphaPacking::SideBySideHorizontal &&
+                    !video::usesVp9AlphaTrack(config);
+            });
         if (!spoutCapture_.startCapture(
                 sourceId,
                 captureConfig.width,
@@ -6469,6 +6483,38 @@ bool VersusApp::packAlphaFrameForHq(const video::CapturedFrame &frame) {
         return false;
     }
 
+    // A Spout frame received over the GPU route carries its pixels as a texture
+    // and no host bytes. The sender's alpha convention is decided from PIXELS, so
+    // while the convention is still open the frame comes back to the host and
+    // this same method then runs on the bytes - which is why the byte-exact CPU
+    // contracts apply unchanged to it. Once the convention is decided the texture
+    // is packed where it lies, below, and nothing is staged.
+    video::CapturedFrame hostFrame;
+    if (frame.texture && frame.data.empty() &&
+        packedAlphaAssociation_.load(std::memory_order_relaxed) ==
+            AlphaSourceAssociation::Undecided) {
+        if (!gpuPacker_.readbackBgra(
+                frame.texture.get(), frame.width, frame.height, hostFrame.data)) {
+            spdlog::error(
+                "[AlphaPack] Could not read a {}x{} texture-only frame back to classify its alpha "
+                "convention; dropping it and retrying on the next frame",
+                frame.width,
+                frame.height);
+            return false;
+        }
+        hostFrame.width = frame.width;
+        hostFrame.height = frame.height;
+        hostFrame.stride = frame.width * 4;
+        hostFrame.format = video::CapturedFrame::Format::BGRA;
+        hostFrame.timestamp = frame.timestamp;
+        hostFrame.timestampIsSteadyClock = frame.timestampIsSteadyClock;
+        hostFrame.captureEntryTimestamp = frame.captureEntryTimestamp;
+        // Depth one, and not a loop: the inner call is handed a frame with bytes
+        // and no texture, so it cannot come back through this branch - and if the
+        // bytes still cannot be classified, the inner call says so and drops it.
+        return packAlphaFrameForHq(hostFrame);
+    }
+
     video::AlphaAssociation association = video::AlphaAssociation::Premultiplied;
     bool decidedNow = false;
     if (packedAlphaAssociation_.load(std::memory_order_relaxed) ==
@@ -6519,7 +6565,35 @@ bool VersusApp::packAlphaFrameForHq(const video::CapturedFrame &frame) {
     // only after every stage succeeded, so a failed GPU pack leaves the buffer
     // untouched and the fallback below fills it from scratch.
     bool packed = false;
-    if (gpuPacker_.available()) {
+    if (frame.texture && frame.data.empty()) {
+        // The texture route: the sender's pixels are already on this device, so
+        // the fused scale pack reads them through a view and there is no upload
+        // at all. Only the alpha convention's own classification above ever
+        // stages them, and only while the convention is still open. The scaled
+        // overload covers the identity case too - a destination equal to the
+        // source is an axis map with zero weights, not a second code path.
+        //
+        // No CPU fallback here, on purpose: there are no bytes to fall back to,
+        // and a buffer the pack did not write must not reach the encoder.
+        packed = gpuPacker_.available() &&
+            gpuPacker_.packScaledToNv12(frame.texture.get(),
+                                        frame.width,
+                                        frame.height,
+                                        outputBaseWidth,
+                                        outputBaseHeight,
+                                        association,
+                                        packedFrame_.data);
+        if (!packed) {
+            spdlog::error(
+                "[AlphaPack] The fused GPU pack could not read the {}x{} texture-only frame "
+                "configured {}x{}; dropping it",
+                frame.width,
+                frame.height,
+                outputBaseWidth,
+                outputBaseHeight);
+            return false;
+        }
+    } else if (gpuPacker_.available()) {
         packed = needsScale
             ? gpuPacker_.packScaledToNv12(frame, outputBaseWidth, outputBaseHeight,
                                           association, packedFrame_.data)
@@ -7337,9 +7411,10 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
             }
             // LQ is an H.264 stream without alpha, so it never packs: it is handed
             // the original BASE-width frame. The guarantee is the binding below,
-            // not a runtime check - lqInputFrame is bound to `frame`, and `frame`
-            // is the captured base frame, so the LQ encoder cannot be handed the
-            // packed buffer by construction. lqVideoEncoderConfig also clears
+            // not a runtime check - lqInputFrame is bound to `frame`, or to a host
+            // readback OF `frame` when the receiver delivered it as a texture, and
+            // never to the packed buffer, so the LQ encoder cannot be handed the
+            // packed frame by construction. lqVideoEncoderConfig also clears
             // alphaPacking, so the LQ encoder has no packed geometry to ask for.
             //
             // Removed 2026-10-08: a guard here compared lqInputFrame against
@@ -7349,7 +7424,32 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
             // if that argument is ever changed", which was untrue: the argument
             // was the binding. Nothing is lost by deleting it, because the binding
             // is what actually keeps the packed frame out of the LQ path.
-            const video::CapturedFrame &lqInputFrame = frame;
+            // A texture-only frame - the Spout GPU receive - has no host bytes,
+            // and this is the one consumer that genuinely needs them: it is an
+            // H.264 stream with no texture input. The readback happens here, on
+            // the encode thread, and only while an LQ peer is connected, so the
+            // packed HQ path never pays for it.
+            video::CapturedFrame lqHostFrame;
+            const video::CapturedFrame *lqInput = &frame;
+            if (frame.texture && frame.data.empty()) {
+                if (gpuPacker_.readbackBgra(
+                        frame.texture.get(), frame.width, frame.height, lqHostFrame.data)) {
+                    lqHostFrame.width = frame.width;
+                    lqHostFrame.height = frame.height;
+                    lqHostFrame.stride = frame.width * 4;
+                    lqHostFrame.format = video::CapturedFrame::Format::BGRA;
+                    lqHostFrame.timestamp = frame.timestamp;
+                    lqHostFrame.timestampIsSteadyClock = frame.timestampIsSteadyClock;
+                    lqInput = &lqHostFrame;
+                } else {
+                    spdlog::error(
+                        "[VideoPath] Could not read the {}x{} texture-only frame back for the LQ "
+                        "encoder; the LQ encode is skipped this frame",
+                        frame.width,
+                        frame.height);
+                }
+            }
+            const video::CapturedFrame &lqInputFrame = *lqInput;
             const auto lqEncodeStart = std::chrono::steady_clock::now();
             if (videoEncoderLq_.encodeWithSourceTimestamp(
                     lqInputFrame,

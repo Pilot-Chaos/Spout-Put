@@ -10,6 +10,12 @@
 
 #include <QPixmap>
 
+// The GPU handle a frame can carry instead of host bytes. Forward-declared
+// rather than included: every capture backend includes this header, and none of
+// them needs the D3D11 SDK. The shared_ptr's deleter is built wherever the type
+// is complete (spout_capture.cpp), so no translation unit here has to be.
+struct ID3D11Texture2D;
+
 namespace versus::video {
 
 struct WindowInfo {
@@ -47,6 +53,17 @@ struct CapturedFrame {
     // case), so the callback-to-consume lag needs its own origin.
     int64_t captureEntryTimestamp = 0;
     enum class Format { BGRA, NV12, I420, Gray } format = Format::BGRA;
+    // The frame's pixels on the packer's own device, when the capture source had
+    // them there: `data` is then empty and this is the only copy. Set by the
+    // Spout receiver's GPU route, read by the GPU packer, and it must be read
+    // back with GpuAlphaPacker::readbackBgra() by any consumer that needs host
+    // bytes (the alpha classifier while the convention is undecided, and the LQ
+    // H.264 encoder, which is handed this frame without the pack).
+    //
+    // A shared_ptr and not a raw pointer: the receiver drops and reopens the
+    // sender's shared texture whenever the sender changes, and this object is
+    // value-copied through the frame queue, so a borrowed pointer would dangle.
+    std::shared_ptr<ID3D11Texture2D> texture;
 };
 
 namespace detail {
