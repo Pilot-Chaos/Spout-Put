@@ -72,6 +72,16 @@ class MainWindowTestAccess {
         return window.selectedBitrateKbps();
     }
 
+    static void updateHealth(
+        MainWindow &window,
+        const versus::app::ConnectionHealth &health) {
+        window.updateOperatorHealthUi(health);
+    }
+
+    static void setLive(MainWindow &window, bool live) {
+        window.isLive_ = live;
+    }
+
     static QSpinBox *wheelContractSpinBox(
         MainWindow &window,
         const QString &objectName) {
@@ -291,6 +301,14 @@ private slots:
     void testAlphaPackingComboDefaultsOffAndRoundTrips();
     void testPackedBitrateAutoScaleAppliesAndClamps();
     void testAlphaPackingForcesNoBackgroundCompositing();
+    void testSendPacingCheckboxExistsAndDefaultsOff();
+    void testSendPacingCheckboxPersistsAcrossRestart();
+    void testSendPacingAvailabilityFollowsConfigControlsWithoutRequiringStop();
+    void testTogglingSendPacingWithoutACoreDoesNotCrash();
+    void testOperatorLabelMentionsThePacerOnlyWhenPacingIsInEffect();
+    void testSendPacingDisabledForVp9WithAStatedReason();
+    void testSendPacingPersistedOnSurvivesTheVp9Detour();
+    void testOperatorLabelOmitsPacerStatsWhenRequestedButNotInEffect();
 
 private:
     QTemporaryDir settingsDir_;
@@ -2525,6 +2543,231 @@ void TestMainWindow::testAlphaPackingForcesNoBackgroundCompositing() {
     config = versus::ui::MainWindowTestAccess::buildEncoderConfigFromUi(
         *window_, 1920, 1080, 60, 12000);
     QCOMPARE(config.alphaBackgroundMode, versus::video::AlphaBackgroundMode::Chroma);
+}
+
+void TestMainWindow::testSendPacingCheckboxExistsAndDefaultsOff() {
+    auto *sendPacing = window_->findChild<QCheckBox *>("sendPacingCheck");
+    QVERIFY2(sendPacing != nullptr, "The operator needs a reachable send-pacing toggle");
+    QVERIFY2(!sendPacing->isChecked(),
+             "Send pacing ships off: it trades a little extra latency for smoother bursts");
+    QVERIFY2(sendPacing->isEnabled(),
+             "A fresh H.264 window must offer the send-pacing toggle");
+
+    const QString tooltip = sendPacing->toolTip();
+    QVERIFY2(tooltip.contains("bitrate", Qt::CaseInsensitive),
+             qPrintable(QString("The tooltip must state that pacing does not reduce the bitrate: %1")
+                            .arg(tooltip)));
+    QVERIFY2(tooltip.contains("audio", Qt::CaseInsensitive),
+             qPrintable(QString("The tooltip must state that audio is unaffected: %1").arg(tooltip)));
+}
+
+void TestMainWindow::testSendPacingCheckboxPersistsAcrossRestart() {
+    auto *sendPacing = window_->findChild<QCheckBox *>("sendPacingCheck");
+    QVERIFY(sendPacing != nullptr);
+    QVERIFY(!sendPacing->isChecked());
+
+    sendPacing->setChecked(true);
+    QCoreApplication::processEvents();
+    QVERIFY(sendPacing->isChecked());
+
+    QSettings settings(QSettings::IniFormat, QSettings::UserScope, "VDO.Ninja", "Game Capture");
+    settings.sync();
+    QCOMPARE(settings.value("video/sendPacing").toBool(), true);
+
+    delete window_;
+    window_ = new versus::ui::MainWindow(nullptr);
+
+    sendPacing = window_->findChild<QCheckBox *>("sendPacingCheck");
+    QVERIFY(sendPacing != nullptr);
+    QVERIFY2(sendPacing->isChecked(), "A saved on must come back on after a restart");
+    QVERIFY(sendPacing->isEnabled());
+}
+
+void TestMainWindow::testSendPacingAvailabilityFollowsConfigControlsWithoutRequiringStop() {
+    auto *sendPacing = window_->findChild<QCheckBox *>("sendPacingCheck");
+    QVERIFY(sendPacing != nullptr);
+
+    versus::ui::MainWindowTestAccess::setConfigControlsEnabled(*window_, false);
+    QVERIFY2(!sendPacing->isEnabled(),
+             "Locking the config controls must disable the send-pacing toggle too");
+
+    versus::ui::MainWindowTestAccess::setConfigControlsEnabled(*window_, true);
+    QVERIFY2(sendPacing->isEnabled(),
+             "Unlocking the config controls must re-enable the send-pacing toggle");
+
+    // The rule must follow the config lock alone. Enabling pacing mid-stream is
+    // the entire point of the feature, so a future "gate it on not-live" change
+    // has to fail here: with the config controls unlocked, a live session still
+    // offers the toggle.
+    versus::ui::MainWindowTestAccess::setLive(*window_, true);
+    versus::ui::MainWindowTestAccess::setConfigControlsEnabled(*window_, true);
+    QVERIFY2(sendPacing->isEnabled(),
+             "Send pacing must not require the session to be stopped: switching it on mid-stream is the point");
+    versus::ui::MainWindowTestAccess::setLive(*window_, false);
+}
+
+void TestMainWindow::testTogglingSendPacingWithoutACoreDoesNotCrash() {
+    // Every window in this suite is built over a null core, and onStatsTimer
+    // short-circuits on !core_, so this pins the toggle's own guard rather than
+    // a stats path that never runs here.
+    auto *sendPacing = window_->findChild<QCheckBox *>("sendPacingCheck");
+    QVERIFY(sendPacing != nullptr);
+
+    sendPacing->setChecked(true);
+    QCoreApplication::processEvents();
+    QVERIFY2(sendPacing->isChecked(), "Toggling with no core must not crash or bounce back");
+    QVERIFY(sendPacing->isEnabled());
+
+    QSettings settings(QSettings::IniFormat, QSettings::UserScope, "VDO.Ninja", "Game Capture");
+    settings.sync();
+    QCOMPARE(settings.value("video/sendPacing").toBool(), true);
+
+    sendPacing->setChecked(false);
+    QCoreApplication::processEvents();
+    QVERIFY2(!sendPacing->isChecked(), "Toggling back with no core must stick as well");
+    settings.sync();
+    QCOMPARE(settings.value("video/sendPacing").toBool(), false);
+}
+
+void TestMainWindow::testOperatorLabelMentionsThePacerOnlyWhenPacingIsInEffect() {
+    auto *issueLabel = window_->findChild<QLabel *>("connectionIssueLabel");
+    QVERIFY(issueLabel != nullptr);
+
+    versus::app::ConnectionHealth quiet;
+    versus::ui::MainWindowTestAccess::updateHealth(*window_, quiet);
+    QVERIFY2(!issueLabel->text().contains(QStringLiteral("Pacer:")),
+             qPrintable(QString("Pacing off must not grow the health line: %1").arg(issueLabel->text())));
+
+    versus::app::ConnectionHealth paced;
+    paced.sendPacingEnabled = true;
+    paced.sendPacingActive = true;
+    paced.pacerQueuedBytes = 4096;
+    paced.pacerOverflowPackets = 3;
+    versus::ui::MainWindowTestAccess::updateHealth(*window_, paced);
+    const QString pacedText = issueLabel->text();
+    QVERIFY2(pacedText.contains(QStringLiteral("Pacer:")),
+             qPrintable(QString("A genuinely paced session must show its queue: %1").arg(pacedText)));
+    QVERIFY2(pacedText.contains(QStringLiteral("4096 B queued")),
+             qPrintable(QString("The queue depth must be the real one: %1").arg(pacedText)));
+    QVERIFY2(pacedText.contains(QStringLiteral("3 unpaced")),
+             qPrintable(QString("The overflow count must be the real one: %1").arg(pacedText)));
+}
+
+void TestMainWindow::testSendPacingDisabledForVp9WithAStatedReason() {
+    auto *sendPacing = window_->findChild<QCheckBox *>("sendPacingCheck");
+    auto *codec = window_->findChild<QComboBox *>("codecSelect");
+    QVERIFY(sendPacing != nullptr);
+    QVERIFY(codec != nullptr);
+
+    const int vp9Index = codec->findData(QStringLiteral("vp9"));
+    QVERIFY(vp9Index >= 0);
+    codec->setCurrentIndex(vp9Index);
+    QCoreApplication::processEvents();
+    QCOMPARE(codec->currentData().toString(), QStringLiteral("vp9"));
+    QVERIFY2(!sendPacing->isEnabled(),
+             "VP9 has no packetizer chain to attach a pacer to, so it can never be paced");
+    const QString vp9Tooltip = sendPacing->toolTip();
+    QVERIFY2(vp9Tooltip.contains(QStringLiteral("VP9")),
+             qPrintable(QString("The disabled toggle must say why: %1").arg(vp9Tooltip)));
+    QVERIFY2(vp9Tooltip.contains("paced", Qt::CaseInsensitive),
+             qPrintable(QString("...and that VP9 is never paced: %1").arg(vp9Tooltip)));
+
+    // WebRtcClient's one codec gate declines VP9 and nothing else, so the UI
+    // must not invent a narrower rule: H.265 and AV1 chains both get a pacer,
+    // and disabling the toggle for them would be a second, divergent gate.
+    for (const QString &codecValue : {QStringLiteral("h265"), QStringLiteral("av1")}) {
+        const int index = codec->findData(codecValue);
+        QVERIFY(index >= 0);
+        codec->setCurrentIndex(index);
+        QCoreApplication::processEvents();
+        QCOMPARE(codec->currentData().toString(), codecValue);
+        QVERIFY2(sendPacing->isEnabled(),
+                 qPrintable(QString("%1 is paced by WebRtcClient, so the toggle must stay enabled")
+                                .arg(codecValue)));
+    }
+
+    const int h264Index = codec->findData(QStringLiteral("h264"));
+    QVERIFY(h264Index >= 0);
+    codec->setCurrentIndex(h264Index);
+    QCoreApplication::processEvents();
+    QVERIFY2(sendPacing->isEnabled(), "H.264 must offer pacing again");
+    QVERIFY(!sendPacing->toolTip().contains(QStringLiteral("VP9")));
+}
+
+void TestMainWindow::testSendPacingPersistedOnSurvivesTheVp9Detour() {
+    auto *sendPacing = window_->findChild<QCheckBox *>("sendPacingCheck");
+    auto *codec = window_->findChild<QComboBox *>("codecSelect");
+    QVERIFY(sendPacing != nullptr);
+    QVERIFY(codec != nullptr);
+
+    sendPacing->setChecked(true);
+    QCoreApplication::processEvents();
+    QVERIFY(sendPacing->isChecked());
+
+    QSettings settings(QSettings::IniFormat, QSettings::UserScope, "VDO.Ninja", "Game Capture");
+    settings.sync();
+    QCOMPARE(settings.value("video/sendPacing").toBool(), true);
+
+    // The operator now switches to VP9, which refuses pacing. A disabled-but-
+    // checked toggle would claim pacing is on while nothing is paced - the
+    // silent no-op this plan exists to remove.
+    const int vp9Index = codec->findData(QStringLiteral("vp9"));
+    QVERIFY(vp9Index >= 0);
+    codec->setCurrentIndex(vp9Index);
+    QCoreApplication::processEvents();
+    QCOMPARE(codec->currentData().toString(), QStringLiteral("vp9"));
+    QVERIFY2(!sendPacing->isChecked(),
+             "A disabled toggle must not still read as on: VP9 refuses pacing outright");
+    QVERIFY(!sendPacing->isEnabled());
+    QVERIFY2(sendPacing->toolTip().contains("takes effect", Qt::CaseInsensitive),
+             qPrintable(QString("The tooltip must promise the saved choice takes effect later: %1")
+                            .arg(sendPacing->toolTip())));
+
+    // The stored value must survive the detour rather than being clobbered by
+    // the codec switch.
+    settings.sync();
+    QCOMPARE(settings.value("video/sendPacing").toBool(), true);
+
+    // ...and switching back restores it with no re-ticking by hand.
+    const int h264Index = codec->findData(QStringLiteral("h264"));
+    QVERIFY(h264Index >= 0);
+    codec->setCurrentIndex(h264Index);
+    QCoreApplication::processEvents();
+    QVERIFY2(sendPacing->isChecked(),
+             "Returning to a paced codec must restore the persisted on-state");
+    QVERIFY(sendPacing->isEnabled());
+}
+
+void TestMainWindow::testOperatorLabelOmitsPacerStatsWhenRequestedButNotInEffect() {
+    // Pacing requested but not in effect (a VP9 transport): reporting the
+    // pacer's counters here would print "Pacer: 0 B queued, 0 unpaced", which
+    // reads as pacing on and healthy when nothing is paced at all.
+    auto *issueLabel = window_->findChild<QLabel *>("connectionIssueLabel");
+    QVERIFY(issueLabel != nullptr);
+
+    versus::app::ConnectionHealth requestedOnly;
+    requestedOnly.sendPacingEnabled = true;
+    requestedOnly.sendPacingActive = false;
+    versus::ui::MainWindowTestAccess::updateHealth(*window_, requestedOnly);
+    QVERIFY2(!issueLabel->text().contains(QStringLiteral("Pacer:")),
+             qPrintable(QString("Requested but inactive pacing must print no pacer line: %1")
+                            .arg(issueLabel->text())));
+    QVERIFY2(!issueLabel->text().contains(QStringLiteral("0 B queued")),
+             qPrintable(QString("A zeroed pacer line reads as healthy pacing: %1")
+                            .arg(issueLabel->text())));
+
+    // The gate is the effect flag, not the counters: even a non-zero queue is
+    // not reported when no pacer is running.
+    versus::app::ConnectionHealth requestedOnlyWithCounters;
+    requestedOnlyWithCounters.sendPacingEnabled = true;
+    requestedOnlyWithCounters.sendPacingActive = false;
+    requestedOnlyWithCounters.pacerQueuedBytes = 4096;
+    requestedOnlyWithCounters.pacerOverflowPackets = 7;
+    versus::ui::MainWindowTestAccess::updateHealth(*window_, requestedOnlyWithCounters);
+    QVERIFY2(!issueLabel->text().contains(QStringLiteral("Pacer:")),
+             qPrintable(QString("No pacer is running, so no pacer line belongs here: %1")
+                            .arg(issueLabel->text())));
+    QVERIFY(!issueLabel->text().contains(QStringLiteral("4096")));
 }
 
 QTEST_MAIN(TestMainWindow)

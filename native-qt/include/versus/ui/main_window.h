@@ -146,6 +146,7 @@ class MainWindow : public QMainWindow {
     QCheckBox *alphaWorkflowCheck_ = nullptr;
     QComboBox *alphaPackingSelect_ = nullptr;
     QCheckBox *packedBitrateAutoScaleCheck_ = nullptr;
+    QCheckBox *sendPacingCheck_ = nullptr;
     QComboBox *alphaBackgroundModeSelect_ = nullptr;
     QPushButton *alphaBackgroundColorButton_ = nullptr;
     QLabel *ffmpegStatusLabel_ = nullptr;
@@ -215,6 +216,11 @@ class MainWindow : public QMainWindow {
     bool trayReminderShown_ = false;
     bool loadingPersistedSettings_ = false;
     bool roomModeLqPreference_ = true;
+    // The operator's stored send-pacing intent, kept apart from the checkbox's
+    // checked state the same way roomModeLqPreference_ is: on a codec that
+    // cannot pace (VP9) the checkbox reads off and disabled, but the choice
+    // survives so it applies again on a codec that does pace.
+    bool sendPacingPreference_ = false;
     bool configControlsEnabled_ = true;
     QString previousSourceMode_ = QStringLiteral("window");
     QString preferredWindowAudioSource_ = QStringLiteral("selected-window");

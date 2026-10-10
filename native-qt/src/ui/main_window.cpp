@@ -243,6 +243,18 @@ QString packedBitrateAutoScaleTooltip() {
            "effective bitrate is written to the log and reported in diagnostics whenever this is on.";
 }
 
+QString sendPacingTooltip() {
+    return "Delays outgoing video slightly so each frame's packets are spread over time instead of leaving in "
+           "one burst. That smooths the spikes that show up as jitter on long-haul links. It does not reduce "
+           "the bitrate or the quality setting, and audio is never affected.";
+}
+
+QString sendPacingUnsupportedTooltip() {
+    return "VP9 is never paced: it has no packetizer chain to attach the pacer to, so this setting does nothing "
+           "while VP9 is selected. Your choice is kept and takes effect on a codec that supports pacing, such "
+           "as H.264.";
+}
+
 QString colorToHex(const QColor &color) {
     return color.isValid()
         ? color.name(QColor::HexRgb).toUpper()
@@ -1054,6 +1066,13 @@ void MainWindow::loadPersistedSettings() {
         packedBitrateAutoScaleCheck_->setChecked(
             settings.value("video/packedBitrateAutoScale", false).toBool());
     }
+    sendPacingPreference_ = settings.value("video/sendPacing", false).toBool();
+    if (core_) {
+        // A saved on is in force from the first frame, and the intent is pushed
+        // even while the selected codec cannot pace: switching to one that can
+        // then needs no second trip through the UI.
+        core_->setSendPacingEnabled(sendPacingPreference_);
+    }
     alphaBackgroundColor_ = QColor(settings.value("video/alphaBackgroundColor", "#00FF00").toString());
     if (!alphaBackgroundColor_.isValid()) {
         alphaBackgroundColor_ = QColor(0, 255, 0);
@@ -1098,6 +1117,9 @@ void MainWindow::savePersistedSettings() {
     settings.setValue("video/alphaBackgroundMode", alphaBackgroundModeSelect_ ? alphaBackgroundModeSelect_->currentData().toString() : QString("none"));
     settings.setValue("video/alphaPacking", alphaPackingSelect_ ? alphaPackingSelect_->currentData().toString() : QString("none"));
     settings.setValue("video/packedBitrateAutoScale", packedBitrateAutoScaleCheck_ ? packedBitrateAutoScaleCheck_->isChecked() : false);
+    // The stored intent, not the checkbox: on a codec that cannot pace the
+    // checkbox reads off, and writing that would silently discard the choice.
+    settings.setValue("video/sendPacing", sendPacingPreference_);
     settings.setValue("video/alphaBackgroundColor", colorToHex(alphaBackgroundColor_));
     settings.setValue("video/ffmpegPath", ffmpegPathInput_ ? ffmpegPathInput_->text().trimmed() : QString());
     settings.setValue("video/ffmpegOptions", ffmpegOptionsInput_ ? ffmpegOptionsInput_->text() : QString());
@@ -1279,6 +1301,17 @@ void MainWindow::connectPersistedSettingSignals() {
     }
     if (packedBitrateAutoScaleCheck_) {
         connect(packedBitrateAutoScaleCheck_, &QCheckBox::toggled, this, saveNow);
+    }
+    if (sendPacingCheck_) {
+        connect(sendPacingCheck_, &QCheckBox::toggled, this, [this, saveNow](bool checked) {
+            // Only the operator ever toggles this: the codec sync blocks its
+            // signals, so `checked` here is always a real request.
+            sendPacingPreference_ = checked;
+            if (core_) {
+                core_->setSendPacingEnabled(checked);
+            }
+            saveNow();
+        });
     }
     if (ffmpegPathInput_) {
         connect(ffmpegPathInput_, &QLineEdit::textChanged, this, saveNow);
@@ -1829,6 +1862,12 @@ void MainWindow::setupUI() {
     packedBitrateAutoScaleCheck_->setEnabled(false);
     packedBitrateAutoScaleCheck_->setToolTip(packedBitrateAutoScaleTooltip());
     advancedForm->addRow("Packed Bitrate", packedBitrateAutoScaleCheck_);
+
+    sendPacingCheck_ = new QCheckBox("Pace outgoing video (smooths bursts on long-haul links)", this);
+    sendPacingCheck_->setObjectName("sendPacingCheck");
+    sendPacingCheck_->setChecked(false);
+    sendPacingCheck_->setToolTip(sendPacingTooltip());
+    advancedForm->addRow("Send Pacing", sendPacingCheck_);
 
     alphaBackgroundModeSelect_ = new QComboBox(this);
     alphaBackgroundModeSelect_->setObjectName("alphaBackgroundModeSelect");
@@ -3422,6 +3461,24 @@ void MainWindow::syncCodecUiState() {
     if (packedBitrateAutoScaleCheck_) {
         packedBitrateAutoScaleCheck_->setEnabled(configControlsEnabled_ && packingSelected);
     }
+    if (sendPacingCheck_) {
+        // WebRtcClient installs a pacer on every video chain except VP9, which
+        // has no packetizer to attach one to. This mirrors that single gate
+        // exactly -- H.264, H.265 and AV1 all pace -- so the two layers cannot
+        // cannot disagree about which codecs are paceable.
+        const bool pacingSupported = selectedCodec != versus::video::VideoCodec::VP9;
+        {
+            // A disabled toggle must not still read as on: on VP9 the checkbox
+            // goes unchecked even when the operator asked for pacing, while
+            // sendPacingPreference_ keeps the choice for a codec that can pace.
+            QSignalBlocker blocker(sendPacingCheck_);
+            sendPacingCheck_->setChecked(pacingSupported && sendPacingPreference_);
+        }
+        sendPacingCheck_->setEnabled(configControlsEnabled_ && pacingSupported);
+        sendPacingCheck_->setToolTip(pacingSupported
+            ? sendPacingTooltip()
+            : sendPacingUnsupportedTooltip());
+    }
     if (alphaWorkflowCheck_) {
         // Packing and the dual-track workflow cannot both run, so the checkbox
         // is unreachable while packing is on rather than silently ignored.
@@ -3792,13 +3849,23 @@ void MainWindow::updateOperatorHealthUi(const versus::app::ConnectionHealth &hea
         const QString lastDisconnect = health.lastPeerDisconnectReason.empty()
             ? QStringLiteral("none")
             : QString::fromStdString(health.lastPeerDisconnectReason);
-        connectionIssueLabel_->setText(QString("Drops/encode/video/audio send: %1 (%2/s) / %3 / %4 / %5 | Last disconnect: %6")
+        QString issueText = QString("Drops/encode/video/audio send: %1 (%2/s) / %3 / %4 / %5 | Last disconnect: %6")
             .arg(static_cast<qulonglong>(health.videoFramesDropped))
             .arg(health.droppedFrameRate, 0, 'f', 1)
             .arg(static_cast<qulonglong>(health.videoEncodeFailures + health.videoEncodeTimeouts))
             .arg(static_cast<qulonglong>(health.videoSendFailures))
             .arg(static_cast<qulonglong>(health.audioSendFailures))
-            .arg(lastDisconnect));
+            .arg(lastDisconnect);
+        if (health.sendPacingActive) {
+            // Only the EFFECT earns a line. Pacing requested on a codec that
+            // cannot pace it (VP9) would otherwise print "Pacer: 0 B queued,
+            // 0 unpaced", which reads as pacing on and healthy when nothing is
+            // paced at all.
+            issueText += QString(" | Pacer: %1 B queued, %2 unpaced")
+                .arg(static_cast<qulonglong>(health.pacerQueuedBytes))
+                .arg(static_cast<qulonglong>(health.pacerOverflowPackets));
+        }
+        connectionIssueLabel_->setText(issueText);
         const bool hasFailures = health.videoFramesDropped > 0 ||
                                  health.videoEncodeFailures > 0 ||
                                  health.videoEncodeTimeouts > 0 ||
