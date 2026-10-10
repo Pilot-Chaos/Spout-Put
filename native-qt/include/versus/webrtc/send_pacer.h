@@ -64,8 +64,9 @@ struct SendPacerStats {
 // the transport directly.
 //
 // Units: the public surface is kbps and the queue arithmetic in pacing_policy.h
-// is bytes per second. The one conversion between them happens in the constructor
-// and in setKbps; no other arithmetic here converts units.
+// is bytes per second. Bytes per second is the stored value; it is converted from
+// kbps in exactly two places, the constructor and setKbps, and `kbps()` inverts
+// that same conversion to report it back. No other arithmetic here converts units.
 //
 // Threading: one mutex guards the queue, the credit and the stored send callback.
 // `enabled_` and `bytesPerSecond_` are atomics so a scheduler can read them, but
@@ -89,6 +90,13 @@ class SendPacer final : public rtc::MediaHandler {
     bool enabled() const;
 
     void setKbps(double kbps);
+
+    // The rate this pacer is running at, in kbps. It is derived from the stored
+    // bytes-per-second value that `drain` and `outgoing` actually spend, so it
+    // cannot report a rate the pacer is not using -- there is no second copy to
+    // drift from it. Diagnostics and tests only: the pacer is configured through
+    // the constructor and setKbps.
+    double kbps() const;
 
     // Release everything still queued, now and unpaced.
     void flush();

@@ -1846,6 +1846,13 @@ bool WebRtcClient::videoPacerEnabledForTesting() const {
     return target->videoPacer && target->videoPacer->enabled();
 }
 
+double WebRtcClient::videoPacerKbpsForTesting() const {
+    auto target = impl_->transportSnapshot();
+    if (!target || !impl_->isCurrentTransport(target)) return 0.0;
+    std::lock_guard<std::mutex> lock(target->videoSendMutex);
+    return target->videoPacer ? target->videoPacer->kbps() : 0.0;
+}
+
 std::size_t WebRtcClient::pacerCountForTesting() const {
     auto target = impl_->transportSnapshot();
     if (!target || !impl_->isCurrentTransport(target)) return 0;

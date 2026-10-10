@@ -40,6 +40,13 @@ class WebRtcClientTestAccess {
     static std::size_t pacerCount(WebRtcClient &client) {
         return client.pacerCountForTesting();
     }
+
+    // The pacer's own rate, not the client's stored copy of it. Reading the
+    // client back cannot prove the rate was handed over: the store happens
+    // before the handoff, so a missing setKbps leaves the read-back correct.
+    static double pacerKbps(WebRtcClient &client) {
+        return client.videoPacerKbpsForTesting();
+    }
 };
 
 }  // namespace versus::webrtc
@@ -232,6 +239,7 @@ class TestSendPacingRuntime : public QObject {
     void testDiagnosticsJsonCarriesThePacerKeys();
     void testRaisingTheBitrateMidSessionReRatesThePacer();
     void testRuntimeBitrateControlReRatesThePacer();
+    void testMidSessionRaiseReRatesTheLivePacer();
     void testDisablingIsAlsoPropagated();
 };
 
@@ -342,6 +350,37 @@ void TestSendPacingRuntime::testRuntimeBitrateControlReRatesThePacer() {
              "The runtime bitrate change did not raise the pacer's rate");
     QVERIFY2(client->sendPacingEnabled(),
              "Re-rating the pacer changed the enabled state");
+
+    VersusAppTestAccess::clearPeers(app);
+}
+
+void TestSendPacingRuntime::testMidSessionRaiseReRatesTheLivePacer() {
+    // The gap this case closes: sendPacingKbps() reads the client's stored rate,
+    // and that store happens before the handoff to the pacer, so the whole suite
+    // stays green if the handoff stops happening -- after a mid-session raise the
+    // pacer would keep its old budget while every metric reported the new rate.
+    // This asserts the rate the pacer the transport actually installed is using.
+    VersusApp app;
+    app.setSendPacingEnabled(true);
+
+    auto pair = negotiatePacedPair();
+    QVERIFY2(pair.negotiated, "The paced loopback pair never opened a video transport");
+    PacingAccess::pauseSendPacing(*pair.offerer);
+
+    const auto peer = VersusAppTestAccess::createPeer(app, "pacing-live-rate");
+    VersusAppTestAccess::adoptClient(peer, std::move(pair.offerer));
+    versus::webrtc::WebRtcClient *client = VersusAppTestAccess::clientOf(peer);
+    QVERIFY(client != nullptr);
+
+    // The pair negotiated at 15000 kbps, so the pacer's own starting rate is a
+    // number this case would not pass by accident.
+    QVERIFY2(client->sendPacingActive(), "The negotiated pair carries no pacer");
+    QCOMPARE(PacingAccess::pacerKbps(*client), 15000.0);
+
+    app.setVideoConfig(videoConfigWithBitrates(40000, 40000));
+
+    QCOMPARE(client->sendPacingKbps(), 50000);
+    QCOMPARE(PacingAccess::pacerKbps(*client), 50000.0);
 
     VersusAppTestAccess::clearPeers(app);
 }

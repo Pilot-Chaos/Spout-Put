@@ -11,6 +11,11 @@ namespace {
 // pacing_policy.h. Every other number in this class is bytes.
 double bytesPerSecondFromKbps(double kbps) { return kbps * 1000.0 / 8.0; }
 
+// Its inverse, for the `kbps()` accessor alone. That accessor reports the stored
+// bytes-per-second figure back in kbps rather than keeping a second copy of the
+// rate, so what a caller reads is exactly what the credit arithmetic uses.
+double kbpsFromBytesPerSecond(double bytesPerSecond) { return bytesPerSecond * 8.0 / 1000.0; }
+
 }  // namespace
 
 SendPacer::SendPacer(double kbps)
@@ -107,6 +112,10 @@ bool SendPacer::enabled() const { return enabled_.load(std::memory_order_relaxed
 void SendPacer::setKbps(double kbps) {
     const std::lock_guard<std::mutex> lock(mutex_);
     bytesPerSecond_.store(bytesPerSecondFromKbps(kbps), std::memory_order_relaxed);
+}
+
+double SendPacer::kbps() const {
+    return kbpsFromBytesPerSecond(bytesPerSecond_.load(std::memory_order_relaxed));
 }
 
 void SendPacer::flush() {
