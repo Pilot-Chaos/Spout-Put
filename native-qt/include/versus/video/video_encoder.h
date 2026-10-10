@@ -74,6 +74,18 @@ struct EncoderConfig {
     // dimensions, and packing is applied exactly once - by
     // primaryVideoEncoderConfig and at the peer-reporting sites - never twice.
     AlphaPacking alphaPacking = AlphaPacking::None;
+    // Whether the frames this encoder will be handed are packed NV12 rather than
+    // BGRA. A statement about the INPUT, so it is set by
+    // primaryVideoEncoderConfig (the one place that knows packing was requested,
+    // and is about to clear alphaPacking) and read by the Media Foundation
+    // input-type choice, which runs at initialisation where no frame exists to
+    // inspect.
+    //
+    // It is NOT derivable from width: the doubled width is a consequence of
+    // packing rather than the fact itself, and a config whose width happens to be
+    // widened for another reason would otherwise claim to carry NV12. Default
+    // false, so every existing construction keeps the BGRA behaviour.
+    bool prefersNv12Frames = false;
     int width = 1920;
     int height = 1080;
     int frameRate = 60;
@@ -272,6 +284,15 @@ class VideoEncoder {
                                              int encoderHeight,
                                              std::vector<uint8_t> &out,
                                              std::size_t &ingestBytes);
+
+    // Test-only bridge to Impl::shouldPreferRgbInput, for the Media Foundation
+    // input-preference gate. The pure rule is gated directly; this pins that the
+    // CALL SITE reads the frame-format signal, which is where the defect lived.
+    // `encoderName` and `hardware` stand in for the activated encoder, and
+    // `framesArePackedNv12` is the config flag. No encoder is built.
+    static bool testOnlyPrefersRgbInput(const std::string &encoderName,
+                                        bool hardware,
+                                        bool framesArePackedNv12);
 
   private:
     struct Impl;

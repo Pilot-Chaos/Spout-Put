@@ -1,4 +1,5 @@
 #include "versus/video/video_encoder.h"
+#include "versus/video/encoder_output_config.h"
 #include "versus/video/external_ffmpeg_args.h"
 #include "versus/video/h264_color_metadata.h"
 #include "versus/video/aspect_fit.h"
@@ -3869,27 +3870,18 @@ class VideoEncoder::Impl {
     }
 
     bool shouldPreferRgbInput() const {
-        if (!usingHardware_) {
-            return false;
-        }
-        const std::string encoderLower = toLowerCopy(activeEncoderName());
-        const bool intelLike = encoderLower.find("intel") != std::string::npos ||
-                               encoderLower.find("quick sync") != std::string::npos ||
-                               encoderLower.find("qsv") != std::string::npos;
-        if (intelLike) {
-            return true;
-        }
-
-        const bool nvidiaLike = encoderLower.find("nvidia") != std::string::npos ||
-                                encoderLower.find("nvenc") != std::string::npos ||
-                                encoderLower.find("geforce") != std::string::npos;
-        if (nvidiaLike) {
-            // Avoid a CPU BGRA->NV12 conversion on the 1080p60 hot path when
-            // NVIDIA's MFT accepts ARGB32 directly.
-            return true;
-        }
-
-        return false;
+        // Delegates to the shared predicate so the rule has one definition and is
+        // gated where the config is built, not here. `config_.prefersNv12Frames`
+        // is the app's statement that the frames handed to this encoder are packed
+        // NV12: asking for ARGB32 in that case negotiates a subtype
+        // prepareInputBuffer refuses on every frame.
+        //
+        // What this deliberately does NOT do is fall back to the vendor rule when
+        // the packing state is unknown. There is no "unknown" state - the field is
+        // set by primaryVideoEncoderConfig, which every initialize() call site
+        // uses for the primary encoder - so a missing signal would be a
+        // construction bug, and guessing ARGB32 for it is the defect being fixed.
+        return mfInputPrefersRgb32(usingHardware_, activeEncoderName(), config_.prefersNv12Frames);
     }
 
     DWORD sampleSizeForSubtype(const GUID &subtype) const {
@@ -4203,6 +4195,22 @@ class VideoEncoder::Impl {
             probeFrame.stride = probeFrame.width;
             probeFrame.format = CapturedFrame::Format::Gray;
             probeFrame.data.assign(static_cast<size_t>(probeFrame.stride) * static_cast<size_t>(probeFrame.height), 0xFF);
+        } else if (config_.prefersNv12Frames) {
+            // The probe frame must be the format the LIVE frames will be, not a
+            // convenient one. It is handed to the same prepareInputBuffer, so a
+            // BGRA probe against an encoder that negotiated NV12 would be
+            // converted - or, against one that negotiated ARGB32 while the live
+            // frames are NV12, would exercise exactly the path the live frames
+            // cannot use, which is how a broken configuration still passed its
+            // warm-up probe.
+            //
+            // No conversion is needed to build this: a zero-filled frame is a
+            // valid NV12 frame (luma 0, chroma 0), and the probe exists to prove
+            // the encoder emits a packet, not to prove anything about the picture.
+            probeFrame.stride = probeFrame.width;
+            probeFrame.format = CapturedFrame::Format::NV12;
+            probeFrame.data.assign(
+                versus::video::nv12FrameBytes(probeFrame.width, probeFrame.height), 0);
         } else {
             probeFrame.stride = probeFrame.width * 4;
             probeFrame.format = CapturedFrame::Format::BGRA;
@@ -4944,6 +4952,27 @@ class VideoEncoder::Impl {
         return true;
     }
 
+    // Test-only entrance to the Media Foundation input-type preference, for the
+    // gate in test_encoder_output_config.cpp. The pure rule
+    // (versus::video::mfInputPrefersRgb32) is gated directly, but a rule that is
+    // gated and a rule that is READ are different claims: `shouldPreferRgbInput`
+    // is where the frame-format signal enters, and an edit that stopped passing
+    // config_.prefersNv12Frames through - or that reinstated the vendor-only
+    // answer here - would leave the pure rule's gate green while the defect
+    // returned. So the call site gets an entrance of its own, with the same
+    // three-layer shape as the other test-only bridges in this file.
+    //
+    // No encoder, device or transform is created: this sets the three inputs the
+    // decision actually reads and asks the real function.
+    bool testOnlyPrefersRgbInput(const std::string& encoderName,
+                                 bool hardware,
+                                 bool framesArePackedNv12) {
+        setActiveEncoderName(encoderName);
+        usingHardware_ = hardware;
+        config_.prefersNv12Frames = framesArePackedNv12;
+        return shouldPreferRgbInput();
+    }
+
     void convertBGRAtoI420(const uint8_t *bgra, int srcW, int srcH, int srcStride,
                            uint8_t *yPlane, uint8_t *uPlane, uint8_t *vPlane,
                            int dstW, int dstH) {
@@ -5136,6 +5165,24 @@ void VideoEncoder::testOnlyConvertBGRAtoNV12(const uint8_t *bgra,
     impl.testOnlyConvertBGRAtoNV12(bgra, srcW, srcH, static_cast<int>(srcStride),
                                    nv12, dstW, dstH);
 }
+
+// Test-only bridge to Impl::shouldPreferRgbInput, for the Media Foundation
+// input-preference gate. Defined here - in the same guard as the oracle above,
+// because it also needs Impl - and forwarding, so the gate asks the shipping
+// decision rather than a copy of it.
+//
+// It exists because the pure rule (versus::video::mfInputPrefersRgb32) can be
+// gated directly while the CALL SITE still ignores its frame-format argument: a
+// build with `shouldPreferRgbInput` passing a constant false leaves every pure
+// rule assertion green and restores the defect, on the H.264 path, for every
+// packed run. That mutation was built and confirmed to escape the pure gate, so
+// the call site gets an entrance of its own.
+bool VideoEncoder::testOnlyPrefersRgbInput(const std::string &encoderName,
+                                           bool hardware,
+                                           bool framesArePackedNv12) {
+    Impl impl;
+    return impl.testOnlyPrefersRgbInput(encoderName, hardware, framesArePackedNv12);
+}
 #endif
 
 bool VideoEncoder::testOnlyPrepareExternalInput(const CapturedFrame &input,
@@ -5162,6 +5209,21 @@ bool testOnlyPrepareExternalInputForIngest(const CapturedFrame &input,
                                            std::vector<uint8_t> &out,
                                            std::size_t &ingestBytes) {
     return VideoEncoder::testOnlyPrepareExternalInput(input, encoderWidth, encoderHeight, out, ingestBytes);
+}
+
+bool testOnlyPrefersRgbInputForPreference(const std::string &encoderName,
+                                          bool hardware,
+                                          bool framesArePackedNv12) {
+#if !defined(VERSUS_HAS_FFMPEG) && defined(_WIN32)
+    return VideoEncoder::testOnlyPrefersRgbInput(encoderName, hardware, framesArePackedNv12);
+#else
+    (void)encoderName;
+    (void)hardware;
+    (void)framesArePackedNv12;
+    // Refusing rather than guessing: a green here would mean "no signal", not
+    // "no preference", and the gate asserts both directions.
+    return false;
+#endif
 }
 
 void testOnlyConvertBGRAtoNV12ForOracle(const uint8_t *bgra,

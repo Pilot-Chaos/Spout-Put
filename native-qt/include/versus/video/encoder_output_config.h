@@ -1,7 +1,9 @@
 #pragma once
 
 #include <algorithm>
+#include <cctype>
 #include <cstdint>
+#include <string>
 #include <utility>
 
 #include "versus/video/sbs_alpha_pack.h"
@@ -114,13 +116,77 @@ inline std::pair<int, int> alphaTrackDimensions(const EncoderConfig &config,
     return {width, height};
 }
 
+// Whether the Media Foundation backend should ask the encoder for an ARGB32
+// input type rather than NV12.
+//
+// The historical answer was "yes for any Intel- or NVIDIA-named encoder": it
+// saved the CPU BGRA-to-NV12 conversion `prepareInputBuffer` would otherwise run
+// on the hot path, and it was correct while every frame handed to the encoder
+// was BGRA.
+//
+// It is wrong once the frames ARE NV12, and that is not a preference: a terminal
+// branch in `prepareInputBuffer` refuses every non-BGRA frame when the
+// negotiated packing is RGB32, so the encoder returns false for every frame of
+// the run, the UI reports an unstable encoder, and the bitstream is empty. That
+// was measured at 13 318 refusals and 0 bitrate on H.264 - the codec that always
+// resolves to the Media Foundation path, since `Impl::initialize` routes every
+// non-H.264 codec through FFmpeg.
+//
+// So the vendor rule holds only while the frames are BGRA. `framesArePackedNv12`
+// is the caller's statement that they will not be, and it comes from the same
+// place the packing is applied, because the encoder cannot inspect a frame at
+// initialisation: no frame exists yet.
+//
+// Deliberately NOT decided from the doubled width. `primaryVideoEncoderConfig`
+// doubles it exactly when packing is on, so that is a usable signal today, but it
+// is a silent assumption about a number nobody re-reads, and any other reason a
+// width ends up above the base geometry would flip this rule with it.
+inline bool mfInputPrefersRgb32(bool hardwareEncoderActive,
+                               const std::string &encoderName,
+                               bool framesArePackedNv12) {
+    if (!hardwareEncoderActive) {
+        // A software encoder takes whatever is cheapest to hand it; the
+        // conversion it would avoid is not the vendor-MFT case this rule exists
+        // for.
+        return false;
+    }
+    const auto lowercased = [&encoderName]() {
+        std::string lower = encoderName;
+        std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char ch) {
+            return static_cast<char>(std::tolower(ch));
+        });
+        return lower;
+    }();
+    const bool vendorPrefersRgb =
+        lowercased.find("intel") != std::string::npos ||
+        lowercased.find("quick sync") != std::string::npos ||
+        lowercased.find("qsv") != std::string::npos ||
+        lowercased.find("nvidia") != std::string::npos ||
+        lowercased.find("nvenc") != std::string::npos ||
+        lowercased.find("geforce") != std::string::npos;
+    if (!vendorPrefersRgb) {
+        return false;
+    }
+    // The frames decide. A packed run hands the encoder NV12, so asking for
+    // ARGB32 would negotiate a subtype the ingest path refuses on every frame.
+    return !framesArePackedNv12;
+}
+
 // The config for the primary (colour) encoder.
 //
 // Packing is applied HERE and only here, and the request is then cleared, so
 // running this function twice can never produce a 4W-wide frame. The returned
 // config is what the encoder sees; it is the only config that carries the
 // doubled width.
+//
+// `prefersNv12Frames` is derived here rather than left for the encoder to infer,
+// for the same reason the width is: this is the one function that knows packing
+// was requested, and it is about to clear the evidence. It states the INPUT
+// FORMAT the encoder will be handed, which is a different fact from the width it
+// will emit, and the Media Foundation input-type choice needs it before any frame
+// exists.
 inline EncoderConfig primaryVideoEncoderConfig(EncoderConfig config) {
+    config.prefersNv12Frames = config.alphaPacking != AlphaPacking::None;
     config.width = packedWidth(config.width, config.alphaPacking);
     config.alphaPacking = AlphaPacking::None;
 
