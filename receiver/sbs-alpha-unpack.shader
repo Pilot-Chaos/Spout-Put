@@ -23,6 +23,13 @@
 //  "#define USE_PM_ALPHA 1" - that disables the plugin's internal correction
 //  and would double-correct.
 //
+//  Alpha gain scales the mask linearly. Alpha lift is scoped to the layer's own
+//  coverage: it is weighted by a smooth ramp of the mask, so it raises alpha
+//  where the layer already has some and contributes nothing where the mask is
+//  zero. The output is straight alpha, so "no coverage" has to stay exactly zero:
+//  a constant offset there would give the layer's black-packed transparent pixels
+//  a small alpha and haze or darken every source underneath this one.
+//
 //  This is a .shader file (pixel shader only). Do NOT load it with
 //  "Use Effect File (.effect)" enabled - it contains no vertex shader,
 //  because the plugin wraps it with the standard one.
@@ -73,8 +80,14 @@ uniform float alpha_gain<
     float step = 0.01;
 > = 1.0;
 
+// Weighted by the mask's own coverage, never added flat: it raises alpha in
+// proportion to a smooth ramp of the mask, so it can only make the layer more
+// opaque where the mask already says the layer is there. At mask 0 (fully
+// transparent) the ramp is 0, so no alpha is invented and nothing shows up over
+// the sources underneath. Use Alpha gain for overall opacity: it scales the
+// whole mask and stays proportional too, but without the low-coverage roll-off.
 uniform float alpha_lift<
-    string label = "Alpha lift";
+    string label = "Alpha lift (own coverage only)";
     string widget_type = "slider";
     float minimum = -1.0;
     float maximum = 1.0;
@@ -142,7 +155,17 @@ float4 mainImage(VertData v_in) : TARGET
 		mask = (mask - 16.0 / 255.0) * (255.0 / 219.0);
 	}
 
-	float alpha = saturate(mask * alpha_gain + alpha_lift);
+	// Alpha lift is gated by the mask's own coverage. smoothstep is 0 at mask 0
+	// and reaches 1 at mask 0.25, so a fully transparent region - and the
+	// near-zero codec noise around it in this lossy H.264/HEVC luma channel - gets
+	// no lift at all, while a matte at 25% coverage or more gets it exactly as the
+	// flat offset used to. A hard "mask > 0" gate would instead switch the lift on
+	// across the whole transparent area on that noise alone. Alpha gain stays a
+	// plain linear scale, and negative mask values (over-expanded limited range)
+	// clamp to 0 coverage in smoothstep, so neither term can go negative.
+	float lift_coverage = smoothstep(0.0, 0.25, mask);
+
+	float alpha = saturate(mask * alpha_gain + alpha_lift * lift_coverage);
 
 	if (debug_view == 1) {
 		return float4(alpha, alpha, alpha, 1.0);

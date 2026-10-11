@@ -652,9 +652,12 @@ def canvas_mask_of(frame_bgra: np.ndarray) -> np.ndarray:
 def combine_packed(packed_bgra: np.ndarray) -> np.ndarray:
     """The composited result the receiving OBS shows, in miniature.
 
-    The shader's own arithmetic (receiver/sbs-alpha-unpack.shader:101-161): colour
+    The shader's own arithmetic (receiver/sbs-alpha-unpack.shader:114-185): colour
     from the left half, alpha from the right half's red channel, and a fully
-    transparent result wherever that alpha is zero.  Used by the tests and by
+    transparent result wherever that alpha is zero.  This is the shader at its
+    default alpha_gain 1.0 / alpha_lift 0.0: the shader's alpha_lift term is scaled
+    by the mask's own coverage, so at lift 0 it contributes nothing here and this
+    function needs no lift term of its own.  Used by the tests and by
     ``--selftest`` to prove a published canvas still decodes after the combine.
     """
     if packed_bgra.ndim != 3 or packed_bgra.shape[2] != 4:
