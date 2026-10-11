@@ -13,6 +13,7 @@ class TestRuntimeRecoveryPolicy : public QObject {
     void testOutputPacerTargetsSixtyFpsWithoutCatchupBursts();
     void testOutputPacerToleratesEncodeJitterButSkipsLongStalls();
     void testExpiredOutputSlotIsSkippedAfterReconfiguration();
+    void testTextureOnlyFrameStillOccupiesItsSlot();
     void testAnonymousViewerResolutionHintIsSilent();
     void testExplicitResolutionControlGetsAuthorizationFeedback();
 };
@@ -108,6 +109,17 @@ void TestRuntimeRecoveryPolicy::testExpiredOutputSlotIsSkippedAfterReconfigurati
     QVERIFY(outputFrameSlotExpired(pts, due + std::chrono::milliseconds(700), interval));
     QVERIFY(!outputFrameSlotExpired(pts, due + interval, interval));
     QVERIFY(outputFrameSlotExpired(pts, due + 2 * interval, interval));
+}
+
+void TestRuntimeRecoveryPolicy::testTextureOnlyFrameStillOccupiesItsSlot() {
+    using versus::app::frameSlotOccupied;
+
+    // Texture-only frames are encodable: they are the whole payload of the GPU
+    // route, so requiring host bytes would drop every one of them.
+    QVERIFY(frameSlotOccupied(false, true));
+    QVERIFY(frameSlotOccupied(true, false));
+    QVERIFY(frameSlotOccupied(true, true));
+    QVERIFY(!frameSlotOccupied(false, false));
 }
 
 void TestRuntimeRecoveryPolicy::testAnonymousViewerResolutionHintIsSilent() {

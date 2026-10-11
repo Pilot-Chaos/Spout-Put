@@ -82,4 +82,11 @@ inline bool outputFrameSlotExpired(
     return now >= deadline + 2 * interval;
 }
 
+// A frame slot is occupied when the frame carries bytes or a texture. A
+// texture-only frame is encodable - packed for HQ only while alpha packing is
+// on, read back for LQ - so requiring host bytes drops the whole texture route.
+inline bool frameSlotOccupied(bool hasHostBytes, bool hasTexture) {
+    return hasHostBytes || hasTexture;
+}
+
 }  // namespace versus::app

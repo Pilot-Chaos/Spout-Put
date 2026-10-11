@@ -8666,9 +8666,14 @@ void VersusApp::startEncodeThread() {
                 spdlog::info("[EncodeThread] Video track became active; forcing keyframe on next frame");
             }
 
-            if (!frame || frame->data.empty()) {
-                // Active track, no frame to encode: the case that must not be
-                // confusable with an idle slot.
+            if (!frame || !versus::app::frameSlotOccupied(!frame->data.empty(), frame->texture != nullptr)) {
+                // Active track, nothing to encode: only a frame with neither
+                // host bytes nor a texture is "no frame". A texture-only frame
+                // is encodable - HQ packs it only while alpha packing is on
+                // (videoConfig_.alphaPacking == SideBySideHorizontal), LQ reads
+                // it back - and dropping it here loses every frame the texture
+                // route delivers. The case must not be confusable with an idle
+                // slot.
                 recordAndReportSlot(phases,
                                     versus::diag::FramePhases::Slot::NoFrame,
                                     waitStartUs,
