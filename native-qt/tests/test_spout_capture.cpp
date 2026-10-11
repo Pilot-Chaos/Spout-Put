@@ -9,6 +9,7 @@
 #include <QStringList>
 #include <QTemporaryDir>
 
+#include "versus/video/bounded_event_wait.h"
 #include "versus/video/spout_capture.h"
 #include "versus/video/video_encoder.h"
 
@@ -151,6 +152,8 @@ class TestSpoutCapture : public QObject {
     void testFfmpegProbeIsBoundedAndCached();
     void testUnconfirmedNvencRequestsRetryWithFfmpeg();
     void testMediaFoundationWarmupCannotLeakProbeIdentity();
+    void testMediaFoundationAsyncEncodeReturnsThePacketForItsOwnFrame();
+    void testBoundedEventWaitHonoursItsBudget();
     void testBundledFfmpegHelpSurfaceIsCoveredByProtectedPolicy();
     void testProtectedVp9RuntimeContractUsesLivePackets();
     void testExternalFfmpegStallRestartsOnceAndDropsPreRestartIdentity();
@@ -254,6 +257,143 @@ void TestSpoutCapture::testMediaFoundationWarmupCannotLeakProbeIdentity() {
              versus::video::detail::h264AccessUnitIsKeyframe(packet.data));
     QVERIFY2(packet.isKeyframe,
              "A freshly activated Media Foundation encoder did not begin with an IDR access unit");
+}
+
+// The asynchronous Media Foundation branch used to submit the frame and return
+// whatever the previous call had prefetched, so a successful encode answered
+// for the frame before the one it was handed (one frame interval of latency).
+// The branch now waits, bounded, for the packet belonging to the frame it just
+// submitted; a packet that does not name this call's identity is therefore a
+// regression, and a call that reports success without answering is too.
+void TestSpoutCapture::testMediaFoundationAsyncEncodeReturnsThePacketForItsOwnFrame() {
+    versus::video::VideoEncoder encoder;
+    versus::video::EncoderConfig config;
+    config.width = 160;
+    config.height = 90;
+    config.frameRate = 60;
+    config.bitrate = 500;
+    config.minBitrate = 250;
+    config.maxBitrate = 1000;
+    config.codec = versus::video::VideoCodec::H264;
+    config.preferredHardware = versus::video::HardwareEncoder::NVENC;
+    config.forceFfmpegNvenc = false;
+    if (!encoder.initialize(config)) {
+        QSKIP("No Media Foundation H.264 encoder was available for the async drive-loop gate");
+    }
+    if (!encoder.isHardwareEncoderActive()) {
+        QSKIP("The async drive-loop gate needs an asynchronous hardware MFT; this build resolved to software");
+    }
+
+    versus::video::CapturedFrame frame;
+    frame.width = config.width;
+    frame.height = config.height;
+    frame.stride = config.width * 4;
+    frame.format = versus::video::CapturedFrame::Format::BGRA;
+    frame.timestamp = 10000000;
+    frame.data.assign(static_cast<size_t>(frame.stride) * frame.height, 0x5A);
+    for (size_t index = 3; index < frame.data.size(); index += 4) {
+        frame.data[index] = 0xFF;
+    }
+
+    constexpr int kFrames = 24;
+    constexpr int64_t kIdentityBase = 0x5A000000LL;
+    int64_t lastSourceTimestamp = std::numeric_limits<int64_t>::min();
+    int produced = 0;
+    for (int index = 0; index < kFrames; ++index) {
+        frame.timestamp += 166667;
+        const int64_t identity = kIdentityBase + index;
+        versus::video::EncodedPacket packet;
+        const auto start = std::chrono::steady_clock::now();
+        const bool encodeOk =
+            encoder.encodeWithSourceTimestamp(frame, packet, identity);
+        const long long elapsedMs =
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - start)
+                .count();
+        if (!encodeOk) {
+            continue;
+        }
+        ++produced;
+        // A successful call must not carry a failure kind: the prefetch fallback
+        // used to store Timeout immediately before returning true.
+        QCOMPARE(encoder.lastEncodeFailureKind(), versus::video::EncodeFailureKind::None);
+        QCOMPARE(packet.sourceTimestamp, identity);
+        QVERIFY(packet.sourceTimestamp > lastSourceTimestamp);
+        lastSourceTimestamp = packet.sourceTimestamp;
+        QVERIFY2(elapsedMs <= 25,
+                 qPrintable(QString("Async encode call %1 took %2 ms, which is beyond the "
+                                    "documented wait budget (one 16 ms frame interval plus "
+                                    "4 ms of slack) for the frame it submitted")
+                                .arg(index)
+                                .arg(elapsedMs)));
+    }
+    encoder.shutdown();
+    QVERIFY2(produced >= kFrames - 4,
+             qPrintable(QString("Async Media Foundation path produced only %1 of %2 frames")
+                            .arg(produced)
+                            .arg(kFrames)));
+}
+
+void TestSpoutCapture::testBoundedEventWaitHonoursItsBudget() {
+    using versus::video::detail::waitForBoundedEvent;
+
+    // Nothing ever arrives: the wait must give up close after its budget instead of
+    // blocking (GetEvent has no timeout of its own: its second argument is a flag
+    // word), and it must keep polling rather than give up on the first empty poll.
+    int emptyPolls = 0;
+    const auto emptyStart = std::chrono::steady_clock::now();
+    const bool arrived = waitForBoundedEvent(
+        [&emptyPolls]() {
+            ++emptyPolls;
+            return false;
+        },
+        30);
+    const long long waitedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                   std::chrono::steady_clock::now() - emptyStart)
+                                   .count();
+    QVERIFY(!arrived);
+    QVERIFY2(waitedMs >= 30,
+             qPrintable(QString("Bounded wait returned after %1 ms, short of its 30 ms budget")
+                            .arg(waitedMs)));
+    QVERIFY2(waitedMs <= 80,
+             qPrintable(QString("Bounded wait returned after %1 ms, far beyond its 30 ms budget")
+                            .arg(waitedMs)));
+    QVERIFY2(emptyPolls >= 3,
+             qPrintable(QString("Bounded wait polled only %1 time(s) while its budget ran")
+                            .arg(emptyPolls)));
+
+    // An event already in the queue costs no wait at all.
+    int readyPolls = 0;
+    const auto readyStart = std::chrono::steady_clock::now();
+    QVERIFY(waitForBoundedEvent(
+        [&readyPolls]() {
+            ++readyPolls;
+            return true;
+        },
+        30));
+    QCOMPARE(readyPolls, 1);
+    QVERIFY(std::chrono::steady_clock::now() - readyStart < std::chrono::milliseconds(30));
+
+    // An event that lands mid-budget is returned before the budget expires.
+    int latePolls = 0;
+    const auto lateStart = std::chrono::steady_clock::now();
+    QVERIFY(waitForBoundedEvent(
+        [&latePolls]() { return ++latePolls >= 4; },
+        500));
+    QVERIFY(latePolls >= 4);
+    QVERIFY(std::chrono::steady_clock::now() - lateStart < std::chrono::milliseconds(500));
+
+    // A zero budget is the drain-only pump this call site used to be: one poll, no sleep.
+    int zeroBudgetPolls = 0;
+    const auto zeroStart = std::chrono::steady_clock::now();
+    QVERIFY(!waitForBoundedEvent(
+        [&zeroBudgetPolls]() {
+            ++zeroBudgetPolls;
+            return false;
+        },
+        0));
+    QCOMPARE(zeroBudgetPolls, 1);
+    QVERIFY(std::chrono::steady_clock::now() - zeroStart < std::chrono::milliseconds(30));
 }
 
 void TestSpoutCapture::testBundledFfmpegHelpSurfaceIsCoveredByProtectedPolicy() {

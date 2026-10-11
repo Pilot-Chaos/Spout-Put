@@ -3,6 +3,7 @@
 #include "versus/video/external_ffmpeg_args.h"
 #include "versus/video/h264_color_metadata.h"
 #include "versus/video/aspect_fit.h"
+#include "versus/video/bounded_event_wait.h"
 #include "versus/video/nv12_kernel.h"
 #include "versus/video/pipeline_diag.h"
 #include "versus/video/window_capture.h"
@@ -2391,16 +2392,37 @@ class VideoEncoder::Impl {
             recordSubmittedSource();
             frameCount_++;
 
-            if (havePrefetchedOutput) {
-                output = std::move(prefetchedOutput);
-                return true;
-            }
-
-            pumpAsyncEvents();
+            // The frame was just accepted, so wait for the packet that belongs to it:
+            // this MFT answers inside its own frame interval (see
+            // docs/research/mft-latency-depth-2026-10-11.md), and the single no-wait
+            // pump that used to sit here answered with the previous frame's prefetch,
+            // charging one whole frame interval of latency. One frame interval plus
+            // 4 ms of slack, so a slow answer still fits inside the pacer's
+            // one-late-slot allowance (versus/app/encoder_recovery_policy.h:
+            // outputFrameSlotExpired discards a slot only after two intervals). A
+            // bounded miss falls through to
+            // the prefetch and, failing that, to a reported failure.
+            const DWORD outputWaitMs = static_cast<DWORD>(
+                std::max(1, (1000 / std::max(1, config_.frameRate))) + 4);
+            pumpAsyncEvents(outputWaitMs);
             if (pendingHaveOutputEvents_ > 0) {
                 hr = pullOutput(output, produced);
                 if (SUCCEEDED(hr) && produced) {
                     pendingHaveOutputEvents_ = std::max(0, pendingHaveOutputEvents_ - 1);
+                    // A prefetched packet can only be held here when an earlier call
+                    // reported its bounded miss as a failure, and the caller already
+                    // discarded that call's frame, so this fresh answer replaces it
+                    // rather than being handed out an interval late.
+                    //
+                    // "Replaces it" means the held packet is never handed out, and it
+                    // can belong to a call that returned true, so no failure was
+                    // counted for its frame. Losing a picture the encoder already
+                    // coded breaks reference continuity for every P-frame after it,
+                    // which a viewer sees as corruption until the natural keyframe
+                    // (up to 2.5 s). Ask for an IDR rather than leave that silently.
+                    if (havePrefetchedOutput) {
+                        requestKeyframe();
+                    }
                     return true;
                 }
                 if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT) {
@@ -2409,6 +2431,13 @@ class VideoEncoder::Impl {
                     pendingHaveOutputEvents_ = std::max(0, pendingHaveOutputEvents_ - 1);
                 }
             }
+            // Bounded miss. A packet already pulled for an earlier frame keeps the call
+            // productive; with none, the miss is reported as a failure, not as success.
+            if (havePrefetchedOutput) {
+                output = std::move(prefetchedOutput);
+                return true;
+            }
+            lastEncodeFailureKind_.store(EncodeFailureKind::Timeout, std::memory_order_relaxed);
             return false;
         }
 
@@ -4534,38 +4563,49 @@ class VideoEncoder::Impl {
         spdlog::info("[VideoEncoder] Async MFT mode enabled for '{}'", encoderName);
     }
 
-    void pumpAsyncEvents() {
+    // Drains the async MFT event queue. waitBudgetMs == 0 keeps the original
+    // drain-only pump; a nonzero budget waits, boundedly, until this call has
+    // accounted a METransformHaveOutput or the budget runs out. GetEvent's second
+    // parameter is a flag word, not a timeout, so the bound lives in
+    // detail::waitForBoundedEvent, which polls with MF_EVENT_FLAG_NO_WAIT.
+    void pumpAsyncEvents(DWORD waitBudgetMs = 0) {
         if (!asyncMft_ || !eventGenerator_) {
             return;
         }
 
-        for (;;) {
-            ComPtr<IMFMediaEvent> event;
-            const HRESULT hr = eventGenerator_->GetEvent(MF_EVENT_FLAG_NO_WAIT, event.ReleaseAndGetAddressOf());
-            if (hr == MF_E_NO_EVENTS_AVAILABLE) {
-                return;
-            }
-            if (FAILED(hr) || !event) {
-                return;
-            }
+        const auto drainQueuedEvents = [this]() {
+            bool accountedOutput = false;
+            for (;;) {
+                ComPtr<IMFMediaEvent> event;
+                const HRESULT hr = eventGenerator_->GetEvent(MF_EVENT_FLAG_NO_WAIT, event.ReleaseAndGetAddressOf());
+                if (hr == MF_E_NO_EVENTS_AVAILABLE) {
+                    return accountedOutput;
+                }
+                if (FAILED(hr) || !event) {
+                    return accountedOutput;
+                }
 
-            MediaEventType type = MEUnknown;
-            event->GetType(&type);
-            HRESULT status = S_OK;
-            event->GetStatus(&status);
-            if (FAILED(status)) {
-                spdlog::warn("[VideoEncoder] Async event status failure type={} hr=0x{:08x}",
-                             static_cast<unsigned>(type), static_cast<unsigned>(status));
-            }
+                MediaEventType type = MEUnknown;
+                event->GetType(&type);
+                HRESULT status = S_OK;
+                event->GetStatus(&status);
+                if (FAILED(status)) {
+                    spdlog::warn("[VideoEncoder] Async event status failure type={} hr=0x{:08x}",
+                                 static_cast<unsigned>(type), static_cast<unsigned>(status));
+                }
 
-            if (type == METransformNeedInput) {
-                pendingNeedInputEvents_++;
-            } else if (type == METransformHaveOutput) {
-                pendingHaveOutputEvents_++;
-            } else if (type == MEError) {
-                spdlog::warn("[VideoEncoder] Async MFT error event hr=0x{:08x}", static_cast<unsigned>(status));
+                if (type == METransformNeedInput) {
+                    pendingNeedInputEvents_++;
+                } else if (type == METransformHaveOutput) {
+                    pendingHaveOutputEvents_++;
+                    accountedOutput = true;
+                } else if (type == MEError) {
+                    spdlog::warn("[VideoEncoder] Async MFT error event hr=0x{:08x}", static_cast<unsigned>(status));
+                }
             }
-        }
+        };
+
+        detail::waitForBoundedEvent(drainQueuedEvents, waitBudgetMs);
     }
 
     void resetCurrentTransform() {
