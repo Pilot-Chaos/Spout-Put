@@ -32,6 +32,38 @@ decoder and prove nothing about the filter's output. A check that would: set the
 shader's `debug_view` to show the alpha it derives, on a source that actually has
 varying alpha.
 
+### Verifying the shader (unproven, so here is how to prove it)
+
+Do these in order; each one tells you which half of the chain to distrust.
+
+1. **Is the filter's alpha reaching the scene at all?** Replace the shader's body with
+   `return float4(0, 0, 0, 0);` and press **Reload effect** in the filter's properties.
+   If the source disappears, the filter's alpha does reach the composite and the fault
+   is in the unpack maths. If the picture does not change, the filter is not in the
+   composite path at all — wrong source, disabled filter, or a shader that failed to
+   compile (which renders nothing, not opaque).
+2. **Premultiplied or straight?** OBS hands filters **premultiplied** alpha — see
+   [obs-shaderfilter PR #36](https://github.com/exeldro/obs-shaderfilter/pull/36) and
+   [issue #39](https://github.com/exeldro/obs-shaderfilter/issues/39) — and this shader
+   expects **straight** alpha by contract. Try `unmultiply` both ways; a dark or haloed
+   edge that follows the toggle is this, not the unpack.
+3. **A grey veil rather than a cut-out?** The mask half is BT.601 **limited-range**
+   luma: the packer writes alpha 0 as 16 and alpha 255 as 235, so if the receiver
+   treats the stream as full range the derived alpha can only reach about 6%..92% —
+   never fully transparent. The `limited_range` setting is there for exactly this.
+   Note the sender is *not* the suspect here: a fully transparent source pixel is
+   forced to black before packing, which is the fix for
+   [obs-shaderfilter #30](https://github.com/exeldro/obs-shaderfilter/issues/30).
+4. **Do not chase the plugin.** The Ninja OBS Plugin's `VDO.Ninja Source` defaults to a
+   browser-backed viewer; its alpha needs **Use Native Receiver (Experimental)** *and* a
+   **VP9 dual-track** sender, which this project does not use (packing clears it — the
+   two are mutually exclusive). It cannot help an H.264 side-by-side stream.
+
+What the research did establish, so nobody re-derives it: an OBS Browser Source does
+carry real alpha into the scene and a filter on it can write new alpha. VDO.Ninja's
+"browser sources do not composite the separate alpha track" is a statement about the
+VP9 dual-track route only.
+
 ## The wire convention
 
 One encoded video frame carries both colour and alpha, doubling the width:
