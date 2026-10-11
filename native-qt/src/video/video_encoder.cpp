@@ -2984,6 +2984,7 @@ class VideoEncoder::Impl {
         externalFramesSubmitted_ = 0;
         externalPacketCount_ = 0;
         externalPendingOutputPts_.clear();
+        externalHeldPackets_.clear();
         externalFirstPacketLogged_ = false;
         externalForceKeyframeRequested_ = false;
         externalIvfHeaderParsed_ = false;
@@ -3032,6 +3033,32 @@ class VideoEncoder::Impl {
         return restartExternalFfmpegNvenc(true);
     }
 
+    // Hands back every packet the last encode calls parsed that did not belong
+    // to the frame the call submitted, oldest first. The caller must send these
+    // before the packet encode() returned, or the stream starves: with nothing
+    // draining, every call holds the packet it parsed and never reaches its
+    // own. Empty unless the external path parsed ahead of the submitted frame.
+    std::vector<EncodedPacket> takePendingPackets() {
+        if (!usingExternalFfmpeg_) {
+            return {};
+        }
+        if (handoverPrimingFrames_ > 0 && !externalWarmupInProgress_) {
+            // The prefix filter in popExternalPacket drops priming identities
+            // and refuses a non-keyframe at the live boundary. Held packets
+            // have not been through it, so nothing is released until the
+            // handover boundary has been crossed.
+            return {};
+        }
+        std::lock_guard<std::mutex> lock(externalIoMutex_);
+        std::vector<EncodedPacket> drained;
+        drained.reserve(externalHeldPackets_.size());
+        while (!externalHeldPackets_.empty()) {
+            drained.push_back(std::move(externalHeldPackets_.front()));
+            externalHeldPackets_.pop_front();
+        }
+        return drained;
+    }
+
     bool startExternalIoWorkers() {
         {
             std::lock_guard<std::mutex> lock(externalIoMutex_);
@@ -3041,6 +3068,7 @@ class VideoEncoder::Impl {
             externalInputQueue_.clear();
             externalReusableInputBuffers_.clear();
             externalPendingOutputPts_.clear();
+            externalHeldPackets_.clear();
             externalOutputBuffer_.clear();
             externalPendingInputBytes_ = 0;
             externalFramesWritten_ = 0;
@@ -3702,6 +3730,76 @@ class VideoEncoder::Impl {
         return popExternalAnnexBPacket(output);
     }
 
+    // Parses what is already buffered, in order, and answers the call with the
+    // packet that is closest to the frame it submitted.
+    //
+    // Answering a call with an OLDER buffered packet was the whole defect: the
+    // caller believed the packet it got answered the identity it had just
+    // submitted, and it named an earlier frame. Packets that are not this
+    // call's answer are queued in externalHeldPackets_, in parse order - which
+    // is submission order - and the caller drains and sends them BEFORE the
+    // packet this call returned, so the stream is still exactly the submitted
+    // frames, in order, once each.
+    //
+    // The loop below parses at most two packets per call. Each submission
+    // admits one frame, so a third parse only reaches further into a backlog
+    // that the next call will drain anyway - and every parse beyond the answer
+    // is a packet held, not a packet delivered sooner. Measured at 320x180/60:
+    //   h264_nvenc - the parser surfaces one packet per call, so the answer is
+    //     the newest parsed packet and the delivery lags one call, which is the
+    //     same one-call depth the path already had.
+    //   av1_nvenc - length delimited, so frames are cut as the child finishes
+    //     them and the submitted frame's packet is often already here.
+    // How close the answer gets to the submitted frame is set by the codec's
+    // framing, not by this code: the access unit ending rule (see
+    // popExternalAnnexBPacket) means the submitted frame's packet cannot exist
+    // during this call on Annex-B, which is also why no wait budget is spent
+    // here on that framing - waiting cannot produce it.
+    // Caller must hold externalIoMutex_.
+    bool popExternalPacketForIdentity(int64_t submittedIdentity, EncodedPacket &output) {
+        constexpr std::size_t kMaxHeldExternalPackets = 64;
+        constexpr int kMaxParsesPerCall = 2;
+        EncodedPacket newest;
+        bool haveNewest = false;
+        for (int parsed = 0; parsed < kMaxParsesPerCall; ++parsed) {
+            EncodedPacket candidate;
+            if (!popExternalPacket(candidate)) {
+                break;
+            }
+            if (candidate.sourceTimestamp == submittedIdentity) {
+                // The frame's own packet: the answer, and the only packet that
+                // need not be queued.
+                output = std::move(candidate);
+                return true;
+            }
+            externalHeldPackets_.push_back(std::move(candidate));
+            if (externalHeldPackets_.size() > kMaxHeldExternalPackets) {
+                externalHeldPackets_.pop_front();
+                externalHeldPacketDrops_++;
+                if (externalHeldPacketDrops_ == 1 || (externalHeldPacketDrops_ % 300) == 0) {
+                    spdlog::warn(
+                        "[FFmpegEncoder] Held FFmpeg packet ceiling reached; dropped the oldest held packet (dropped={})",
+                        externalHeldPacketDrops_);
+                }
+            }
+            newest = externalHeldPackets_.back();
+            haveNewest = true;
+        }
+        if (!haveNewest || externalOutputFormat_ == ExternalOutputFormat::Ivf) {
+            // IVF: this call's own frame may still be arriving, so hold the
+            // earlier packets and let the caller's bounded wait try again. The
+            // drain is what keeps them, and the stream does not stall on them.
+            return false;
+        }
+        // Annex-B: the submitted frame's packet cannot be closed during this
+        // call. Answer with the newest packet parsed rather than the oldest, so
+        // the delivery depth stays what this parser already cost - taking the
+        // oldest would add a call of lag per packet on top of the framing rule.
+        output = std::move(newest);
+        externalHeldPackets_.pop_back();
+        return true;
+    }
+
     bool encodeExternalFfmpegNvenc(const CapturedFrame &input,
                                    EncodedPacket &output,
                                    int64_t sourceTimestamp) {
@@ -3798,9 +3896,11 @@ class VideoEncoder::Impl {
         externalFramesSubmitted_++;
 
         int waitBudgetMs = std::max(10, (3000 / std::max(1, config_.frameRate)));
-        // The first live access unit needs the following frame's AUD to close
-        // it. Preparation has already proved this process healthy: waiting
-        // here only delays admission of that next fresh input.
+        // The first live access unit cannot be closed by this call's frame: an
+        // Annex-B access unit ends where the next one begins. Nothing was
+        // parsed for it yet, so there is nothing to wait for either.
+        // Preparation has already proved this process healthy: waiting here
+        // only delays admission of that next fresh input.
         if (handoverFirstLivePacket_) waitBudgetMs = 0;
         if (config_.codec == VideoCodec::VP9) {
             waitBudgetMs = std::max(waitBudgetMs, std::max(100, (6000 / std::max(1, config_.frameRate))));
@@ -3813,7 +3913,7 @@ class VideoEncoder::Impl {
             size_t observedOutputBytes = 0;
             {
                 std::lock_guard<std::mutex> lock(externalIoMutex_);
-                if (popExternalPacket(output)) {
+                if (popExternalPacketForIdentity(sourceTimestamp, output)) {
                     return true;
                 }
                 if (externalWriterFailed_ || externalReaderFailed_) {
@@ -3835,7 +3935,12 @@ class VideoEncoder::Impl {
         bool ioWorkerFailed = false;
         {
             std::lock_guard<std::mutex> lock(externalIoMutex_);
-            if (popExternalPacket(output)) {
+            // A zero budget means "do not wait for this frame's packet", not
+            // "answer the call with an older frame's packet". Parsing here
+            // would still move an older packet to the held list, so the
+            // submission would be admitted without being answered - which is
+            // exactly the stream-start stall being fixed. Skip the parse.
+            if (waitBudgetMs > 0 && popExternalPacketForIdentity(sourceTimestamp, output)) {
                 return true;
             }
             if (externalWriterFailed_ || externalReaderFailed_) {
@@ -4328,8 +4433,16 @@ class VideoEncoder::Impl {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
         for (int i = 0; externalProbe ? std::chrono::steady_clock::now() < deadline
                                     : i < kMaxProbeFrames; ++i) {
-            if (encode(probeFrame, probePacket, probeFrame.timestamp) &&
-                !probePacket.data.empty()) {
+            const bool probeProduced =
+                encode(probeFrame, probePacket, probeFrame.timestamp) &&
+                !probePacket.data.empty();
+            // Every probe frame carries timestamp 0, so a probe packet that
+            // does not match this call's identity cannot be told from a later
+            // one and is held rather than returned. Draining is what makes the
+            // probe see it: with no drain the probe would wait out its whole
+            // deadline while packets sat one call away.
+            const std::vector<EncodedPacket> probeDrained = takePendingPackets();
+            if (probeProduced || !probeDrained.empty()) {
                 spdlog::info("[VideoEncoder] Warm-up probe produced encoded data on frame {}", i + 1);
                 return true;
             }
@@ -5233,6 +5346,13 @@ class VideoEncoder::Impl {
     std::deque<std::vector<uint8_t>> externalInputQueue_;
     std::deque<std::vector<uint8_t>> externalReusableInputBuffers_;
     detail::BoundedSourceTimestampQueue externalPendingOutputPts_{16};
+    // Packets the external path parsed but that do not belong to the frame the
+    // current call submitted. Ordered as parsed, which is submission order.
+    // Bounded so a caller that stops draining - or an encoder that runs far
+    // ahead - cannot grow memory without limit; `externalHeldPacketDrops_`
+    // counts what the bound discarded.
+    std::deque<EncodedPacket> externalHeldPackets_;
+    uint64_t externalHeldPacketDrops_ = 0;
     std::deque<std::pair<LONGLONG, int64_t>> mfPendingSourceTimestamps_;
     std::thread externalWriterThread_;
     std::thread externalReaderThread_;
@@ -5274,6 +5394,7 @@ class VideoEncoder::Impl {
     std::string activeInputFormatName() const { return "unavailable"; }
     bool isHardwareEncoder() const { return false; }
     EncodeFailureKind lastEncodeFailureKind() const { return EncodeFailureKind::Unsupported; }
+    std::vector<EncodedPacket> takePendingPackets() { return {}; }
 };
 #endif
 
@@ -5598,6 +5719,10 @@ bool VideoEncoder::encodeWithSourceTimestamp(const CapturedFrame &frame,
         packetCallback_(packet);
     }
     return ok;
+}
+
+std::vector<EncodedPacket> VideoEncoder::takePendingPackets() {
+    return impl_->takePendingPackets();
 }
 
 void VideoEncoder::setBitrate(int kbps) {

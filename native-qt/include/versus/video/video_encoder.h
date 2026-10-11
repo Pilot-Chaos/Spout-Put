@@ -240,6 +240,17 @@ class VideoEncoder {
     bool encodeWithSourceTimestamp(const CapturedFrame &frame,
                                    EncodedPacket &packet,
                                    int64_t sourceTimestamp);
+    // The external FFmpeg path parses packets in submission order and labels
+    // each one at parse time, but a packet can be parsed while its own
+    // identity is still unknown and an earlier frame's is waiting. Such a
+    // packet is NOT thrown away and NOT returned in place of the frame the
+    // call submitted: the call holds it here and keeps waiting for its own.
+    // Delivery is therefore batched - the caller must drain these before
+    // sending the packet the encode call returned, or the stream starves
+    // (see the batch-return brief, dead end 2). In steady state this list is
+    // empty and the batch is one packet; it is non-empty at a stream start
+    // and after a stall, bounded by kMaxHeldExternalPackets.
+    std::vector<EncodedPacket> takePendingPackets();
     void setBitrate(int kbps);
     void requestKeyframe();
     bool guaranteesEveryFrameKeyframe() const;
