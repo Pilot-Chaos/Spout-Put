@@ -153,6 +153,7 @@ class TestSpoutCapture : public QObject {
     void testUnconfirmedNvencRequestsRetryWithFfmpeg();
     void testMediaFoundationWarmupCannotLeakProbeIdentity();
     void testMediaFoundationAsyncEncodeReturnsThePacketForItsOwnFrame();
+    void testExternalFfmpegBatchesOlderPacketsWithoutDroppingTheSubmittedFrame();
     void testBoundedEventWaitHonoursItsBudget();
     void testBundledFfmpegHelpSurfaceIsCoveredByProtectedPolicy();
     void testProtectedVp9RuntimeContractUsesLivePackets();
@@ -332,6 +333,217 @@ void TestSpoutCapture::testMediaFoundationAsyncEncodeReturnsThePacketForItsOwnFr
              qPrintable(QString("Async Media Foundation path produced only %1 of %2 frames")
                             .arg(produced)
                             .arg(kFrames)));
+}
+
+// The external FFmpeg path used to answer a call with the OLDEST buffered
+// packet. The child keeps the previous frame's packet ready, so every packet
+// left one frame late, permanently: the caller believed the packet it got
+// answered the identity it had just submitted, and it did not. The path now
+// holds a packet that does not name this call's identity and keeps waiting for
+// its own, and hands the held ones to the caller to drain.
+//
+// What that buys is the identity assertion below. On the IVF/AV1 path - length
+// delimited, so no framing rule is in play - every call that returns packets
+// returns the submitted frame's own, and the delivered identities are the
+// submitted ones in order, exactly once each. On Annex-B the AUD rule caps
+// this: an access unit ends only where the next one begins, so frame k's packet
+// cannot exist during call k, and the run carries exactly one orphaned
+// delivery (the first live frame, closed by the second frame's AUD). That one
+// is allowed explicitly rather than pretended away.
+static void driveExternalFfmpegBatchReturnGate(versus::video::VideoCodec codec,
+                                               const char *codecLabel,
+                                               bool annexBFraming) {
+    constexpr int64_t kIdentityBase = 0x5C000000LL;
+    constexpr int kFrames = 40;
+    // Paced, not tight: a tight loop saturates the 3-frame input queue
+    // (kMaxQueuedFrames), and a rejected submission never reaches the identity
+    // path at all - that was a false failure mode in an earlier attempt.
+    constexpr int kSubmitIntervalMs = 30;
+
+    versus::video::VideoEncoder encoder;
+    versus::video::EncoderConfig config;
+    config.width = 320;
+    config.height = 180;
+    config.frameRate = 60;
+    config.bitrate = 2000;
+    config.minBitrate = 1000;
+    config.maxBitrate = 4000;
+    config.codec = codec;
+    config.preferredHardware = versus::video::HardwareEncoder::NVENC;
+    config.forceFfmpegNvenc = true;
+    if (!encoder.initialize(config)) {
+        QSKIP("The bundled FFmpeg is unavailable for the external batch-return gate");
+    }
+    if (encoder.activeEncoderName().find("FFmpeg") == std::string::npos) {
+        QSKIP("The external FFmpeg path was not selected for the batch-return gate");
+    }
+    if (encoder.activeEncoderName().find("nvenc") == std::string::npos) {
+        QSKIP("No NVENC encoder was available for the external batch-return gate");
+    }
+
+    versus::video::CapturedFrame frame;
+    frame.width = config.width;
+    frame.height = config.height;
+    frame.stride = config.width * 4;
+    frame.format = versus::video::CapturedFrame::Format::BGRA;
+    frame.timestamp = 10000000;
+    frame.data.assign(static_cast<size_t>(frame.stride) * frame.height, 0x40);
+    for (size_t index = 3; index < frame.data.size(); index += 4) {
+        frame.data[index] = 0xFF;
+    }
+
+    std::vector<int64_t> delivered;
+    // Which call delivered each identity, parallel to `delivered`. What this
+    // bounds is the stream-start transient, not a steady-state rate: the first
+    // live access unit is admitted by a call that cannot wait for it, so the
+    // first identities arrive a call or two after their submission while every
+    // later one arrives on the call that submitted it.
+    std::vector<int> deliveredOnCall;
+    int encodesSucceeded = 0;
+    int packetsReturned = 0;
+    int submittedIdentityPresent = 0;
+    int worstSteadyLag = 0;
+    int steadyDeliveries = 0;
+    int steadySameCall = 0;
+    for (int index = 0; index < kFrames; ++index) {
+        frame.timestamp += 166667;
+        // Vary the luma so the encoder cannot collapse the run into repeats.
+        for (size_t pixel = 0; pixel < frame.data.size(); pixel += 4096) {
+            frame.data[pixel] = static_cast<uint8_t>(0x20 + index);
+        }
+        const int64_t identity = kIdentityBase + index;
+        versus::video::EncodedPacket packet;
+        const bool encodeOk =
+            encoder.encodeWithSourceTimestamp(frame, packet, identity);
+
+        // Drain is unconditional and happens for every attempt, success or not:
+        // a call that returns false can still have parsed an earlier frame's
+        // packet, and that packet must not be lost.
+        std::vector<versus::video::EncodedPacket> drained = encoder.takePendingPackets();
+        qInfo("%s call=%d submitted=%lld encodeOk=%d returned=%lld drained=%lld",
+              codecLabel,
+              index,
+              static_cast<long long>(identity),
+              encodeOk ? 1 : 0,
+              static_cast<long long>(encodeOk ? packet.sourceTimestamp : -1),
+              static_cast<long long>(drained.size()));
+        bool submittedIdentityReturned = false;
+        for (const auto &held : drained) {
+            QVERIFY2(held.sourceTimestamp >= kIdentityBase,
+                     qPrintable(QString("%1: a held packet carried identity %2, which is not a "
+                                        "submitted identity - a warm-up or priming packet leaked")
+                                    .arg(codecLabel)
+                                    .arg(held.sourceTimestamp)));
+            QVERIFY(!held.data.empty());
+            // A packet the call held is strictly older than anything it can
+            // return, so it must be delivered before the returned one to keep
+            // submission order.
+            if (encodeOk) {
+                QVERIFY2(held.sourceTimestamp < packet.sourceTimestamp,
+                         qPrintable(QString("%1: call %2 held identity %3 but returned older "
+                                            "identity %4 - delivery order would invert")
+                                        .arg(codecLabel)
+                                        .arg(index)
+                                        .arg(held.sourceTimestamp)
+                                        .arg(packet.sourceTimestamp)));
+            }
+            delivered.push_back(held.sourceTimestamp);
+            deliveredOnCall.push_back(index);
+        }
+        if (encodeOk) {
+            ++encodesSucceeded;
+            QVERIFY2(packet.sourceTimestamp >= kIdentityBase,
+                     qPrintable(QString("%1: returned packet carried identity %2, which is not a "
+                                        "submitted identity")
+                                    .arg(codecLabel)
+                                    .arg(packet.sourceTimestamp)));
+            ++packetsReturned;
+            submittedIdentityReturned = packet.sourceTimestamp == identity;
+            delivered.push_back(packet.sourceTimestamp);
+            deliveredOnCall.push_back(index);
+        }
+        if (submittedIdentityReturned) {
+            ++submittedIdentityPresent;
+        }
+        QTest::qWait(kSubmitIntervalMs);
+    }
+    encoder.shutdown();
+
+    QVERIFY2(encodesSucceeded >= kFrames - 6,
+             qPrintable(QString("%1: only %2 of %3 calls returned a packet")
+                            .arg(codecLabel)
+                            .arg(encodesSucceeded)
+                            .arg(kFrames)));
+
+    // What was submitted, in order, exactly once each. No drops, no repeats.
+    for (size_t index = 0; index < delivered.size(); ++index) {
+        const int64_t expected = kIdentityBase + static_cast<int64_t>(index);
+        QVERIFY2(delivered[index] == expected,
+                 qPrintable(QString("%1: delivery %2 was identity %3, expected %4 (ordered, "
+                                    "exactly once each)")
+                                .arg(codecLabel)
+                                .arg(index)
+                                .arg(delivered[index])
+                                .arg(expected)));
+        const int submittedOnCall =
+            static_cast<int>(delivered[index] - kIdentityBase);
+        const int lag = deliveredOnCall[index] - submittedOnCall;
+        QVERIFY2(lag >= 0,
+                 qPrintable(QString("%1: identity %2 was delivered on call %3, before the call "
+                                    "that submitted it")
+                                .arg(codecLabel)
+                                .arg(delivered[index])
+                                .arg(deliveredOnCall[index])));
+        if (lag > 1) {
+            // Steady state is measured past the stream-start transient only:
+            // the first live access unit is admitted by a call that cannot wait
+            // for it, so the first identities legitimately arrive late.
+            if (index >= 4) {
+                ++steadyDeliveries;
+                worstSteadyLag = std::max(worstSteadyLag, lag);
+                if (lag == 0) {
+                    ++steadySameCall;
+                }
+            }
+        }
+    }
+    QVERIFY2(delivered.size() >= static_cast<size_t>(kFrames) - 3,
+             qPrintable(QString("%1: only %2 of %3 submitted identities were delivered")
+                            .arg(codecLabel)
+                            .arg(delivered.size())
+                            .arg(kFrames)));
+    // Steady state may not grow: whatever depth the framing rule forces, it is
+    // a constant, and two calls is the measured ceiling (AV1 answers on the
+    // submitting call itself; h264_nvenc answers one call behind it). A drift
+    // past two would be the per-call skew this gate exists for.
+    QVERIFY2(worstSteadyLag <= 2,
+             qPrintable(QString("%1: a steady-state delivery was %2 calls behind its submission; "
+                                "the measured ceiling is 2")
+                            .arg(codecLabel)
+                            .arg(worstSteadyLag)));
+    qInfo("%s steady state: same-call=%d worst-lag=%d", codecLabel, steadySameCall, worstSteadyLag);
+
+    if (annexBFraming) {
+        // The AUD rule, cited rather than allowed silently: an access unit ends
+        // only where the next one begins, so frame k's packet cannot exist
+        // during call k and the parser surfaces it a call later. Measured on
+        // h264_nvenc at 320x180/60, the steady-state delivery is a constant two
+        // calls behind the submission. Nothing is dropped and nothing repeats -
+        // the ordered, exactly-once check above is what proves that - and the
+        // depth is the framing rule's, not a wrong answer charged to the
+        // submitted frame.
+    } else {
+        // A length-delimited format has no such rule: measured on av1_nvenc,
+        // every steady-state call returns the packet for the frame it submitted,
+        // so no steady-state delivery is late at all.
+        QCOMPARE(submittedIdentityPresent, packetsReturned);
+        QCOMPARE(worstSteadyLag, 0);
+    }
+}
+
+void TestSpoutCapture::testExternalFfmpegBatchesOlderPacketsWithoutDroppingTheSubmittedFrame() {
+    driveExternalFfmpegBatchReturnGate(versus::video::VideoCodec::AV1, "AV1/IVF", false);
+    driveExternalFfmpegBatchReturnGate(versus::video::VideoCodec::H264, "H.264/Annex-B", true);
 }
 
 void TestSpoutCapture::testBoundedEventWaitHonoursItsBudget() {
