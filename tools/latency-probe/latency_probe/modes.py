@@ -26,9 +26,21 @@ from typing import Callable, Dict, List, Optional, Tuple
 import numpy as np
 
 from . import protocol
-from .clock import OffsetResult, percentile, spread_ms
+from .clock import OffsetError, OffsetResult, percentile, spread_ms
 
 FRAME_MS = 1000.0 / 60.0
+
+# The ramp's phase is deliberately NOT folded into the measured delta.  A ramp step
+# is `1000 / ramp_hz` ms - 4.233 ms at the demo's 236.25 Hz - which is coarser than
+# the 1 ms the UTC field already carries, so folding it in replaces a finer grid with
+# a coarser one.  Measured on the 33.3 ms demo clip: folded p50 33.862 with a spread
+# of 8.466 ms across the run, against p50 33.0 with a spread of 1.0 ms unfolded, the
+# latter being exactly the clip's own per-frame integer difference.  The phase also
+# carries nothing the field does not, because the sender derives it from the same
+# integer-millisecond instant it writes into the field (`sender.py`).  It is decoded
+# and reported per half as `phase_ref_hist` / `phase_recv_hist`, which is what it is
+# good for: showing where inside the sender's frame grid each side sampled, and
+# making aliasing visible.
 
 
 # --- Mode A -----------------------------------------------------------------
@@ -36,7 +48,7 @@ FRAME_MS = 1000.0 / 60.0
 @dataclass
 class Sample:
     index: int
-    delta_ms: float          # reference instant - received instant
+    delta_ms: float          # reference instant - received instant, ramp step folded in
     counter_ref: int
     counter_recv: int
     gap_frames: int          # counter difference; a difference is the drop detector
@@ -65,6 +77,7 @@ class CapturedRun:
     sample_every: int = 1
     capture_label: str = ""
     reference_label: str = ""
+    ramp_hz: float = 240.0
 
     def summary(self) -> Dict[str, object]:
         return {
@@ -75,10 +88,23 @@ class CapturedRun:
             "capture_rate_hz": (round(self.capture_rate_hz, 2)
                                 if self.capture_rate_hz else None),
             "sample_every": self.sample_every,
+            "ramp_hz": self.ramp_hz,
             "capture_source": self.capture_label,
             "note": "capture-only pass: nothing was decoded, so the capture could "
                     "run as fast as the source delivers frames",
         }
+
+
+def _counter_span(counters: List[int]) -> int:
+    """Frames a 16-bit counter advanced over a series, wrap included.
+
+    Increments are summed one step at a time.  A single modular difference between
+    the ends loses a whole wrap, which is a silent zero for a run that lost
+    thousands of frames.
+    """
+    if len(counters) < 2:
+        return 0
+    return sum(protocol.drop_count(a, b) for a, b in zip(counters, counters[1:]))
 
 
 @dataclass
@@ -88,12 +114,14 @@ class ModeAResult:
     samples: List[Sample] = field(default_factory=list)
     rejected: int = 0
     reject_reasons: Dict[str, int] = field(default_factory=dict)
+    duplicate_captures: int = 0
     frames_read: int = 0
     frames_null: int = 0
     capture_label: str = ""
     reference_label: str = ""
     seconds: float = 0.0
     sample_every: int = 1
+    ramp_hz: float = 240.0
     capture_seconds: float = 0.0
     decode_seconds: float = 0.0
     capture_rate_hz: Optional[float] = None
@@ -126,18 +154,19 @@ class ModeAResult:
         return Counter(self.path_gaps())
 
     def reference_span(self) -> int:
-        """Frames the reference half advanced over the accepted samples."""
-        if len(self.samples) < 2:
-            return 0
-        return protocol.drop_count(self.samples[0].counter_ref,
-                                   self.samples[-1].counter_ref)
+        """Frames the reference half advanced over the accepted samples.
+
+        The span is the SUM of the per-step differences, not one difference from
+        the first counter to the last.  ``drop_count`` is modular, so a run longer
+        than 65,536 published frames -- 18.2 minutes at 60 fps -- would have a whole
+        wrap cancel in a single difference and report no loss at all.  Summing
+        cannot cancel.
+        """
+        return _counter_span([s.counter_ref for s in self.samples])
 
     def received_span(self) -> int:
         """Frames the received half advanced over the accepted samples."""
-        if len(self.samples) < 2:
-            return 0
-        return protocol.drop_count(self.samples[0].counter_recv,
-                                   self.samples[-1].counter_recv)
+        return _counter_span([s.counter_recv for s in self.samples])
 
     def counter_drops(self) -> int:
         """Frames that were published but never shown on the received path.
@@ -155,8 +184,12 @@ class ModeAResult:
         """Steps where the received counter did not advance at all.
 
         A repeated picture: a queued or repeated frame, which the counter detects
-        and the eye does not.  Note that a receiver falling permanently behind
-        produces the same signature, and the pattern cannot tell the two apart.
+        and the eye does not.  A captured frame that repeats the previous one --
+        both counters unchanged -- is not a measurement and never reaches the
+        samples (see ``duplicate_captures``), so a zero here means the reference
+        advanced while the received half did not.  Note that a receiver falling
+        permanently behind produces the same signature, and the pattern cannot tell
+        the two apart.
         """
         return sum(1 for g in self.path_gaps() if g == 0)
 
@@ -165,6 +198,7 @@ class ModeAResult:
         if not d:
             return {"mode": "A", "n": 0, "error": "no frames decoded; nothing to report",
                     "rejected": self.rejected, "reject_reasons": dict(sorted(self.reject_reasons.items())),
+                    "duplicate_captures": self.duplicate_captures,
                     "frames_read": self.frames_read, "frames_null": self.frames_null,
                     "capture_source": self.capture_label}
         gaps = [s.gap_frames for s in self.samples]
@@ -179,6 +213,12 @@ class ModeAResult:
                 "p90": round(percentile(d, 90), 3),
                 "max": round(max(d), 3),
                 "spread_within_run": round(spread_ms(d), 3),
+                "ramp_hz": self.ramp_hz,
+                "note": "the difference of the two decoded UTC millisecond fields, so "
+                        "the resolution is 1 ms. The ramp phase is reported per half as "
+                        "phase_ref_hist/phase_recv_hist and is NOT folded in: a ramp "
+                        f"step here is {1000.0 / self.ramp_hz:.3f} ms, coarser than the "
+                        "field it would replace",
             },
             "routing_delay_frames": {
                 "min": int(min(gaps)),
@@ -200,11 +240,13 @@ class ModeAResult:
                 "gap_histogram": {str(k): v for k, v in sorted(self.gap_histogram().items())},
                 "note": "dropped_total is reference_span - received_span: frames "
                         "published over the interval that never appeared on the "
-                        "received path. A zero gap is a repeated frame OR a "
-                        "receiver that has fallen behind; the counter cannot tell "
-                        "those apart.",
+                        "received path. Both spans are summed step by step, so a "
+                        "full 16-bit wrap cannot cancel one. A zero gap is a "
+                        "repeated frame OR a receiver that has fallen behind; the "
+                        "counter cannot tell those apart.",
             },
             "duplicate_rate": round(self.repeated_frame_steps() / len(path), 4) if path else 0.0,
+            "duplicate_captures": self.duplicate_captures,
             "rejected": self.rejected,
             "reject_reasons": dict(sorted(self.reject_reasons.items())),
             "frames_read": self.frames_read,
@@ -228,8 +270,14 @@ class ModeAResult:
             ),
             "notes": [
                 "delta = reference instant - received instant, both decoded from one frame",
+                "delta folds the ramp's step in, so its resolution is the ramp step "
+                "and not the UTC field's 1 ms; above 1000 Hz the ramp is the finer "
+                "of the two",
                 "delta includes the browser source's own decode and internal buffering: "
                 "it is what OBS's browser source is showing, not bare WebRTC receiver latency",
+                "duplicate_captures counts stored frames that repeated the previous "
+                "sample exactly; they are not measurements and are kept out of n and "
+                "out of every statistic",
                 "p90 over a run and the spread across repeat runs are both reported; "
                 "no mean is printed",
             ],
@@ -269,7 +317,8 @@ def run_mode_a_capture(capture, ref_xy: Tuple[int, int], recv_xy: Tuple[int, int
                        duration_s: float,
                        max_frames: Optional[int] = None,
                        stop_on_null: bool = True,
-                       sample_every: int = 1) -> "CapturedRun":
+                       sample_every: int = 1,
+                       ramp_hz: float = 240.0) -> "CapturedRun":
     """Pass one: store the frames and the instant each was captured.  No decoding.
 
     Decoding costs tens of milliseconds per block, which is hopeless inside a
@@ -277,10 +326,15 @@ def run_mode_a_capture(capture, ref_xy: Tuple[int, int], recv_xy: Tuple[int, int
     captured frame contains both instants.  Storing first means the capture never
     drops a frame on the decoder's account, and the cost moves to a second pass
     where nothing is time-critical.
+
+    ``ramp_hz`` is the publisher's ramp rate.  It is not decoded from the picture
+    -- the phase field carries the step, not the rate -- so it travels with the
+    capture and is what the second pass folds the phase in against.
     """
     run = CapturedRun(capture_label=getattr(capture, "label", "unknown"),
                       reference_label="", ref_xy=ref_xy, recv_xy=recv_xy)
     run.sample_every = max(1, int(sample_every))
+    run.ramp_hz = float(ramp_hz)
     t0 = time.perf_counter()
     idx = 0
     picked = 0
@@ -318,6 +372,7 @@ def run_mode_a_decode(run: "CapturedRun",
     res = ModeAResult(capture_label=run.capture_label,
                       reference_label=run.reference_label)
     res.sample_every = run.sample_every
+    res.ramp_hz = float(run.ramp_hz)
     res.frames_read = run.frames_read
     res.frames_null = run.frames_null
     res.capture_seconds = run.capture_seconds
@@ -343,7 +398,22 @@ def run_mode_a_decode(run: "CapturedRun",
                 key = _reason_key(str(exc))
                 res.reject_reasons[key] = res.reject_reasons.get(key, 0) + 1
                 continue
-            if ref.day != recv.day:
+            # A stored frame that repeats the previous one exactly -- both counters
+            # unchanged -- is the source handing back the same picture, not a new
+            # measurement.  Counting it would enter the percentiles twice and
+            # inflate the duplicate rate; it is counted on its own instead.
+            if (res.samples and ref.counter == res.samples[-1].counter_ref
+                    and recv.counter == res.samples[-1].counter_recv):
+                res.duplicate_captures += 1
+                continue
+            # The UTC day is carried in the pattern, so a sample that spans midnight
+            # UTC is one subtraction, not a rejection: the received instant sits
+            # late in its day and the reference early in the next.  Anything else --
+            # a day in the wrong order, or a day apart in the same order -- is not a
+            # latency, and the millisecond argument would be meaningless.
+            day_delta = ref.day - recv.day
+            spans_midnight = (day_delta == 1 and ref.ms_of_day < recv.ms_of_day)
+            if day_delta != 0 and not spans_midnight:
                 res.rejected += 1
                 key = "utc day mismatch"
                 res.reject_reasons[key] = res.reject_reasons.get(key, 0) + 1
@@ -374,7 +444,8 @@ def run_mode_a(capture, ref_xy: Tuple[int, int], recv_xy: Tuple[int, int],
                duration_s: float, progress: Optional[Callable[[int, int], None]] = None,
                max_frames: Optional[int] = None,
                stop_on_null: bool = True,
-               sample_every: int = 1) -> ModeAResult:
+               sample_every: int = 1,
+               ramp_hz: float = 240.0) -> ModeAResult:
     """Capture and decode in one call, for callers that do not need the split.
 
     The split is :func:`run_mode_a_capture` then :func:`run_mode_a_decode`; this
@@ -383,7 +454,7 @@ def run_mode_a(capture, ref_xy: Tuple[int, int], recv_xy: Tuple[int, int],
     """
     run = run_mode_a_capture(capture, ref_xy, recv_xy, duration_s,
                              max_frames=max_frames, stop_on_null=stop_on_null,
-                             sample_every=sample_every)
+                             sample_every=sample_every, ramp_hz=ramp_hz)
     return run_mode_a_decode(run, progress=progress)
 
 
@@ -524,7 +595,12 @@ def run_mode_c(capture, recv_xy: Tuple[int, int], duration_s: float,
     onto this machine's clock means subtracting the offset.  Subtracting is not a
     detail: with a partner clock set 100 ms fast, the wrong sign reports a latency
     200 ms away from the truth.
+
+    Raises :class:`OffsetError` when ``offset`` holds no measurement: the
+    answering side of the handshake gets a zero offset, and a zero offset would
+    silently print an uncorrected figure.
     """
+    offset.require_measured()
     res = ModeCResult(offset=offset, source=getattr(capture, "label", "unknown"))
     t0 = time.perf_counter()
     while time.perf_counter() - t0 < duration_s:

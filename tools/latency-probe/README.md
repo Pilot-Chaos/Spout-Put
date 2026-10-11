@@ -155,11 +155,14 @@ coarse marker a human reads, nothing else.
    so the row has no contrast at all and a two-cluster classifier has nothing to
    split. The marker gives the row a guaranteed on-cluster. Without it the tool
    cannot decode the first quadrant of every ramp cycle.
-3. **The black/white bound is absolute, not relative.** It is measured from cells
-   whose drawn value the protocol fixes (the calibration checkerboard, the counter
-   mirror row, the seconds digits) and then applied to the fields those cells are
+3. **The decision bound comes from cells the protocol fixes, not from the field it
+   is deciding.** It is measured over the calibration checkerboard, the counter
+   mirror row and the seconds digits, then applied to the fields those cells are
    not part of. A bound derived from the values it is deciding cannot notice a
-   field being inverted wholesale — see the defect below.
+   field being inverted wholesale — see the defect below. This also makes the
+   decode robust to a uniform level change: a frame scaled by 0.25x, 0.5x, 0.7x or
+   1.3x still decodes, because the two drawn levels move together and the bound
+   moves with them.
 4. **The error check is a CRC-8, not a XOR sum.** An additive or XOR checksum has
    collisions that fall exactly on single-bit changes, so a corrupted frame can
    decode to a *different* wall clock and still satisfy the check. This was not
@@ -223,9 +226,26 @@ OBS scene, no filters and no delays on either source:
 
 Convert both to 960x540 (`--reference`, `--received`) and read one captured frame's
 two halves. Reported: `p50`, `min`, `p90`, `max`, the spread within the run, the
-duplicate rate, the routing delay in frames, and the drop count. **Never a mean.**
+duplicate rate, the repeated-capture count, the routing delay in frames, and the
+drop count. **Never a mean.**
 
-`delta` is `t_reference − t_received`, both decoded from the same captured frame.
+`delta` is `t_reference − t_received`, both decoded from the same captured frame, as
+the difference of the two halves' UTC millisecond fields. **Its resolution is that
+field, 1 ms, and the ramp phase is deliberately not folded in.** A ramp step is
+`1000 / ramp_hz` ms — 4.233 ms at the demo's 236.25 Hz — which is *coarser* than the
+1 ms the field already carries, so folding it in replaces a finer grid with a coarser
+one. Measured on the 33.3 ms demo clip: folded p50 33.862 with a spread of 8.466 ms
+across the run, against p50 33.0 with a spread of 1.0 ms unfolded — the latter being
+exactly the clip's own per-frame integer difference.
+
+The phase also carries nothing the field does not, because the sender derives it from
+the *same integer-millisecond instant* it writes into the field (`sender.py:158,162`).
+It is decoded and reported per half as `phase_ref_hist` / `phase_recv_hist`, which is
+what it is good for: showing where inside the sender's frame grid each side sampled,
+and making aliasing visible. A ramp that genuinely resolved below a millisecond would
+need both an un-rounded publish instant and a rate above roughly 1000 Hz. `--ramp-hz`
+must still match the rate the sender published with, because the phase field carries
+the step and not the rate.
 
 **Caveat, stated and not fixed:** `delta` includes the browser source's own decode
 and internal buffering. That is the real viewer path and belongs in the number, but
@@ -260,7 +280,12 @@ delay  = (t4 - t1) - (t3 - t2)
 - Several samples are taken and the **minimum-delay** sample is used. Not an
   average: the minimum is the one least contaminated by queueing.
 - **A one-way figure is never printed without its offset, its method and its
-  uncertainty.** `--mode C` refuses to run without an offset handshake.
+  uncertainty.** `--mode C` refuses to run without an offset handshake, and the
+  **answering** side refuses to print one at all: `run_offset_client` returns
+  `offset 0.0` with no samples, and `clock.OffsetResult.require_measured` raises
+  `OffsetError` rather than let that become an uncorrected latency. The host owns
+  the measurement (`coord.serve_offset_handshake` → `measure_offset`), and the
+  offset is not transmitted back to the client.
 
 ### Cross-checks
 
@@ -321,8 +346,13 @@ duplicate and a 16-bit wrap; mirror, rotation, transpose, scale and crop rejecti
 a lossy path (range compression + 4:2:0 + JPEG) that must still decode; the
 publisher loop's counter and ramp; the published canvas surviving the SBS pack and
 combine; Mode A's frame accounting recovering a deliberately lost frame, including
-across a 16-bit counter wrap; the capture bundle surviving a write and read; and
-**the offset handshake correcting a clock deliberately set 100 ms wrong**.
+across a 16-bit counter wrap **and across a full wrap**, where the counter returns
+to where it started and the loss must still be counted; Mode A refusing to count a
+repeated capture as a sample; a sample that spans **midnight UTC** measured rather
+than dropped; the ramp's step reaching `delta_ms`; the capture bundle surviving a
+write and read with the publisher's ramp rate; and **the offset handshake correcting
+a clock deliberately set 100 ms wrong**, plus a result that carries no measured
+offset refusing to produce a one-way figure.
 
 ### The third defect the checks caught
 
@@ -357,17 +387,19 @@ plausible latency.
 ## What has not been tested
 
 **Stated plainly, because the AGENTS.md rule is that gates are not testing.**
-
 - **No OBS session. No virtual camera. No Spout send. No Spout receive. Not one
   live capture.** `--selftest` and every Mode A figure below come from frames
   synthesized in process.
 - **No second machine.** Mode B, Mode C and the offset handshake have never run
   against a real partner. What `--selftest` exercises is a simulated pair of
   clocks (a partner reading 100 ms fast) over a 10/30 ms asymmetric path, and the
-  minimum-delay selection over nine samples. The exchange over a **real socket**
-  has not completed here: `coord.serve_offset_handshake` / `run_offset_client`
-  are written and compile, but a loopback attempt did not finish, so the transport
-  is unproven as well as the peer.
+  minimum-delay selection over nine samples. The exchange **over a real socket has
+  completed on loopback** — `coord.serve_offset_handshake` /
+  `run_offset_client` over 127.0.0.1 with five samples returns
+  `offset 0.000 ms, rtt 0.000 ms, jitter 0.000 ms`, which is what two clocks on
+  one machine should give. What remains unproven is the network path: a real WAN
+  hop's asymmetry is the thing the offset's error bar is there for, and it has
+  never been present.
 - **The sender has never been started.** `SpoutGL` imports and the sink is
   written, but `SpoutSink.__init__` has not run on this host — it cannot succeed
   from inside the workspace (F165). The publish loop is exercised through
@@ -378,14 +410,14 @@ plausible latency.
 
 ### Deliberate shortcuts and their limits
 
-1. **The decoder is pure Python and costs roughly 25–45 ms per block** (measured:
-   24.9 ms for a 960x540 block, 43.4 ms for a 1080p two-up canvas). It cannot keep
-   up with a 60 fps capture. The two-pass split (`capture`, then `analyse`) is the
-   answer: pass one stored 120 frames at **222 Hz** while pass two decoded at
-   **24 Hz**. `--sample-every N` decodes a subset, and the achieved rate is
-   reported rather than assumed. **Limit:** the decode rate is a property of this
-   implementation, not of the measurement; a slower decode does not bias `delta`,
-   it only yields fewer samples.
+1. **The decoder is pure Python and costs roughly 20–45 ms per block** (measured
+   twice, independently: 22.2 ms for a 960x540 block and 40.2 ms for a 1080p
+   two-up canvas). It cannot keep up with a 60 fps capture. The two-pass split
+   (`capture`, then `analyse`) is the answer: pass one stored 120 frames at
+   **214–222 Hz** while pass two decoded at **24 Hz**. `--sample-every N` decodes a
+   subset, and the achieved rate is reported rather than assumed. **Limit:** the
+   decode rate is a property of this implementation, not of the measurement; a
+   slower decode does not bias `delta`, it only yields fewer samples.
 2. **The demo clips are OpenCV FFV1-in-AVI, not H.264.** The received half is
    pushed through a range-compression + 4:2:0 + JPEG transform to stand in for the
    stream. **Limit:** the real stream is H.264 at 12 Mbps through the app's encoder
@@ -422,29 +454,73 @@ plausible latency.
 Mode A, **offline synthetic clip** (not OBS), 1920x1080 canvas, reference at
 `(0,0)`, received at `(960,0)`, the received half lagging the reference by a
 **known 33.3 ms** and pushed through range compression + 4:2:0 + JPEG at quality
-70:
+70. The clip's ramp runs at **236.25 Hz**, one ramp step = 4.233 ms:
 
-| run | n | min | p50 | p90 | max | spread within run | drops | rejected |
-|---|---|---|---|---|---|---|---|---|
-| 1 | 118 | 33.0 | **33.0** | 34.0 | 34.0 | 1.0 | 0 | 2 |
-| 2 | 118 | 33.0 | **33.0** | 34.0 | 34.0 | 1.0 | 0 | 2 |
-| 3 | 118 | 33.0 | **33.0** | 34.0 | 34.0 | 1.0 | 0 | 2 |
+| run | n | min | p50 | p90 | max | spread within run | drops | rejected | repeated captures |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 | 118 | 33.0 | **33.0** | 34.0 | 34.0 | 1.0 | 0 | 2 | 0 |
+| 2 | 118 | 33.0 | **33.0** | 34.0 | 34.0 | 1.0 | 0 | 2 | 0 |
+| 3 | 118 | 33.0 | **33.0** | 34.0 | 34.0 | 1.0 | 0 | 2 | 0 |
 
-- **Spread across the three runs: 0.0 ms** at p50. The measured value is the
-  ground truth to the millisecond resolution the pattern carries, and the tool's
-  own `delta` never disagreed with the clip's ground truth by more than **1 ms**,
-  which is the UTC field's resolution.
+- **Spread across the three runs: 0.0 ms** at p50, and the 1.0 ms within-run spread is
+  the UTC field's own grid: the clip's per-frame integer differences are 33 or 34 ms,
+  mean 33.3305, and the tool reports exactly that. The nominal 33.3 ms truth sits
+  inside the reported range.
+- **Folding the ramp's phase in was tried and rejected.** It gives
+  `min 29.630, p50 33.862, p90 33.862, max 38.095, spread 8.466` — 0.562 ms from the
+  nominal truth against the field's 0.300 ms, and a within-run spread of 8.466 ms
+  against 1.0 ms, because a ramp step at 236.25 Hz is 4.233 ms: coarser than the 1 ms
+  grid the field already carries. The phase also witnesses nothing the field does not,
+  since the sender derives it from the same integer-millisecond instant it writes. The
+  folded figures are kept here as the evidence for not folding it.
 - The 2 rejections per run are the clip's first two frames, where the received half
   is still neutral because the delay has not elapsed. They are counted and printed,
   not hidden.
-- The ramp visited **all four steps** in these runs, so the ramp carried sub-frame
-  information rather than aliasing.
+- The ramp visited **all four steps** in these runs, so `ramp_coverage` reports that
+  every step is exercised. It is a sampling-phase and aliasing diagnostic, and it does
+  not claim to be finer than the millisecond field — at 236.25 Hz it is coarser, which
+  is the point of the comparison above.
 
 **Every figure in that table is a decode of synthesized pixels.** It measures the
 decoder and the arithmetic. It is not a measurement of OBS, of the application, or
 of anything a viewer would see. The uncertainty on a real run will be dominated by
 the reference source's hold time in OBS and by the browser source's internal
 buffering, neither of which this table contains.
+
+### Independent verification of these figures
+
+Four separate checks were run by a reviewer that had not seen the implementation,
+on `agy/gemini-3.8-flash`, each answering one narrow question and reporting what it
+measured:
+
+| claim | verdict |
+|---|---|
+| p50 33.0 ms, 0.0 ms spread across three runs, 0.0 ms per-frame disagreement with the truth file | **CONFIRMED** — three runs reproduced, disagreement 0.0 ms over 118 frames |
+| the two-pass split stores at ~200 Hz and decodes at ~24 Hz | **CONFIRMED** — `capture_rate_hz` 214.18, `decode_rate_hz` 24.46, `frames_stored` 120 |
+| `--sample-every N` does not change the answer | **CONFIRMED** — n 118 → 40, p50 unchanged at 33.0 ms |
+| decoder cost ~25–45 ms per block | **CONFIRMED** — 22.21 ms and 40.21 ms medians |
+| the corruption check survives *multi-cell* corruption | **CONFIRMED** — 29,161 cell pairs, **0 accepted with a wrong value**. A separate independent sweep of 24,090 pairs also found 0 |
+| uniform gain changes | **CONFIRMED** — 0.5x, 0.7x, 1.3x all decode correctly |
+| the offset handshake works over a real socket | **WORKED** — loopback, 5 samples, `offset 0.000 ms, rtt 0.000 ms, jitter 0.000 ms` |
+| `measure_offset` picks the minimum-delay sample, not an average | **CONFIRMED** — a 5 ms sample among 50 ms samples is the one chosen |
+| a broken encoder makes `--selftest` fail | **CONFIRMED** — five separate encoder mutations each gave `EXIT=1` |
+
+**The ramp fold was removed after measurement.** It briefly landed as
+`modes.delta_ms_from` and quantised every figure onto a 4.233 ms ramp grid where the
+UTC field gives 1 ms, so the table's `p50 33.0 ms` rows are the current figures and the
+folded alternatives (`33.862 ms`, spread 8.466 ms) are kept in the section above as the
+evidence for dropping it. The phase is still decoded and reported; it is a
+sampling-phase and aliasing diagnostic, not a sub-millisecond clock.
+
+**How this relates to a whole-code review.** Each probe above answered one question. A
+separate whole-tool review, by a reviewer that had not written the code, produced five
+findings: the modular span that let a full 16-bit counter wrap cancel and report zero
+loss, repeated captures entering the percentiles, the phase fold, a midnight rollover
+that dropped valid samples, and an `OffsetResult` that could carry a zero offset as if
+it had been measured. All five are addressed — the fourth by rejecting it on the
+measurement above — and each has a selftest case that fails on the revision before it.
+The three defects in the earlier list were found by the selftest itself, before any
+reviewer saw the code.
 
 ### Ground truth
 
@@ -462,12 +538,21 @@ cd D:\Projects\quick-heisenberg\Pilot-Gamecapture\tools\latency-probe
     --frames 120 --delay-ms 33.3
 & .\.venv\Scripts\python.exe -m latency_probe measure --mode A --capture file `
     --file artifacts\modeA-demo.avi --reference 0,0 --received 960,0 --seconds 600 `
-    --json artifacts\modeA-demo.result.json
+    --ramp-hz 236.25 --json artifacts\modeA-demo.result.json
 ```
+
+`--ramp-hz 236.25` is not optional here: the phase field carries the ramp step, not
+the rate, so the second pass cannot recover the rate the clip was drawn with and a
+default of 240 would fold the phase against the wrong grid. The same value is
+needed on `analyse` for any bundle written before the rate travelled inside it:
+`analyse --bundle artifacts\modeA-demo.bundle.npz --ramp-hz 236.25`. New bundles
+carry it themselves.
 
 Note that the demo publishes at one frame per output frame, so its ramp defaults to
 236.25 Hz rather than 240 Hz: 240 Hz is exactly four steps per 60 Hz frame, which
 lands every frame on the same ramp step and destroys the sub-frame information
 while looking perfectly stable. Run `sender` at `--fps 240 --ramp-hz 240` for a real
 session — then the 240 Hz ramp is correct, because the publisher really is
-advancing four steps per app frame.
+advancing four steps per app frame, and `measure --ramp-hz 240` keeps the fold on
+the right grid. (And if the ramp is ever to be finer than the 1 ms UTC field, it has
+to run above 1000 Hz — see the Mode A note.)

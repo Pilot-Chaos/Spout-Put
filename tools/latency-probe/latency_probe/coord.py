@@ -292,9 +292,11 @@ def run_offset_client(host: str, port: int, samples: int = 9,
     finally:
         sock.close()
     # The client does not compute the offset; the host does, because the host owns
-    # the measurement.  Returning an empty result keeps the asymmetry explicit.
+    # the measurement.  Returning an empty result keeps the asymmetry explicit, and
+    # ``role="partner"`` is what makes ``clock.one_way_from`` refuse to turn it into
+    # a latency with no correction (clock.py: OffsetResult.require_measured).
     return OffsetResult(offset_s=0.0, method="direct TCP (client side)", rtt_s=0.0,
-                        jitter_s=0.0, n=samples)
+                        jitter_s=0.0, n=samples, role="partner")
 
 
 def handshake_over_channel(channel, is_host: bool, samples: int = 9) -> OffsetResult:
@@ -322,7 +324,7 @@ def handshake_over_channel(channel, is_host: bool, samples: int = 9) -> OffsetRe
     if not is_host:
         return OffsetResult(offset_s=0.0, method="coordination relay (partner side)",
                             rtt_s=0.0, jitter_s=0.0, n=samples, relay=True,
-                            samples=[])
+                            samples=[], role="partner")
     delays = [s.delay for s in samples_out]
     best = int(min(range(len(delays)), key=lambda i: delays[i]))
     return OffsetResult(

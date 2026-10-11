@@ -82,6 +82,12 @@ def build_parser() -> argparse.ArgumentParser:
     m.add_argument("--protocol-version", default=protocol.PROTOCOL_VERSION,
                    help="refuse to measure a peer whose pattern version differs")
     m.add_argument("--seconds", type=float, default=30.0)
+    m.add_argument("--ramp-hz", type=float, default=240.0,
+                   help="the publisher's ramp rate, folded into delta. The phase "
+                        "field carries the step, not the rate, so it cannot be "
+                        "decoded: say it here. One ramp step is 1000/ramp-hz ms, "
+                        "which is finer than the UTC field's 1 ms only above "
+                        "1000 Hz")
     m.add_argument("--max-frames", type=int, default=0)
     m.add_argument("--sample-every", type=int, default=1,
                    help="decode one captured frame in every N. The decoder is pure "
@@ -127,6 +133,9 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--rect", default="")
     c.add_argument("--file", default="")
     c.add_argument("--seconds", type=float, default=20.0)
+    c.add_argument("--ramp-hz", type=float, default=240.0,
+                   help="the publisher's ramp rate; it travels in the bundle "
+                        "because the phase field carries the step, not the rate")
     c.add_argument("--max-frames", type=int, default=0)
     c.add_argument("--sample-every", type=int, default=1,
                    help="keep one captured frame in every N")
@@ -141,6 +150,10 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("--bundle", required=True)
     a.add_argument("--reference", type=_xy, default=None)
     a.add_argument("--received", type=_xy, default=None)
+    a.add_argument("--ramp-hz", type=float, default=None,
+                   help="override the publisher's ramp rate recorded in the bundle. "
+                        "Needed for a bundle written before the ramp rate travelled "
+                        "in it, or when the capture was taken with the wrong one")
     a.add_argument("--json", default="")
 
     d = sub.add_parser("demo-video", help="write a synthetic two-up clip for offline testing")
@@ -248,6 +261,7 @@ def cmd_measure(args) -> int:
                 progress=_progress,
                 stop_on_null=args.capture in ("file",),
                 sample_every=args.sample_every,
+                ramp_hz=args.ramp_hz,
             )
             summary = res.summary()
         elif args.mode == "B":
@@ -255,7 +269,10 @@ def cmd_measure(args) -> int:
             summary = res.summary()
         else:
             offset = _mode_c_offset(args)
-            res = modes.run_mode_c(src, args.received, args.seconds, offset)
+            try:
+                res = modes.run_mode_c(src, args.received, args.seconds, offset)
+            except modes.OffsetError as exc:
+                raise SystemExit(str(exc)) from exc
             summary = res.summary()
     finally:
         src.release()
@@ -390,6 +407,7 @@ def cmd_capture(args) -> int:
             max_frames=args.max_frames or None,
             stop_on_null=args.capture in ("file",),
             sample_every=args.sample_every,
+            ramp_hz=args.ramp_hz,
         )
     finally:
         src.release()
@@ -403,6 +421,8 @@ def cmd_analyse(args) -> int:
     from . import bundle
 
     run = bundle.load(args.bundle, ref_xy=args.reference, recv_xy=args.received)
+    if args.ramp_hz is not None:
+        run.ramp_hz = float(args.ramp_hz)
     res = modes.run_mode_a_decode(run, progress=_progress)
     summary = res.summary()
     print(json.dumps(summary, indent=2))

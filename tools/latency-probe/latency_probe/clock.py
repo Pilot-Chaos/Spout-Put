@@ -64,6 +64,15 @@ class TimeSample:
         return (self.t2 - self.t1) - (self.t4 - self.t3)
 
 
+class OffsetError(RuntimeError):
+    """The offset handshake produced no offset on this side.
+
+    Raised rather than returning a number: a one-way figure computed from an
+    offset that was never measured here has no correction at all and still reads
+    as a plausible latency.
+    """
+
+
 @dataclass
 class OffsetResult:
     offset_s: float          # partner_clock - host_clock
@@ -73,6 +82,29 @@ class OffsetResult:
     n: int
     relay: bool = False
     samples: list[TimeSample] = field(default_factory=list)
+    role: str = "host"       # "host" computed this offset; "partner" only answered
+
+    @property
+    def measured(self) -> bool:
+        """Whether this side actually computed an offset.
+
+        ``run_offset_client`` and the relay's partner branch are the answering
+        side: the host owns the measurement, so they return no samples at all.
+        Such a result is not a measurement with a zero offset, it is no
+        measurement, and the two must not be interchangeable.
+        """
+        return self.role != "partner" and bool(self.samples)
+
+    def require_measured(self) -> None:
+        """Refuse a figure that would carry no correction."""
+        if not self.measured:
+            raise OffsetError(
+                f"refusing to produce a one-way figure: this OffsetResult is not a "
+                f"measurement taken on this side (role={self.role!r}, "
+                f"{len(self.samples)} samples, offset {self.offset_s * 1000:+.3f} ms). "
+                "The host owns the offset handshake; a partner that only answered it "
+                "would report a latency with zero correction."
+            )
 
     @property
     def uncertainty_s(self) -> float:
@@ -118,7 +150,12 @@ class OffsetResult:
         Returns ``(seconds, label)``.  The label is what a caller must print next
         to the number; producing the number without it is the failure mode this
         guards against.
+
+        Raises :class:`OffsetError` when there is no offset to apply: a result
+        with no samples, or one produced by the answering side of the handshake,
+        is not a measurement with a zero offset.
         """
+        self.require_measured()
         corrected = (t_partner_recv - self.offset_s) - t_host_send
         label = (
             f"offset {self.offset_s * 1000:+.3f} ms via {self.method} "

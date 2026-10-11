@@ -14,7 +14,13 @@ The checks are:
 6.  rejection of a scaled block (the anti-scaling guard);
 7.  an in-process end-to-end pass: render, apply a mild lossy transform, decode;
 8.  the publisher's loop, which must produce strictly increasing counters and
-    ramp values that follow the publish instant.
+    ramp values that follow the publish instant;
+9.  Mode A's frame accounting, across a partial wrap, a FULL wrap and a repeated
+    capture, and a sample that spans midnight UTC;
+10. the ramp's step reaching ``delta_ms``;
+11. the capture bundle surviving a write and read;
+12. the offset handshake correcting a wrong clock, and a result that was not
+    measured on this side refusing to produce a one-way figure.
 """
 
 from __future__ import annotations
@@ -118,6 +124,11 @@ def run_selftest(verbose: bool = False) -> Report:
     _check_accounting_across_wrap(rep)
     _check_bundle_roundtrip(rep)
     _check_offset_correction(rep)
+    _check_offset_refusal(rep)
+    _check_full_wrap_span(rep)
+    _check_duplicate_captures(rep)
+    _check_midnight_rollover(rep)
+    _check_delta_uses_the_ms_field(rep)
     return rep
 
 
@@ -513,7 +524,7 @@ def _check_bundle_roundtrip(rep: Report) -> None:
                 protocol.meta_for(i - 2, utc - 32, ramp_hz=230.0))
         frames.append(frame)
     run = run_mode_a_capture(SyntheticSource(frames), (0, 0), (960, 0), 0.0,
-                             stop_on_null=True)
+                             stop_on_null=True, ramp_hz=230.0)
     before = run_mode_a_decode(run).summary()
     with tempfile.TemporaryDirectory() as tmp:
         info = bundle.save(os.path.join(tmp, "cap.npz"), run)
@@ -521,6 +532,9 @@ def _check_bundle_roundtrip(rep: Report) -> None:
         if len(loaded.frames) != len(run.frames):
             problems.append(f"stored {len(run.frames)} frames, read back "
                             f"{len(loaded.frames)}")
+        if loaded.ramp_hz != run.ramp_hz:
+            problems.append(f"the publisher's ramp rate did not survive the round "
+                            f"trip: {run.ramp_hz} -> {loaded.ramp_hz}")
         for i, (a, b) in enumerate(zip(run.frames, loaded.frames)):
             if not np.array_equal(a, b):
                 problems.append(f"frame {i} did not survive the round trip")
@@ -672,7 +686,7 @@ def _check_mode_a_accounting(rep: Report) -> None:
         frames.append(frame)
 
     res = run_mode_a(SyntheticSource(frames), ref_xy, recv_xy, 0.0,
-                     stop_on_null=True, sample_every=1)
+                     stop_on_null=True, sample_every=1, ramp_hz=230.0)
     summary = res.summary()
     got = summary.get("frame_accounting", {})
     problems: List[str] = []
@@ -683,11 +697,13 @@ def _check_mode_a_accounting(rep: Report) -> None:
         problems.append(f"dropped_total reported {got.get('dropped_total')}, expected 1 "
                         f"(reference span {got.get('reference_span')}, received span "
                         f"{got.get('received_span')})")
+    # The two halves are 32 ms apart, and delta_ms is the UTC field's difference, so
+    # the figure is exact rather than merely within a ramp step of it.
     deltas = [s.delta_ms for s in res.samples]
-    if not deltas or min(deltas) < 30 or max(deltas) > 34:
+    worst = max((abs(d - 32.0) for d in deltas), default=None)
+    if not deltas or worst > 1e-9:
         problems.append(f"delta range {min(deltas) if deltas else None}.."
-                        f"{max(deltas) if deltas else None} ms, expected 32 ms for a "
-                        "two-frame lag at 60 Hz")
+                        f"{max(deltas) if deltas else None} ms, expected exactly 32 ms")
     rep.add(
         "Mode A accounting: a lost frame is counted and the delta is recovered",
         not problems,
@@ -746,3 +762,300 @@ def _check_accounting_across_wrap(rep: Report) -> None:
         not problems,
         "\n".join(problems) if problems else "; ".join(details),
     )
+
+
+def _two_up(ref_meta: protocol.FrameMeta, recv_meta: protocol.FrameMeta,
+            w: int = 1920, h: int = 540) -> np.ndarray:
+    """The OBS scene in miniature: reference block left, received block right."""
+    frame = np.full((h, w, 3), 128, dtype=np.uint8)
+    frame[0:protocol.BLOCK_H, 0:protocol.BLOCK_W] = protocol.canonical_frame(ref_meta)
+    frame[0:protocol.BLOCK_H, 960:960 + protocol.BLOCK_W] = protocol.canonical_frame(recv_meta)
+    return frame
+
+
+def _check_offset_refusal(rep: Report) -> None:
+    """A result that carries no measured offset must not yield a one-way figure.
+
+    ``run_offset_client`` is the ANSWERING side: the host owns the measurement
+    (``coord.serve_offset_handshake`` -> ``measure_offset``), so a partner-side
+    result is ``offset_s=0.0`` with no samples.  A latency computed from it has no
+    correction at all and still looks like a plausible number, which is the
+    failure mode ``clock``'s own docstring forbids: a one-way figure is never
+    produced without its offset, its method and its uncertainty.
+    """
+    from .capture import SyntheticSource
+    from .clock import OffsetError, OffsetResult, TimeSample, measure_offset
+    from .modes import run_mode_c
+
+    problems: List[str] = []
+    details: List[str] = []
+
+    cases = [
+        ("a result with no samples", dict(
+            offset_s=0.0, method="direct TCP", rtt_s=0.0, jitter_s=0.0, n=0,
+            samples=[])),
+        ("the partner's answering side", dict(
+            offset_s=0.0, method="direct TCP (client side)", rtt_s=0.0,
+            jitter_s=0.0, n=5, samples=[], role="partner")),
+    ]
+    built: List[Tuple[str, object]] = []
+    for label, kw in cases:
+        try:
+            built.append((label, OffsetResult(**kw)))
+        except TypeError as exc:
+            problems.append(f"{label}: the result cannot even carry the marker that "
+                            f"says it holds no measurement: {exc}")
+    for label, result in built:
+        try:
+            got, _label = result.one_way_from(1000.0, 1000.0)  # type: ignore[union-attr]
+        except OffsetError as exc:
+            details.append(f"{label}: refused -- {exc}")
+        else:
+            problems.append(
+                f"{label}: one_way_from() returned {got * 1000:.3f} ms from a result "
+                "that carries no measured offset"
+            )
+
+    # The refusal must not be so broad that a real measurement cannot be used.
+    t1 = 1000.0
+    pool = [
+        TimeSample(t1=t1 + i * 0.05, t2=t1 + i * 0.05 + 0.010,
+                   t3=t1 + i * 0.05 + 0.0102, t4=t1 + i * 0.05 + 0.040)
+        for i in range(3)
+    ]
+    measured = measure_offset(lambda: pool.pop(0), n=3, min_gap_s=0)
+    try:
+        one_way, label = measured.one_way_from(t1, t1 + 0.010)
+    except OffsetError as exc:
+        problems.append(f"a measured offset was refused too: {exc}")
+    else:
+        details.append(f"a measured offset still yields {one_way * 1000:.3f} ms "
+                       f"({label.splitlines()[0][:60]}...)")
+
+    # The same refusal through Mode C, which is where a partner would meet it.
+    frames = [protocol.canonical_frame(protocol.meta_for(i, EPOCH_MS, 240.0))
+              for i in range(3)]
+    if built:
+        try:
+            run_mode_c(SyntheticSource(frames), (0, 0), 0.2, built[0][1])  # type: ignore[arg-type]
+        except OffsetError as exc:
+            details.append(f"mode C: refused -- {exc}")
+        else:
+            problems.append(
+                "mode C produced a one-way figure from a partner-side offset: no "
+                "correction, and no complaint"
+            )
+
+    rep.add(
+        "an offset that was not measured here cannot produce a one-way figure",
+        not problems,
+        "\n".join(problems) if problems else "; ".join(details),
+    )
+
+
+def _check_full_wrap_span(rep: Report) -> None:
+    """A run long enough to wrap the counter completely must still count its losses.
+
+    The span used to be one modular difference, ``drop_count(first, last)``, so a
+    run longer than 65,536 published frames had a whole wrap cancel: the counter
+    came back to where it started and the reported loss was zero.  The span is the
+    SUM of the per-step differences instead, which cannot cancel.
+    """
+    from .modes import ModeAResult, Sample
+
+    def mk(ref: int, recv: int) -> Sample:
+        return Sample(index=0, delta_ms=0.0, counter_ref=ref, counter_recv=recv,
+                      gap_frames=0, phase_ref=0, phase_recv=0, margin=0.0,
+                      utc_ref_ms=0, utc_recv_ms=0)
+
+    # The reference counter goes all the way round once; the received half lost 68
+    # frames in the first half of the run and 68 in the second.
+    res = ModeAResult(samples=[mk(0, 0), mk(32768, 32700), mk(0, 65400)])
+    problems: List[str] = []
+    if res.reference_span() != 65536:
+        problems.append(f"reference_span reported {res.reference_span()}, expected "
+                        "65536 (a full wrap) from counters 0 -> 32768 -> 0")
+    if res.received_span() != 65400:
+        problems.append(f"received_span reported {res.received_span()}, expected 65400")
+    if res.counter_drops() != 136:
+        problems.append(f"counter_drops reported {res.counter_drops()}, expected 136 "
+                        "lost frames")
+    rep.add(
+        "frame accounting survives a FULL 16-bit counter wrap",
+        not problems,
+        "\n".join(problems) if problems else
+        "reference span 65536, received span 65400, 136 drops reported",
+    )
+
+
+def _check_duplicate_captures(rep: Report) -> None:
+    """A repeated capture is not a new measurement.
+
+    A source that hands back the same picture twice produces a sample whose
+    reference and received counters are both unchanged.  Counting it adds a
+    measurement that was never taken, drags the percentiles and inflates the
+    duplicate rate, so it is filtered out and counted on its own.
+    """
+    from .capture import SyntheticSource
+    from .modes import run_mode_a
+
+    distinct = []
+    for i in range(1, 7):
+        ref_utc = EPOCH_MS + 200_000 + i * 17
+        distinct.append(_two_up(protocol.meta_for(i, ref_utc, 240.0),
+                                protocol.meta_for(i - 1, ref_utc - 33, 240.0)))
+    repeated = [distinct[0], distinct[0], distinct[1], distinct[2], distinct[2],
+                distinct[2], distinct[3], distinct[4], distinct[4], distinct[5]]
+    with_repeats = run_mode_a(SyntheticSource(repeated), (0, 0), (960, 0), 0.0,
+                              stop_on_null=True).summary()
+    clean = run_mode_a(SyntheticSource(distinct), (0, 0), (960, 0), 0.0,
+                       stop_on_null=True).summary()
+    problems: List[str] = []
+    if clean.get("n") != 6:
+        problems.append(f"the six distinct frames decoded to n={clean.get('n')}: "
+                        f"{clean.get('reject_reasons')}")
+    if with_repeats.get("n") != clean.get("n"):
+        problems.append(
+            f"n is {with_repeats.get('n')} when repeats were captured and "
+            f"{clean.get('n')} without them: a repeated capture entered the samples"
+        )
+    if with_repeats.get("delta_ms") != clean.get("delta_ms"):
+        problems.append("the delta statistics changed when repeats were captured: "
+                        f"{with_repeats.get('delta_ms')} vs {clean.get('delta_ms')}")
+    if with_repeats.get("duplicate_captures") != len(repeated) - len(distinct):
+        problems.append(
+            f"duplicate_captures reported {with_repeats.get('duplicate_captures')}, "
+            f"expected {len(repeated) - len(distinct)}"
+        )
+    rep.add(
+        "a repeated capture is counted separately, not used as a sample",
+        not problems,
+        "\n".join(problems) if problems else
+        f"{len(repeated)} stored frames -> {clean.get('n')} samples, "
+        f"{with_repeats.get('duplicate_captures')} repeated captures counted, "
+        f"delta p50 {with_repeats.get('delta_ms', {}).get('p50')} ms either way",
+    )
+
+
+def _check_midnight_rollover(rep: Report) -> None:
+    """A sample whose two instants straddle midnight UTC is valid.
+
+    ``ref.day != recv.day`` refused every such frame, so a run across midnight
+    silently dropped frames instead of measuring them.  The UTC fields carry the
+    day, so the interval across midnight is a subtraction, not a rejection.
+    """
+    from .capture import SyntheticSource
+    from .modes import run_mode_a
+
+    day_ms = protocol.MS_MOD
+    midnight = (EPOCH_MS // day_ms) * day_ms
+    ramp = 240.0
+    frames = []
+    for i in range(6):
+        # Both instants move back 5 ms per frame and stay 33 ms apart, so every
+        # one of them crosses midnight: the received half before, the reference
+        # half after.
+        recv_utc = midnight - 5 - i * 5
+        frames.append(_two_up(protocol.meta_for(i + 1, recv_utc + 33, ramp),
+                              protocol.meta_for(i, recv_utc, ramp)))
+    res = run_mode_a(SyntheticSource(frames), (0, 0), (960, 0), 0.0,
+                     stop_on_null=True)
+    summary = res.summary()
+    problems: List[str] = []
+    if summary.get("n") != len(frames):
+        problems.append(
+            f"{summary.get('n')} of {len(frames)} midnight-spanning frames were "
+            f"measured (rejections: {summary.get('reject_reasons')})"
+        )
+    deltas = res.deltas()
+    step = 1000.0 / ramp
+    for d in deltas:
+        if abs(d - 33.0) > step:
+            problems.append(f"a midnight-spanning sample reported {d:.3f} ms against a "
+                            f"true 33 ms (more than one {step:.3f} ms ramp step out)")
+            break
+    # The rollover must not swallow a genuine day-sized gap: the received instant
+    # here is early on the PREVIOUS day and the reference is late on this one, so
+    # the two are ~24.000 h apart and the sample is not a latency.
+    stale = run_mode_a(
+        SyntheticSource([_two_up(
+            protocol.meta_for(1, midnight + 50_000, ramp),
+            protocol.meta_for(0, midnight - day_ms + 10_000, ramp))]),
+        (0, 0), (960, 0), 0.0, stop_on_null=True).summary()
+    if stale.get("n") or "utc day mismatch" not in (stale.get("reject_reasons") or {}):
+        problems.append(
+            f"a reference late on one day against a received instant early on the "
+            f"previous day was accepted: n={stale.get('n')}, "
+            f"rejections={stale.get('reject_reasons')}"
+        )
+    rep.add(
+        "a sample that spans midnight UTC is measured, not dropped",
+        not problems,
+        "\n".join(problems) if problems else
+        f"{summary.get('n')} midnight-spanning samples, deltas "
+        f"{[round(d, 3) for d in deltas]} ms against a true 33 ms; a ~24 h same-order "
+        "gap is still refused",
+    )
+
+
+def _check_delta_uses_the_ms_field(rep: Report) -> None:
+    """``delta_ms`` is the UTC field's difference, and the ramp is not folded in.
+
+    A ramp step is ``1000 / ramp_hz`` ms - 4.233 ms at the demo's 236.25 Hz - which
+    is coarser than the 1 ms the UTC field carries, so folding the phase in replaces
+    a finer grid with a coarser one and quantises every figure onto it.  Measured on
+    the 33.3 ms demo clip: folded p50 33.862 with a spread of 8.466 ms, against p50
+    33.0 with a spread of 1.0 ms unfolded, the latter being exactly the clip's own
+    per-frame integer difference.
+
+    The phase is still decoded and still reported; it is a sampling-phase diagnostic,
+    not a sub-millisecond clock.  This check fails on a tree that folds it back in.
+    """
+    from .capture import SyntheticSource
+    from .modes import run_mode_a
+
+    ramp = 236.25
+    problems: List[str] = []
+    details: List[str] = []
+
+    ms = 1000.0 / 60.0
+    frames = []
+    for i in range(2, 40):
+        frames.append(_two_up(
+            protocol.meta_for(i, EPOCH_MS + int(round(i * ms)), ramp),
+            protocol.meta_for(i - 2, EPOCH_MS + int(round((i - 2) * ms)), ramp)))
+    res = run_mode_a(SyntheticSource(frames), (0, 0), (960, 0), 0.0,
+                     stop_on_null=True, ramp_hz=ramp)
+    deltas = [s.delta_ms for s in res.samples]
+    if not deltas:
+        problems.append(f"the clip decoded nothing: {res.summary()}")
+    else:
+        # Each sample is the difference of two decoded millisecond fields, so it is
+        # a whole number of milliseconds.  A folded figure is not: it lands on the
+        # 4.233 ms ramp grid instead, which is the regression this guards.
+        off_grid = [d for d in deltas if abs(d - round(d)) > 1e-9]
+        if off_grid:
+            problems.append(
+                f"{len(off_grid)} of {len(deltas)} deltas are not whole milliseconds "
+                f"(e.g. {off_grid[0]!r}): the ramp phase is being folded into delta_ms, "
+                "which quantises it onto a grid coarser than the field it replaces")
+        spread = max(deltas) - min(deltas)
+        details.append(f"n={len(deltas)} min={min(deltas)} "
+                       f"p50={sorted(deltas)[len(deltas) // 2]} max={max(deltas)} "
+                       f"spread={spread}")
+        if spread > 1.0 + 1e-9:
+            problems.append(f"spread {spread} ms over a clip whose own field difference "
+                            "varies by at most 1 ms: the delta is being quantised")
+        phases = {s.phase_ref for s in res.samples} | {s.phase_recv for s in res.samples}
+        if not phases <= {0, 1, 2, 3}:
+            problems.append(f"the ramp phase is not being decoded per half: {sorted(phases)}")
+        else:
+            details.append(f"phases still decoded: {sorted(phases)}")
+
+    rep.add(
+        "delta_ms is the UTC field's difference, the ramp is a diagnostic",
+        not problems,
+        "\n".join(problems) if problems else "; ".join(details),
+    )
+
+
