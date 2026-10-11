@@ -493,15 +493,16 @@ bool SpoutCapture::startCapture(const std::string &senderName, int, int, int fps
                         desc.ArraySize = 1;
                         desc.SampleDesc.Count = 1;
                         desc.SampleDesc.Quality = 0;
-                        ID3D11Device *device = impl_->gpuPacker->device();
+                        ID3D11Device *device = impl_->gpuPacker ? impl_->gpuPacker->device() : nullptr;
+                        ID3D11DeviceContext *context =
+                            impl_->gpuPacker ? impl_->gpuPacker->immediateContext() : nullptr;
                         Microsoft::WRL::ComPtr<ID3D11Texture2D> target;
                         if (device &&
                             SUCCEEDED(device->CreateTexture2D(&desc, nullptr, target.GetAddressOf())) &&
-                            copySenderTexture(
-                                static_cast<ID3D11DeviceContext *>(receiver->GetDX11Context()),
-                                senderTexture,
-                                target.Get(),
-                                impl_->activeSenderName)) {
+                            copySenderTexture(context,
+                                              senderTexture,
+                                              target.Get(),
+                                              impl_->activeSenderName)) {
                             receivedTexture = std::move(target);
                         } else {
                             received = false;

@@ -142,6 +142,13 @@ class GpuAlphaPacker {
     // across a call back into the caller, so nothing here nests.
     std::mutex &contextMutex() { return contextMutex_; }
 
+    // The context that mutex guards. A caller submitting its own copy must use
+    // THIS one: SpoutLibrary's GetDX11Context() returns the DEVICE, not the
+    // context (SpoutLibrary.cpp:2301 `return spout->GetDX11Device();`, an upstream
+    // naming bug), so casting its void* to ID3D11DeviceContext* and calling a
+    // context method on it is a hard crash inside d3d11 - measured, dump-proven.
+    ID3D11DeviceContext *immediateContext() const { return context_.Get(); }
+
     // The packed NV12 output for the last successful pack: a real
     // DXGI_FORMAT_NV12 resource, 2W wide, carrying BIND_SHADER_RESOURCE so an
     // encoder can take it directly.
