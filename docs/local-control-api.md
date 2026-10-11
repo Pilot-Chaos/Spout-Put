@@ -65,7 +65,9 @@ multiple publishers. Closing the latest instance does not restore an older entry
 Each concurrently running publisher has its own log. The first publisher uses
 `game-capture-debug.log`; additional publishers use a UUID suffix. Read the `path`
 returned by `/logs/recent` to locate that instance's log. Its issue reports and
-crash reports reference the same log.
+crash reports reference the same log. A launch rolls the previous log of that name
+aside to `game-capture-debug.1.log` (then `.2`, `.3`, `.4`), keeping the four most
+recent files of up to 512 MB each, so the log of an earlier run is still on disk.
 
 Read the discovery file to find the current port, base URL, token, and supported endpoints:
 

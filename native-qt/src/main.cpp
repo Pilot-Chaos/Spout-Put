@@ -1,4 +1,4 @@
-﻿#include <QApplication>
+#include <QApplication>
 #include <QIcon>
 #include <QJsonArray>
 #include <QJsonObject>
@@ -21,7 +21,7 @@
 #include <vector>
 
 #include <spdlog/spdlog.h>
-#include <spdlog/sinks/basic_file_sink.h>
+#include <spdlog/sinks/rotating_file_sink.h>
 #include <spdlog/sinks/stdout_sinks.h>
 #include <rtc/rtc.hpp>
 
@@ -466,7 +466,15 @@ int main(int argc, char *argv[]) {
     }
     try {
         std::vector<spdlog::sink_ptr> sinks;
-        sinks.push_back(std::make_shared<spdlog::sinks::basic_file_sink_mt>(logPath, true));
+        // Roll the previous run aside on start (rotating_file_sink rotates the
+        // existing file to .1) instead of truncating it, so the log of a run
+        // that crashed survives the next launch. Verbose logging runs at roughly
+        // 3 GB/hour, so the history is capped at 4 x 512 MB and the oldest file
+        // is dropped once the cap is reached.
+        constexpr std::size_t kLogFileBytes = 512 * 1024 * 1024;
+        constexpr std::size_t kLogFileCount = 4;
+        sinks.push_back(std::make_shared<spdlog::sinks::rotating_file_sink_mt>(
+            logPath, kLogFileBytes, kLogFileCount, true));
         if (headless) {
             sinks.push_back(std::make_shared<spdlog::sinks::stdout_sink_mt>());
         }

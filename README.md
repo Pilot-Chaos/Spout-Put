@@ -64,7 +64,7 @@ The Windows installer adds an inbound UDP firewall rule for its installed execut
 
 ## Logs and Crash Reports
 
-- Runtime logs are written to `%LOCALAPPDATA%\GameCapture\logs\game-capture-debug.log`.
+- Runtime logs are written to `%LOCALAPPDATA%\GameCapture\logs\game-capture-debug.log`. Each launch rolls the previous log aside to `game-capture-debug.1.log` (then `.2`, `.3`, and so on) rather than overwriting it, and the four most recent files, 512 MB each, are kept.
 - On Windows, hard crashes write best-effort reports to `%LOCALAPPDATA%\GameCapture\crashes`.
 - A crash report includes a small `.json` summary and a `.dmp` minidump. If startup or Go Live fails, attach the latest log and crash report when filing an issue.
 
