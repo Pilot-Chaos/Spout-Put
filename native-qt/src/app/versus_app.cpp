@@ -7933,9 +7933,20 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
             std::unique(primaryPtsSentThisCall.begin() + primaryPtsCountedPerPacket,
                         primaryPtsSentThisCall.end()),
             primaryPtsSentThisCall.end());
+        // A source frame can reach a viewer through the HQ loop AND through the
+        // alpha-primary or LQ push in the same call, and the head has already
+        // counted it. Count only tail values the head did not, or one frame
+        // delivered to both a plain and an alpha peer is counted twice.
+        const auto headBegin = primaryPtsSentThisCall.begin();
+        const auto headEnd = headBegin + primaryPtsCountedPerPacket;
+        const auto tailBegin = headEnd;
+        const auto newTailEnd = std::remove_if(
+            tailBegin, primaryPtsSentThisCall.end(),
+            [headBegin, headEnd](int64_t pts) {
+                return std::find(headBegin, headEnd, pts) != headEnd;
+            });
         primaryFramesDeliveredToPeers_.fetch_add(
-            primaryPtsSentThisCall.size() - primaryPtsCountedPerPacket,
-            std::memory_order_relaxed);
+            std::distance(tailBegin, newTailEnd), std::memory_order_relaxed);
     }
 
     const int frameIntervalMs = std::max(1, 1000 / std::max(1, videoConfig_.frameRate));

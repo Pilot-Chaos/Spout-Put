@@ -3915,6 +3915,16 @@ class VideoEncoder::Impl {
         // process healthy: waiting here only delays admission of that next
         // fresh input.
         if (handoverFirstLivePacket_) waitBudgetMs = 0;
+        // No previous identity means no Annex-B access unit can be completed by
+        // this call, so there is nothing to wait for: the target identity cannot
+        // be matched. Waiting the budget here would delay the next submission by
+        // a whole interval at every stream start, and again after every pipeline
+        // recovery, to reach a conclusion already known. Parse once and fall
+        // through to the failure path instead.
+        if (externalOutputFormat_ == ExternalOutputFormat::AnnexB &&
+            previousSubmittedIdentity == std::numeric_limits<int64_t>::min()) {
+            waitBudgetMs = 0;
+        }
         if (config_.codec == VideoCodec::VP9) {
             waitBudgetMs = std::max(waitBudgetMs, std::max(100, (6000 / std::max(1, config_.frameRate))));
             if (!externalFirstPacketLogged_) {
