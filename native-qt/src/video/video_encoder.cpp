@@ -2984,6 +2984,8 @@ class VideoEncoder::Impl {
         externalFramesSubmitted_ = 0;
         externalPacketCount_ = 0;
         externalPendingOutputPts_.clear();
+        externalHeldPackets_.clear();
+        externalLastSubmittedIdentity_ = std::numeric_limits<int64_t>::min();
         externalFirstPacketLogged_ = false;
         externalForceKeyframeRequested_ = false;
         externalIvfHeaderParsed_ = false;
@@ -3032,6 +3034,36 @@ class VideoEncoder::Impl {
         return restartExternalFfmpegNvenc(true);
     }
 
+    // Hands back every packet the last encode calls parsed that did not belong
+    // to the frame the call submitted, oldest first. The caller must send these
+    // before the packet encode() returned, or the stream starves: with nothing
+    // draining, every call holds the packet it parsed and never reaches its
+    // own. Empty unless the external path parsed ahead of the submitted frame.
+    std::vector<EncodedPacket> takePendingPackets() {
+        if (!usingExternalFfmpeg_) {
+            return {};
+        }
+        if (handoverFirstLivePacket_ && !externalWarmupInProgress_) {
+            // The transient, NOT `handoverPrimingFrames_`. That one means
+            // "handover was prepared" and stays 8 for the life of a primed
+            // encoder, so gating on it disables the drain for the whole run:
+            // the held list fills to its cap and the oldest held frames are
+            // dropped for the rest of the session. `handoverFirstLivePacket_`
+            // is the prefix that is still live - set by primeHandover, cleared
+            // when the parser crosses the boundary - and nothing is released
+            // until then.
+            return {};
+        }
+        std::lock_guard<std::mutex> lock(externalIoMutex_);
+        std::vector<EncodedPacket> drained;
+        drained.reserve(externalHeldPackets_.size());
+        while (!externalHeldPackets_.empty()) {
+            drained.push_back(std::move(externalHeldPackets_.front()));
+            externalHeldPackets_.pop_front();
+        }
+        return drained;
+    }
+
     bool startExternalIoWorkers() {
         {
             std::lock_guard<std::mutex> lock(externalIoMutex_);
@@ -3041,6 +3073,8 @@ class VideoEncoder::Impl {
             externalInputQueue_.clear();
             externalReusableInputBuffers_.clear();
             externalPendingOutputPts_.clear();
+            externalHeldPackets_.clear();
+            externalLastSubmittedIdentity_ = std::numeric_limits<int64_t>::min();
             externalOutputBuffer_.clear();
             externalPendingInputBytes_ = 0;
             externalFramesWritten_ = 0;
@@ -3702,6 +3736,73 @@ class VideoEncoder::Impl {
         return popExternalAnnexBPacket(output);
     }
 
+    // Parses what is already buffered, in order, and answers the call only with
+    // the packet whose identity this call can be answered with.
+    //
+    // Answering a call with a packet for some other frame was the whole defect:
+    // the caller believed the packet it got answered the identity it had just
+    // submitted, and it named an earlier frame. Packets that are not this
+    // call's answer are queued in externalHeldPackets_, in parse order - which
+    // is submission order - and the caller drains and sends them BEFORE the
+    // packet this call returned, so the stream is still exactly the submitted
+    // frames, in order, once each.
+    //
+    // WHICH identity is the answer depends on the framing, and the difference is
+    // one call of depth:
+    //   IVF (AV1, VP9) - length delimited, so the child can cut and hand over
+    //     the frame this call submitted. The target is that frame's identity.
+    //   Annex-B (H.264, H.265) - an access unit ends where the next one begins,
+    //     so THIS call's frame is what closes the previous access unit: the
+    //     packet that becomes available is the one for the frame submitted on
+    //     the previous accepted call. The target is that identity, not this
+    //     call's. Answering with whatever happened to parse instead answers
+    //     with the frame before that whenever the child lags one frame, and
+    //     that is a second call of permanent depth on top of the AUD rule's
+    //     one.
+    // Waiting for the target is the caller's bounded wait loop; this function
+    // only reports whether it is here yet. It never answers with another
+    // frame's packet.
+    // Caller must hold externalIoMutex_.
+    bool popExternalPacketForIdentity(int64_t submittedIdentity,
+                                      int64_t previousSubmittedIdentity,
+                                      EncodedPacket &output) {
+        constexpr std::size_t kMaxHeldExternalPackets = 64;
+        constexpr int kMaxParsesPerCall = 2;
+        const int64_t expectedIdentity =
+            externalOutputFormat_ == ExternalOutputFormat::Ivf
+                ? submittedIdentity
+                : previousSubmittedIdentity;
+        for (int parsed = 0; parsed < kMaxParsesPerCall; ++parsed) {
+            EncodedPacket candidate;
+            if (!popExternalPacket(candidate)) {
+                break;
+            }
+            if (candidate.sourceTimestamp == expectedIdentity) {
+                // The frame's own packet on IVF, the previous access unit's on
+                // Annex-B: the only packet that need not be queued.
+                output = std::move(candidate);
+                return true;
+            }
+            externalHeldPackets_.push_back(std::move(candidate));
+            if (externalHeldPackets_.size() > kMaxHeldExternalPackets) {
+                externalHeldPackets_.pop_front();
+                ++externalHeldPacketDrops_;
+                if (ingestDiag_) {
+                    // On the diagnostic as well as in the log below: whether
+                    // this cap is ever reached is a property of the run, and a
+                    // warn line alone cannot answer it for a window.
+                    ingestDiag_->recordExternalHeldDrop();
+                }
+                if (externalHeldPacketDrops_ == 1 || (externalHeldPacketDrops_ % 300) == 0) {
+                    spdlog::warn(
+                        "[FFmpegEncoder] Held FFmpeg packet ceiling reached; dropped the oldest held packet (dropped={})",
+                        externalHeldPacketDrops_);
+                }
+            }
+        }
+        return false;
+    }
+
     bool encodeExternalFfmpegNvenc(const CapturedFrame &input,
                                    EncodedPacket &output,
                                    int64_t sourceTimestamp) {
@@ -3796,12 +3897,34 @@ class VideoEncoder::Impl {
             return false;
         }
         externalFramesSubmitted_++;
+        // The identity this call can be answered with on the Annex-B paths: the
+        // access unit this frame closes belongs to the frame submitted on the
+        // previous accepted call, so that is the target for THIS call's wait.
+        // The member is then advanced to this call's own identity, which is the
+        // next call's target.
+        const int64_t previousSubmittedIdentity = externalLastSubmittedIdentity_;
+        externalLastSubmittedIdentity_ = sourceTimestamp;
 
         int waitBudgetMs = std::max(10, (3000 / std::max(1, config_.frameRate)));
-        // The first live access unit needs the following frame's AUD to close
-        // it. Preparation has already proved this process healthy: waiting
-        // here only delays admission of that next fresh input.
+        // The first live access unit cannot be closed by this call's frame: an
+        // Annex-B access unit ends where the next one begins. The budget is
+        // therefore zero - do not wait - but the parse below still has to run:
+        // it is what crosses the prepared handover boundary, and while
+        // handoverFirstLivePacket_ is true it is the ONLY parse, because the
+        // wait loop's body never executes. Preparation has already proved this
+        // process healthy: waiting here only delays admission of that next
+        // fresh input.
         if (handoverFirstLivePacket_) waitBudgetMs = 0;
+        // No previous identity means no Annex-B access unit can be completed by
+        // this call, so there is nothing to wait for: the target identity cannot
+        // be matched. Waiting the budget here would delay the next submission by
+        // a whole interval at every stream start, and again after every pipeline
+        // recovery, to reach a conclusion already known. Parse once and fall
+        // through to the failure path instead.
+        if (externalOutputFormat_ == ExternalOutputFormat::AnnexB &&
+            previousSubmittedIdentity == std::numeric_limits<int64_t>::min()) {
+            waitBudgetMs = 0;
+        }
         if (config_.codec == VideoCodec::VP9) {
             waitBudgetMs = std::max(waitBudgetMs, std::max(100, (6000 / std::max(1, config_.frameRate))));
             if (!externalFirstPacketLogged_) {
@@ -3813,7 +3936,7 @@ class VideoEncoder::Impl {
             size_t observedOutputBytes = 0;
             {
                 std::lock_guard<std::mutex> lock(externalIoMutex_);
-                if (popExternalPacket(output)) {
+                if (popExternalPacketForIdentity(sourceTimestamp, previousSubmittedIdentity, output)) {
                     return true;
                 }
                 if (externalWriterFailed_ || externalReaderFailed_) {
@@ -3835,7 +3958,15 @@ class VideoEncoder::Impl {
         bool ioWorkerFailed = false;
         {
             std::lock_guard<std::mutex> lock(externalIoMutex_);
-            if (popExternalPacket(output)) {
+            // One parse attempt regardless of the budget: a zero budget means
+            // "do not wait for this frame's packet", not "do not parse". The
+            // parse answers only with the call's own target identity now, so it
+            // cannot answer with an older frame's packet, and it is what clears
+            // handoverFirstLivePacket_ at the prepared handover boundary.
+            // Skipping it there left the flag set for the rest of the run, which
+            // kept every later call's budget at zero - the external path stalled
+            // permanently in any run that primed the handover.
+            if (popExternalPacketForIdentity(sourceTimestamp, previousSubmittedIdentity, output)) {
                 return true;
             }
             if (externalWriterFailed_ || externalReaderFailed_) {
@@ -4328,8 +4459,16 @@ class VideoEncoder::Impl {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
         for (int i = 0; externalProbe ? std::chrono::steady_clock::now() < deadline
                                     : i < kMaxProbeFrames; ++i) {
-            if (encode(probeFrame, probePacket, probeFrame.timestamp) &&
-                !probePacket.data.empty()) {
+            const bool probeProduced =
+                encode(probeFrame, probePacket, probeFrame.timestamp) &&
+                !probePacket.data.empty();
+            // Every probe frame carries timestamp 0, so a probe packet that
+            // does not match this call's identity cannot be told from a later
+            // one and is held rather than returned. Draining is what makes the
+            // probe see it: with no drain the probe would wait out its whole
+            // deadline while packets sat one call away.
+            const std::vector<EncodedPacket> probeDrained = takePendingPackets();
+            if (probeProduced || !probeDrained.empty()) {
                 spdlog::info("[VideoEncoder] Warm-up probe produced encoded data on frame {}", i + 1);
                 return true;
             }
@@ -5233,6 +5372,21 @@ class VideoEncoder::Impl {
     std::deque<std::vector<uint8_t>> externalInputQueue_;
     std::deque<std::vector<uint8_t>> externalReusableInputBuffers_;
     detail::BoundedSourceTimestampQueue externalPendingOutputPts_{16};
+    // Packets the external path parsed but that do not belong to the frame the
+    // current call submitted. Ordered as parsed, which is submission order.
+    // Bounded so a caller that stops draining - or an encoder that runs far
+    // ahead - cannot grow memory without limit; `externalHeldPacketDrops_`
+    // counts what the bound discarded.
+    std::deque<EncodedPacket> externalHeldPackets_;
+    uint64_t externalHeldPacketDrops_ = 0;
+    // The identity submitted by the most recent call the external child
+    // accepted. On the Annex-B paths the frame a call submits is what closes the
+    // PREVIOUS access unit, so this - not the submitted identity - is the
+    // identity that call's packet can carry. INT64_MIN means no live frame has
+    // been submitted yet, which the priming identities also use and the handover
+    // prefix filter drops. Written only by the encode thread; reset where the
+    // identity pipeline is reset.
+    int64_t externalLastSubmittedIdentity_ = std::numeric_limits<int64_t>::min();
     std::deque<std::pair<LONGLONG, int64_t>> mfPendingSourceTimestamps_;
     std::thread externalWriterThread_;
     std::thread externalReaderThread_;
@@ -5274,6 +5428,7 @@ class VideoEncoder::Impl {
     std::string activeInputFormatName() const { return "unavailable"; }
     bool isHardwareEncoder() const { return false; }
     EncodeFailureKind lastEncodeFailureKind() const { return EncodeFailureKind::Unsupported; }
+    std::vector<EncodedPacket> takePendingPackets() { return {}; }
 };
 #endif
 
@@ -5598,6 +5753,10 @@ bool VideoEncoder::encodeWithSourceTimestamp(const CapturedFrame &frame,
         packetCallback_(packet);
     }
     return ok;
+}
+
+std::vector<EncodedPacket> VideoEncoder::takePendingPackets() {
+    return impl_->takePendingPackets();
 }
 
 void VideoEncoder::setBitrate(int kbps) {

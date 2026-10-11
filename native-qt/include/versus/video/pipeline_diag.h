@@ -469,6 +469,18 @@ class PipelineDiag {
         ingestStalled_.fetch_add(1, std::memory_order_relaxed);
     }
 
+    // The external path's held-packet cap discarded a packet. Non-zero means the
+    // caller is not draining the batch-return list as fast as the parser fills
+    // it, and frames are being lost at the cap; zero is the intended reading and
+    // says the cap was never reached in this window. Counted beside the ingest
+    // counters because a cap drop is an ingest-side loss, not a send failure.
+    void recordExternalHeldDrop() {
+        if (!enabled()) {
+            return;
+        }
+        externalHeldPacketDrops_.fetch_add(1, std::memory_order_relaxed);
+    }
+
     // Queue depth high-water, in frames and in bytes. Sampled where a frame is
     // enqueued, because that is the only point at which the queue grows.
     void recordQueueDepth(std::size_t frames, std::size_t bytes) {
@@ -714,6 +726,11 @@ class PipelineDiag {
         line += " backpressureBytes=" +
                 std::to_string(ingestBackpressureBytes_.load(std::memory_order_relaxed));
         line += " stalled=" + std::to_string(ingestStalled_.load(std::memory_order_relaxed));
+        // Held FFmpeg packets the external path's cap discarded. Zero is the
+        // intended reading and means the cap was never reached; anything else
+        // means the drain is not keeping up and frames were lost there.
+        line += " heldPacketDrops=" +
+                std::to_string(externalHeldPacketDrops_.load(std::memory_order_relaxed));
         line += " queueHighWaterFrames=" +
                 std::to_string(queueDepthHighWaterFrames_.load(std::memory_order_relaxed));
         line += " queueHighWaterBytes=" +
@@ -865,6 +882,7 @@ class PipelineDiag {
         ingestBackpressureFrames_.exchange(0, std::memory_order_relaxed);
         ingestBackpressureBytes_.exchange(0, std::memory_order_relaxed);
         ingestStalled_.exchange(0, std::memory_order_relaxed);
+        externalHeldPacketDrops_.exchange(0, std::memory_order_relaxed);
         queueDepthHighWaterFrames_.exchange(0, std::memory_order_relaxed);
         queueDepthHighWaterBytes_.exchange(0, std::memory_order_relaxed);
         writerBytesTotal_.exchange(0, std::memory_order_relaxed);
@@ -942,6 +960,7 @@ class PipelineDiag {
     mutable std::atomic<unsigned> ingestBackpressureFrames_{0};
     mutable std::atomic<unsigned> ingestBackpressureBytes_{0};
     mutable std::atomic<unsigned> ingestStalled_{0};
+    mutable std::atomic<unsigned> externalHeldPacketDrops_{0};
     mutable std::atomic<std::size_t> queueDepthHighWaterFrames_{0};
     mutable std::atomic<std::size_t> queueDepthHighWaterBytes_{0};
     mutable std::atomic<int64_t> writerBytesTotal_{0};
