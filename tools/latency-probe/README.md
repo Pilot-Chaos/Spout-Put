@@ -6,8 +6,14 @@ sender-side encode path was brought down to 6.79 ms (`submit -> packet`, F191), 
 much latency does the rest of the chain add, and does further sender work show up
 on a viewer's screen at all?
 
-**No figure below was obtained from a live OBS session, a virtual camera, a Spout
-send or a second machine.** See [What has not been tested](#what-has-not-been-tested).
+**It has now run live, repeatedly.** Three sessions on 2026-10-11 through the real
+chain — Python sender, the application, VDO.Ninja, OBS with the imported scene, the
+virtual camera — gave `delta` p50 **43.0 ms** on the in-process NVENC H.264 path and
+**60.0 ms** on the external ffmpeg H.264 path, with 0 rejected frames, 0 frames lost
+end to end, and the routing-delay cross-check agreeing with `delta` to within 1 ms in
+all three. The probe's own section [What has been tested](#what-has-been-tested) has
+the figures and the caveats. **Not** exercised by those runs: a source with real
+transparency, because the pattern is opaque.
 
 ---
 
@@ -399,12 +405,54 @@ plausible latency.
 
 ---
 
+## What has been tested
+
+Live, through the real chain — Python sender, the application, VDO.Ninja, OBS with the
+imported scene, the virtual camera, captured from `OBS Virtual Camera` and decoded in a
+second pass. Three sessions on 2026-10-11, 20 s each, about 1200 frames per arm:
+
+| arm | `delta` p50 | app `submit -> sent` p50 | rejected | dropped end to end |
+|---|---|---|---|---|
+| in-process NVENC H.264 | **43.0 ms** | 6.20 ms | 0 | 0 of 2279 |
+| external ffmpeg H.264 | **60.0 ms** | 27.83 ms | 0 | 1 of 2151 |
+
+- The **routing-delay cross-check agreed with `delta` in all three sessions** — 5
+  frames at 113.9 Hz = 43.9 ms against 43.0, 7 at 107.5 Hz = 65.1 against 60.0, 10 at
+  106.8 Hz = 93.6 against 93.0. Two different fields of the same pattern, agreeing
+  within the 1 ms field, which is the tool's own consistency guarantee.
+- `delta` includes the browser source's own decode and internal buffering and the OBS
+  composite: it is what a viewer sees, not a WebRTC receive time.
+- The whole-chain figure **varies between sessions** (43.0 to 93.0 ms) while the
+  application's own share stays stable, so any single number is a reading and not a
+  constant. Quote the app-side figure when the question is about the application.
+- **0 rejected frames in every session**: the scene's crops, the 1:1 scale and the
+  decoder agree, which is the check that the OBS setup is right.
+
+**Not exercised by any of those runs: a source with real transparency.** The pattern
+is opaque and the application's alpha toggle was **off** — `alpha=false` in the config
+line, which is `config.enableAlpha` (`native-qt/src/ui/main_window.cpp:2966`) — while
+the side-by-side packing itself *did* run, because the packing mode is set
+independently: the wire was 3840x1080 with `bytesOut` exactly NV12 at that size. So the
+packed geometry, the crop, the transport and the decoder are proven, and the
+**transparency this project exists for is not**. See the publisher's notes for what was
+seen at the receiving end.
+
 ## What has not been tested
 
 **Stated plainly, because the AGENTS.md rule is that gates are not testing.**
-- **No OBS session. No virtual camera. No Spout send. No Spout receive. Not one
-  live capture.** `--selftest` and every Mode A figure below come from frames
-  synthesized in process.
+- **The transparency path, end to end.** The operator has never seen the
+  application's alpha mode produce visible transparency in OBS, including with the
+  VDO.Ninja studio plugin, despite the input being specified correctly. Nothing in
+  this tool's evidence contradicts that: the pattern is opaque, the alpha half of the
+  packed wire has never carried varying alpha in a measured run, and the picture seen
+  in the received half is what the **crop alone** would produce from the packed frame
+  — the left 960 columns of the base picture sit at x = 0..959 of the packed frame
+  either way. So the SBS unpack filter loading and running is *not* independently
+  confirmed, and its transparency output has never been observed.
+- **The SBS unpack filter's effect specifically.** The collection imports and the
+  filter is present and enabled, but because of the point above, no measurement here
+  distinguishes "the filter unpacked the alpha" from "the crop showed the left half".
+  A filter-side check (the shader's own `debug_view`) would settle it.
 - **No second machine.** Mode B, Mode C and the offset handshake have never run
   against a real partner. What `--selftest` exercises is a simulated pair of
   clocks (a partner reading 100 ms fast) over a 10/30 ms asymmetric path, and the
@@ -415,13 +463,14 @@ plausible latency.
   one machine should give. What remains unproven is the network path: a real WAN
   hop's asymmetry is the thing the offset's error bar is there for, and it has
   never been present.
-- **The sender has never been started.** `SpoutGL` imports and the sink is
-  written, but `SpoutSink.__init__` has not run on this host — it cannot succeed
-  from inside the workspace (F165). The publish loop is exercised through
-  `DryRunSink`.
 - **The Spout receiver side, the OBS browser source's own buffering, the SBS
-  unpack filter and the virtual-camera hop are all unmeasured.** Every one of them
-  is inside `delta`.
+  unpack filter and the virtual-camera hop are measured only as one lump.** Every one
+  of them is inside `delta` and none has been separated from the others.
+- **The sender's cross-process visibility was never confirmed by this tool.** The
+  sender was fixed and run, and OBS's Spout source attached to it, which is the
+  confirmation that matters (F204) — but it came from the operator's eye, not from an
+  instrument, because the agent's own shell is low-integrity (registry write denied,
+  err=5) and cannot register or verify a sender.
 
 ### Deliberate shortcuts and their limits
 

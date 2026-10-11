@@ -234,6 +234,8 @@ class ModeAResult:
                 "counter_recv_last": self.samples[-1].counter_recv,
                 "reference_span": self.reference_span(),
                 "received_span": self.received_span(),
+                "published_rate_hz": (round(self.reference_span() / self.capture_seconds, 1)
+                                      if self.capture_seconds else None),
                 "dropped_total": self.counter_drops(),
                 "repeated_frame_steps": self.repeated_frame_steps(),
                 "cadence_frames_per_step": cadence,
@@ -243,7 +245,11 @@ class ModeAResult:
                         "received path. Both spans are summed step by step, so a "
                         "full 16-bit wrap cannot cancel one. A zero gap is a "
                         "repeated frame OR a receiver that has fallen behind; the "
-                        "counter cannot tell those apart.",
+                        "counter cannot tell those apart. published_rate_hz is the "
+                        "rate the reference source was actually published at over the "
+                        "capture, which is what makes routing_delay_frames convertible "
+                        "to ms, and what the four-steps-per-frame ramp assumption "
+                        "depends on - the sender's --fps is a target it need not reach.",
             },
             "duplicate_rate": round(self.repeated_frame_steps() / len(path), 4) if path else 0.0,
             "duplicate_captures": self.duplicate_captures,
@@ -251,7 +257,6 @@ class ModeAResult:
             "reject_reasons": dict(sorted(self.reject_reasons.items())),
             "frames_read": self.frames_read,
             "frames_null": self.frames_null,
-            "seconds": round(self.seconds, 3),
             "capture_seconds": round(self.capture_seconds, 3),
             "decode_seconds": round(self.decode_seconds, 3),
             "capture_rate_hz": (round(self.capture_rate_hz, 2)

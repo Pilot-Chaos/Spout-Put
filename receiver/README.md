@@ -14,13 +14,23 @@ here, including why the dual-track path was set aside.
 
 | Side | State |
 | --- | --- |
-| Receiver (this folder) | Shader written; **not yet validated end-to-end against a live packed stream** (see the publisher's Task 10 workflow) |
+| Receiver (this folder) | Shader written and loaded by OBS without error, but **transparency has never been observed at the receiving end** — see below |
 | Publisher (`native-qt`) | **Implemented** — `Alpha Packing` in the advanced settings (`video/alphaPacking`) or `--alpha-packing=side-by-side-horizontal` on the command line |
 
-The publisher side now packs the frame, so the geometry and the straight-alpha contract below are
-what the app actually writes. The shader itself has not been run against a live packed stream in
-OBS: treat the shader's visual behaviour as unverified until that pass is done, and the wire format
-as implemented.
+The publisher side packs the frame, so the geometry and the straight-alpha contract
+below are what the app actually writes — a measured run had the wire at 3840x1080 with
+`bytesOut` exactly NV12 at that size. **What has never been demonstrated is the
+transparency itself:** the operator has not once seen the application's alpha mode
+produce a transparent result in OBS, including by the route some documentation suggests
+with the VDO.Ninja studio plugin, with the input specified correctly. Treat the whole
+receiving-side story — that the SBS unpack filter restores alpha — as **designed but
+unproven**. Note in particular what the probe's runs do and do not show: the received
+half of the scene displayed the picture correctly, but **the crop alone would produce
+that same picture** (the left 960 columns of the base frame sit at x = 0..959 of the
+packed frame, filtered or not), so those runs prove the crop, the transport and the
+decoder and prove nothing about the filter's output. A check that would: set the
+shader's `debug_view` to show the alpha it derives, on a source that actually has
+varying alpha.
 
 ## The wire convention
 

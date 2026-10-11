@@ -88,3 +88,11 @@ dev-resources/
 
 # Local research scratch
 /.research/
+
+# Agent working directories: review runs, handoff notes, the ACL-recovery helper, and
+# the SDD record (which already carries a `*` ignore of its own under sdd/). All local
+# by design - this branch is work in test and nothing here is meant to leave the machine.
+/.review/
+/.review-agy/
+/.dsh-acl-recovery/
+/.superpowers/
