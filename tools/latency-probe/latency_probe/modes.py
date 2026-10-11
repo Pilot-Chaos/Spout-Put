@@ -270,9 +270,11 @@ class ModeAResult:
             ),
             "notes": [
                 "delta = reference instant - received instant, both decoded from one frame",
-                "delta folds the ramp's step in, so its resolution is the ramp step "
-                "and not the UTC field's 1 ms; above 1000 Hz the ramp is the finer "
-                "of the two",
+                "delta is the difference of the two decoded UTC millisecond fields, so "
+                "its resolution is 1 ms; the ramp phase is reported separately as a "
+                "sampling-phase diagnostic and is deliberately not folded in (a ramp "
+                "step is coarser than the field below 1000 Hz, and the sender derives "
+                "the phase from the same integer-millisecond instant it writes)",
                 "delta includes the browser source's own decode and internal buffering: "
                 "it is what OBS's browser source is showing, not bare WebRTC receiver latency",
                 "duplicate_captures counts stored frames that repeated the previous "
@@ -295,13 +297,14 @@ def _ramp_coverage(phases: List[int]) -> Dict[str, object]:
     return {
         "steps_seen": seen,
         "distinct": len(seen),
-        "sub_frame_resolution": (
-            "yes: the ramp visited every step, so a sample's ramp value "
-            "discriminates within the frame interval" if len(seen) == 4 else
-            f"NO: the ramp only ever showed {seen}. It is aliasing against the "
-            "publisher's frame grid, so the ramp adds no sub-frame resolution in "
-            "this run. Raise the publisher's rate above the app's sample rate, or "
-            "use a ramp rate that is not an integer multiple of the frame rate."
+        "ramp_resolution": (
+            "the ramp visited every step, so the phase discriminates within the frame "
+            "interval as a SAMPLING diagnostic. It does not enter delta, which is the "
+            "UTC field's difference at 1 ms" if len(seen) == 4 else
+            f"the ramp only ever showed {seen}. It is aliasing against the publisher's "
+            "frame grid, so the phase carries no within-interval information in this "
+            "run. Raise the publisher's rate above the app's sample rate, or use a ramp "
+            "rate that is not an integer multiple of the frame rate."
         ),
     }
 

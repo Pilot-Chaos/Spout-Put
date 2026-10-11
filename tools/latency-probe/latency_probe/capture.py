@@ -395,6 +395,13 @@ def capture_frames(source: VideoSource, duration_s: float,
     t0 = time.perf_counter()
     prev_mono: Optional[float] = None
     nulls = 0
+    # A live capture is never byte-identical twice: the pattern carries a counter and
+    # a ramp, so every frame differs. Identical frames therefore mean the source is
+    # not a live picture - measured: the OBS virtual camera serves its idle logo
+    # placeholder until it is started, and 1201 such frames were captured before this
+    # check existed, to be rejected 1201 times as "registration failed".
+    static_probe = 90
+    first_frame: Optional[np.ndarray] = None
     while True:
         if duration_s and time.perf_counter() - t0 >= duration_s:
             run.stop_reason = "duration reached"
@@ -433,6 +440,16 @@ def capture_frames(source: VideoSource, duration_s: float,
         if rec.since_prev_ms:
             run.interval_ms.append(rec.since_prev_ms)
         run.bytes_held += int(getattr(frame, "nbytes", 0))
+        if first_frame is None:
+            first_frame = frame
+        elif len(run.records) == static_probe and np.array_equal(frame, first_frame):
+            raise CaptureError(
+                f"the capture source served {static_probe} byte-identical frames: it is not "
+                "a live picture. If this is the OBS virtual camera, it is not started - OBS "
+                "serves a static logo placeholder until you click Start Virtual Camera. "
+                "Check that OBS is running, the virtual camera is on, and the scene showing "
+                "both halves is the one being output."
+            )
         if progress is not None:
             progress(len(run.records), run.frames_read)
     run.seconds = time.perf_counter() - t0
