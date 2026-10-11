@@ -2147,6 +2147,25 @@ void VersusApp::applySendPacingToPeerConfig(webrtc::PeerConfig &config,
     config.sendPacingMaxQueueMs = sendPacingMaxQueueMs_.load(std::memory_order_relaxed);
 }
 
+bool VersusApp::advertisesAudioSection() const {
+    const LifecycleStateSnapshot lifecycleState = lifecycleStateSnapshot();
+    // The same question sendPeerAudioOptions() asks before it offers a source:
+    // there is audio to publish only when a source is selected or the microphone
+    // is on. A reserved audio section is sticky once negotiated, so this is the
+    // one answer every media-section decision reads.
+    return lifecycleState.audioSourceMode != AudioSourceMode::None ||
+           lifecycleState.includeMicrophone;
+}
+
+void VersusApp::applyInitialMediaSectionsToPeerConfig(webrtc::PeerConfig &config) const {
+    // Video always reserves its section, so VDO.Ninja room/slot mode can attach
+    // the stream without a second negotiation. Audio reserves one only when
+    // there is something to send; otherwise a viewer lists a track that never
+    // carries a packet.
+    config.initialVideo = true;
+    config.initialAudio = advertisesAudioSection();
+}
+
 void VersusApp::pushSendPacingToPeers(const video::EncoderConfig &encoderConfig) {
     // The request is read here rather than passed in, so a caller cannot push a
     // stale copy of it; the rate is derived from the configuration the caller
@@ -3715,8 +3734,9 @@ void VersusApp::setupSignalingCallbacks() {
         peerConfig.enableDataChannel = true;
         // Include media m-lines in the first offer so VDO.Ninja room/slot mode
         // does not need a second negotiation before it can attach the stream.
-        peerConfig.initialVideo = true;
-        peerConfig.initialAudio = true;
+        // Audio follows the local source: a reserved audio section is sticky
+        // once negotiated, so a silent publisher must not reserve one.
+        applyInitialMediaSectionsToPeerConfig(peerConfig);
         // Reserve the optional alpha transceiver in the first offer. Adding it
         // behind an already-negotiated data m-line and then rebuilding a fresh
         // libdatachannel transport would reorder the m-lines on ICE recovery.
@@ -10041,7 +10061,8 @@ bool VersusApp::sendPeerOffer(const std::shared_ptr<PeerSession> &peer, const ch
             // recovery cannot substitute a later process-wide server list.
             peer->disconnectedSinceMs.store(steadyNowMs(), std::memory_order_relaxed);
             const bool wantVideo = peer->videoEnabled.load(std::memory_order_relaxed);
-            const bool wantAudio = peer->audioEnabled.load(std::memory_order_relaxed);
+            const bool wantAudio = peer->audioEnabled.load(std::memory_order_relaxed) &&
+                advertisesAudioSection();
             const VideoStateSnapshot videoState = videoStateSnapshot();
             // Preserve the reserved alpha transceiver on every transport
             // generation, but only activate it for an opted-in receiver.
@@ -10631,7 +10652,8 @@ void VersusApp::applyPeerMediaPlan(const std::shared_ptr<PeerSession> &peer, con
 
     const bool initReceived = peer->initReceived.load(std::memory_order_relaxed);
     const bool wantVideo = initReceived && peer->videoEnabled.load(std::memory_order_relaxed);
-    const bool wantAudio = initReceived && peer->audioEnabled.load(std::memory_order_relaxed);
+    const bool wantAudio = initReceived && peer->audioEnabled.load(std::memory_order_relaxed) &&
+        advertisesAudioSection();
     const VideoStateSnapshot videoState = videoStateSnapshot();
     const bool wantAlpha = wantVideo &&
         usesVp9AlphaTrack(videoState.config) &&

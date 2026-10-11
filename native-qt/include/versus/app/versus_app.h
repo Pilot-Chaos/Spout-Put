@@ -308,6 +308,16 @@ class VersusApp {
     // also reachable without a live signaling session.
     void applySendPacingToPeerConfig(webrtc::PeerConfig &config,
                                      const video::EncoderConfig &encoderConfig) const;
+    // Whether a transport reserves an audio section: only when a local audio
+    // source is configured. A viewer of a silent publisher otherwise lists an
+    // audio track that never carries a packet. Every path that decides the audio
+    // section reads this one answer, and it is a function so it is reachable
+    // without a live signaling session.
+    bool advertisesAudioSection() const;
+    // The initial media sections of a new peer's PeerConfig. Video always
+    // reserves its section so VDO.Ninja room/slot mode can attach the stream
+    // without a second negotiation; audio follows advertisesAudioSection().
+    void applyInitialMediaSectionsToPeerConfig(webrtc::PeerConfig &config) const;
     // Tell every peer that already has a client the stored request and the rate
     // `encoderConfig` implies. The app's only call into
     // WebRtcClient::setSendPacingEnabled: the toggle and every later

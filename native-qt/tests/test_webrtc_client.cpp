@@ -370,6 +370,14 @@ class VersusAppTestAccess {
         return app.videoConfig_;
     }
 
+    // The production derivation a new peer's PeerConfig goes through. The
+    // signaling handler that builds the config is not reachable from a unit test,
+    // so this seam is what keeps the media-section decision itself testable.
+    static void applyInitialMediaSectionsToPeerConfig(VersusApp &app,
+                                                      webrtc::PeerConfig &config) {
+        app.applyInitialMediaSectionsToPeerConfig(config);
+    }
+
     static bool tryPeerOperationWhileHoldingVideoSend(
         VersusApp &app,
         const OpaquePeer &opaque,
@@ -963,6 +971,7 @@ class TestWebRtcClient : public QObject {
     void testRelayModeRequiresTurnServer();
     void testRemoteCandidateQueuesBeforeRemoteDescription();
     void testInitialOfferCompletesPromptlyAfterBootstrapTracks();
+    void testAudioSectionIsAdvertisedOnlyWithALocalAudioSource();
     void testVp9AlphaOfferUsesPluginDualTrackContract();
     void testAlphaMlineOrderSurvivesResetAndCodecFallback();
     void testReservedAlphaIsInactiveUntilCapability();
@@ -1362,6 +1371,35 @@ void TestWebRtcClient::testInitialOfferCompletesPromptlyAfterBootstrapTracks() {
                             .arg(elapsedMs)));
 
     client.shutdown();
+}
+
+void TestWebRtcClient::testAudioSectionIsAdvertisedOnlyWithALocalAudioSource() {
+    using Access = versus::app::VersusAppTestAccess;
+    versus::app::VersusApp app;
+    QVERIFY(app.initialize());
+
+    // The flag a viewer's audio track list is built from. It must follow the
+    // local audio source, not the viewer's request.
+    versus::webrtc::PeerConfig config;
+    app.setAudioSourceMode(versus::app::AudioSourceMode::None);
+    app.setIncludeMicrophone(false);
+    Access::applyInitialMediaSectionsToPeerConfig(app, config);
+    QVERIFY2(!config.initialAudio,
+             "No local audio source is configured, yet the offer still reserves an audio section");
+    QVERIFY2(config.initialVideo, "Video must stay in the first offer");
+
+    config = versus::webrtc::PeerConfig{};
+    app.setAudioSourceMode(versus::app::AudioSourceMode::DefaultOutput);
+    Access::applyInitialMediaSectionsToPeerConfig(app, config);
+    QVERIFY2(config.initialAudio, "A configured output source must advertise audio");
+
+    config = versus::webrtc::PeerConfig{};
+    app.setAudioSourceMode(versus::app::AudioSourceMode::None);
+    app.setIncludeMicrophone(true);
+    Access::applyInitialMediaSectionsToPeerConfig(app, config);
+    QVERIFY2(config.initialAudio, "A microphone-only configuration must advertise audio");
+
+    app.shutdown();
 }
 
 void TestWebRtcClient::testVp9AlphaOfferUsesPluginDualTrackContract() {
