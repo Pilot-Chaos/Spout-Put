@@ -85,8 +85,7 @@ The Windows installer adds an inbound UDP firewall rule for its installed execut
 plugin** — it carries alpha through an ordinary decoder, so any viewer can receive it. It needs no
 `ffmpeg.exe` and no dual-track VP9. Unpacking is done at the receiving end by an OBS shader filter,
 `receiver/sbs-alpha-unpack.shader`, which requires the third-party `obs-shaderfilter` plugin in the
-receiving OBS; `receiver/sbs-mirror.shader` is an optional second shader filter that mirrors the
-unpacked image horizontally. `receiver/README.md` has the wire convention and the OBS setup steps.
+receiving OBS; `receiver/README.md` has the wire convention and the OBS setup steps.
 
 - **It is a global publish mode, not a per-viewer setting.** One encoded frame is fanned out to
   every HQ viewer, so each of them receives the packed frame — a 1920x1080 source is encoded as
