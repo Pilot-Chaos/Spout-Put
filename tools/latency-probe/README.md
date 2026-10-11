@@ -88,25 +88,36 @@ except numpy and opencv-python.
 
 The OBS side of that capture — both sources, their crops and the SBS unpack filter — is an importable scene collection: see [receiver/obs/README.md](../../receiver/obs/README.md).
 
-### The sender must run from outside this workspace
+### The sender must run from outside this workspace, in a normal terminal
 
-The workspace tree carries a **Low mandatory label**, and Spout's sender registry
-is denied from it (recorded as **F165**). A sender started from inside the tree is
-invisible to every receiver on the machine, including the application.
+The workspace tree carries a **Low mandatory label**, and Spout's sender registry is
+denied from it (recorded as **F165**). Measured, so the mechanism is not a guess: a
+process in this tree's context runs at integrity RID 4096 (low) and
+`OpenFileMapping(ALL)` on the sender registry fails with **err=5** while a read-only
+open succeeds. A sender that cannot write the registry is invisible to every receiver
+on the machine, including the application. So both of these matter:
 
-Run the sender from a directory outside the workspace — for example
-`C:\Users\<you>\Desktop\bin\`:
+- the **working directory** must be outside the tree, and
+- the **terminal** must be a normal one (the desktop's own). A shell that inherits the
+  low label — anything the agent harness starts, for instance — cannot register a
+  sender even from outside the tree.
+
+`-m latency_probe` does **not** resolve from another directory on its own: the package
+is not installed into the venv, so `PYTHONPATH` has to point at it. Measured: without
+it, `No module named latency_probe`.
 
 ```powershell
-cd C:\Users\Pilot_Chaos\Desktop\bin
+cd C:\Users\<you>\Desktop\bin
+$env:PYTHONPATH = "D:\Projects\quick-heisenberg\Pilot-Gamecapture\tools\latency-probe"
 D:\Projects\quick-heisenberg\Pilot-Gamecapture\tools\latency-probe\.venv\Scripts\python.exe `
-    -m latency_probe sender --name latency-probe --seconds 600 --fps 240 --ramp-hz 240
+    -m latency_probe sender --name latency-probe --canvas 1920x1080 `
+    --seconds 600 --fps 240 --ramp-hz 240
 ```
 
-`-m latency_probe` resolves because the venv is used by its full path; add
-`--canvas 1920x1080` to publish the base frame the app would pack instead of the
-bare 960x540 block. The interpreter and the package may live inside the workspace —
-only the **process working directory** must be outside it.
+`--canvas 1920x1080` publishes the base frame the application would pack; without it
+the sender publishes the bare 960x540 block and the scene's crops — which are built
+for the base frame — are wrong. The interpreter and the package may live inside the
+workspace: only the process context and its working directory must not.
 
 ---
 

@@ -190,30 +190,49 @@ class SpoutSink:
 
     def __init__(self, name: str, width: int, height: int):
         try:
-            from SpoutGL import SpoutGL  # type: ignore
+            from SpoutGL import SpoutSender  # type: ignore
         except ImportError as exc:  # pragma: no cover - depends on host
             raise SenderError(
                 "SpoutGL is not installed. Install with: pip install SpoutGL PyOpenGL"
             ) from exc
-        self._spout = SpoutGL()
+        # SpoutGL 0.1.1 exposes SpoutSender, not SpoutGL, and has no createSender():
+        # the sender appears with the first sendImage, which returns False when Spout
+        # refuses. createOpenGL() is required first - measured on this host: without
+        # it sendImage raises "Unknown GL format" for every format value, including a
+        # valid one, which reads like a format problem and is not.
+        self._spout = SpoutSender()
         self._spout.setSenderName(name)
-        if not self._spout.createSender(name, width, height):
+        if not self._spout.createOpenGL():
             raise SenderError(
-                f"Spout refused to create sender {name!r} at {width}x{height}. "
-                "If this process is running from inside the workspace tree, that is "
-                "why: the workspace carries a Low mandatory label and Spout's sender "
-                "registry is denied from it (F165). Run from outside the workspace."
+                f"Spout could not create a GL context for sender {name!r}. Spout's "
+                "sender registry is denied to a process running from inside the "
+                "workspace tree, which carries a Low mandatory label (F165). Run this "
+                "from outside the workspace."
             )
         self.name = name
         self.width = width
         self.height = height
         self.sent = 0
 
+    # GL_BGRA_EXT. The canvas is BGRA, and the binding validates the value against a
+    # known set - 0 is rejected with "Unknown GL format". It also takes a buffer
+    # object rather than a pointer: a ctypes c_void_p is rejected with "Buffer not
+    # large enough", which reads like a size problem and is not.
+    _GL_BGRA_EXT = 0x80E1
+
     def __call__(self, frame_bgra: np.ndarray) -> None:
-        self._spout.sendImage(
-            frame_bgra.ctypes.data_as(ctypes.c_void_p),
-            frame_bgra.shape[1], frame_bgra.shape[0], 0, False, 0,
+        ok = self._spout.sendImage(
+            frame_bgra,
+            frame_bgra.shape[1], frame_bgra.shape[0], self._GL_BGRA_EXT, False, 0,
         )
+        if not ok:
+            raise SenderError(
+                f"Spout refused to publish as {self.name!r} at {self.width}x{self.height} "
+                f"(frame {self.sent}). If this process is running from inside the "
+                "workspace tree, that is why: the workspace carries a Low mandatory "
+                "label and Spout's sender registry is denied from it (F165). Run from "
+                "outside the workspace, and give the interpreter a path outside it too."
+            )
         self.sent += 1
 
     def close(self) -> None:
