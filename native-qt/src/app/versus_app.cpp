@@ -7675,6 +7675,13 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
         }
     }
 
+    // Everything `primaryPtsSentThisCall` holds so far was counted packet by
+    // packet inside the loop above. The alpha pairer and the LQ branch below
+    // push their own primary PTS values, and those are still owed one count -
+    // but only those: counting the whole vector again at the end of the call
+    // counted every HQ packet twice.
+    const std::size_t primaryPtsCountedPerPacket = primaryPtsSentThisCall.size();
+
     // The ninja-plugin consumes alpha by RTP timestamp at primary decode time.
     // Queue alpha first, then the exact matching primary, while holding the
     // peer operation lock so a transport reset cannot split the pair.
@@ -7915,19 +7922,19 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
                         std::chrono::steady_clock::now() - sendStart)
                         .count();
 
-    if (sentAny) {
-        std::sort(primaryPtsSentThisCall.begin(), primaryPtsSentThisCall.end());
+    if (primaryPtsSentThisCall.size() > primaryPtsCountedPerPacket) {
+        // The tail only: the alpha-primary and LQ PTS values. Distinct source
+        // frames that reached at least one peer there, after the dedupe. This is
+        // a frame-count, not a per-peer figure: it counts a frame once however
+        // many viewers received it, so no divisor makes it per-peer.
+        std::sort(primaryPtsSentThisCall.begin() + primaryPtsCountedPerPacket,
+                  primaryPtsSentThisCall.end());
         primaryPtsSentThisCall.erase(
-            std::unique(primaryPtsSentThisCall.begin(), primaryPtsSentThisCall.end()),
+            std::unique(primaryPtsSentThisCall.begin() + primaryPtsCountedPerPacket,
+                        primaryPtsSentThisCall.end()),
             primaryPtsSentThisCall.end());
-        // Distinct source frames that reached at least one peer this call, after
-        // the dedupe above. This is a frame-count-per-call, not a per-peer
-        // figure: it counts a frame once however many viewers received it, so no
-        // divisor makes it per-peer.
-        const std::size_t distinctPrimaryFrames =
-            std::max<std::size_t>(1, primaryPtsSentThisCall.size());
         primaryFramesDeliveredToPeers_.fetch_add(
-            distinctPrimaryFrames,
+            primaryPtsSentThisCall.size() - primaryPtsCountedPerPacket,
             std::memory_order_relaxed);
     }
 
