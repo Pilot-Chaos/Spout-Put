@@ -457,8 +457,21 @@ bool SpoutCapture::startCapture(const std::string &senderName, int, int, int fps
             // texture route publishes the sender's pixels on the packer's device
             // and no host bytes at all; the pixel route is the one every build
             // before this used, and stays the fallback.
+            //
+            // The texture route copies the sender's texture 1:1, so the frame
+            // carries the sender's own format, and the packer reads BGRA
+            // textures only. A sender publishing anything else (Warudo publishes
+            // DXGI_FORMAT_R8G8B8A8_UNORM) must take the pixel route, which is
+            // where its conversion happens: Spout's staging copy, asked for
+            // BGRA. Taking the texture route there hands the packer a texture it
+            // refuses, and that is a dropped frame, not a fallback.
+            // shortcut: BGRA senders get the zero-copy route, every other sender
+            // the staging copy; teach the packer to swizzle when a non-BGRA
+            // sender needs zero-copy to hold the frame budget.
             const bool textureRoute = receiver && impl_->gpuReceiverReady &&
-                impl_->textureRouteAllowed && impl_->textureRouteAllowed();
+                impl_->textureRouteAllowed && impl_->textureRouteAllowed() &&
+                GpuAlphaPacker::acceptsSourceTextureFormat(
+                    static_cast<DXGI_FORMAT>(impl_->senderFormat));
 
             Microsoft::WRL::ComPtr<ID3D11Texture2D> receivedTexture;
             bool received = false;

@@ -196,6 +196,7 @@ class TestGpuAlphaPacker : public QObject {
     void testOutputIsNotTriviallyFlat();
     void testRefusesUnreadableFrameWithoutTouchingOutput();
     void testGpuTimingsAreMeasured();
+    void testAcceptsOnlyBgraSourceTextures();
 };
 
 void TestGpuAlphaPacker::testUnavailablePackerReturnsFalse() {
@@ -1143,6 +1144,19 @@ void TestGpuAlphaPacker::testScaledLetterboxPadIsTransparent() {
     // The chroma plane is shared by both halves and a pad pair is neutral either
     // way; this asserts the pad is black rather than merely transparent.
     QCOMPARE(int(fromGpu[colourChroma]), 128);
+}
+
+void TestGpuAlphaPacker::testAcceptsOnlyBgraSourceTextures() {
+    // The texture input paths read a source texture as BGRA, so the packer's own
+    // answer is what the capture gate asks before it copies a sender's texture
+    // 1:1. A sender publishing RGBA (Warudo: DXGI_FORMAT_R8G8B8A8_UNORM) must be
+    // told no, or it takes the texture route and every frame is dropped in the
+    // alpha classifier's readback instead of being converted on the pixel route.
+    QVERIFY(GpuAlphaPacker::acceptsSourceTextureFormat(DXGI_FORMAT_B8G8R8A8_UNORM));
+    QVERIFY(GpuAlphaPacker::acceptsSourceTextureFormat(DXGI_FORMAT_B8G8R8X8_UNORM));
+    QVERIFY(!GpuAlphaPacker::acceptsSourceTextureFormat(DXGI_FORMAT_R8G8B8A8_UNORM));
+    QVERIFY(!GpuAlphaPacker::acceptsSourceTextureFormat(DXGI_FORMAT_R10G10B10A2_UNORM));
+    QVERIFY(!GpuAlphaPacker::acceptsSourceTextureFormat(DXGI_FORMAT_UNKNOWN));
 }
 
 QTEST_MAIN(TestGpuAlphaPacker)

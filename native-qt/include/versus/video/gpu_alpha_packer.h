@@ -59,6 +59,16 @@ class GpuAlphaPacker {
     // caller's signal to use the fused CPU kernel instead.
     bool available() const { return ready_; }
 
+    // The source texture formats this packer can read: the BGRA pair. Every
+    // texture input path assumes that channel order - textureRowPitch, the
+    // resident view and the readback - so a producer of anything else must hand
+    // over host bytes instead. A caller that copies a foreign texture 1:1 (the
+    // Spout texture route, which inherits the sender's format) asks this before
+    // it copies, because the format cannot be converted after the fact.
+    static bool acceptsSourceTextureFormat(DXGI_FORMAT format) {
+        return format == DXGI_FORMAT_B8G8R8A8_UNORM || format == DXGI_FORMAT_B8G8R8X8_UNORM;
+    }
+
     // Packs `frame` (base-geometry BGRA, honouring frame.stride) into the packed
     // 2W x H NV12 frame in `nv12Out`.
     //

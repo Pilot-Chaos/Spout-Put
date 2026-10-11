@@ -737,7 +737,7 @@ bool GpuAlphaPacker::uploadPixels(const uint8_t *bgra,
 std::size_t GpuAlphaPacker::textureRowPitch(ID3D11Texture2D *source) {
     D3D11_TEXTURE2D_DESC desc{};
     source->GetDesc(&desc);
-    if (desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM && desc.Format != DXGI_FORMAT_B8G8R8X8_UNORM) {
+    if (!acceptsSourceTextureFormat(desc.Format)) {
         spdlog::warn("[GpuAlphaPacker] source texture format {} is not BGRA",
                      static_cast<unsigned>(desc.Format));
         return 0;
