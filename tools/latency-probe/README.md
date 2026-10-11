@@ -86,6 +86,8 @@ except numpy and opencv-python.
 & .\.venv\Scripts\python.exe -m latency_probe analyse --bundle cap.npz --json result.json
 ```
 
+The OBS side of that capture — both sources, their crops and the SBS unpack filter — is an importable scene collection: see [receiver/obs/README.md](../../receiver/obs/README.md).
+
 ### The sender must run from outside this workspace
 
 The workspace tree carries a **Low mandatory label**, and Spout's sender registry
