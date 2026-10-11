@@ -51,6 +51,26 @@ struct FramePhases {
     int64_t fuseUs = 0;
     int64_t encodeUs = 0;
     int64_t sendUs = 0;
+    // gpuPackUs: the GPU-side interval of the pack DISPATCH, from D3D11 timestamp
+    // queries. It is a SUB-INTERVAL of fuseUs and not an addition to it: fuseUs is
+    // the host wall time of the whole fused pass, which already contains the
+    // dispatch's execution. It is therefore NOT part of the residual check's
+    // phase sum - adding it there would count the same GPU time twice and make
+    // validate() flag a residual that is not there. It is reported beside the
+    // other phases because it is the one figure that separates the GPU's work from
+    // the host copies fuseUs also covers.
+    //
+    // ZERO IS NOT A MEASUREMENT HERE. A zero means no sample was obtained this
+    // frame, and `gpuPackResolved` says which of the two it is.
+    int64_t gpuPackUs = 0;
+    // True when this frame's gpuPackUs had a GPU sample owed to it, i.e. the GPU
+    // pack path ran with timing on. False when packing was off, or the pack did
+    // not reach its timing block.
+    bool gpuPackAttempted = false;
+    // True when that sample was actually obtained. `gpuPackAttempted &&
+    // !gpuPackResolved` is a sample that could not be resolved, and it is counted
+    // in the window's gpuUnresolved= rather than recorded as a zero.
+    bool gpuPackResolved = false;
     // frameAgeUs: publication to consume, measured at the latestVideoFrameMutex_
     // hand-off against the captured frame's own timestamp. Reported only when
     // that stamp is known to share the steady clock's epoch; 0 otherwise, which
@@ -257,6 +277,10 @@ inline bool validate(const FramePhases &frame, int64_t loopIntervalUs) {
         return true;
     }
     const int64_t toleranceUs = std::max<int64_t>(500, loopIntervalUs / 50);
+    // gpuPackUs is deliberately absent: it is a sub-interval of fuseUs, already
+    // counted there by the wall clock that contains it. Summing both would report
+    // the dispatch's GPU time twice and turn a correct frame into a residual
+    // violation.
     const int64_t phaseSumUs = frame.waitUs + frame.graceUs + frame.fuseUs +
                                frame.encodeUs + frame.sendUs;
     // What the timed region can be trusted to cover, which is the larger of the
@@ -371,6 +395,20 @@ class PipelineDiag {
         recordPhaseMinimum(sendMinUs_, frame.sendUs);
         recordPhaseMinimum(frameAgeMinUs_, frame.frameAgeUs);
         recordPhaseMinimum(captureToEncodeLagMinUs_, frame.captureToEncodeLagUs);
+        // The GPU phase. A sample that was owed but not obtained is COUNTED, not
+        // recorded as a zero: averaging zeros in would report a cheap dispatch for
+        // a frame whose dispatch was never seen, which is the exact confusion the
+        // packer's gpuTimingAvailable() exists to prevent one level down.
+        if (frame.gpuPackAttempted) {
+            if (frame.gpuPackResolved) {
+                ++gpuSamples_;
+                totalGpuPackUs_ += frame.gpuPackUs;
+                maxGpuPackUs_ = std::max(maxGpuPackUs_, frame.gpuPackUs);
+                recordPhaseMinimum(gpuPackMinUs_, frame.gpuPackUs);
+            } else {
+                ++gpuUnresolvedSamples_;
+            }
+        }
         if (!frame.fresh) {
             ++replayedFrames_;
         }
@@ -599,6 +637,13 @@ class PipelineDiag {
     int64_t minCaptureToEncodeLagUs() const {
         return captureToEncodeLagMinUs_.load(std::memory_order_relaxed);
     }
+    // The GPU pack phase, over the WINDOW. `gpuPackSampleCount()` is how many
+    // frames in the window contributed a resolved sample and
+    // `gpuUnresolvedSampleCount()` how many were owed one and did not get it, so a
+    // reader can tell a small average from an average over almost nothing.
+    int64_t minGpuPackUs() const { return gpuPackMinUs_.load(std::memory_order_relaxed); }
+    unsigned gpuPackSampleCount() const { return gpuSamples_; }
+    unsigned gpuUnresolvedSampleCount() const { return gpuUnresolvedSamples_; }
     unsigned violations() const { return violations_; }
     // The `totalUs` of the last frame accepted for measurement, which is the
     // interval the residual check judged it by. Zero means the caller never
@@ -642,6 +687,17 @@ class PipelineDiag {
         // no total. It must be 0; anything else means violations= is not a
         // verdict the instrument was in a position to give.
         line += " unmeasured=" + std::to_string(unmeasuredFrames_);
+        // The GPU pack phase's coverage, beside `unmeasured=` because it is the
+        // same kind of statement: how many frames of this window the instrument
+        // was in a position to judge. gpuSamples= counts frames that produced a
+        // resolved GPU interval and gpuUnresolved= counts frames that were owed one
+        // and did not get it (the query had not reported, or the interval was
+        // disjoint). A run with gpuSamples=0 and gpuUnresolved=0 had no GPU pack at
+        // all; gpuSamples=0 with gpuUnresolved>0 is a device whose timestamps do
+        // not report, which the packer states once at startup with the HRESULT and
+        // the frequency.
+        line += " gpuSamples=" + std::to_string(gpuSamples_);
+        line += " gpuUnresolved=" + std::to_string(gpuUnresolvedSamples_);
         // Encoder-ingest fields. They sit with the verdicts rather than after
         // the geometry triple, so the new counters are not orphaned at the end
         // of a line that already wraps. ingestBytes= is the MEASURED buffer the
@@ -675,14 +731,25 @@ class PipelineDiag {
         line += " encode=" + std::to_string(avg(totalEncodeUs_));
         line += " send=" + std::to_string(avg(totalSendUs_));
         line += " frameAge=" + std::to_string(avg(totalFrameAgeUs_));
-        line += " captureLag=" + std::to_string(avg(totalCaptureToEncodeLagUs_)) + "]";
+        line += " captureLag=" + std::to_string(avg(totalCaptureToEncodeLagUs_));
+        // The GPU dispatch, averaged over the frames in this window that HAD a
+        // resolved sample, not over every frame: see record(). gpuSamples= below
+        // is the divisor.
+        line += " gpuPack=" +
+                std::to_string(gpuSamples_ == 0 ? int64_t{0}
+                                                : totalGpuPackUs_ /
+                                                      static_cast<int64_t>(gpuSamples_)) +
+                "]";
         line += " maxUs[wait=" + std::to_string(maxWaitUs_);
         line += " grace=" + std::to_string(maxGraceUs_);
         line += " fuse=" + std::to_string(maxFuseUs_);
         line += " encode=" + std::to_string(maxEncodeUs_);
         line += " send=" + std::to_string(maxSendUs_);
         line += " frameAge=" + std::to_string(maxFrameAgeUs_);
-        line += " captureLag=" + std::to_string(maxCaptureToEncodeLagUs_) + "]";
+        line += " captureLag=" + std::to_string(maxCaptureToEncodeLagUs_);
+        // The maximum over frames that HAD a resolved sample. On a window with no
+        // samples this is 0, which is why gpuSamples= is printed with it.
+        line += " gpuPack=" + std::to_string(maxGpuPackUs_) + "]";
         // The window's per-phase MINIMA, which is what a cost is read from on this
         // workload: the phases are a distribution, the maximum is what a budget is
         // measured against, and the minimum is the reproducible end (R81: minimums
@@ -699,7 +766,11 @@ class PipelineDiag {
         line += " encode=" + std::to_string(renderMinimum(encodeMinUs_));
         line += " send=" + std::to_string(renderMinimum(sendMinUs_));
         line += " frameAge=" + std::to_string(renderMinimum(frameAgeMinUs_));
-        line += " captureLag=" + std::to_string(renderMinimum(captureToEncodeLagMinUs_)) + "]";
+        line += " captureLag=" + std::to_string(renderMinimum(captureToEncodeLagMinUs_));
+        // Empty (no resolved sample in the window) renders 0 like every other
+        // minimum; minGpuPackUs() returns kPhaseMinimumEmpty for that case, and
+        // gpuSamples= is the count that disambiguates it on the line.
+        line += " gpuPack=" + std::to_string(renderMinimum(gpuPackMinUs_)) + "]";
         line += " bytesOut=" + std::to_string(lastSettings_.bytesOut);
         // The packed size the base dimensions imply. It equals bytesOut when
         // packing is on and is 2x it when packing is off, which is what tells a
@@ -780,6 +851,11 @@ class PipelineDiag {
         sendMinUs_ = kPhaseMinimumEmpty;
         frameAgeMinUs_ = kPhaseMinimumEmpty;
         captureToEncodeLagMinUs_ = kPhaseMinimumEmpty;
+        gpuPackMinUs_ = kPhaseMinimumEmpty;
+        totalGpuPackUs_ = 0;
+        maxGpuPackUs_ = 0;
+        gpuSamples_ = 0;
+        gpuUnresolvedSamples_ = 0;
         // exchange() rather than store() throughout: a producer on another
         // thread may be mid-record, and a store would drop an increment that
         // happened between the render and the reset.
@@ -835,6 +911,15 @@ class PipelineDiag {
     mutable std::atomic<int64_t> sendMinUs_{kPhaseMinimumEmpty};
     mutable std::atomic<int64_t> frameAgeMinUs_{kPhaseMinimumEmpty};
     mutable std::atomic<int64_t> captureToEncodeLagMinUs_{kPhaseMinimumEmpty};
+    // The GPU pack phase for the window. `gpuSamples_` is the divisor of the
+    // average and of the maximum, and is not the same as the frame count: a frame
+    // whose sample was not obtained contributes to `gpuUnresolvedSamples_`
+    // instead. Plain counters, like the other loop-thread phase accumulators.
+    mutable std::atomic<int64_t> gpuPackMinUs_{kPhaseMinimumEmpty};
+    mutable int64_t totalGpuPackUs_ = 0;
+    mutable int64_t maxGpuPackUs_ = 0;
+    mutable unsigned gpuSamples_ = 0;
+    mutable unsigned gpuUnresolvedSamples_ = 0;
     // Follows the configured frame rate, which can change mid-run.
     int64_t frameIntervalUs_ = 0;
     // The last measured frame's own interval, for lastObservedTotalUs().

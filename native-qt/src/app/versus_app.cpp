@@ -6791,6 +6791,14 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
     // Fill in when packing ran this frame; the phase record is emitted after the
     // HQ branch closes, so it has to outlive that block.
     int64_t fuseUs = 0;
+    // The GPU pack dispatch, in microseconds, and whether that is a resolved
+    // sample. Read from the packer straight after the pack for the same reason
+    // fuseUs is measured there: it belongs to this frame's pack, and the next
+    // frame's pack overwrites it. Zero with `gpuPackResolved` false is "not
+    // measured", which the diag line counts rather than averaging.
+    int64_t gpuPackUs = 0;
+    bool gpuPackAttempted = false;
+    bool gpuPackResolved = false;
 
     struct VideoPeerCandidate {
         std::string mapKey;
@@ -7076,6 +7084,15 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
         fuseUs = std::chrono::duration_cast<std::chrono::microseconds>(
                      std::chrono::steady_clock::now() - fuseStart)
                      .count();
+        if (packingPrimaryFrame && packOk) {
+            // The packer's own GPU interval for the pack that just produced this
+            // frame's bytes. It is the PREVIOUS pack's dispatch by construction -
+            // an interval cannot be read in the submission that opens it - which is
+            // stated on lastDispatchUs() and is invisible in a 5 s window.
+            gpuPackAttempted = gpuPacker_.gpuTimingAvailable();
+            gpuPackUs = gpuPacker_.lastDispatchUs();
+            gpuPackResolved = gpuPacker_.lastDispatchWasMeasured();
+        }
         if (packingPrimaryFrame) {
             if (!packOk) {
                 // Dropping the frame is the only safe option: an unpacked or
@@ -7912,6 +7929,9 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
         // one the encoder resolved rather than the one the config requested,
         // because a runtime fallback changes the answer mid-run.
         phases->fuseUs = fuseUs;
+        phases->gpuPackUs = gpuPackUs;
+        phases->gpuPackAttempted = gpuPackAttempted;
+        phases->gpuPackResolved = gpuPackResolved;
         phases->encodeUs = encodeElapsedUs;
         phases->sendUs = sendElapsedUs;
         phases->baseWidth = primaryFrameWidth;

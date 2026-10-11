@@ -9,10 +9,18 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <thread>
 
 namespace versus::video {
 
 namespace {
+
+// How many 1 ms polls the construction-time probe gives the timestamp interval
+// to report before it declares the device unable to timestamp. Bounded and paid
+// once: on a device whose queries work the probe returns on the first or second
+// attempt (measured), and only a device that genuinely cannot report pays the
+// full budget.
+constexpr int kTimingProbeAttempts = 16;
 
 // The compute shader.
 //
@@ -316,7 +324,7 @@ bool failed(HRESULT hr, const char *what) {
 
 }  // namespace
 
-// The tick conversion measureGpuPhase uses, deliberately outside the anonymous
+// The tick conversion resolvePreviousGpuPhase uses, deliberately outside the anonymous
 // namespace so the timing gate can exercise it. It is here because the MEASURED
 // branch is otherwise unreachable on any host whose driver refuses timestamp
 // queries - which is every host this was developed on - leaving only the "not
@@ -442,41 +450,101 @@ bool GpuAlphaPacker::createPipeline() {
         return false;
     }
 
-    D3D11_QUERY_DESC queryDesc{};
-    queryDesc.Query = D3D11_QUERY_TIMESTAMP_DISJOINT;
-    queryDesc.MiscFlags = 0;
-    HRESULT hrTiming = device_->CreateQuery(&queryDesc, disjointQuery_.GetAddressOf());
-    queryDesc.Query = D3D11_QUERY_TIMESTAMP;
-    hrTiming = SUCCEEDED(hrTiming)
-                   ? device_->CreateQuery(&queryDesc, beginQuery_.GetAddressOf())
-                   : hrTiming;
-    hrTiming = SUCCEEDED(hrTiming)
-                   ? device_->CreateQuery(&queryDesc, endQuery_.GetAddressOf())
-                   : hrTiming;
+    D3D11_QUERY_DESC disjointDesc{};
+    disjointDesc.Query = D3D11_QUERY_TIMESTAMP_DISJOINT;
+    disjointDesc.MiscFlags = 0;
+    D3D11_QUERY_DESC timestampDesc{};
+    timestampDesc.Query = D3D11_QUERY_TIMESTAMP;
+    timestampDesc.MiscFlags = 0;
+    HRESULT hrTiming = S_OK;
+    for (TimingTriple &triple : timingRing_) {
+        hrTiming = device_->CreateQuery(&disjointDesc, triple.disjoint.GetAddressOf());
+        hrTiming = SUCCEEDED(hrTiming)
+                       ? device_->CreateQuery(&timestampDesc, triple.begin.GetAddressOf())
+                       : hrTiming;
+        hrTiming = SUCCEEDED(hrTiming)
+                       ? device_->CreateQuery(&timestampDesc, triple.end.GetAddressOf())
+                       : hrTiming;
+        if (FAILED(hrTiming)) {
+            break;
+        }
+    }
     if (FAILED(hrTiming)) {
         // Timings are diagnostics, not correctness. A device that cannot be
         // timestamped still packs; its GPU phase reports 0, and gpuTimingAvailable()
         // is false so a reader can tell "not measured" from "instant".
         spdlog::warn("[GpuAlphaPacker] timestamp queries unavailable hr=0x{:08x}",
                      static_cast<unsigned>(hrTiming));
-        disjointQuery_.Reset();
-        beginQuery_.Reset();
-        endQuery_.Reset();
+        timingRing_ = {};
+        timingRingSlot_ = -1;
         timingQueriesReady_ = false;
     } else {
         timingQueriesReady_ = true;
-        // A device can accept the query objects and still refuse to report them;
-        // that only shows up on the first GetData. Probe it once here so
-        // gpuTimingAvailable() is a verdict rather than a guess.
-        D3D11_QUERY_DATA_TIMESTAMP_DISJOINT probe{};
-        context_->Begin(disjointQuery_.Get());
-        context_->End(disjointQuery_.Get());
-        if (context_->GetData(disjointQuery_.Get(), &probe, sizeof(probe), 0) != S_OK ||
-            probe.Frequency == 0) {
-            spdlog::warn("[GpuAlphaPacker] timestamp queries are accepted but never report; GPU "
-                         "phases will read as unmeasured");
-            timingQueriesReady_ = false;
+        // A device can accept the query objects and still refuse to report them,
+        // and the read that decides it has to be non-blocking and RETRIED.
+        //
+        // What the previous version of this probe got wrong, measured on an RTX
+        // 5070 Ti (see .superpowers/.../diag_gpu_timestamps.cpp):
+        //
+        //   * It read the interval in the same submission that opened it. An
+        //     interval that has not executed does not report, and GetData answers
+        //     S_FALSE (0x00000001) - it does NOT block and flush as the comment
+        //     here used to claim: 20 consecutive flags-0 reads of a fresh interval
+        //     returned S_FALSE in 0.077 ms total, worst 0.006 ms.
+        //   * On S_FALSE the output struct is left ZEROED, so `probe.Frequency ==
+        //     0` was reading a buffer that was never written, and the warning told
+        //     the operator the adapter cannot timestamp. The same device reports
+        //     Frequency == 1000000000 once the interval is given a moment to
+        //     report.
+        //
+        // So the probe polls, and it reports the HRESULT it actually saw. It is
+        // bounded and it runs once, at construction.
+        TimingTriple &probe = timingRing_[0];
+        context_->Begin(probe.disjoint.Get());
+        context_->End(probe.disjoint.Get());
+        context_->Flush();
+        D3D11_QUERY_DATA_TIMESTAMP_DISJOINT data{};
+        HRESULT probeHr = S_FALSE;
+        int attempts = 0;
+        for (; attempts < kTimingProbeAttempts; ++attempts) {
+            probeHr = context_->GetData(probe.disjoint.Get(), &data, sizeof(data),
+                                       D3D11_ASYNC_GETDATA_DONOTFLUSH);
+            if (probeHr != S_FALSE) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
+        if (probeHr != S_OK) {
+            spdlog::warn("[GpuAlphaPacker] timestamp interval did not report: GetData "
+                         "hr=0x{:08x} on every one of {} polls; GPU phases will read as "
+                         "unmeasured",
+                         static_cast<unsigned>(probeHr),
+                         attempts);
+            timingQueriesReady_ = false;
+        } else if (data.Frequency == 0) {
+            // A real answer, and a legitimate one: this adapter does not support
+            // timestamp queries. Reported as what it is rather than as a failure
+            // to read.
+            spdlog::warn("[GpuAlphaPacker] the adapter reports timestamp frequency 0 "
+                         "(Disjoint={}); it does not support GPU timestamps, so GPU phases "
+                         "will read as unmeasured",
+                         static_cast<unsigned>(data.Disjoint));
+            timingQueriesReady_ = false;
+        } else {
+            // The verdict, with the numbers it is based on, so a reader can tell a
+            // working timestamp clock from a guessed one. The poll count is
+            // attempts + 1 because attempts counts the polls that came back
+            // S_FALSE; a device that reports immediately prints 1.
+            spdlog::info("[GpuAlphaPacker] GPU timestamps available: frequency={} Hz on poll {}, "
+                         "Disjoint={}",
+                         static_cast<unsigned long long>(data.Frequency),
+                         attempts + 1,
+                         static_cast<unsigned>(data.Disjoint));
+        }
+        // The probe's own interval is not a frame's: the ring starts empty, so the
+        // first pack opens slot 0 afresh and the probe's ticks are never reported
+        // as a dispatch time.
+        timingRingSlot_ = -1;
     }
     return true;
 }
@@ -994,40 +1062,76 @@ std::vector<uint8_t> GpuAlphaPacker::mapResourceForVerification() {
     return out;
 }
 
-void GpuAlphaPacker::measureGpuPhase() {
+void GpuAlphaPacker::resolvePreviousGpuPhase() {
     lastDispatchUs_ = 0;
-    // The interval covers the DISPATCH ONLY, and deliberately: the timestamps are
-    // recorded immediately around the Dispatch call, so that is all it can
-    // honestly report. The readback is timed on the host instead, in
-    // packPixels, which is where its copy actually happens - the two phases are
-    // measured by different means and neither is derived from the other.
-    //
-    // The GetData below is a blocking read that flushes the queue, so by the time
-    // it returns the interval is resolved.
+    lastGpuSampleResolved_ = false;
+    if (timingRingSlot_ < 0) {
+        // Nothing has been issued yet, so there is no previous interval and no
+        // sample is owed. Not counted as skipped: the accounting is that every
+        // pack AFTER the first resolves one sample or skips one.
+        return;
+    }
+    const TimingTriple &previous = timingRing_[static_cast<std::size_t>(timingRingSlot_)];
+    // D3D11_ASYNC_GETDATA_DONOTFLUSH, never flags 0. The previous interval has had
+    // a whole frame's readback - a CopyResource and a blocking Map - submitted
+    // over it, so the GPU has executed past its End and the read either reports
+    // now or the sample is lost. A flags-0 read would not be faster anyway
+    // (measured: it returns S_FALSE rather than blocking, 0.006 ms worst) and on a
+    // driver that does honour the documented blocking behaviour it would put the
+    // GPU's remaining latency into the frame path for a diagnostic.
     D3D11_QUERY_DATA_TIMESTAMP_DISJOINT disjoint{};
-    const HRESULT hr = context_->GetData(disjointQuery_.Get(), &disjoint, sizeof(disjoint), 0);
+    const HRESULT hr =
+        context_->GetData(previous.disjoint.Get(), &disjoint, sizeof(disjoint),
+                          D3D11_ASYNC_GETDATA_DONOTFLUSH);
     if (hr != S_OK || disjoint.Disjoint || disjoint.Frequency == 0) {
-        // Either the clock changed mid-interval, so the tick difference is
-        // meaningless, or the driver refuses timestamp queries outright - which
-        // is what the machine this was developed on does, reporting
-        // DXGI_ERROR_INVALID_CALL and a frequency of 0. Either way the phase is
-        // "not measured" and dispatchUs stays 0; gpuTimingAvailable() is what
-        // lets a reader tell that apart from an instant dispatch.
+        // Three distinct causes, one honest outcome: the interval had not
+        // reported, the clock changed inside it so the tick difference is
+        // meaningless, or the device reports frequency 0 and cannot be timed at
+        // all. Either way the phase is NOT MEASURED and dispatchUs stays 0, and
+        // the sample is counted so a reader sees coverage rather than a number
+        // that looks small.
+        ++skippedGpuSamples_;
         return;
     }
     UINT64 begin = 0;
     UINT64 end = 0;
-    if (context_->GetData(beginQuery_.Get(), &begin, sizeof(begin), 0) != S_OK ||
-        context_->GetData(endQuery_.Get(), &end, sizeof(end), 0) != S_OK) {
+    if (context_->GetData(previous.begin.Get(), &begin, sizeof(begin),
+                          D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK ||
+        context_->GetData(previous.end.Get(), &end, sizeof(end),
+                          D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK) {
+        ++skippedGpuSamples_;
         return;
     }
     // The same conversion the timing gate exercises directly, so the MEASURED
     // branch is covered by an assertion rather than only by the unavailable one.
     int64_t microseconds = 0;
     if (!ticksToMicroseconds(begin, end, disjoint.Frequency, disjoint.Disjoint, microseconds)) {
+        ++skippedGpuSamples_;
         return;
     }
     lastDispatchUs_ = microseconds;
+    lastGpuSampleResolved_ = true;
+    ++resolvedGpuSamples_;
+}
+
+void GpuAlphaPacker::openGpuPhaseInterval() {
+    timingRingSlot_ = (timingRingSlot_ + 1) % kTimingRingSlots;
+    const TimingTriple &triple = timingRing_[static_cast<std::size_t>(timingRingSlot_)];
+    context_->Begin(triple.disjoint.Get());
+    context_->End(triple.begin.Get());
+}
+
+void GpuAlphaPacker::closeGpuPhaseInterval() {
+    const TimingTriple &triple = timingRing_[static_cast<std::size_t>(timingRingSlot_)];
+    context_->End(triple.end.Get());
+    // The DISJOINT interval is closed, and that is the whole point of this
+    // function existing separately. Without this End the interval is still open
+    // when it is read, and D3D11 answers every read of it with
+    // DXGI_ERROR_INVALID_CALL (0x887a0001) - measured, and permanently: supplying
+    // the missing End afterwards does not make that query report again. That is
+    // what the previous frame path did, and it is why the sampling path could
+    // never have produced a number however it read the query.
+    context_->End(triple.disjoint.Get());
 }
 
 bool GpuAlphaPacker::packPixels(const uint8_t *bgra,
@@ -1045,6 +1149,11 @@ bool GpuAlphaPacker::packPixels(const uint8_t *bgra,
     lastDispatchUs_ = 0;
     lastReadbackUs_ = 0;
     lastBytesOut_ = 0;
+    // Cleared with the value it describes, so a pack that returns before the
+    // timing block cannot leave `lastDispatchWasMeasured()` true over a
+    // lastDispatchUs_ of 0 - a zero reported as measured is the one reading this
+    // class must never produce.
+    lastGpuSampleResolved_ = false;
 
     if (!ready_) {
         return false;
@@ -1115,25 +1224,28 @@ bool GpuAlphaPacker::packPixels(const uint8_t *bgra,
     // closed around the CPU dispatch CALL alone measures command submission,
     // which on this class of hardware rounds to zero and reads as "instant"
     // rather than as "not measured".
+    // lastDispatchUs_ is cleared at the top of every pack; the previous frame's
+    // interval is resolved here, BEFORE this frame's is opened, so the read never
+    // lands between a Begin and its End (D3D11 answers that with
+    // DXGI_ERROR_INVALID_CALL and the query never reports again - measured).
     if (timing) {
-        context_->Begin(disjointQuery_.Get());
-        context_->End(beginQuery_.Get());
+        resolvePreviousGpuPhase();
+        openGpuPhaseInterval();
     }
     dispatchPacking(association, sampleSourceTexture);
     if (timing) {
-        context_->End(endQuery_.Get());
+        closeGpuPhaseInterval();
     }
     // The readback is timed on the CPU, which is where its 6.2 MB copy per
     // 1080p frame actually happens: the copy and the Map are both host-visible
-    // costs and neither is a GPU interval.
+    // costs and neither is a GPU interval. Its blocking Map is also what
+    // guarantees the interval just closed has executed by the time the next frame
+    // resolves it.
     const int64_t readbackStart = steadyNowUs();
     if (!readbackOutput()) {
         return false;
     }
     lastReadbackUs_ = steadyNowUs() - readbackStart;
-    if (timing) {
-        measureGpuPhase();
-    }
 
     // The only place the caller's buffer is touched, and only after every stage
     // has succeeded. A failure above leaves it exactly as the caller left it, so

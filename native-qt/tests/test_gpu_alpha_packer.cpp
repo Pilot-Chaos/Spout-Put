@@ -627,19 +627,98 @@ void TestGpuAlphaPacker::testGpuTimingsAreMeasured() {
     QVERIFY(p.packToNv12(frameOf(hd, kHdWidth, kHdHeight, kHdWidth * 4),
                          AlphaAssociation::Straight, hdOut));
     QVERIFY(hdOut.size() == versus::video::packedNv12Bytes(kHdWidth, kHdHeight));
-    qInfo("1920x1080 gpu pack: upload=%lldus readback=%lldus bytes=%zu dispatch=%lldus%s",
+
+    // The GPU interval is resolved ONE FRAME LATE - a query issued in the current
+    // submission has not executed when it is read, which is why the previous read
+    // of it reported S_FALSE and the packer concluded the adapter could not
+    // timestamp. So pack the same frame again and the sample read now belongs to
+    // the FIRST HD pack, which is the number the diag line reports.
+    std::vector<uint8_t> hdOutAgain;
+    QVERIFY(p.packToNv12(frameOf(hd, kHdWidth, kHdHeight, kHdWidth * 4),
+                         AlphaAssociation::Straight, hdOutAgain));
+    qInfo("1920x1080 gpu pack: upload=%lldus readback=%lldus bytes=%zu dispatch=%lldus "
+          "(measured=%s resolved=%llu skipped=%llu)",
           static_cast<long long>(p.lastUploadUs()),
           static_cast<long long>(p.lastReadbackUs()), p.lastBytesOut(),
           static_cast<long long>(p.lastDispatchUs()),
-          p.gpuTimingAvailable() ? "" : " (gpuTimingAvailable=false: not measured)");
+          p.lastDispatchWasMeasured() ? "yes" : "no",
+          static_cast<unsigned long long>(p.gpuSamplesResolved()),
+          static_cast<unsigned long long>(p.gpuSamplesSkipped()));
+
+    // A WINDOW of HD samples, because one sample of this phase is noisy (three
+    // runs of this gate printed 340, 1264 and 20 us for the same geometry) and the
+    // shipped diag line reports a minimum over a 5 s window for exactly that
+    // reason. The loop reads the previous pack's interval each time, so nine more
+    // packs give nine more HD samples; the first read above was the 64x36 pack's
+    // and is deliberately not in this window.
+    constexpr int kExtraPacks = 10;
+    std::vector<int64_t> hdDispatchSamples;
+    int hdSamplesSkipped = 0;
+    for (int i = 0; i < kExtraPacks; ++i) {
+        std::vector<uint8_t> again;
+        const bool ok = p.packToNv12(frameOf(hd, kHdWidth, kHdHeight, kHdWidth * 4),
+                                     AlphaAssociation::Straight, again);
+        QVERIFY(ok);
+        if (p.gpuTimingAvailable()) {
+            if (p.lastDispatchWasMeasured()) {
+                hdDispatchSamples.push_back(p.lastDispatchUs());
+            } else {
+                ++hdSamplesSkipped;
+            }
+        }
+    }
+    if (!hdDispatchSamples.empty()) {
+        const int64_t hdMinUs =
+            *std::min_element(hdDispatchSamples.begin(), hdDispatchSamples.end());
+        const int64_t hdMaxUs =
+            *std::max_element(hdDispatchSamples.begin(), hdDispatchSamples.end());
+        int64_t sumUs = 0;
+        for (const int64_t sample : hdDispatchSamples) {
+            sumUs += sample;
+        }
+        qInfo("1920x1080 gpu dispatch window: n=%zu min=%lldus avg=%lldus max=%lldus skipped=%d",
+              hdDispatchSamples.size(), static_cast<long long>(hdMinUs),
+              static_cast<long long>(sumUs / static_cast<int64_t>(hdDispatchSamples.size())),
+              static_cast<long long>(hdMaxUs), hdSamplesSkipped);
+    }
 
     // The host phases are measured and must be reported. gpuTimingAvailable() is
-    // allowed to be false - this machine's driver refuses timestamp queries - but
-    // then dispatchUs must be exactly 0.
+    // allowed to be false - a device with no timestamp support - but then
+    // dispatchUs must be exactly 0 and NO interval may have been issued, so both
+    // GPU sample counts stay at 0.
     QVERIFY(p.lastUploadUs() > 0);
     QVERIFY(p.lastReadbackUs() > 0);
     if (!p.gpuTimingAvailable()) {
         QCOMPARE(p.lastDispatchUs(), int64_t{0});
+        QVERIFY(!p.lastDispatchWasMeasured());
+        QCOMPARE(p.gpuSamplesResolved(), 0ull);
+        QCOMPARE(p.gpuSamplesSkipped(), 0ull);
+    }
+    // The accounting, which is the property that must hold on EVERY host: the
+    // packs below all reach the dispatch timing block and issued one interval
+    // each, and the first interval has no predecessor, so every later interval
+    // that was READ either resolved a sample or was counted as skipped. A pack
+    // that returned early reaches neither counter, which is why `packs` counts
+    // only the packs this test drives through timing. A sample that vanished
+    // without being counted is what made the GPU phase invisible in the first
+    // place, so this is the assertion with teeth.
+    const unsigned long long packs = 3 + static_cast<unsigned long long>(kExtraPacks);
+    QCOMPARE(p.gpuSamplesResolved() + p.gpuSamplesSkipped(), packs - 1);
+    // Where timings work, EVERY sample in that window resolved: a device that
+    // resolves some and skips others is a device whose GPU phase is a partial
+    // figure, and the diag line's gpuUnresolved= would have to be read before the
+    // number meant anything.
+    if (p.gpuTimingAvailable()) {
+        QCOMPARE(hdSamplesSkipped, 0);
+        QCOMPARE(p.gpuSamplesSkipped(), 0ull);
+    }
+    // A zero dispatch time is only honest as "not measured". Where the sample did
+    // resolve it must carry a real interval: the 1920x1080 dispatch is 6.2 MB of
+    // NV12 out of a compute shader and cannot be instantaneous.
+    if (p.lastDispatchWasMeasured()) {
+        QVERIFY2(p.lastDispatchUs() > 0,
+                 "a resolved GPU interval of 0 us is a broken timestamp read, not a fast "
+                 "dispatch");
     }
 
     // The MEASURED branch, asserted directly. Without this the only reachable

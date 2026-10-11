@@ -39,6 +39,7 @@ class TestPipelineDiag : public QObject {
     void testWriterThroughputIsDerived();
     void testPhaseMinimumsAreTheWindowsOwnAndPerWindow();
     void testAnEmptyMinimumIsNotAMeasuredZero();
+    void testGpuPackPhaseIsReportedAndMissesAreCounted();
     // Declared last because QtTest runs slots in declaration order and this one
     // clears the variable every other slot above depends on.
     void testDisabledRecordsNothing();
@@ -520,6 +521,91 @@ void TestPipelineDiag::testAnEmptyMinimumIsNotAMeasuredZero() {
     // The rendered line prints 0 for both, which is why the accessor exists; the
     // test above is the one that pins the rendered empty case.
     QVERIFY(has(d.report(), "fuse=0"));
+}
+
+void TestPipelineDiag::testGpuPackPhaseIsReportedAndMissesAreCounted() {
+    // The GPU pack phase is the one phase whose value can be MISSING rather than
+    // merely small, because it comes from a D3D11 timestamp query that is resolved
+    // a frame late and may not have reported. Three states have to stay distinct,
+    // and each is asserted below:
+    //
+    //   * a resolved sample, which is recorded and printed;
+    //   * a sample that was OWED and not obtained, which is counted and whose
+    //     phase is omitted rather than averaged in as a zero;
+    //   * no GPU pack at all (packing off), which contributes to neither count.
+    //
+    // Recording a miss as a zero would report a cheap dispatch for a frame whose
+    // dispatch was never seen, which is the exact reading the packer's
+    // gpuTimingAvailable() exists to prevent one level down.
+    versus::diag::PipelineDiag d;
+    d.setReportIntervalUs(0);
+
+    versus::diag::FramePhases resolved;
+    resolved.measured = true;
+    // The observed total equals the phase sum here, which is what a frame whose
+    // work is all attributed looks like, so the residual check has nothing to
+    // report and any violation below is the GPU phase's doing.
+    resolved.totalUs = 3000;
+    resolved.fuseUs = 3000;
+    resolved.gpuPackUs = 2600;
+    resolved.gpuPackAttempted = true;
+    resolved.gpuPackResolved = true;
+    d.record(resolved);
+
+    QCOMPARE(d.gpuPackSampleCount(), 1u);
+    QCOMPARE(d.gpuUnresolvedSampleCount(), 0u);
+    QCOMPARE(d.minGpuPackUs(), int64_t(2600));
+    // The GPU interval is a SUB-INTERVAL of fuseUs: 2600 us of the 3000 us the
+    // fused pass took. Summing both would claim 5600 us of work on a frame that
+    // observed 3000, so the residual check must ignore it.
+    QCOMPARE(d.violations(), 0u);
+
+    const std::string line = d.report();
+    QVERIFY(has(line, "avgUs[wait="));
+    QVERIFY(has(line, "gpuPack=2600"));
+    QVERIFY(has(line, "gpuSamples=1"));
+    QVERIFY(has(line, "gpuUnresolved=0"));
+    // All THREE phase lists carry the new field, not only the average: a reader
+    // takes the cost from the minimum and the budget from the maximum, so a field
+    // present in one list and absent from the others would be worse than absent.
+    QVERIFY(has(line, "maxUs[wait="));
+    QVERIFY(has(line, "minUs[wait="));
+    // The window restarted, so this window's coverage is empty again.
+    QCOMPARE(d.gpuPackSampleCount(), 0u);
+
+    versus::diag::FramePhases missed;
+    missed.measured = true;
+    missed.totalUs = 3000;
+    missed.fuseUs = 3000;
+    missed.gpuPackUs = 0;
+    missed.gpuPackAttempted = true;
+    missed.gpuPackResolved = false;
+    d.record(missed);
+
+    QCOMPARE(d.gpuPackSampleCount(), 0u);
+    QCOMPARE(d.gpuUnresolvedSampleCount(), 1u);
+    // The miss is not a measurement: the minimum stays EMPTY (INT64_MAX), not 0,
+    // so an accessor cannot read "no sample" as "a dispatch of zero".
+    QCOMPARE(d.minGpuPackUs(), versus::diag::kPhaseMinimumEmpty);
+    const std::string missLine = d.report();
+    QVERIFY(has(missLine, "gpuSamples=0"));
+    QVERIFY(has(missLine, "gpuUnresolved=1"));
+    QVERIFY(has(missLine, "gpuPack=0"));
+
+    // The third state: packing off, so no sample was owed. This must NOT be
+    // counted as unresolved - a run with packing off would otherwise report a
+    // device whose timestamps never report. The total equals the phase sum so this
+    // record produces no residual report of its own.
+    versus::diag::FramePhases noGpuPack;
+    noGpuPack.measured = true;
+    noGpuPack.totalUs = 800;
+    noGpuPack.fuseUs = 800;
+    d.record(noGpuPack);
+    QCOMPARE(d.gpuPackSampleCount(), 0u);
+    QCOMPARE(d.gpuUnresolvedSampleCount(), 0u);
+    QCOMPARE(d.minGpuPackUs(), versus::diag::kPhaseMinimumEmpty);
+    QCOMPARE(d.violations(), 0u);
+    QVERIFY(has(d.report(), "gpuUnresolved=0"));
 }
 
 void TestPipelineDiag::testDisabledRecordsNothing() {

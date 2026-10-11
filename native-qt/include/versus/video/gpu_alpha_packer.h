@@ -18,6 +18,7 @@
 // convertBGRAtoNV12 through a real oracle hook. A tolerance here would be a
 // defect: the encoded bitrate depends on these exact bytes.
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
@@ -228,16 +229,36 @@ class GpuAlphaPacker {
     // versus::diag instrumentation.
     //
     // uploadUs and readbackUs are host-measured copies and are always reported.
-    // dispatchUs needs GPU timestamp queries, which some drivers refuse
-    // outright: when gpuTimingAvailable() is false, dispatchUs is 0 because the
-    // phase was NOT MEASURED, and reading it as "the dispatch is instant" would
-    // be the wrong conclusion from the right number.
+    // dispatchUs needs GPU timestamp queries, and it is resolved ONE FRAME LATE:
+    // a frame's interval is read while the NEXT frame packs, because an interval
+    // issued in the current submission has not executed when it is read and a
+    // blocking read would put the GPU's latency into the frame path. On a 5 s
+    // reporting window the one-frame lag is not visible; per-frame it is real and
+    // the number belongs to the previous pack's dispatch.
     int64_t lastUploadUs() const { return lastUploadUs_; }
     int64_t lastDispatchUs() const { return lastDispatchUs_; }
     int64_t lastReadbackUs() const { return lastReadbackUs_; }
     // False when this device will not report GPU timestamps, so `lastDispatchUs`
     // is unmeasured rather than small.
     bool gpuTimingAvailable() const { return timingQueriesReady_; }
+    // True when `lastDispatchUs()` is a RESOLVED GPU interval. False means the
+    // sample was not obtained - the previous interval had not reported, the
+    // interval was disjoint, or there was no previous interval - and in that case
+    // `lastDispatchUs()` is 0 because the phase was not measured, NOT because the
+    // dispatch was instant. This is what lets a caller count a missing sample
+    // instead of recording it as a zero.
+    bool lastDispatchWasMeasured() const { return lastGpuSampleResolved_; }
+    // Samples obtained and samples not obtained, over this object's life. Together
+    // with the pack count they are the accounting: every pack that REACHES the
+    // dispatch timing block either resolves exactly one sample or skips exactly
+    // one - the first such pack skips, having no predecessor - so
+    // resolved + skipped == packs_that_reached_timing - 1 while timing is on.
+    // A pack that returns early, an invalid buffer or a failed allocation,
+    // reaches neither counter and is not part of that relation. A run whose
+    // skipped count climbs is a run whose GPU phase is invisible, which is a fact
+    // a reader should see rather than infer from a small dispatchUs.
+    unsigned long long gpuSamplesResolved() const { return resolvedGpuSamples_; }
+    unsigned long long gpuSamplesSkipped() const { return skippedGpuSamples_; }
     // The NV12 byte count the last successful pack produced, which the diag line
     // checks against the encoder's wire geometry.
     std::size_t lastBytesOut() const { return lastBytesOut_; }
@@ -289,7 +310,21 @@ class GpuAlphaPacker {
     bool createResidentView(ID3D11Texture2D *source);
     void dispatchPacking(AlphaAssociation association, bool sampleSourceTexture);
     bool readbackOutput();
-    void measureGpuPhase();
+    // Resolves the PREVIOUS frame's query triple with
+    // D3D11_ASYNC_GETDATA_DONOTFLUSH and sets lastDispatchUs_ from it. Never
+    // blocks: a sample that has not reported is counted in skippedGpuSamples_ and
+    // the phase stays 0. There is deliberately no GetData with flags 0 anywhere on
+    // the frame path - measured on this machine, a flags-0 read of a fresh
+    // interval does not block either, it returns S_FALSE, so flags 0 buys nothing
+    // and on a driver that does honour the documented blocking behaviour it would
+    // put the GPU's latency into the frame.
+    void resolvePreviousGpuPhase();
+    // Opens this frame's interval and closes it. Split because the dispatch sits
+    // between them. The DISJOINT query is closed here and not only the two
+    // timestamps: an interval that is never End'ed answers every read with
+    // DXGI_ERROR_INVALID_CALL (measured), forever.
+    void openGpuPhaseInterval();
+    void closeGpuPhaseInterval();
 
     Microsoft::WRL::ComPtr<ID3D11Device> device_;
     Microsoft::WRL::ComPtr<ID3D11DeviceContext> context_;
@@ -323,12 +358,29 @@ class GpuAlphaPacker {
     Microsoft::WRL::ComPtr<ID3D11Texture2D> stagingTexture_;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> readbackStagingTexture_;
     D3D11_TEXTURE2D_DESC readbackStagingDesc_{};
-    Microsoft::WRL::ComPtr<ID3D11Query> disjointQuery_;
-    Microsoft::WRL::ComPtr<ID3D11Query> beginQuery_;
-    Microsoft::WRL::ComPtr<ID3D11Query> endQuery_;
+    // One interval is three queries, and they are kept in a small ring so that a
+    // frame's interval is resolved while the NEXT frame's is in flight. Four
+    // slots: the frame in flight, the previous frame whose result is being read,
+    // and two spares, so a slot is never re-Begun before its result has been read
+    // even if a frame issues no interval at all.
+    struct TimingTriple {
+        Microsoft::WRL::ComPtr<ID3D11Query> disjoint;
+        Microsoft::WRL::ComPtr<ID3D11Query> begin;
+        Microsoft::WRL::ComPtr<ID3D11Query> end;
+    };
+    static constexpr int kTimingRingSlots = 4;
+    // `timingRingSlot_` is the slot of the most recently ISSUED interval, or -1
+    // when none has been issued. It advances only when an interval is actually
+    // opened, so a frame that returns before the timing block cannot desynchronise
+    // the ring.
+    std::array<TimingTriple, kTimingRingSlots> timingRing_{};
+    int timingRingSlot_ = -1;
 
     bool ready_ = false;
     bool timingQueriesReady_ = false;
+    bool lastGpuSampleResolved_ = false;
+    unsigned long long resolvedGpuSamples_ = 0;
+    unsigned long long skippedGpuSamples_ = 0;
     int sourceWidth_ = 0;
     int sourceHeight_ = 0;
     // The OUTPUT base geometry, which equals the source geometry on every
