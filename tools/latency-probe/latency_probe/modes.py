@@ -1,0 +1,608 @@
+"""The three measurement modes.
+
+Mode A -- local two-up, the precise one.  Both instants live in one captured
+frame, so everything downstream of the composite (OBS render, virtual-camera
+hop, capture) is common mode and cancels.
+
+Mode B -- remote echo, clock-free.  One clock, round trip, halved for a one-way
+estimate with the symmetry assumption stated in the output.
+
+Mode C -- remote one-way, with the offset handshake.  A one-way figure is never
+printed without its offset, its method and its uncertainty.
+
+Statistics deliberately exclude the mean: the brief asks for p50, min, p90, the
+duplicate rate, the drop count, and the spread across repeat runs.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import time
+from collections import Counter
+from dataclasses import dataclass, field
+from typing import Callable, Dict, List, Optional, Tuple
+
+import numpy as np
+
+from . import protocol
+from .clock import OffsetResult, percentile, spread_ms
+
+FRAME_MS = 1000.0 / 60.0
+
+
+# --- Mode A -----------------------------------------------------------------
+
+@dataclass
+class Sample:
+    index: int
+    delta_ms: float          # reference instant - received instant
+    counter_ref: int
+    counter_recv: int
+    gap_frames: int          # counter difference; a difference is the drop detector
+    phase_ref: int
+    phase_recv: int
+    margin: float
+    utc_ref_ms: int
+    utc_recv_ms: int
+    captured_mono_s: float = 0.0
+    captured_utc_ms: int = 0
+
+
+@dataclass
+class CapturedRun:
+    """Pass one's output: the frames, and when each was captured.  No decoding."""
+
+    frames: List[np.ndarray] = field(default_factory=list)
+    captured_mono_s: List[float] = field(default_factory=list)
+    captured_utc_ms: List[int] = field(default_factory=list)
+    ref_xy: Tuple[int, int] = (0, 0)
+    recv_xy: Tuple[int, int] = (960, 0)
+    frames_read: int = 0
+    frames_null: int = 0
+    capture_seconds: float = 0.0
+    capture_rate_hz: Optional[float] = None
+    sample_every: int = 1
+    capture_label: str = ""
+    reference_label: str = ""
+
+    def summary(self) -> Dict[str, object]:
+        return {
+            "frames_stored": len(self.frames),
+            "frames_read": self.frames_read,
+            "frames_null": self.frames_null,
+            "capture_seconds": round(self.capture_seconds, 3),
+            "capture_rate_hz": (round(self.capture_rate_hz, 2)
+                                if self.capture_rate_hz else None),
+            "sample_every": self.sample_every,
+            "capture_source": self.capture_label,
+            "note": "capture-only pass: nothing was decoded, so the capture could "
+                    "run as fast as the source delivers frames",
+        }
+
+
+@dataclass
+class ModeAResult:
+    """One Mode A run: many captured frames, two decoded halves in each."""
+
+    samples: List[Sample] = field(default_factory=list)
+    rejected: int = 0
+    reject_reasons: Dict[str, int] = field(default_factory=dict)
+    frames_read: int = 0
+    frames_null: int = 0
+    capture_label: str = ""
+    reference_label: str = ""
+    seconds: float = 0.0
+    sample_every: int = 1
+    capture_seconds: float = 0.0
+    decode_seconds: float = 0.0
+    capture_rate_hz: Optional[float] = None
+
+    def deltas(self) -> List[float]:
+        return [s.delta_ms for s in self.samples]
+
+    def path_gaps(self) -> List[int]:
+        """Counter advance of the received half between consecutive samples.
+
+        A step of 1 means one new published frame arrived per captured frame.  It
+        is not automatically a drop count: how many frames the publisher advances
+        per captured frame is fixed by the two rates and by ``sample_every``, and
+        that cadence is removed before anything is called a drop.
+        """
+        return [protocol.drop_count(a.counter_recv, b.counter_recv)
+                for a, b in zip(self.samples, self.samples[1:])]
+
+    def cadence_frames(self) -> int:
+        """The publisher-frame advance one sampling step normally shows.
+
+        The MODE of the observed steps, not the median.  A rate ratio of two, for
+        example, makes every third step a duplicate with a gap of zero; the mode
+        is still the true cadence, while a median can be dragged down to the
+        duplicate value -- and a cadence measured too low under-reports drops.
+        """
+        return max(1, self.gap_histogram().most_common(1)[0][0])
+
+    def gap_histogram(self) -> Counter:
+        return Counter(self.path_gaps())
+
+    def reference_span(self) -> int:
+        """Frames the reference half advanced over the accepted samples."""
+        if len(self.samples) < 2:
+            return 0
+        return protocol.drop_count(self.samples[0].counter_ref,
+                                   self.samples[-1].counter_ref)
+
+    def received_span(self) -> int:
+        """Frames the received half advanced over the accepted samples."""
+        if len(self.samples) < 2:
+            return 0
+        return protocol.drop_count(self.samples[0].counter_recv,
+                                   self.samples[-1].counter_recv)
+
+    def counter_drops(self) -> int:
+        """Frames that were published but never shown on the received path.
+
+        This is an identity, not an estimate: over the same sampling interval the
+        reference half advanced ``R`` published frames and the received half
+        advanced ``r``, so ``R - r`` frames never arrived.  It is independent of
+        the routing delay and of how many frames the publisher produces per
+        captured frame, which is why the reference counter, not an interval
+        heuristic, is the authority here.
+        """
+        return max(0, self.reference_span() - self.received_span())
+
+    def repeated_frame_steps(self) -> int:
+        """Steps where the received counter did not advance at all.
+
+        A repeated picture: a queued or repeated frame, which the counter detects
+        and the eye does not.  Note that a receiver falling permanently behind
+        produces the same signature, and the pattern cannot tell the two apart.
+        """
+        return sum(1 for g in self.path_gaps() if g == 0)
+
+    def summary(self) -> Dict[str, object]:
+        d = self.deltas()
+        if not d:
+            return {"mode": "A", "n": 0, "error": "no frames decoded; nothing to report",
+                    "rejected": self.rejected, "reject_reasons": dict(sorted(self.reject_reasons.items())),
+                    "frames_read": self.frames_read, "frames_null": self.frames_null,
+                    "capture_source": self.capture_label}
+        gaps = [s.gap_frames for s in self.samples]
+        path = self.path_gaps()
+        cadence = self.cadence_frames()
+        return {
+            "mode": "A",
+            "n": len(d),
+            "delta_ms": {
+                "min": round(min(d), 3),
+                "p50": round(percentile(d, 50), 3),
+                "p90": round(percentile(d, 90), 3),
+                "max": round(max(d), 3),
+                "spread_within_run": round(spread_ms(d), 3),
+            },
+            "routing_delay_frames": {
+                "min": int(min(gaps)),
+                "p50": int(percentile(gaps, 50)),
+                "max": int(max(gaps)),
+                "note": "reference counter minus received counter: the delay in "
+                        "published frames, not a drop count",
+            },
+            "frame_accounting": {
+                "counter_ref_first": self.samples[0].counter_ref,
+                "counter_ref_last": self.samples[-1].counter_ref,
+                "counter_recv_first": self.samples[0].counter_recv,
+                "counter_recv_last": self.samples[-1].counter_recv,
+                "reference_span": self.reference_span(),
+                "received_span": self.received_span(),
+                "dropped_total": self.counter_drops(),
+                "repeated_frame_steps": self.repeated_frame_steps(),
+                "cadence_frames_per_step": cadence,
+                "gap_histogram": {str(k): v for k, v in sorted(self.gap_histogram().items())},
+                "note": "dropped_total is reference_span - received_span: frames "
+                        "published over the interval that never appeared on the "
+                        "received path. A zero gap is a repeated frame OR a "
+                        "receiver that has fallen behind; the counter cannot tell "
+                        "those apart.",
+            },
+            "duplicate_rate": round(self.repeated_frame_steps() / len(path), 4) if path else 0.0,
+            "rejected": self.rejected,
+            "reject_reasons": dict(sorted(self.reject_reasons.items())),
+            "frames_read": self.frames_read,
+            "frames_null": self.frames_null,
+            "seconds": round(self.seconds, 3),
+            "capture_seconds": round(self.capture_seconds, 3),
+            "decode_seconds": round(self.decode_seconds, 3),
+            "capture_rate_hz": (round(self.capture_rate_hz, 2)
+                                if self.capture_rate_hz else None),
+            "decode_rate_hz": round(len(d) / self.decode_seconds, 2) if self.decode_seconds else None,
+            "sample_every": self.sample_every,
+            "capture_source": self.capture_label,
+            "reference_source": self.reference_label,
+            "phase_ref_hist": _hist([s.phase_ref for s in self.samples]),
+            "phase_recv_hist": _hist([s.phase_recv for s in self.samples]),
+            "ramp_coverage": _ramp_coverage([s.phase_recv for s in self.samples]),
+            "uncertainty": (
+                "exact modulo the reference source's hold time: both instants come "
+                "from one captured frame, so the OBS render, the virtual-camera hop "
+                "and the capture are common mode"
+            ),
+            "notes": [
+                "delta = reference instant - received instant, both decoded from one frame",
+                "delta includes the browser source's own decode and internal buffering: "
+                "it is what OBS's browser source is showing, not bare WebRTC receiver latency",
+                "p90 over a run and the spread across repeat runs are both reported; "
+                "no mean is printed",
+            ],
+        }
+
+
+def _ramp_coverage(phases: List[int]) -> Dict[str, object]:
+    """Whether the ramp actually resolved sub-frame detail, or aliased.
+
+    A ramp that only ever shows a subset of its four steps carries no sub-frame
+    information, and saying so is the difference between a measurement and a
+    confident-looking artefact.
+    """
+    seen = sorted(set(phases))
+    return {
+        "steps_seen": seen,
+        "distinct": len(seen),
+        "sub_frame_resolution": (
+            "yes: the ramp visited every step, so a sample's ramp value "
+            "discriminates within the frame interval" if len(seen) == 4 else
+            f"NO: the ramp only ever showed {seen}. It is aliasing against the "
+            "publisher's frame grid, so the ramp adds no sub-frame resolution in "
+            "this run. Raise the publisher's rate above the app's sample rate, or "
+            "use a ramp rate that is not an integer multiple of the frame rate."
+        ),
+    }
+
+
+def _hist(vals: List[int]) -> Dict[str, int]:
+    out: Dict[str, int] = {}
+    for v in vals:
+        out[str(v)] = out.get(str(v), 0) + 1
+    return dict(sorted(out.items(), key=lambda kv: int(kv[0])))
+
+
+def run_mode_a_capture(capture, ref_xy: Tuple[int, int], recv_xy: Tuple[int, int],
+                       duration_s: float,
+                       max_frames: Optional[int] = None,
+                       stop_on_null: bool = True,
+                       sample_every: int = 1) -> "CapturedRun":
+    """Pass one: store the frames and the instant each was captured.  No decoding.
+
+    Decoding costs tens of milliseconds per block, which is hopeless inside a
+    60 fps capture loop -- but real-time decoding is not needed, because one
+    captured frame contains both instants.  Storing first means the capture never
+    drops a frame on the decoder's account, and the cost moves to a second pass
+    where nothing is time-critical.
+    """
+    run = CapturedRun(capture_label=getattr(capture, "label", "unknown"),
+                      reference_label="", ref_xy=ref_xy, recv_xy=recv_xy)
+    run.sample_every = max(1, int(sample_every))
+    t0 = time.perf_counter()
+    idx = 0
+    picked = 0
+    while True:
+        if duration_s and time.perf_counter() - t0 >= duration_s:
+            break
+        if max_frames is not None and idx >= max_frames:
+            break
+        frame = capture.read()
+        idx += 1
+        if frame is None:
+            run.frames_null += 1
+            if stop_on_null or run.frames_null > 120:
+                break
+            continue
+        run.frames_read += 1
+        picked += 1
+        if picked % run.sample_every:
+            continue
+        run.frames.append(np.ascontiguousarray(frame))
+        run.captured_mono_s.append(time.perf_counter())
+        run.captured_utc_ms.append(int(time.time() * 1000))
+    run.capture_seconds = time.perf_counter() - t0
+    run.capture_rate_hz = (len(run.frames) / run.capture_seconds
+                           if run.capture_seconds else None)
+    return run
+
+
+def run_mode_a_decode(run: "CapturedRun",
+                      progress: Optional[Callable[[int, int], None]] = None
+                      ) -> ModeAResult:
+    """Pass two: decode the stored frames and reduce them to one result."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    res = ModeAResult(capture_label=run.capture_label,
+                      reference_label=run.reference_label)
+    res.sample_every = run.sample_every
+    res.frames_read = run.frames_read
+    res.frames_null = run.frames_null
+    res.capture_seconds = run.capture_seconds
+    res.capture_rate_hz = run.capture_rate_hz
+    t0 = time.perf_counter()
+    executor = ThreadPoolExecutor(max_workers=2)
+    try:
+        for i, frame in enumerate(run.frames):
+            fut_ref = executor.submit(protocol.decode, frame, run.ref_xy)
+            fut_recv = executor.submit(protocol.decode, frame, run.recv_xy)
+            try:
+                ref = fut_ref.result()
+            except protocol.PatternError as exc:
+                fut_recv.cancel()
+                res.rejected += 1
+                key = _reason_key(str(exc))
+                res.reject_reasons[key] = res.reject_reasons.get(key, 0) + 1
+                continue
+            try:
+                recv = fut_recv.result()
+            except protocol.PatternError as exc:
+                res.rejected += 1
+                key = _reason_key(str(exc))
+                res.reject_reasons[key] = res.reject_reasons.get(key, 0) + 1
+                continue
+            if ref.day != recv.day:
+                res.rejected += 1
+                key = "utc day mismatch"
+                res.reject_reasons[key] = res.reject_reasons.get(key, 0) + 1
+                continue
+            res.samples.append(Sample(
+                index=len(res.samples),
+                delta_ms=float(ref.utc_ms - recv.utc_ms),
+                counter_ref=ref.counter,
+                counter_recv=recv.counter,
+                gap_frames=int(protocol.drop_count(recv.counter, ref.counter)),
+                phase_ref=ref.phase,
+                phase_recv=recv.phase,
+                margin=min(ref.margin, recv.margin),
+                utc_ref_ms=ref.utc_ms,
+                utc_recv_ms=recv.utc_ms,
+                captured_mono_s=run.captured_mono_s[i],
+                captured_utc_ms=run.captured_utc_ms[i],
+            ))
+            if progress:
+                progress(len(res.samples), i + 1)
+    finally:
+        executor.shutdown(wait=True)
+    res.decode_seconds = time.perf_counter() - t0
+    return res
+
+
+def run_mode_a(capture, ref_xy: Tuple[int, int], recv_xy: Tuple[int, int],
+               duration_s: float, progress: Optional[Callable[[int, int], None]] = None,
+               max_frames: Optional[int] = None,
+               stop_on_null: bool = True,
+               sample_every: int = 1) -> ModeAResult:
+    """Capture and decode in one call, for callers that do not need the split.
+
+    The split is :func:`run_mode_a_capture` then :func:`run_mode_a_decode`; this
+    is the same work with the two passes adjacent, and is what an offline file run
+    uses.
+    """
+    run = run_mode_a_capture(capture, ref_xy, recv_xy, duration_s,
+                             max_frames=max_frames, stop_on_null=stop_on_null,
+                             sample_every=sample_every)
+    return run_mode_a_decode(run, progress=progress)
+
+
+def _reason_key(msg: str) -> str:
+    for lead in ("registration failed", "checksum mismatch", "counter mirror",
+                 "cell width", "row contrast", "phase ramp contrast",
+                 "grid does not fit", "cell outside", "seconds digits",
+                 "decoded milliseconds-of-day", "too small"):
+        if msg.startswith(lead):
+            return lead
+    return msg.split(":")[0][:60]
+
+
+# --- Mode B -----------------------------------------------------------------
+
+@dataclass
+class ModeBResult:
+    round_trip_ms: List[float] = field(default_factory=list)
+    gaps: List[int] = field(default_factory=list)
+    rejected: int = 0
+    source: str = ""
+
+    def summary(self) -> Dict[str, object]:
+        rtt = self.round_trip_ms
+        if not rtt:
+            return {"mode": "B", "n": 0, "error": "no round trips measured",
+                    "rejected": self.rejected, "capture_source": self.source}
+        half = [v / 2.0 for v in rtt]
+        return {
+            "mode": "B",
+            "n": len(rtt),
+            "round_trip_ms": {
+                "min": round(min(rtt), 3),
+                "p50": round(percentile(rtt, 50), 3),
+                "p90": round(percentile(rtt, 90), 3),
+            },
+            "one_way_estimate_ms": {
+                "min": round(min(half), 3),
+                "p50": round(percentile(half, 50), 3),
+                "p90": round(percentile(half, 90), 3),
+            },
+            "assumption": (
+                "one-way estimate = round trip / 2, which assumes the forward and "
+                "return paths are symmetric; that assumption is NOT measured here"
+            ),
+            "counter_gap_frames_max": max(self.gaps) if self.gaps else 0,
+            "rejected": self.rejected,
+            "capture_source": self.source,
+            "clock": "one clock only (the host's); no offset is estimated",
+            "uncertainty": (
+                "remote figure, and an estimate: two PCs, two OBS builds, two browsers"
+            ),
+        }
+
+
+def run_mode_b(capture, recv_xy: Tuple[int, int], duration_s: float) -> ModeBResult:
+    """Your own pattern returning to you, timed with one clock.
+
+    The decoded grid carries the UTC instant the frame was published; the host's
+    own wall clock at capture gives the other end.  Both are the host's clock, so
+    no offset is needed.
+    """
+    res = ModeBResult(source=getattr(capture, "label", "unknown"))
+    t0 = time.perf_counter()
+    prev = None
+    while time.perf_counter() - t0 < duration_s:
+        frame = capture.read()
+        if frame is None:
+            continue
+        try:
+            got = protocol.decode(frame, block_xy=recv_xy)
+        except protocol.PatternError:
+            res.rejected += 1
+            continue
+        now_ms = time.time() * 1000.0
+        res.round_trip_ms.append(now_ms - got.utc_ms)
+        if prev is not None:
+            res.gaps.append(protocol.drop_count(prev, got.counter))
+        prev = got.counter
+    return res
+
+
+# --- Mode C -----------------------------------------------------------------
+
+@dataclass
+class ModeCResult:
+    latency_ms: List[float] = field(default_factory=list)
+    offset: Optional[OffsetResult] = None
+    source: str = ""
+    rejected: int = 0
+
+    def summary(self) -> Dict[str, object]:
+        if self.offset is None:
+            return {"mode": "C", "n": len(self.latency_ms), "rejected": self.rejected,
+                    "error": "no offset handshake: refusing to print a one-way figure"}
+        lat = self.latency_ms
+        if not lat:
+            return {"mode": "C", "n": 0, "rejected": self.rejected,
+                    "error": "no frames decoded; nothing to report",
+                    "offset": _offset_dict(self.offset)}
+        return {
+            "mode": "C",
+            "n": len(lat),
+            "one_way_ms": {
+                "min": round(min(lat), 3),
+                "p50": round(percentile(lat, 50), 3),
+                "p90": round(percentile(lat, 90), 3),
+            },
+            "offset": _offset_dict(self.offset),
+            "uncertainty": (
+                f"+-{self.offset.uncertainty_s * 1000:.3f} ms from the handshake's "
+                "minimum-delay RTT and its jitter; a remote figure, so an estimate "
+                "(two PCs, two OBS builds, two browsers)"
+            ),
+            "rejected": self.rejected,
+            "capture_source": self.source,
+        }
+
+
+def _offset_dict(o: OffsetResult) -> Dict[str, object]:
+    return {
+        "value_ms": round(o.offset_s * 1000, 3),
+        "method": o.method,
+        "rtt_ms": round(o.rtt_s * 1000, 3),
+        "jitter_ms": round(o.jitter_s * 1000, 3),
+        "n": o.n,
+        "relay": o.relay,
+        "chosen": "minimum-delay sample, not an average",
+    }
+
+
+def run_mode_c(capture, recv_xy: Tuple[int, int], duration_s: float,
+               offset: OffsetResult) -> ModeCResult:
+    """One-way latency across two machines, with the measured clock offset applied.
+
+    The received grid carries the PUBLISHER's UTC instant, read on the publisher's
+    clock.  ``offset.offset_s`` is ``partner - host``, so bringing that reading
+    onto this machine's clock means subtracting the offset.  Subtracting is not a
+    detail: with a partner clock set 100 ms fast, the wrong sign reports a latency
+    200 ms away from the truth.
+    """
+    res = ModeCResult(offset=offset, source=getattr(capture, "label", "unknown"))
+    t0 = time.perf_counter()
+    while time.perf_counter() - t0 < duration_s:
+        frame = capture.read()
+        if frame is None:
+            continue
+        try:
+            got = protocol.decode(frame, block_xy=recv_xy)
+        except protocol.PatternError:
+            res.rejected += 1
+            continue
+        published_host_ms = got.utc_ms - offset.offset_s * 1000.0
+        now_host_ms = time.time() * 1000.0
+        res.latency_ms.append(now_host_ms - published_host_ms)
+    return res
+
+
+# --- cross-checks -----------------------------------------------------------
+
+def cross_check(b: ModeBResult, c: ModeCResult,
+                tolerance_factor: float = 1.0) -> Dict[str, object]:
+    """Mode B's round trip and Mode C's one-way figure must agree.
+
+    Disagreement beyond the handshake's measured jitter means the offset estimate
+    is bad, and the run must say so rather than print a number.
+    """
+    if c.offset is None or not b.round_trip_ms or not c.latency_ms:
+        return {"checked": False,
+                "reason": "need a Mode B round trip, a Mode C one-way figure and an "
+                          "offset handshake before the two can be compared"}
+    b_one_way = percentile(b.round_trip_ms, 50) / 2.0
+    c_one_way = percentile(c.latency_ms, 50)
+    budget = c.offset.uncertainty_s * 1000.0 * tolerance_factor
+    diff = abs(b_one_way - c_one_way)
+    ok = diff <= max(budget, 1e-9)
+    return {
+        "checked": True,
+        "mode_b_one_way_ms": round(b_one_way, 3),
+        "mode_c_one_way_ms": round(c_one_way, 3),
+        "difference_ms": round(diff, 3),
+        "jitter_budget_ms": round(budget, 3),
+        "agree": bool(ok),
+        "verdict": ("the two methods agree within the handshake uncertainty" if ok else
+                    "DISAGREEMENT beyond the handshake uncertainty: the offset estimate "
+                    "is bad and this run must not be reported as a latency"),
+    }
+
+
+# --- drift over a run -------------------------------------------------------
+
+def drift_trend(runs: List[Tuple[float, float]]) -> Dict[str, object]:
+    """Least-squares trend of a repeated quantity across a session.
+
+    ``runs`` is ``(seconds_since_start, value_ms)``.  Repeating the same quantity
+    across a long session is how OBS or encoder timing drift becomes visible.
+    """
+    if len(runs) < 3:
+        return {"checked": False, "reason": "need at least three repeats"}
+    t = np.asarray([r[0] for r in runs], dtype=np.float64)
+    v = np.asarray([r[1] for r in runs], dtype=np.float64)
+    slope, intercept = np.polyfit(t, v, 1)
+    resid = v - (slope * t + intercept)
+    return {
+        "checked": True,
+        "n": len(runs),
+        "slope_ms_per_s": round(float(slope), 6),
+        "slope_ms_per_min": round(float(slope) * 60.0, 4),
+        "first_ms": round(float(v[0]), 3),
+        "last_ms": round(float(v[-1]), 3),
+        "residual_max_ms": round(float(np.abs(resid).max()), 3),
+        "verdict": ("no material drift" if abs(slope) * 60.0 < 0.5 else
+                    f"drift of {slope * 60.0:+.3f} ms per minute over the run"),
+    }
+
+
+def json_dump(obj: object, path: Optional[str]) -> str:
+    text = json.dumps(obj, indent=2, sort_keys=False)
+    if path:
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(text + os.linesep)
+    return text

@@ -76,6 +76,13 @@ native-qt/e2e/__pycache__/
 # Local helper tooling
 /.tools/
 
+# Latency probe: local virtualenv and generated probes/clips. The tool itself is
+# tracked; the environment and the capture artifacts are not.
+tools/latency-probe/.venv/
+tools/latency-probe/artifacts/
+tools/latency-probe/**/__pycache__/
+tools/latency-probe/**/tmp*/
+
 # Local reference checkouts (read-only upstream sources kept for protocol work)
 dev-resources/
 
