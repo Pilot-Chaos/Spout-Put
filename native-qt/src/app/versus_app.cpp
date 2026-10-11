@@ -6927,8 +6927,13 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
 
     video::EncodedPacket hqPacket;
     video::EncodedPacket lqPacket;
-    bool haveHqPacket = false;
     bool haveLqPacket = false;
+    // The external FFmpeg path can answer a call with more than one packet:
+    // packets it parsed for earlier frames while waiting for this one's, then
+    // this frame's own. They are dispatched in that order, so delivery order
+    // is submission order even when the encode call batches.
+    std::vector<video::EncodedPacket> hqPacketsToSend;
+    std::size_t hqPacketBytes = 0;
 
     const bool alphaWorkflowForFrame = !hqPeers.empty() && usesVp9AlphaTrack(videoConfig_);
     // Whether the primary stream packs this frame. This MUST read
@@ -7114,6 +7119,15 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
             *hqInputFrame,
             hqPacket,
             encoderSourceTimestamp);
+        // The external FFmpeg path may have parsed packets for earlier frames
+        // while looking for this one's. Those are older by construction, so
+        // they are dispatched first, in order, and the packet this call
+        // returned is dispatched last. A caller that never drains starves.
+        hqPacketsToSend = videoEncoder_.takePendingPackets();
+        if (!hqPacketsToSend.empty()) {
+            spdlog::info("[VideoPath] External encoder returned {} earlier packet(s) alongside the submitted frame",
+                         hqPacketsToSend.size());
+        }
         hqEncodeElapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
                                  std::chrono::steady_clock::now() - encodeStart)
                                  .count();
@@ -7312,7 +7326,6 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
         if (encodeOk) {
             const bool hasTrustedSourceTimestamp =
                 hqPacket.sourceTimestamp != std::numeric_limits<int64_t>::min();
-            haveHqPacket = hasTrustedSourceTimestamp;
             if (!hasTrustedSourceTimestamp) {
                 videoEncodeFailures_.fetch_add(1, std::memory_order_relaxed);
                 videoEncodeHardFailures_.fetch_add(1, std::memory_order_relaxed);
@@ -7373,6 +7386,9 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
                 videoEncoder_.requestKeyframe();
                 pendingGlobalKeyframe_.store(true, std::memory_order_relaxed);
             }
+            // Every read of this call's own packet is above. The returned
+            // packet is dispatched after the drained ones, which are older.
+            hqPacketsToSend.push_back(std::move(hqPacket));
         } else {
             const SoftwareEncoderFailureDisposition softwareFailureDisposition =
                 classifySoftwareEncoderFailure(encodeFailureKind);
@@ -7533,7 +7549,7 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
         }
     }
 
-    if (!haveHqPacket && !haveLqPacket && completedAlphaPairs.empty()) {
+    if (hqPacketsToSend.empty() && !haveLqPacket && completedAlphaPairs.empty()) {
         return false;
     }
 
@@ -7543,10 +7559,18 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
     std::vector<int64_t> primaryPtsSentThisCall;
     int sentWidth = 0;
     int sentHeight = 0;
-    const std::size_t hqPacketBytes = hqPacket.data.size();
     const auto sendStart = std::chrono::steady_clock::now();
 
-    if (haveHqPacket) {
+    // One iteration per packet, in submission order. The alpha pairer survives
+    // the batch because it resolves by identity below, not by call.
+    for (video::EncodedPacket &hqPacket : hqPacketsToSend) {
+        hqPacketBytes += hqPacket.data.size();
+        const uint64_t videoBytesSentBeforePacket = videoBytesSentThisCall;
+        const std::size_t primaryPtsBeforePacket = primaryPtsSentThisCall.size();
+        // Per-packet, not per-call: a batch of two carries two frames, and the
+        // deliverable is what each packet actually did. `sentAny` is cumulative
+        // across the batch, so it cannot answer for this packet alone.
+        bool sentThisPacket = false;
         ++primaryPacketSequence_;
         detail::FrameTrace::instance().record("packet", nullptr, hqPacket.sourceTimestamp);
         if (hqPacket.isKeyframe) detail::FrameTrace::instance().record("keyframe", nullptr, hqPacket.sourceTimestamp);
@@ -7580,6 +7604,7 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
             if (peer->client->sendVideo(packet)) {
                 detail::FrameTrace::instance().record("sent", nullptr, hqPacket.sourceTimestamp);
                 sentAny = true;
+                sentThisPacket = true;
                 videoBytesSentThisCall += packet.data.size();
                 primaryPtsSentThisCall.push_back(packet.pts);
                 peer->videoBytesSent.fetch_add(packet.data.size(), std::memory_order_relaxed);
@@ -7612,6 +7637,40 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
                 if (auto pair = alphaFramePairer_.submitPrimary(std::move(completedPrimary))) {
                     completedAlphaPairs.push_back(std::move(*pair));
                 }
+            }
+        }
+
+        // Per-packet, not per-call: a batch of two carries two frames, and the
+        // deliverable is what each packet actually did. videoFramesSent_ counts
+        // one per frame the encoder handed over, however many peers took it.
+        if (sentThisPacket) {
+            std::sort(primaryPtsSentThisCall.begin() + primaryPtsBeforePacket,
+                      primaryPtsSentThisCall.end());
+            primaryPtsSentThisCall.erase(
+                std::unique(primaryPtsSentThisCall.begin() + primaryPtsBeforePacket,
+                            primaryPtsSentThisCall.end()),
+                primaryPtsSentThisCall.end());
+            // Distinct source frames this packet reached at least one peer on,
+            // after the dedupe above. This is a frame count, not a per-peer
+            // figure: it counts a frame once however many viewers received it,
+            // so no divisor makes it per-peer.
+            const std::size_t distinctPrimaryFrames =
+                std::max<std::size_t>(
+                    1,
+                    primaryPtsSentThisCall.size() - primaryPtsBeforePacket);
+            primaryFramesDeliveredToPeers_.fetch_add(
+                distinctPrimaryFrames,
+                std::memory_order_relaxed);
+            videoFramesSent_.fetch_add(1, std::memory_order_relaxed);
+            videoBytesSent_.fetch_add(
+                videoBytesSentThisCall - videoBytesSentBeforePacket,
+                std::memory_order_relaxed);
+            if (sentWidth > 0 && sentHeight > 0) {
+                lastSentWidth_.store(sentWidth, std::memory_order_relaxed);
+                lastSentHeight_.store(sentHeight, std::memory_order_relaxed);
+            }
+            if (sentKeyframe) {
+                lastKeyframeSendMs_.store(nowMs, std::memory_order_relaxed);
             }
         }
     }
@@ -7861,26 +7920,15 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
         primaryPtsSentThisCall.erase(
             std::unique(primaryPtsSentThisCall.begin(), primaryPtsSentThisCall.end()),
             primaryPtsSentThisCall.end());
-        videoBytesSent_.fetch_add(videoBytesSentThisCall, std::memory_order_relaxed);
         // Distinct source frames that reached at least one peer this call, after
         // the dedupe above. This is a frame-count-per-call, not a per-peer
         // figure: it counts a frame once however many viewers received it, so no
-        // divisor makes it per-peer. videoFramesSent_ keeps counting encodes and
-        // is deliberately left alone; the health line's undercount is answered
-        // by this separate counter and its label.
+        // divisor makes it per-peer.
         const std::size_t distinctPrimaryFrames =
             std::max<std::size_t>(1, primaryPtsSentThisCall.size());
         primaryFramesDeliveredToPeers_.fetch_add(
             distinctPrimaryFrames,
             std::memory_order_relaxed);
-        videoFramesSent_.fetch_add(1, std::memory_order_relaxed);
-        if (sentWidth > 0 && sentHeight > 0) {
-            lastSentWidth_.store(sentWidth, std::memory_order_relaxed);
-            lastSentHeight_.store(sentHeight, std::memory_order_relaxed);
-        }
-        if (sentKeyframe) {
-            lastKeyframeSendMs_.store(nowMs, std::memory_order_relaxed);
-        }
     }
 
     const int frameIntervalMs = std::max(1, 1000 / std::max(1, videoConfig_.frameRate));
