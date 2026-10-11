@@ -1,11 +1,14 @@
 # SBS Alpha Packing — Receiver Side
 
 This folder holds the receiver-side half of the Side-By-Side (SBS) alpha packing
-format: an OBS shader that unpacks colour and alpha from a single packed video
-frame. It exists because VDO.Ninja and the VDO.Ninja OBS native receiver have no
-packed-alpha mode — their only alpha convention is dual-track VP9
-(`vp9-dualtrack-v1`). Packing alpha into ordinary pixels makes transparency work
-through a plain browser viewer instead, which is what an OBS Browser Source is.
+format: two OBS shaders, both loaded as obs-shaderfilter **User-defined shader**
+filters. `sbs-alpha-unpack.shader` unpacks colour and alpha from a single packed
+video frame; `sbs-mirror.shader` is an optional second pass that mirrors the
+unpacked image horizontally. It exists because VDO.Ninja and the VDO.Ninja OBS
+native receiver have no packed-alpha mode — their only alpha convention is
+dual-track VP9 (`vp9-dualtrack-v1`). Packing alpha into ordinary pixels makes
+transparency work through a plain browser viewer instead, which is what an OBS
+Browser Source is.
 
 Read `docs/sbs-alpha-packing-research-2026-10-08.md` for the research that led
 here, including why the dual-track path was set aside.
@@ -114,8 +117,15 @@ plugin by Exeldro. The stock OBS install has no user-defined shader filter.
    the source to the left half with OBS's built-in crop (hold **Alt** and drag a
    source edge, or use Transform → Cropping), or add a **Crop/Pad** filter
    *after* the shader.
+6. *(Optional.)* **To flip the image horizontally**, add a **second
+   User-defined shader** filter on the same source using `sbs-mirror.shader`, and
+   set its **Split point** to the same value as the unpack filter's. It mirrors
+   the left half in place, so it must sit **after** the unpack filter and
+   **before** the crop; unchecking **Mirror horizontally** bypasses it without
+   removing the filter. It does no colour maths, so it cannot change the
+   straight-alpha contract.
 
-Filter order matters: **Browser Source → SBS Alpha Unpack → crop.**
+Filter order matters: **Browser Source → SBS Alpha Unpack → [SBS Mirror] → crop.**
 
 ### Verifying it works
 
