@@ -27,6 +27,7 @@ class TestExternalFfmpegArgs : public QObject {
 
   private slots:
     void testNvencKeepsLowLatencyRateControlFlags();
+    void testNvencDelayIsOmittedWhenBFramesAreRequested();
     void testNvencEnablesSpatialAq();
     void testSpatialAqStaysOffNonNvencEncoders();
     void testHardwarePixelFormatsMatchTheNv12Input();
@@ -161,7 +162,22 @@ void TestExternalFfmpegArgs::testNvencKeepsLowLatencyRateControlFlags() {
         QCOMPARE(optionValue(args, "-bf"), QStringLiteral("0"));
         QCOMPARE(optionValue(args, "-preset"), QStringLiteral("p4"));
         QCOMPARE(optionValue(args, "-rc"), QStringLiteral("cbr"));
+        // `-delay` defaults to INT_MAX on every NVENC encoder, which lets the
+        // driver hold output frames. Measured 2026-10-11 with these arguments
+        // at 3840x1080/60: without `-delay 0` the packet for a frame arrives
+        // two frame intervals after it was written, for h264_nvenc and
+        // av1_nvenc alike; with it, immediately. Every NVENC codec gets it.
+        QCOMPARE(optionValue(args, "-delay"), QStringLiteral("0"));
     }
+}
+
+void TestExternalFfmpegArgs::testNvencDelayIsOmittedWhenBFramesAreRequested() {
+    // The flag is a low-latency trade: with B-frames requested the encoder
+    // reorders by design, so `-delay 0` would contradict the request.
+    ExternalFfmpegArgsRequest request = requestFor("h264_nvenc", 12000, 18000);
+    request.bFrames = 3;
+    const std::vector<std::string> args = buildExternalFfmpegArgs(request);
+    QVERIFY2(!hasOption(args, "-delay"), "B-frame reordering must not be paired with -delay 0");
 }
 
 void TestExternalFfmpegArgs::testNvencEnablesSpatialAq() {
@@ -184,7 +200,7 @@ void TestExternalFfmpegArgs::testSpatialAqStaysOffNonNvencEncoders() {
     // Software encoders, plus the other hardware vendors, must not receive an
     // NVENC-only option.
     const std::vector<std::string> otherEncoders = {
-        "libx264", "libx265", "libaom-av1", "libvpx-vp9", "h264_qsv", "h264_amf"};
+        "libopenh264", "libkvazaar", "libaom-av1", "libvpx-vp9", "h264_qsv", "h264_amf"};
 
     for (const std::string &encoderName : otherEncoders) {
         const std::vector<std::string> args =
@@ -215,9 +231,13 @@ void TestExternalFfmpegArgs::testHardwarePixelFormatsMatchTheNv12Input() {
 }
 
 void TestExternalFfmpegArgs::testSoftwarePixelFormatsStayYuv420p() {
-    // libaom-av1 and libvpx-vp9 have no nv12 in their supported pixel formats,
-    // so they keep the conversion they need.
-    const std::vector<std::string> yuv420pEncoders = {"libaom-av1", "libvpx-vp9"};
+    // Every software encoder the app names has no nv12 in its supported pixel
+    // formats, so each keeps the conversion it needs. The bundled FFmpeg
+    // advertises `libopenh264` and `libkvazaar` and does NOT carry libx264 or
+    // libx265 (`native-qt/third_party/ffmpeg/README.md:32`), which is why the
+    // software slots name those two.
+    const std::vector<std::string> yuv420pEncoders = {
+        "libaom-av1", "libvpx-vp9", "libopenh264", "libkvazaar"};
     for (const std::string &encoderName : yuv420pEncoders) {
         const std::vector<std::string> args =
             buildExternalFfmpegArgs(requestFor(encoderName, 12000, 18000));

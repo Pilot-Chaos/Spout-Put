@@ -1305,9 +1305,14 @@ std::vector<std::string> buildExternalFfmpegArgs(const ExternalFfmpegArgsRequest
         args.push_back("ll");
         args.push_back("-zerolatency");
         args.push_back("1");
-        // zeroReorderDelay does not disable FFmpeg's separate asynchronous
-        // output queue. Avoid holding extra frames in low-latency H.264.
-        if (request.codec == VideoCodec::H264 && request.lowLatency && request.bFrames == 0) {
+        // `-delay` defaults to INT_MAX on every NVENC encoder, which lets the
+        // driver decide how many frames to hold. Measured 2026-10-11 at
+        // 3840x1080/60 with these arguments: without it the packet for a frame
+        // arrives two frame intervals after the frame was written, on
+        // h264_nvenc and av1_nvenc alike; with `-delay 0`, immediately. H.264
+        // alone used to get it, so the AV1 and HEVC paths carried two frames of
+        // sender-side latency before the network.
+        if (request.lowLatency && request.bFrames == 0) {
             args.insert(args.end(), {"-delay", "0"});
         }
         args.push_back("-rc");
@@ -1336,16 +1341,6 @@ std::vector<std::string> buildExternalFfmpegArgs(const ExternalFfmpegArgsRequest
         if (request.codec == VideoCodec::H264 || request.codec == VideoCodec::H265) {
             args.insert(args.end(), {"-forced_idr", "1"});
         }
-    } else if (encoderName == "libx264") {
-        args.push_back("-preset");
-        args.push_back("veryfast");
-        args.push_back("-tune");
-        args.push_back("zerolatency");
-    } else if (encoderName == "libx265") {
-        args.push_back("-preset");
-        args.push_back("fast");
-        args.push_back("-tune");
-        args.push_back("zerolatency");
     } else if (encoderName == "libaom-av1") {
         args.push_back("-cpu-used");
         args.push_back("6");
@@ -1418,8 +1413,13 @@ std::vector<std::string> buildExternalFfmpegArgs(const ExternalFfmpegArgsRequest
             args.push_back("pc");
         }
     } else {
+        // The rawvideo input side is nv12. Every H.264/HEVC hardware encoder
+        // named here takes it directly, but the software encoders the bundle
+        // carries (libopenh264, libkvazaar) support yuv420p only, and naming
+        // nv12 for them makes FFmpeg auto-select the format with a warning on
+        // every launch. Same rule as the AV1 branch above.
         args.push_back("-pix_fmt");
-        args.push_back(qsvHardwareUpload ? "qsv" : "nv12");
+        args.push_back(qsvHardwareUpload ? "qsv" : (request.hardwareEncoder ? "nv12" : "yuv420p"));
     }
 
     if (request.inputIsNv12) {
@@ -2675,7 +2675,10 @@ class VideoEncoder::Impl {
         };
         switch (config_.codec) {
             case VideoCodec::H265:
-                chooseEncoder("hevc_nvenc", "hevc_qsv", "hevc_amf", "libx265");
+                // The software slot must name an encoder the bundled FFmpeg
+                // actually advertises: it is LGPL and carries libkvazaar, not
+                // libx265 (`native-qt/third_party/ffmpeg/README.md:32`).
+                chooseEncoder("hevc_nvenc", "hevc_qsv", "hevc_amf", "libkvazaar");
                 externalOutputFormat_ = ExternalOutputFormat::AnnexB;
                 break;
             case VideoCodec::AV1:
@@ -2689,7 +2692,11 @@ class VideoEncoder::Impl {
                 break;
             case VideoCodec::H264:
             default:
-                chooseEncoder("h264_nvenc", "h264_qsv", "h264_amf", "libx264");
+                // Same rule as H265 above: libopenh264 is the software H.264
+                // encoder the LGPL bundle ships. Naming libx264 here launched
+                // ffmpeg with an encoder it does not have, so the Software mode
+                // never produced a frame.
+                chooseEncoder("h264_nvenc", "h264_qsv", "h264_amf", "libopenh264");
                 externalOutputFormat_ = ExternalOutputFormat::AnnexB;
                 break;
         }
@@ -2862,6 +2869,18 @@ class VideoEncoder::Impl {
                      videoCodecName(config_.codec),
                      encoderName,
                      loggedInputPixelFormat);
+        // The exact argument vector, once per pipeline start. A latency or
+        // rate-control question ("did `-delay 0` reach the encoder?") is
+        // otherwise only answerable by reading this function, and the answer
+        // depends on the live config rather than on the code.
+        {
+            std::string argvLine;
+            for (const auto &arg : args) {
+                argvLine.push_back(' ');
+                argvLine += arg;
+            }
+            spdlog::info("[FFmpegEncoder] argv:{}", argvLine);
+        }
         return true;
     }
 

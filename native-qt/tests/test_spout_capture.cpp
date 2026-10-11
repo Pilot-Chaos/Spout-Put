@@ -174,7 +174,7 @@ void TestSpoutCapture::testUnconfirmedNvencRequestsRetryWithFfmpeg() {
     QVERIFY(versus::video::detail::shouldRetryH264NvencWithFfmpeg(
         config, "H264 Encoder MFT", true));
     QVERIFY(versus::video::detail::shouldRetryH264NvencWithFfmpeg(
-        config, "libx264", false));
+        config, "libopenh264", false));
     QVERIFY(!versus::video::detail::shouldRetryH264NvencWithFfmpeg(
         config, "NVIDIA H.264 Encoder MFT", true));
 
