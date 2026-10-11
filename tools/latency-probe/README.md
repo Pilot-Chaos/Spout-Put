@@ -191,8 +191,10 @@ corruption that changes the decoded value must never be accepted.
 The receiving OBS restores transparency by **combining the two packed halves** —
 the SBS unpack runs as an OBS filter on the browser source
 (`receiver/README.md:118`), and the shader returns `(0,0,0,0)` outright wherever
-the mask is zero (`receiver/sbs-alpha-unpack.shader:151-153`). Three consequences,
-all enforced in code rather than documented and hoped for:
+the mask is zero (`receiver/sbs-alpha-unpack.shader:174-176`). That holds for any
+**Alpha lift** value: the lift is scaled by the mask's own coverage, so it cannot
+raise alpha where the mask is zero. Three consequences, all enforced in code
+rather than documented and hoped for:
 
 - **The pattern is drawn in the colour (left) half, fully opaque.**
   `protocol.publish_canvas()` writes the 960x540 block at `x = 0..959` of a
@@ -425,11 +427,12 @@ plausible latency.
    that the decoder survives any lossy step at all, and it is a substitute, not the
    real thing.
 3. **`combine_packed()` reimplements the shader's arithmetic rather than running
-   the shader.** It follows `receiver/sbs-alpha-unpack.shader:101-161` — colour
+   the shader.** It follows `receiver/sbs-alpha-unpack.shader:114-185` — colour
    from the left half, alpha from the right half's red channel, fully transparent
-   where that alpha is zero. **Limit:** it is a second implementation of someone
-   else's logic, so it can agree with the shader without the shader agreeing with
-   it. Only a live OBS run settles that.
+   where that alpha is zero. It is the shader at its default `alpha_gain` 1.0 /
+   `alpha_lift` 0.0, so it needs no lift term of its own. **Limit:** it is a second
+   implementation of someone else's logic, so it can agree with the shader without
+   the shader agreeing with it. Only a live OBS run settles that.
 4. **Window capture is untested.** `dxcam` is installed and `WindowSource` is
    written; `open()` has not been called. The virtual camera is the preferred
    route anyway.
