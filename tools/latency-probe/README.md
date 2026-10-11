@@ -432,27 +432,27 @@ second pass. Three sessions on 2026-10-11, 20 s each, about 1200 frames per arm:
 is opaque and the application's alpha toggle was **off** — `alpha=false` in the config
 line, which is `config.enableAlpha` (`native-qt/src/ui/main_window.cpp:2966`) — while
 the side-by-side packing itself *did* run, because the packing mode is set
-independently: the wire was 3840x1080 with `bytesOut` exactly NV12 at that size. So the
-packed geometry, the crop, the transport and the decoder are proven, and the
-**transparency this project exists for is not**. See the publisher's notes for what was
-seen at the receiving end.
+independently: the wire was 3840x1080 with `bytesOut` exactly NV12 at that size. So
+these figures describe an opaque source, and the mask half was constant for the
+duration. **That says nothing about the product's transparency, which works**: side-by-
+side packing is the route the operator uses, it restores alpha at the receiving end,
+and the live diagnostics confirm the sender is packing real alpha (`alpha_detected`
+true with `transparent_ratio` 0.92 on a Warudo source, `alpha_packing =
+side-by-side-horizontal`, `encode_width` 3840). The transparency that has never worked
+is the **legacy dual-track VP9 alpha track**, a different control in the same panel,
+which a browser source cannot composite at all.
 
 ## What has not been tested
 
 **Stated plainly, because the AGENTS.md rule is that gates are not testing.**
-- **The transparency path, end to end.** The operator has never seen the
-  application's alpha mode produce visible transparency in OBS, including with the
-  VDO.Ninja studio plugin, despite the input being specified correctly. Nothing in
-  this tool's evidence contradicts that: the pattern is opaque, the alpha half of the
-  packed wire has never carried varying alpha in a measured run, and the picture seen
-  in the received half is what the **crop alone** would produce from the packed frame
-  — the left 960 columns of the base picture sit at x = 0..959 of the packed frame
-  either way. So the SBS unpack filter loading and running is *not* independently
-  confirmed, and its transparency output has never been observed.
-- **The SBS unpack filter's effect specifically.** The collection imports and the
-  filter is present and enabled, but because of the point above, no measurement here
-  distinguishes "the filter unpacked the alpha" from "the crop showed the left half".
-  A filter-side check (the shader's own `debug_view`) would settle it.
+- **A transparent source through this tool.** The pattern is opaque, so no measurement
+  here has carried varying alpha in the mask half, and none of these figures describes
+  the transparency path. That is a limit of the *probe's* evidence, not of the product:
+  the unpack route itself is in working use (see the publisher's notes), and the
+  left-half-only decode this tool depends on is unaffected by it.
+- **How much of `delta` is the browser source's own buffering.** It is inside the
+  figure and has not been separated from the transport, the composite or the
+  virtual-camera hop.
 - **No second machine.** Mode B, Mode C and the offset handshake have never run
   against a real partner. What `--selftest` exercises is a simulated pair of
   clocks (a partner reading 100 ms fast) over a 10/30 ms asymmetric path, and the

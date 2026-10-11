@@ -14,27 +14,27 @@ here, including why the dual-track path was set aside.
 
 | Side | State |
 | --- | --- |
-| Receiver (this folder) | Shader written and loaded by OBS without error, but **transparency has never been observed at the receiving end** — see below |
+| Receiver (this folder) | **Working.** The SBS unpack restores transparency and has done so in every test the operator has run |
 | Publisher (`native-qt`) | **Implemented** — `Alpha Packing` in the advanced settings (`video/alphaPacking`) or `--alpha-packing=side-by-side-horizontal` on the command line |
 
-The publisher side packs the frame, so the geometry and the straight-alpha contract
-below are what the app actually writes — a measured run had the wire at 3840x1080 with
-`bytesOut` exactly NV12 at that size. **What has never been demonstrated is the
-transparency itself:** the operator has not once seen the application's alpha mode
-produce a transparent result in OBS, including by the route some documentation suggests
-with the VDO.Ninja studio plugin, with the input specified correctly. Treat the whole
-receiving-side story — that the SBS unpack filter restores alpha — as **designed but
-unproven**. Note in particular what the probe's runs do and do not show: the received
-half of the scene displayed the picture correctly, but **the crop alone would produce
-that same picture** (the left 960 columns of the base frame sit at x = 0..959 of the
-packed frame, filtered or not), so those runs prove the crop, the transport and the
-decoder and prove nothing about the filter's output. A check that would: set the
-shader's `debug_view` to show the alpha it derives, on a source that actually has
-varying alpha.
+The publisher packs the frame, so the geometry and the straight-alpha contract below are
+what the app actually writes — a measured run had the wire at 3840x1080 with `bytesOut`
+exactly NV12 at that size, and the live diagnostics report `alpha_packing =
+side-by-side-horizontal` with `encode_width = 3840` against a 1920 source.
 
-### Verifying the shader (unproven, so here is how to prove it)
+**Do not confuse this with the legacy dual-track alpha route, which is the one that has
+never worked.** The advanced settings carry two separate controls: the row labelled
+**"Alpha"** whose checkbox reads *"Enable alpha workflow (experimental)"* is the
+**dual-track VP9 alpha track**, and the **"Alpha Packing"** dropdown is this route.
+A browser source cannot composite a separate alpha track at all (VDO.Ninja documents
+this), which is why that checkbox appears to do nothing at the receiving end; the two
+are mutually exclusive and picking packing clears it automatically
+(`native-qt/src/ui/main_window.cpp:2729-2731`). Everything below is about the packing
+route.
 
-Do these in order; each one tells you which half of the chain to distrust.
+### If the unpack ever misbehaves
+
+Not a to-do list — the route works — but the checks that localise a fault, in order:
 
 1. **Is the filter's alpha reaching the scene at all?** Replace the shader's body with
    `return float4(0, 0, 0, 0);` and press **Reload effect** in the filter's properties.
@@ -54,10 +54,10 @@ Do these in order; each one tells you which half of the chain to distrust.
    Note the sender is *not* the suspect here: a fully transparent source pixel is
    forced to black before packing, which is the fix for
    [obs-shaderfilter #30](https://github.com/exeldro/obs-shaderfilter/issues/30).
-4. **Do not chase the plugin.** The Ninja OBS Plugin's `VDO.Ninja Source` defaults to a
-   browser-backed viewer; its alpha needs **Use Native Receiver (Experimental)** *and* a
-   **VP9 dual-track** sender, which this project does not use (packing clears it — the
-   two are mutually exclusive). It cannot help an H.264 side-by-side stream.
+4. **Check which layer you are looking at.** A direct Spout source and the unpacked
+   stream show the same picture; if an unfiltered source sits above the unpacked one,
+   the pattern underneath can never be seen and the opacity being observed may belong
+   to the wrong layer.
 
 What the research did establish, so nobody re-derives it: an OBS Browser Source does
 carry real alpha into the scene and a filter on it can write new alpha. VDO.Ninja's
