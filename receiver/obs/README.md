@@ -139,6 +139,52 @@ shape); every source and filter block's key set and key order equal the artefact
 from; and the geometry arithmetic — `1920−960 = 960` and `1080−540 = 540` for the
 reference, `3840−2880 = 960` and `1080−540 = 540` for the received, both at `scale 1.0`.
 
+## `setup-test-scene.lua` — build the receiving scene inside OBS
+
+An OBS script for **full-screen avatar transmission testing**: somebody else's Game
+Capture is sending their transparent avatar to you, and this builds the scene that shows
+it so you can judge whether it arrives and whether its transparency survives. It is
+deliberately **not** the latency-measurement scene — that one needs a decoded pattern
+block at an exact position and 1:1 scale, and the measurement tool generates it later.
+
+**To use it:** OBS → **Tools → Scripts → `+`** → pick `setup-test-scene.lua`, paste the
+VDO.Ninja viewer URL from Game Capture into the URL field, press **Create the test
+scene**. It reads the shader from the file sitting next to the script, so the two travel
+together — no absolute path is baked in. The scene it makes:
+
+- a browser source at **3840x1080** (for a 1920x1080 sender) and one at **2560x720** (for
+  a 1280x720 sender), the second added hidden, both cropped to the **picture half** so
+  the mask half is not on screen, both carrying the unpack shader at the publisher's
+  contract (`limited_range` on, `unmultiply` off, `blank_right_half` on, gain 1.0,
+  lift 0.0);
+- optionally your own local Spout source, if you want it there to compare;
+- **nothing else.** No existing scene, source or filter is touched, and it refuses to
+  use the name of a scene that already exists rather than overwrite one.
+
+Two browser-source settings are set explicitly because OBS's defaults are wrong for
+this: **`fps 60`** (the default is 30, so a 60 Hz sender would be shown at half its
+update rate) and **`shutdown true`** (the default is off, and a browser source left
+alive registers as a **peer** to any Game Capture still using the same room — the ghost
+peers described in `receiver/README.md`).
+
+**Requires the `obs-shaderfilter` plugin for the filter to exist at all.** The script
+asks OBS whether the filter type is registered before it creates anything, because a
+scene carrying a filter that does not exist looks broken rather than unshaded. If it is
+missing it prints the official resource page —
+
+<https://obsproject.com/forum/resources/obs-shaderfilter.1736/>
+
+— and creates nothing. When a filter type is registered but the plugin's DLL is absent
+from the known locations, it says so specifically, which distinguishes "never installed"
+from "installed but OBS has not loaded it, restart OBS". It deliberately does **not**
+open a browser for you: a script that can run shell commands is exactly what makes
+people wary of scripts, and the URL is there to be read and copied.
+
+**Status: it compiles under OBS's own Lua interpreter** (`lua51.dll`, loaded without
+executing the chunk) and has been read line by line, **but no OBS has run it.** Nothing
+about its behaviour in OBS — whether the filter is found and configured, how the scene
+lays out — is tested. Run it first on a machine whose setup you can afford to redo.
+
 ---
 
 ## How to load it
