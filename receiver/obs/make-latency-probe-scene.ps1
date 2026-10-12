@@ -76,6 +76,14 @@
           3840x1080 packed source to its whole 1920x1080 left half (crop_right
           1920, crop_bottom 0); this scene crops each source to the 960x540
           pattern block only
+        * the browser source's frame rate: the artefact sets none, so OBS's
+          default (30) would apply while the sender publishes at 60.  The
+          received half is re-composited at the browser source's rate, so a 30 Hz
+          source leaves the received instant up to one browser frame stale and
+          inflates the measured delta by up to ~33 ms (mean ~17 ms).  fps 60 with
+          fps_custom true is a deliberate substitution: the frame rate belongs to
+          the instrument, not to the display, and it has to be recorded with any
+          figure quoted from a run.
         * pos / pos_rel on both items: the artefact's item sits at pos.x 2.5 and
           its pos_rel is stale (see STALE VALUE CAUGHT below); this scene needs
           (0,0) and (960,0)
@@ -311,6 +319,15 @@ $recvSource = Copy-Deep $browserTpl
 $recvSource.name = $RecvSrcName
 $recvSource.uuid = $uuidRecv
 $recvSource.settings = Copy-Deep $browserTpl.settings   # url, width 3840, height 1080
+# The frame rate is part of the measuring instrument, not a display preference.
+# The artefact sets no fps at all, so OBS's default (30) applies while the sender
+# publishes at 60: the received half is only re-composited at the browser source's
+# rate, which makes the received instant up to one browser frame stale and inflates
+# the measured delta by up to ~33 ms (~17 ms on average).  Set it explicitly, in
+# OBS's own key order (fps, then fps_custom).
+$recvSource.settings = $recvSource.settings |
+    Add-Member -NotePropertyName 'fps' -NotePropertyValue 60 -PassThru |
+    Add-Member -NotePropertyName 'fps_custom' -NotePropertyValue $true -PassThru
 $recvSource.filters = @($filter)
 
 # --- Geometry, from the artefact's crop shape and this scene's numbers ---
