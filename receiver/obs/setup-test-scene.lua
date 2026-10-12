@@ -22,9 +22,18 @@
 --         against what arrived.
 --   * nothing else.  No existing scene, source or filter is modified.
 --
--- STATUS: never run in OBS - it compiles under OBS's own Lua 5.1 and has been read
--- line by line, but no OBS on the writing machine executed it.  Run it first on a
--- machine whose setup you can afford to redo.
+-- STATUS: runs end to end in OBS 32.2.2 on the operator's machine - the scene is created,
+-- both browser sources are built, the unpack shader attaches and configures, and the fit to
+-- a 2560x1440 canvas lands fullscreen.  What that run did not cover: a second machine, a
+-- non-English OBS (the filter lookup falls back to the plugin's English default name), and
+-- the optional local Spout source.  Four failures found by real runs are recorded in the
+-- notes below so they are not reintroduced.
+--
+-- The shader is looked for beside this script and then in its parent directory, so the
+-- repository's copy at receiver/sbs-alpha-unpack.shader works as well as a flat pair.  The
+-- filter itself stores whatever absolute path it is given, so keeping this script and the
+-- shader in one folder is the layout that survives moving the folder - which is how the
+-- receiver kit ships them.
 --
 -- Two browser-source settings are deliberate:
 --   * fps 60 with fps_custom true.  OBS's default is 30, and the received picture is

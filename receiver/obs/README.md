@@ -180,10 +180,17 @@ from "installed but OBS has not loaded it, restart OBS". It deliberately does **
 open a browser for you: a script that can run shell commands is exactly what makes
 people wary of scripts, and the URL is there to be read and copied.
 
-**Status: it compiles under OBS's own Lua interpreter** (`lua51.dll`, loaded without
-executing the chunk) and has been read line by line, **but no OBS has run it.** Nothing
-about its behaviour in OBS — whether the filter is found and configured, how the scene
-lays out — is tested. Run it first on a machine whose setup you can afford to redo.
+**Status: it runs end to end in OBS 32.2.2.** The scene is created, both browser sources are
+built, the unpack shader attaches and configures, and the fit to a 2560x1440 canvas lands
+fullscreen — the 1080p source at scale 1.333 and the 720p one at 2.0, both filling exactly.
+Getting there took four failures, all found by running it rather than by reading it, and all
+recorded in the script's own header so they are not reintroduced: an access violation from
+`obs_enum_filter_types` (which no Lua-level error handling can catch), a wrong argument type
+to `obs_source_filter_add` — it takes a filter *source*, not an id — a shader path joined with
+the wrong separator, and a summary line that claimed success it had not achieved.
+
+**Not covered by that run:** a second machine; a non-English OBS, where the filter lookup
+falls back to the plugin's English default name; and the optional local Spout source.
 
 ---
 
