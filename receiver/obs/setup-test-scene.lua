@@ -143,11 +143,19 @@ local function resolve_shader_path()
     if shader_path ~= "" then return shader_path end
     local dir = script_path()
     if dir == nil then return nil end
-    local candidate = join_path(dir, SHADER_FILE_NAME)
-    if file_exists(candidate) then return candidate end
-    -- Also accept the backslash form, in case a build hands one back.
-    candidate = dir:gsub("[/\\]+$", "") .. "\\" .. SHADER_FILE_NAME
-    if file_exists(candidate) then return candidate end
+    dir = dir:gsub("[/\\]+$", "")
+    -- Beside the script first, which is how the receiver kit ships the pair, then the
+    -- parent directory, which is where the repository keeps the tracked original.  The
+    -- first run in OBS reported "not next to this script" for the tracked copy, so both
+    -- locations have to work rather than one being declared canonical.
+    local candidates = {
+        join_path(dir, SHADER_FILE_NAME),
+        join_path(dir:gsub("[/\\][^/\\]*$", ""), SHADER_FILE_NAME),
+        dir .. "\\" .. SHADER_FILE_NAME,
+    }
+    for _, candidate in ipairs(candidates) do
+        if file_exists(candidate) then return candidate end
+    end
     return nil
 end
 
