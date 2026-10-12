@@ -185,7 +185,7 @@
     {
       "prev_ver": 537001986,
       "name": "SBS LATENCY PROBE",
-      "uuid": "c83b30ca-4be8-4e87-8d5b-6d2cb593fc03",
+      "uuid": "0f8b47fd-6a71-4d6d-ae3e-4e66d590b93d",
       "id": "scene",
       "versioned_id": "scene",
       "settings": {
@@ -194,7 +194,7 @@
         "items": [
           {
             "name": "latency-probe sender (Spout, reference)",
-            "source_uuid": "c2443f8f-46ee-4375-a9ee-52dd927a88e4",
+            "source_uuid": "b79e0c97-2353-4d86-ab93-bf9776e0f1a9",
             "visible": true,
             "locked": false,
             "rot": 0.0,
@@ -249,7 +249,7 @@
           },
           {
             "name": "VDO.Ninja received (SBS alpha unpacked)",
-            "source_uuid": "d672fdc0-c966-4c90-8c6a-9400b6faa497",
+            "source_uuid": "90e53b93-bc7c-4acc-8db7-85b6970d11be",
             "visible": true,
             "locked": false,
             "rot": 0.0,
@@ -332,7 +332,7 @@
     {
       "prev_ver": 537001986,
       "name": "latency-probe sender (Spout, reference)",
-      "uuid": "c2443f8f-46ee-4375-a9ee-52dd927a88e4",
+      "uuid": "b79e0c97-2353-4d86-ab93-bf9776e0f1a9",
       "id": "spout_capture",
       "versioned_id": "spout_capture",
       "settings": {
@@ -359,7 +359,7 @@
     {
       "prev_ver": 537001986,
       "name": "VDO.Ninja received (SBS alpha unpacked)",
-      "uuid": "d672fdc0-c966-4c90-8c6a-9400b6faa497",
+      "uuid": "90e53b93-bc7c-4acc-8db7-85b6970d11be",
       "id": "browser_source",
       "versioned_id": "browser_source",
       "settings": {
@@ -367,7 +367,8 @@
         "width": 3840,
         "height": 1080,
         "fps": 60,
-        "fps_custom": true
+        "fps_custom": true,
+        "shutdown": true
       },
       "mixers": 255,
       "sync": 0,
@@ -395,7 +396,7 @@
         {
           "prev_ver": 537001986,
           "name": "SBS Alpha Unpack",
-          "uuid": "6ab856ca-8c4a-4c53-9279-cdc15c9281f2",
+          "uuid": "788c1499-87b7-4390-8d82-c2df8098e314",
           "id": "shader_filter",
           "versioned_id": "shader_filter",
           "settings": {

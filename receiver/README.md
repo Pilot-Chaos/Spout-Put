@@ -59,6 +59,22 @@ Not a to-do list — the route works — but the checks that localise a fault, i
    the pattern underneath can never be seen and the opacity being observed may belong
    to the wrong layer.
 
+### The browser source must be set to shut down when it is not visible
+
+Keep **Shutdown source when not visible** ticked, and do not treat it as a resource
+preference. Left unchecked, the browser source **registers as a peer** to any Game
+Capture instance still using the same room, stream id and password. The sender then
+counts and fans out to those **ghost peers**: they pollute any reading taken from the
+sender — its peer list, its diagnostics, its send-side load — and they cost the
+receiver's machine resources for a stream nobody is watching. A ghost peer is created
+whenever an old browser source stays alive, so a measurement or a diagnosis taken while
+one exists is suspect.
+
+Two consequences worth knowing: the receiving source must be **visible in the live
+scene** while anything is being measured (a shut-down source renders nothing, so its
+numbers mean nothing), and a stale peer in the sender is a reason to distrust the
+sender's own peer count rather than a bug in it.
+
 What the research did establish, so nobody re-derives it: an OBS Browser Source does
 carry real alpha into the scene and a filter on it can write new alpha. VDO.Ninja's
 "browser sources do not composite the separate alpha track" is a statement about the

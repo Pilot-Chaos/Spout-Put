@@ -84,6 +84,13 @@
           fps_custom true is a deliberate substitution: the frame rate belongs to
           the instrument, not to the display, and it has to be recorded with any
           figure quoted from a run.
+        * shutdown on the browser source: set true, and this one is behavioural
+          rather than cosmetic.  Left unchecked, the browser source registers as a
+          peer to any Game Capture instance still using the same room / stream /
+          password - "ghost peers" that the sender counts in its own diagnostics
+          and fans out to, polluting readings taken from the sender and burning
+          the receiver's resources for nothing.  The artefact sets no shutdown key
+          at all, so an imported copy would rest on OBS's default.
         * pos / pos_rel on both items: the artefact's item sits at pos.x 2.5 and
           its pos_rel is stale (see STALE VALUE CAUGHT below); this scene needs
           (0,0) and (960,0)
@@ -327,7 +334,15 @@ $recvSource.settings = Copy-Deep $browserTpl.settings   # url, width 3840, heigh
 # OBS's own key order (fps, then fps_custom).
 $recvSource.settings = $recvSource.settings |
     Add-Member -NotePropertyName 'fps' -NotePropertyValue 60 -PassThru |
-    Add-Member -NotePropertyName 'fps_custom' -NotePropertyValue $true -PassThru
+    Add-Member -NotePropertyName 'fps_custom' -NotePropertyValue $true -PassThru |
+    # Shutdown when not visible is a behavioural requirement, not resource hygiene.
+    # Left unchecked, the browser source registers as a peer to any Game Capture
+    # instance still using the same room / stream / password: the sender then fans
+    # out to "ghost peers" that its own diagnostics count, which pollutes any
+    # reading taken from the sender, and it burns the receiver's resources for
+    # nothing.  The artefact sets no shutdown key, so an imported copy would rest on
+    # OBS's default for it; set it, and record it as a substitution.
+    Add-Member -NotePropertyName 'shutdown' -NotePropertyValue $true -PassThru
 $recvSource.filters = @($filter)
 
 # --- Geometry, from the artefact's crop shape and this scene's numbers ---
