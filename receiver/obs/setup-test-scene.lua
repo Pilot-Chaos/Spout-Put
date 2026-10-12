@@ -87,19 +87,37 @@ end
 local function log_info(msg)  obs.script_log(obs.LOG_INFO, msg) end
 local function log_warn(msg)  obs.script_log(obs.LOG_WARNING, msg) end
 
--- Does OBS itself have a filter type registered under this id?  This is the honest
--- check: it asks OBS what it can create, so a plugin that is installed but disabled,
--- or one that failed to load, is correctly reported as unavailable.  Returns nil when
--- the binding is missing, which the caller must treat as "unknown", not as "no".
+-- Does OBS itself have a filter type registered under this id?
+--
+-- The API shape is not stable across OBS builds: this was written against
+-- obs_enum_filter_types(idx) and the first OBS to run it rejected that call with
+-- "expected 2..2 args, got 1".  Rather than guess what the second argument is, every
+-- shape is attempted under pcall and the answer is allowed to be "unknown" - which the
+-- caller must treat as unknown, not as "no".  The check that actually decides whether
+-- the plugin works is apply_shader() finding and configuring the filter afterwards.
 local function filter_type_registered(id)
     if type(obs.obs_enum_filter_types) ~= "function" then return nil end
-    local i = 0
-    while true do
-        local t = obs.obs_enum_filter_types(i)
-        if t == nil then return false end
-        if t == id then return true end
-        i = i + 1
+    -- (idx) first, then (idx, nil): a two-argument binding whose second parameter is
+    -- ignored or optional is satisfied by either, and neither is executed if it throws.
+    for _, shape in ipairs({ "one", "two" }) do
+        local ok, result = pcall(function()
+            local i = 0
+            while true do
+                local t
+                if shape == "one" then
+                    t = obs.obs_enum_filter_types(i)
+                else
+                    t = obs.obs_enum_filter_types(i, nil)
+                end
+                if t == nil or t == "" then return false end
+                if t == id then return true end
+                i = i + 1
+                if i > 4096 then return false end
+            end
+        end)
+        if ok and type(result) == "boolean" then return result end
     end
+    return nil
 end
 
 -- Which of the known plugin locations exist, for the failure message.
@@ -112,12 +130,23 @@ end
 
 -- The shader ships beside this script; script_path() is why that works, and why this
 -- does not depend on an absolute path baked in on somebody else's machine.
+--
+-- script_path() returns forward slashes on Windows, so the separator is normalised
+-- rather than appended: joining with "\" produced ".../receiver/obs/\sbs-...shader",
+-- which Windows tolerates for file access and which OBS's shader loader should never
+-- be handed.
+local function join_path(dir, leaf)
+    return dir:gsub("[/\\]+$", "") .. "/" .. leaf
+end
+
 local function resolve_shader_path()
     if shader_path ~= "" then return shader_path end
     local dir = script_path()
     if dir == nil then return nil end
-    local sep = package.config:sub(1, 1)
-    local candidate = dir .. sep .. SHADER_FILE_NAME
+    local candidate = join_path(dir, SHADER_FILE_NAME)
+    if file_exists(candidate) then return candidate end
+    -- Also accept the backslash form, in case a build hands one back.
+    candidate = dir:gsub("[/\\]+$", "") .. "\\" .. SHADER_FILE_NAME
     if file_exists(candidate) then return candidate end
     return nil
 end
@@ -158,40 +187,68 @@ local function add_browser(scene, name, url, packed_w, packed_h, crop_w)
     return source, item
 end
 
--- Attach the shader filter and configure it.  The filter is found again by its
--- SOURCE ID rather than by name, because the name OBS gives it is localised.
+-- Attach the shader filter and configure it.
+--
+-- Finding it again is done by SOURCE ID rather than by name, because the name OBS gives
+-- the filter is localised ("User-defined shader" in English only).  Both the enumeration
+-- and the settings update are defensive: the first OBS to run this script rejected one
+-- API call for having the wrong argument count, so nothing here is trusted to exist in
+-- the shape this file assumes.  When the filter cannot be found or configured, that is
+-- reported with the path to set by hand rather than leaving a silent half-configuration.
 local function apply_shader(source, shader_file)
-    obs.obs_source_filter_add(source, SHADER_FILTER_ID)
-
-    local found = nil
-    if type(obs.obs_source_enum_filters) == "function" then
-        obs.obs_source_enum_filters(source, function(_, filter)
-            if obs.obs_source_get_id(filter) == SHADER_FILTER_ID then
-                found = filter
-            end
-        end)
-    end
-    if found == nil then
-        log_warn("The shader filter was added but could not be found again to configure it. " ..
-                 "Set its 'Shader file' to " .. shader_file .. " by hand.")
+    local added = pcall(function() obs.obs_source_filter_add(source, SHADER_FILTER_ID) end)
+    if not added then
+        log_warn("OBS refused to add the '" .. SHADER_FILTER_ID .. "' filter to a browser " ..
+                 "source, so the unpack shader is not applied. If OBS has no 'User-defined " ..
+                 "shader' filter available, install the plugin: " .. SHADER_FILTER_PAGE)
         return false
     end
 
-    local s = obs.obs_data_create()
-    obs.obs_data_set_bool(s, "from_file", true)
-    obs.obs_data_set_string(s, "shader_file_name", shader_file)
-    obs.obs_data_set_bool(s, "override_entire_effect", false)
-    -- Contract with the publisher's packer: the mask half is BT.601 limited-range
-    -- luma, the colour half is straight (unassociated) alpha.
-    obs.obs_data_set_bool(s, "limited_range", true)
-    obs.obs_data_set_bool(s, "unmultiply", false)
-    obs.obs_data_set_bool(s, "blank_right_half", true)
-    obs.obs_data_set_double(s, "split_point", 0.5)
-    obs.obs_data_set_double(s, "alpha_gain", 1.0)
-    obs.obs_data_set_double(s, "alpha_lift", 0.0)
-    obs.obs_data_set_int(s, "debug_view", 0)
-    obs.obs_source_update(found, s)
-    obs.obs_data_release(s)
+    local found = nil
+    if type(obs.obs_source_enum_filters) == "function" then
+        pcall(function()
+            obs.obs_source_enum_filters(source, function(_, filter)
+                if obs.obs_source_get_id(filter) == SHADER_FILTER_ID then
+                    found = filter
+                end
+            end)
+        end)
+    end
+    if found == nil and type(obs.obs_source_get_filter_by_name) == "function" then
+        -- Fallback for a build whose enumeration shape differs: the plugin's English
+        -- default name. Harmless if it fails; it only ever finds the filter we just added.
+        pcall(function() found = obs.obs_source_get_filter_by_name(source, "User-defined shader") end)
+    end
+    if found == nil then
+        log_warn("The shader filter was added but could not be found again to configure it. " ..
+                 "Open the browser source's Filters, select the shader filter, and set 'Load " ..
+                 "shader text from file' with the file: " .. shader_file)
+        return false
+    end
+
+    local ok = pcall(function()
+        local s = obs.obs_data_create()
+        obs.obs_data_set_bool(s, "from_file", true)
+        obs.obs_data_set_string(s, "shader_file_name", shader_file)
+        obs.obs_data_set_bool(s, "override_entire_effect", false)
+        -- Contract with the publisher's packer: the mask half is BT.601 limited-range
+        -- luma, the colour half is straight (unassociated) alpha.
+        obs.obs_data_set_bool(s, "limited_range", true)
+        obs.obs_data_set_bool(s, "unmultiply", false)
+        obs.obs_data_set_bool(s, "blank_right_half", true)
+        obs.obs_data_set_double(s, "split_point", 0.5)
+        obs.obs_data_set_double(s, "alpha_gain", 1.0)
+        obs.obs_data_set_double(s, "alpha_lift", 0.0)
+        obs.obs_data_set_int(s, "debug_view", 0)
+        obs.obs_source_update(found, s)
+        obs.obs_data_release(s)
+    end)
+    if not ok then
+        log_warn("The shader filter was found but OBS refused its settings. Set them by hand: " ..
+                 "shader file " .. shader_file .. ", limited range on, unmultiply off, " ..
+                 "blank right half on, split point 0.5.")
+        return false
+    end
     return true
 end
 
@@ -360,18 +417,30 @@ function script_update(settings)
 end
 
 function script_load(settings)
-    local shader_file = resolve_shader_path()
-    if shader_file == nil then
-        log_warn("Heads up: " .. SHADER_FILE_NAME .. " is not next to this script, so the shader " ..
-                 "cannot be applied. Put it in the same folder.")
-    else
-        log_info("Shader found at " .. shader_file)
-    end
-    local registered = filter_type_registered(SHADER_FILTER_ID)
-    if registered == false then
-        log_warn("The obs-shaderfilter plugin does not appear to be installed. Get it here: " ..
-                 SHADER_FILTER_PAGE)
-    elseif registered == true then
-        log_info("The obs-shaderfilter plugin is installed.")
-    end
+    -- Nothing in here is allowed to abort the load: the first OBS to run this script
+    -- reported "Error calling script_load" and stopped loading at one unexpected API
+    -- call, which costs the user the rest of the script's diagnostics. Failures are
+    -- reported and survived instead.
+    pcall(function()
+        local shader_file = resolve_shader_path()
+        if shader_file == nil then
+            log_warn("Heads up: " .. SHADER_FILE_NAME .. " is not next to this script, so the " ..
+                     "shader cannot be applied. Put it in the same folder as setup-test-scene.lua.")
+        else
+            log_info("Shader found at " .. shader_file)
+        end
+    end)
+    pcall(function()
+        local registered = filter_type_registered(SHADER_FILTER_ID)
+        if registered == false then
+            log_warn("The obs-shaderfilter plugin does not appear to be installed. Get it here: " ..
+                     SHADER_FILTER_PAGE)
+        elseif registered == true then
+            log_info("The obs-shaderfilter plugin is installed.")
+        else
+            log_info("Could not ask OBS whether the shader filter plugin is installed in this " ..
+                     "build. If the filter is missing when you create the scene, get it here: " ..
+                     SHADER_FILTER_PAGE)
+        end
+    end)
 end
