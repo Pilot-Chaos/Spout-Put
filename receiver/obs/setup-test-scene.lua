@@ -23,11 +23,13 @@
 --   * nothing else.  No existing scene, source or filter is modified.
 --
 -- STATUS: runs end to end in OBS 32.2.2 on the operator's machine - the scene is created,
--- both browser sources are built, the unpack shader attaches and configures, and the fit to
--- a 2560x1440 canvas lands fullscreen.  What that run did not cover: a second machine, a
--- non-English OBS (the filter lookup falls back to the plugin's English default name), and
--- the optional local Spout source.  Four failures found by real runs are recorded in the
--- notes below so they are not reintroduced.
+-- both browser sources are built, the unpack shader attaches and configures, and the fit lands
+-- fullscreen.  That machine's canvas is 2560x1440, where the scales were 1.333 and 2.0.  On the
+-- standard 1920x1080 canvas the same rule gives 1.0 (native, no rescale) and 1.5 - arithmetic,
+-- not yet observed, because no run has happened on a 1080p canvas.  What that run did not cover:
+-- a second machine, a non-English OBS (the filter lookup falls back to the plugin's English
+-- default name), and the optional local Spout source.  Four failures found by real runs are
+-- recorded in the notes below so they are not reintroduced.
 --
 -- The shader is looked for beside this script and then in its parent directory, so the
 -- repository's copy at receiver/sbs-alpha-unpack.shader works as well as a flat pair.  The
@@ -207,8 +209,9 @@ end
 
 -- Scale an item so its content fills the canvas, and centre it.  Fit by whichever axis
 -- needs it, so 16:9 content on a 16:9 canvas fills exactly and an odd aspect leaves bars
--- rather than being cropped.  Positions are computed rather than assumed: the operator's
--- canvas is 2560x1440 and the next person's will not be.
+-- rather than being cropped.  Positions are computed rather than assumed, because the canvas
+-- varies: 1920x1080 is the common case and this script targets that, but 2560x1440 exists too
+-- (this operator's machine is one) and a hard-coded transform would break on either one.
 --
 -- This is a VIEWING convenience, and the one thing here that must never be copied into a
 -- measurement scene: the probe rejects a scaled pattern block by design, so a measurement

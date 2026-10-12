@@ -25,10 +25,13 @@ Run `pwsh -File receiver/obs/verify-scene-collection.ps1` to re-check that claim
 
 ## What the collection contains
 
-One scene, **`SBS ALPHA TEST`**, on a **2560x1440** canvas, holding two browser sources
+One scene, **`SBS ALPHA TEST`**, holding two browser sources
 that both point at the same VDO.Ninja viewer URL
 (`https://vdo.ninja/?view=NINJATEST2&room=PixiMeatTest&solo&password=PixiMeatTest`,
-copied from the reference — edit it in the source properties for a different stream):
+copied from the reference — edit it in the source properties for a different stream).
+**This imported collection pins a 2560x1440 canvas**, which is this machine's and is *not* the
+standard: on any other canvas the item transforms will be wrong, so use the Lua script instead
+(it fits to whatever canvas you have) or press Ctrl+F on each source after importing.
 
 | Source | Size | Filter | Crop | Visible on import |
 | --- | --- | --- | --- | --- |
@@ -181,8 +184,11 @@ open a browser for you: a script that can run shell commands is exactly what mak
 people wary of scripts, and the URL is there to be read and copied.
 
 **Status: it runs end to end in OBS 32.2.2.** The scene is created, both browser sources are
-built, the unpack shader attaches and configures, and the fit to a 2560x1440 canvas lands
-fullscreen — the 1080p source at scale 1.333 and the 720p one at 2.0, both filling exactly.
+built, the unpack shader attaches and configures, and the fit lands fullscreen — on this
+machine's 2560x1440 canvas the measured scales are 1.333 and 2.0. **On the standard 1920x1080
+canvas the same rule gives 1.0 for the 1080p source, so it is native with no rescaling at all,
+and 1.5 for the 720p source — arithmetic, not yet observed, because no run has happened on a
+1080p canvas.**
 Getting there took four failures, all found by running it rather than by reading it, and all
 recorded in the script's own header so they are not reintroduced: an access violation from
 `obs_enum_filter_types` (which no Lua-level error handling can catch), a wrong argument type
