@@ -180,6 +180,55 @@ local function add_browser(scene, name, url, packed_w, packed_h, crop_w)
     return source, item
 end
 
+-- The canvas this scene will be shown on.  A scene source reports the canvas size, which
+-- is the only way to ask from Lua without wrestling obs_video_info's struct through SWIG.
+-- Returns nil when the answer is unusable, and the caller then leaves items at their
+-- native size rather than scaling by a guess.
+local function canvas_size(scene)
+    if type(obs.obs_source_get_width) ~= "function" then return nil end
+    local w, h = nil, nil
+    pcall(function()
+        local scene_source = obs.obs_scene_get_source(scene)
+        w = obs.obs_source_get_width(scene_source)
+        h = obs.obs_source_get_height(scene_source)
+    end)
+    if w == nil or h == nil or w < 1 or h < 1 then return nil end
+    return w, h
+end
+
+-- Scale an item so its content fills the canvas, and centre it.  Fit by whichever axis
+-- needs it, so 16:9 content on a 16:9 canvas fills exactly and an odd aspect leaves bars
+-- rather than being cropped.  Positions are computed rather than assumed: the operator's
+-- canvas is 2560x1440 and the next person's will not be.
+--
+-- This is a VIEWING convenience, and the one thing here that must never be copied into a
+-- measurement scene: the probe rejects a scaled pattern block by design, so a measurement
+-- needs the source at 1:1 with its block at known coordinates.  A 720p sender needs this
+-- for a different reason than a 1080p one - its wire is 2560x720, so on a 1440-tall
+-- canvas it is half height at native size - but the arithmetic is the same.
+local function fit_item_to_canvas(item, content_w, content_h, canvas_w, canvas_h, label)
+    if item == nil or content_w == nil or content_h == nil or content_w < 1 or content_h < 1 then
+        return false
+    end
+    local scale = math.min(canvas_w / content_w, canvas_h / content_h)
+    local ok = pcall(function()
+        local s = obs.vec2(); s.x = scale; s.y = scale
+        obs.obs_sceneitem_set_scale(item, s)
+        local p = obs.vec2()
+        p.x = math.floor((canvas_w - content_w * scale) / 2)
+        p.y = math.floor((canvas_h - content_h * scale) / 2)
+        obs.obs_sceneitem_set_pos(item, p)
+    end)
+    if ok then
+        log_info(string.format("Fitted '%s' to the %dx%d canvas at scale %.3f",
+                               label, canvas_w, canvas_h, scale))
+    else
+        log_warn("Could not fit '" .. label .. "' to the canvas; press Ctrl+F in OBS to do " ..
+                 "the same thing by hand.")
+    end
+    return ok
+end
+
 -- Attach the shader filter and configure it.
 --
 -- Two corrections from real runs, both mine:
@@ -298,12 +347,24 @@ local function on_create(_, _)
 
     local shader_applied = 0
     local sources_added = 0
+    local fitted = 0
 
-    local full_source = add_browser(scene, "VDO.Ninja packed 3840x1080", viewer_url,
-                                    3840, 1080, 1920)
+    local canvas_w, canvas_h = canvas_size(scene)
+    if canvas_w == nil then
+        log_warn("Could not read this canvas from Lua, so the sources are left at their native " ..
+                 "size. Press Ctrl+F on each one in OBS to fill the canvas.")
+    end
+
+    local full_source, full_item = add_browser(scene, "VDO.Ninja packed 3840x1080", viewer_url,
+                                               3840, 1080, 1920)
     if full_source ~= nil then
         sources_added = sources_added + 1
         if apply_shader(full_source, shader_file) then shader_applied = shader_applied + 1 end
+        -- Content after the crop is the picture half: 1920x1080 for a 1080p sender.
+        if canvas_w ~= nil then
+            if fit_item_to_canvas(full_item, 1920, 1080, canvas_w, canvas_h,
+                                  "3840x1080 source") then fitted = fitted + 1 end
+        end
     end
 
     local small_source, small_item = add_browser(scene, "VDO.Ninja packed 2560x720 (720p sender)",
@@ -311,6 +372,12 @@ local function on_create(_, _)
     if small_source ~= nil then
         sources_added = sources_added + 1
         if apply_shader(small_source, shader_file) then shader_applied = shader_applied + 1 end
+        -- Fitted as well, so unhiding it for a 720p sender - the low-bandwidth case - needs
+        -- no further work: content after the crop is 1280x720.
+        if canvas_w ~= nil then
+            if fit_item_to_canvas(small_item, 1280, 720, canvas_w, canvas_h,
+                                  "2560x720 source") then fitted = fitted + 1 end
+        end
         -- Hidden, because only one of the two matches the sender. Unhide this one if
         -- your sender is the 1280x720 configuration.
         if small_item ~= nil then
@@ -324,7 +391,21 @@ local function on_create(_, _)
         local spout = obs.obs_source_create(SPOUT_ID, "Local Spout: " .. spout_sender, s, nil)
         obs.obs_data_release(s)
         if spout ~= nil then
-            obs.obs_scene_add(scene, spout)
+            local spout_item = obs.obs_scene_add(scene, spout)
+            -- A Spout source's size is the sender's and is not known until frames arrive, so
+            -- this can read 0 at creation. Fitted only when the size is real; otherwise it
+            -- stays at native size and the summary says to press Ctrl+F.
+            if canvas_w ~= nil and type(obs.obs_source_get_width) == "function" then
+                local sw, sh = 0, 0
+                pcall(function()
+                    sw = obs.obs_source_get_width(spout)
+                    sh = obs.obs_source_get_height(spout)
+                end)
+                if sw ~= nil and sh ~= nil and sw > 0 and sh > 0 then
+                    if fit_item_to_canvas(spout_item, sw, sh, canvas_w, canvas_h,
+                                          "local Spout source") then fitted = fitted + 1 end
+                end
+            end
             obs.obs_source_release(spout)
         else
             log_warn("Could not create a Spout source for sender '" .. spout_sender .. "'.")
@@ -339,9 +420,12 @@ local function on_create(_, _)
 
     if shader_applied == sources_added and sources_added > 0 then
         log_info("Created the scene '" .. name .. "': " .. sources_added .. " browser source(s), " ..
-                 "each carrying the unpack shader and cropped to the picture half. Keep the one " ..
-                 "that matches your sender and hide or delete the other. Press Ctrl+F in OBS to " ..
-                 "fit it to your canvas. Nothing in your existing scenes was modified.")
+                 "each carrying the unpack shader and cropped to the picture half" ..
+                 (fitted > 0 and (", fitted to your canvas") or (", left at native size - press " ..
+                  "Ctrl+F on each")) ..
+                 ". Keep the one that matches your sender and hide or delete the other - the " ..
+                 "720p one is already hidden, which is the low-bandwidth case. Nothing in your " ..
+                 "existing scenes was modified.")
     else
         log_warn("Created the scene '" .. name .. "' with " .. sources_added .. " browser " ..
                  "source(s), but the unpack shader was applied to only " .. shader_applied ..
