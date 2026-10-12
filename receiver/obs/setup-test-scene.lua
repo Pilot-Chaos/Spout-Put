@@ -87,42 +87,26 @@ end
 local function log_info(msg)  obs.script_log(obs.LOG_INFO, msg) end
 local function log_warn(msg)  obs.script_log(obs.LOG_WARNING, msg) end
 
--- Does OBS itself have a filter type registered under this id?
+-- Why this script never enumerates filter types.
 --
--- The API shape is not stable across OBS builds: this was written against
--- obs_enum_filter_types(idx) and the first OBS to run it rejected that call with
--- "expected 2..2 args, got 1".  Rather than guess what the second argument is, every
--- shape is attempted under pcall and the answer is allowed to be "unknown" - which the
--- caller must treat as unknown, not as "no".  The check that actually decides whether
--- the plugin works is apply_shader() finding and configuring the filter afterwards.
-local function filter_type_registered(id)
-    if type(obs.obs_enum_filter_types) ~= "function" then return nil end
-    -- (idx) first, then (idx, nil): a two-argument binding whose second parameter is
-    -- ignored or optional is satisfied by either, and neither is executed if it throws.
-    for _, shape in ipairs({ "one", "two" }) do
-        local ok, result = pcall(function()
-            local i = 0
-            while true do
-                local t
-                if shape == "one" then
-                    t = obs.obs_enum_filter_types(i)
-                else
-                    t = obs.obs_enum_filter_types(i, nil)
-                end
-                if t == nil or t == "" then return false end
-                if t == id then return true end
-                i = i + 1
-                if i > 4096 then return false end
-            end
-        end)
-        if ok and type(result) == "boolean" then return result end
-    end
-    return nil
-end
+-- The obvious way to ask OBS whether the shader filter plugin is installed is
+-- obs_enum_filter_types(). Do not. Two runs of this script in OBS 32.2.2 established:
+--   * with one argument, the binding rejects the call: "expected 2..2 args, got 1";
+--   * with the second argument as nil, libobs dereferences it as the output parameter
+--     it expects and the process dies - "Unhandled exception: c0000005 ... Fault
+--     address ... obs.dll!obs_enum_filter_types+0x27", reached from
+--     obs-scripting.dll!obs_lua_script_load because script_load called it.
+-- pcall does not help: it catches Lua errors, not access violations inside C.
+--
+-- So detection is done two ways that cannot crash OBS: a read-only filesystem check for
+-- the plugin's DLL (advisory, used only to print the right message), and - after the
+-- filter has actually been added to a source - obs_source_get_filter_by_name(), a
+-- read-only lookup whose failure is a nil, not a fault.
 
 -- Which of the known plugin locations exist, for the failure message.
 local function shader_filter_dll_found()
     for _, candidate in ipairs(SHADER_FILTER_DLLS) do
+
         if file_exists(candidate) then return expand(candidate) end
     end
     return nil
@@ -197,12 +181,12 @@ end
 
 -- Attach the shader filter and configure it.
 --
--- Finding it again is done by SOURCE ID rather than by name, because the name OBS gives
--- the filter is localised ("User-defined shader" in English only).  Both the enumeration
--- and the settings update are defensive: the first OBS to run this script rejected one
--- API call for having the wrong argument count, so nothing here is trusted to exist in
--- the shape this file assumes.  When the filter cannot be found or configured, that is
--- reported with the path to set by hand rather than leaving a silent half-configuration.
+-- Deliberately built out of the fewest, dullest API calls available: add the filter, look
+-- it up by name, set its settings.  No enumeration of anything.  The enumeration route
+-- crashed OBS outright (see the note above), and every additional call here is another
+-- chance to fault inside C where Lua cannot protect itself.  A read-only name lookup that
+-- fails returns nil, which is reported with the manual instructions rather than leaving a
+-- silent half-configured filter.
 local function apply_shader(source, shader_file)
     local added = pcall(function() obs.obs_source_filter_add(source, SHADER_FILTER_ID) end)
     if not added then
@@ -213,18 +197,9 @@ local function apply_shader(source, shader_file)
     end
 
     local found = nil
-    if type(obs.obs_source_enum_filters) == "function" then
-        pcall(function()
-            obs.obs_source_enum_filters(source, function(_, filter)
-                if obs.obs_source_get_id(filter) == SHADER_FILTER_ID then
-                    found = filter
-                end
-            end)
-        end)
-    end
-    if found == nil and type(obs.obs_source_get_filter_by_name) == "function" then
-        -- Fallback for a build whose enumeration shape differs: the plugin's English
-        -- default name. Harmless if it fails; it only ever finds the filter we just added.
+    if type(obs.obs_source_get_filter_by_name) == "function" then
+        -- The plugin's default filter name.  Localised in a non-English OBS, in which case
+        -- this fails harmlessly and the manual note below covers it.
         pcall(function() found = obs.obs_source_get_filter_by_name(source, "User-defined shader") end)
     end
     if found == nil then
@@ -299,26 +274,17 @@ local function on_create(_, _)
         return false
     end
 
-    -- Ask OBS first.  Only when OBS says no (not "unknown") do we refuse, because a
-    -- scene whose sources carry a filter that does not exist looks broken rather than
-    -- unshaded, and that is a bad thing to hand someone mid-setup.
-    local registered = filter_type_registered(SHADER_FILTER_ID)
-    if registered == false then
-        local dll = shader_filter_dll_found()
-        if dll == nil then
-            log_warn("OBS has no '" .. SHADER_FILTER_ID .. "' filter, so the shader filter " ..
-                     "plugin is not installed. Install it from the OBS resource page, then " ..
-                     "run this again: " .. SHADER_FILTER_PAGE)
-        else
-            log_warn("The shader filter plugin is on disk at " .. dll .. " but OBS has not " ..
-                     "registered its filter. Restart OBS, check Tools > Plugins, then run " ..
-                     "this again. Plugin page: " .. SHADER_FILTER_PAGE)
-        end
-        return false
-    elseif registered == nil then
-        log_info("This OBS build does not expose filter enumeration to Lua, so whether the " ..
-                 "shader filter plugin is installed cannot be checked in advance. If the " ..
-                 "filter is missing, get it here: " .. SHADER_FILTER_PAGE)
+    -- Advisory only, and read-only: the plugin's DLL in the locations OBS would load it
+    -- from. It cannot decide anything (a per-user plugin install would be missed), so it
+    -- warns and continues rather than refusing. The authoritative check is whether the
+    -- filter turns up on the source after it is added, below.
+    local dll = shader_filter_dll_found()
+    if dll == nil then
+        log_warn("Heads up: the obs-shaderfilter plugin was not found in the usual " ..
+                 "locations. If the shader filter turns out to be missing, install it from " ..
+                 "the official OBS resource page and run this again: " .. SHADER_FILTER_PAGE)
+    else
+        log_info("obs-shaderfilter found at " .. dll)
     end
 
     local name = SCENE_NAME
@@ -439,16 +405,13 @@ function script_load(settings)
         end
     end)
     pcall(function()
-        local registered = filter_type_registered(SHADER_FILTER_ID)
-        if registered == false then
-            log_warn("The obs-shaderfilter plugin does not appear to be installed. Get it here: " ..
-                     SHADER_FILTER_PAGE)
-        elseif registered == true then
-            log_info("The obs-shaderfilter plugin is installed.")
+        local dll = shader_filter_dll_found()
+        if dll == nil then
+            log_warn("The obs-shaderfilter plugin was not found in the usual locations. If OBS " ..
+                     "has no 'User-defined shader' filter, install it from the official OBS " ..
+                     "resource page: " .. SHADER_FILTER_PAGE)
         else
-            log_info("Could not ask OBS whether the shader filter plugin is installed in this " ..
-                     "build. If the filter is missing when you create the scene, get it here: " ..
-                     SHADER_FILTER_PAGE)
+            log_info("obs-shaderfilter found at " .. dll)
         end
     end)
 end
