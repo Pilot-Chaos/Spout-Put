@@ -1,0 +1,1013 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Latency Tool — clickable prototype (STUB DATA)</title>
+<style>
+  :root{
+    --bg:#0e1116; --panel:#151a21; --panel2:#1b222b; --line:#26303c;
+    --ink:#e6edf3; --dim:#93a1b1; --dimmer:#6b7b8c;
+    --accent:#31c8b4; --warn:#e0a23c; --bad:#e0574b; --ok:#4fc98a;
+    --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+    --sans:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.5 var(--sans)}
+  header{border-bottom:1px solid var(--line);padding:14px 20px;display:flex;gap:18px;align-items:baseline;flex-wrap:wrap}
+  h1{font-size:16px;margin:0;font-weight:650;letter-spacing:.2px}
+  .stubband{background:#3a2f10;border:1px solid #7a6420;color:#f0dca8;padding:8px 20px;font-size:12.5px}
+  .stubband b{color:#ffe9a8}
+  main{display:grid;grid-template-columns:300px minmax(420px,1fr) 340px;gap:14px;padding:14px 20px 60px;align-items:start}
+  @media(max-width:1200px){main{grid-template-columns:1fr}}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px 14px;margin-bottom:12px}
+  .card h2{font-size:12px;text-transform:uppercase;letter-spacing:.9px;color:var(--dim);margin:0 0 10px}
+  .card h3{font-size:12.5px;margin:0 0 6px;color:var(--dim);text-transform:uppercase;letter-spacing:.7px}
+  button{font:inherit;color:var(--ink);background:var(--panel2);border:1px solid var(--line);border-radius:7px;padding:7px 10px;cursor:pointer;text-align:left}
+  button:hover:not(:disabled){border-color:var(--accent)}
+  button:disabled{opacity:.42;cursor:not-allowed}
+  button.primary{background:#123c37;border-color:#1d6b60;font-weight:600}
+  button.wide{display:block;width:100%;margin-bottom:6px}
+  .row{display:flex;gap:8px;flex-wrap:wrap}
+  .chip{display:inline-block;font:11px/1.6 var(--mono);padding:1px 7px;border-radius:20px;border:1px solid var(--line);background:#11161d;color:var(--dim)}
+  .chip.ok{color:var(--ok);border-color:#255c40;background:#0f2318}
+  .chip.bad{color:var(--bad);border-color:#5f2b25;background:#251211}
+  .chip.warn{color:var(--warn);border-color:#5e4a1c;background:#23190c}
+  .chip.stub{color:#f0dca8;border-color:#7a6420;background:#2b2410}
+  table{width:100%;border-collapse:collapse;font-size:12.5px}
+  td,th{text-align:left;padding:4px 6px;border-bottom:1px solid #1e2630;vertical-align:top}
+  th{color:var(--dim);font-weight:500;font-size:11px;text-transform:uppercase;letter-spacing:.6px}
+  .num{font-family:var(--mono)}
+  .muted{color:var(--dim)}
+  .tiny{font-size:11.5px;line-height:1.45}
+  .machinehead{display:flex;justify-content:space-between;align-items:center;margin-bottom:8px}
+  .machinehead b{font-size:13px}
+  .host{color:var(--accent)}
+  .guest{color:#9db4ff}
+  canvas{width:100%;height:auto;border-radius:8px;border:1px solid var(--line);background:#000;display:block}
+  .log{font-family:var(--mono);font-size:11.5px;max-height:220px;overflow:auto;background:#0b0f14;border:1px solid var(--line);border-radius:8px;padding:8px}
+  .log div{padding:1px 0;border-bottom:1px solid #131a22}
+  .log .t{color:var(--dimmer)}
+  pre{white-space:pre-wrap;font-family:var(--mono);font-size:11.5px;background:#0b0f14;border:1px solid var(--line);border-radius:8px;padding:8px;margin:0;max-height:240px;overflow:auto}
+  .banner{border-radius:8px;padding:10px 12px;font-size:12.5px;margin-bottom:10px;border:1px solid}
+  .banner.bad{background:#251211;border-color:#5f2b25;color:#ffd7d2}
+  .banner.warn{background:#23190c;border-color:#5e4a1c;color:#ffe6b8}
+  .banner.ok{background:#0f2318;border-color:#255c40;color:#c9f3dd}
+  .steps{list-style:none;margin:0;padding:0}
+  .steps li{display:flex;gap:9px;align-items:flex-start;padding:5px 0;border-bottom:1px solid #1a212a;font-size:12.5px}
+  .steps li:last-child{border-bottom:0}
+  .dot{width:16px;height:16px;border-radius:50%;border:1px solid var(--line);flex:0 0 auto;margin-top:1px;font-size:10px;text-align:center;line-height:15px;color:var(--dim)}
+  .dot.ok{background:#123c2a;border-color:#2c7a53;color:#8ff0be}
+  .dot.bad{background:#3a1b17;border-color:#7a3a30;color:#ffb3aa}
+  .dot.now{border-color:var(--accent);color:var(--accent)}
+  .tabs{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px}
+  .tabs button{font-size:12px;padding:5px 9px}
+  .tabs button[aria-selected="true"]{border-color:var(--accent);color:var(--accent);background:#10201e}
+  .scenario{display:none}
+  .scenario.on{display:block}
+  .stepbtn{display:block;width:100%;margin-bottom:6px;font-size:12.5px}
+  .stepbtn.next{border-color:var(--accent)}
+  .stepbtn.done{opacity:.5}
+  .kv{display:grid;grid-template-columns:auto 1fr;gap:2px 10px;font-size:12.5px}
+  .kv div:nth-child(odd){color:var(--dim)}
+  .kv .num{color:var(--ink)}
+  .seg{display:flex;gap:0;border:1px solid var(--line);border-radius:7px;overflow:hidden;margin-bottom:10px}
+  .seg button{border:0;border-radius:0;flex:1;text-align:center;font-size:12.5px}
+  .seg button[aria-pressed="true"]{background:#123c37;color:var(--accent);font-weight:600}
+  footer{color:var(--dim);font-size:11.5px;padding:0 20px 40px}
+  code{font-family:var(--mono);font-size:11.5px;background:#0b0f14;border:1px solid var(--line);border-radius:4px;padding:0 4px}
+</style>
+</head>
+<body>
+
+<header>
+  <h1>Latency Tool — clickable prototype</h1>
+  <span class="chip stub">STUB DATA</span>
+  <span class="muted tiny">for layout and flow review · design: <code>DESIGN.md</code></span>
+</header>
+
+<div class="stubband">
+  <b>STUB DATA.</b> Every number, device name, frame and result in this mock is invented for
+  layout review. Nothing here was measured, no camera is opened and no network is touched.
+  The question this prototype answers: <b>does the two-role flow, the prerequisite gating and the
+  failure states make sense to click through?</b>
+</div>
+
+<main>
+
+  <!-- ============ LEFT: prerequisites + free play ============ -->
+  <section>
+    <div class="card">
+      <h2>You are</h2>
+      <div class="seg" id="roleseg">
+        <button id="rolehost" aria-pressed="true">Host (A) — invites</button>
+        <button id="roleguest" aria-pressed="false">Guest (B) — joins</button>
+      </div>
+      <p class="tiny muted" style="margin:6px 0 0">
+        Setup is identical on both machines. Only the rail below the checklist differs:
+        the host triggers, computes and reports; the guest publishes, captures, decodes,
+        uploads, and is shown no numbers.
+      </p>
+    </div>
+
+    <div class="card">
+      <h2>Prerequisites — the gate for “Arm”</h2>
+      <ul class="steps" id="checklist"></ul>
+      <p class="tiny muted" id="armwhy" style="margin:8px 0 0"></p>
+    </div>
+
+    <div class="card">
+      <h2>Free play — press anything, in any order</h2>
+      <div id="freeplay"></div>
+      <p class="tiny muted" style="margin-top:8px">
+        Illegal actions are refused with the reason, not silently ignored. That refusal is the
+        design: it is what the real tool must do when the camera is wrong or the offset was
+        never measured.
+      </p>
+    </div>
+  </section>
+
+  <!-- ============ CENTRE: machines, preview, rail ============ -->
+  <section>
+    <div class="card">
+      <div class="row" style="justify-content:space-between">
+        <div class="machinehead" style="margin:0;gap:14px">
+          <b class="host">Machine A (host)</b>
+          <span class="chip" id="a-summary">—</span>
+        </div>
+        <div class="machinehead" style="margin:0;gap:14px">
+          <b class="guest">Machine B (guest)</b>
+          <span class="chip" id="b-summary">—</span>
+        </div>
+      </div>
+      <p class="tiny muted" style="margin:8px 0 0">
+        One captured frame holds both patterns — yours on the left (a Spout source), the
+        partner’s on the right (browser source + unpack shader + crop). The two halves are on
+        two different clocks, which is why the offset below is not optional.
+      </p>
+    </div>
+
+    <div class="card">
+      <h2>Preview — the same capture instance the measurement uses</h2>
+      <canvas id="preview" width="640" height="360"></canvas>
+      <div class="row" style="margin-top:8px">
+        <span class="chip stub">STUB FRAME</span>
+        <span class="chip" id="badge-left">LEFT: —</span>
+        <span class="chip" id="badge-right">RIGHT: —</span>
+        <span class="chip" id="geomchip">geometry: —</span>
+        <span class="chip" id="queuechip">ring: —</span>
+      </div>
+      <p class="tiny muted" style="margin:8px 0 0">
+        One DirectShow device, one <code>cv2.VideoCapture</code>, one reader thread. The preview
+        is a subscriber, not a second open — a second open would be a different frame stream
+        and the confirmation would be a lie.
+      </p>
+    </div>
+
+    <div class="card" id="railcard">
+      <h2 id="railtitle">Your rail</h2>
+      <div id="rail"></div>
+    </div>
+
+    <div class="card">
+      <h2>Guided walkthroughs — awkward cases, click by click</h2>
+      <div class="tabs" id="tabs"></div>
+      <div id="scenarios"></div>
+    </div>
+
+    <div class="card">
+      <h2>Log</h2>
+      <div class="log" id="log"></div>
+    </div>
+  </section>
+
+  <!-- ============ RIGHT: clock, run, result ============ -->
+  <section>
+    <div class="card">
+      <h2>Clock / offset — visible, never hidden</h2>
+      <div class="kv" id="offsetpanel"></div>
+      <p class="tiny muted" style="margin:8px 0 0">
+        <code>offset = B_clock − A_clock</code>, minimum-delay sample of nine, host-owned and
+        never transmitted. <code>L(B→A) = delta_A + offset</code>;
+        <code>L(A→B) = delta_B − offset</code>. The sign is the dangerous line: adding instead
+        of subtracting puts the figure out by twice the offset.
+      </p>
+    </div>
+
+    <div class="card">
+      <h2>Run</h2>
+      <div class="kv" id="runpanel"></div>
+    </div>
+
+    <div class="card">
+      <h2>Result</h2>
+      <div id="resultpanel"></div>
+    </div>
+
+    <div class="card">
+      <h2>What the guest sends back</h2>
+      <div class="kv" id="payloadpanel"></div>
+      <p class="tiny muted" style="margin:8px 0 0">
+        Samples, not frames: nine numbers per decoded frame. Sizes here are arithmetic from the
+        sample count, not measured.
+      </p>
+    </div>
+  </section>
+</main>
+
+<footer>
+  Prototype only. The real build is specified in <code>tools/latency-tool/DESIGN.md</code>;
+  the measurement core it wraps is <code>tools/latency-probe/</code>, unchanged.
+</footer>
+
+<!-- =====================================================================
+     The logic module. Pure: no DOM, no document, no window. It could be
+     lifted out of this page and dropped into the real tool. The page
+     below only calls into it and renders what comes back.
+     ===================================================================== -->
+<script id="model">
+const Model = (() => {
+  'use strict';
+
+  // ---- stub constants: invented, for layout only -------------------------
+  const STUB = {
+    samples: 441, rejected: 3, decodeRateHz: 22.1, captureRateHz: 118.6,
+    publishedRateHz: 239.4, seconds: 20,
+    partnerBytes: 8421,
+    geometry: '2560x1440 → 1:1, blocks at (0,0) and (960,0)',
+    device: 'OBS Virtual Camera', webcam: 'HD Webcam C920',
+    code: '7-crossover-clockwork',
+    viewA: 'https://vdo.ninja/?view=a-9fk2&room=vt-lat-4821&solo&password=4821',
+    viewB: 'https://vdo.ninja/?view=b-3mq7&room=vt-lat-4821&solo&password=4821',
+  };
+
+  function initial (role) {
+    return {
+      role: role || 'host',
+      self: {
+        installed: false,
+        folderOk: true,          // false = started from inside the project tree
+        obsFound: true,
+        obsPlugin: true,
+        obsPrepared: false,      // the collection file was written
+        obsActive: false,        // the user switched to it in OBS
+        canvasOk: null,          // null = not checked yet; false = not 1920x1080
+        spout: 'off',            // off | publishing | denied
+        vcam: false,
+        device: null,            // null | 'obs' | 'webcam'
+        geometry: null,          // null | '1:1' | 'scaled'
+        leftBadge: false,
+        rightBadge: false,
+      },
+      pair: { state: 'idle', code: '', channel: '', partnerProtocol: '', note: '' },
+      offset: { state: 'unmeasured', ms: 0, rtt: 0, jitter: 0, spread: 0, unc: 0, method: '' },
+      run: { state: 'idle', seconds: STUB.seconds, samples: 0, rejected: 0,
+             decodeRateHz: 0, captureRateHz: 0, dropped: 0, reason: '', exported: false },
+      result: null,
+      log: [],
+    };
+  }
+
+  // ---- transitions -------------------------------------------------------
+  const T = {
+    'install':          s => { s.self.installed = true; },
+    'run-from-tree':    s => { s.self.installed = true; s.self.folderOk = false; },
+    'obs-missing':      s => { s.self.obsFound = false; },
+    'obs-plugin-missing': s => { s.self.obsPlugin = false; },
+    'canvas-other':     s => { s.self.canvasOk = false; },
+    'canvas-ok':        s => { s.self.canvasOk = true; },
+    'prepare-obs':      s => { s.self.obsPrepared = true; },
+    'obs-active':       s => { s.self.obsActive = true; },
+    'publish-spout':    s => { s.self.spout = 'publishing'; },
+    'spout-denied':     s => { s.self.spout = 'denied'; },
+    'stop-spout':       s => { s.self.spout = 'off'; },
+    'vcam-on':          s => { s.self.vcam = true; },
+    'select-obs':       s => { s.self.device = 'obs'; },
+    'select-webcam':    s => { s.self.device = 'webcam'; },
+    'probe-ok':         s => { s.self.geometry = '1:1'; s.self.leftBadge = true; s.self.rightBadge = true; s.self.canvasOk = true; },
+    'probe-scaled':     s => { s.self.geometry = 'scaled'; s.self.leftBadge = true; s.self.rightBadge = true; },
+    'probe-left-only':  s => { s.self.geometry = '1:1'; s.self.leftBadge = true; s.self.rightBadge = false; },
+    'probe-none':       s => { s.self.geometry = null; s.self.leftBadge = false; s.self.rightBadge = false; },
+
+    'pair-start': s => {
+      s.pair.code = STUB.code;
+      s.pair.channel = 'magic-wormhole';
+      s.pair.state = (s.role === 'host') ? 'waiting' : 'connected';
+      s.pair.partnerProtocol = 'latency-probe/1';
+    },
+    'pair-connected': s => {
+      if (s.role === 'host') { s.pair.state = 'connected'; s.pair.partnerProtocol = 'latency-probe/1'; }
+    },
+    'pair-timeout':   s => { s.pair.state = 'timeout'; s.pair.note = 'The code expired with no partner.'; },
+    'pair-blocked':   s => { s.pair.state = 'blocked'; s.pair.channel = 'manual'; s.pair.note = 'Rendezvous server unreachable; the manual blob path is still open.'; },
+    'pair-manual':    s => { s.pair.state = 'connected'; s.pair.channel = 'manual'; s.pair.partnerProtocol = 'latency-probe/1'; },
+    'pair-bad-version': s => { s.pair.state = 'idle'; s.pair.partnerProtocol = 'latency-probe/2'; s.pair.note = 'Refused: pattern version mismatch (this build speaks latency-probe/1).'; },
+
+    'offset-direct': s => { s.offset = { state: 'direct', ms: 12.48, rtt: 2.1, jitter: 0.7, spread: 0.4, unc: 0.4, method: 'direct TCP' }; },
+    'offset-relay':  s => { s.offset = { state: 'relay', ms: 12.9, rtt: 118.0, jitter: 12.5, spread: 4.2, unc: 59.0, method: 'coordination relay' }; },
+    'offset-fail':   s => { s.offset = { state: 'failed', ms: 0, rtt: 0, jitter: 0, spread: 0, unc: 0, method: '' }; },
+
+    'arm':  s => { s.run.state = 'armed'; },
+    'start': s => { s.run.state = 'capturing'; },
+    'capture-done': s => {
+      s.run.state = 'decoding';
+      s.run.captureRateHz = STUB.captureRateHz;
+      s.run.dropped = 812;              // stub: frames the decoder ring dropped
+    },
+    'capture-too-short': s => {
+      s.run.state = 'refused';
+      s.run.samples = 6; s.run.rejected = 1198; s.run.decodeRateHz = 0.4;
+      s.run.reason = 'Too few samples to report.';
+    },
+    'decode-done': s => {
+      s.run.samples = STUB.samples; s.run.rejected = STUB.rejected;
+      s.run.decodeRateHz = STUB.decodeRateHz;
+      s.run.state = (s.role === 'guest') ? 'sending' : 'waiting-samples';
+    },
+    'send-samples': s => { if (s.role === 'guest') s.run.state = 'sent'; },
+    'samples-complete': s => {
+      // One narrative, two roles: the guest finishes by uploading, the host by
+      // receiving what makes the arithmetic possible.
+      if (s.role === 'guest') { s.run.state = 'sent'; }
+      else { s.run.state = 'measured'; s.result = computeResult(s); }
+    },
+    'receive-samples': s => {
+      if (s.role === 'host') { s.run.state = 'measured'; s.result = computeResult(s); }
+    },
+    'samples-timeout': s => {
+      if (s.role === 'host') { s.run.state = 'timeout'; s.run.reason = 'No samples arrived after 90 s.'; }
+    },
+    'paste-samples': s => {
+      if (s.role === 'host') { s.run.state = 'measured'; s.result = computeResult(s); s.pair.channel = 'manual paste'; }
+    },
+    'report': s => { if (s.role === 'host') s.run.exported = true; },
+
+    'reset': s => { const f = initial(s.role); Object.keys(s).forEach(k => delete s[k]); Object.assign(s, f); },
+  };
+
+  // ---- legality: what must be true before an action is allowed ----------
+  function legal (state, action) {
+    const s = state, k = (a) => 'You are the guest: ' + a;
+    switch (action) {
+      case 'install': case 'run-from-tree': return null;
+      case 'obs-missing': case 'obs-plugin-missing': case 'canvas-other': case 'canvas-ok':
+        return s.self.installed ? null : 'Install/start the tool first.';
+      case 'publish-spout':
+        return s.self.installed ? null : 'Start the tool first.';
+      case 'spout-denied':
+        return s.self.installed ? null : 'Start the tool first.';
+      case 'prepare-obs':
+        if (!s.self.obsFound) return 'OBS has never run on this machine: open it once, close it, try again.';
+        if (!s.self.obsPlugin) return 'The OBS Spout2 plugin is missing, so the left half could never render.';
+        if (s.pair.state !== 'connected') return 'Pair first: the collection bakes the partner’s view URL into a browser source.';
+        return null;
+      case 'obs-active':
+        return s.self.obsPrepared ? null : 'Nothing has been written yet.';
+      case 'vcam-on': return null;
+      case 'select-obs': case 'select-webcam': return null;
+      case 'probe-ok': case 'probe-scaled':
+        if (s.self.spout !== 'publishing') return 'The tool’s own Spout sender is not publishing, so the left half cannot decode.';
+        if (!s.self.vcam) return 'The OBS virtual camera is not started.';
+        if (!s.self.device) return 'No capture device selected.';
+        if (s.self.device === 'webcam') return 'This device is a webcam: neither half can decode.';
+        if (!s.self.obsActive) return 'OBS is still on another scene collection.';
+        return null;
+      case 'probe-left-only':
+        if (s.self.spout !== 'publishing') return 'The tool’s own Spout sender is not publishing.';
+        return null;
+      case 'probe-none': return null;
+      case 'pair-start': return s.self.folderOk ? null : 'Move the folder out of the project tree first (Spout, F165).';
+      case 'pair-connected': return null;
+      case 'pair-timeout': return null;
+      case 'pair-blocked': return null;
+      case 'pair-manual': return null;
+      case 'pair-bad-version': return null;
+      case 'offset-direct': case 'offset-relay':
+        if (s.pair.state !== 'connected') return 'No partner is connected, so there is nobody to take four timestamps with.';
+        return null;
+      case 'offset-fail':
+        if (s.pair.state !== 'connected') return 'No partner is connected.';
+        return null;
+      case 'arm': case 'start': {
+        const missing = prerequisites(s).filter(r => !r.ok).map(r => r.what);
+        if (missing.length) return 'Blocked: ' + missing.join('; ') + '.';
+        return null;
+      }
+      case 'capture-done': case 'capture-too-short':
+        return s.run.state === 'capturing' ? null : 'No run is in progress.';
+      case 'decode-done':
+        return (s.run.state === 'decoding' || s.run.state === 'capturing') ? null : 'Nothing captured to decode.';
+      case 'send-samples':
+        if (s.role !== 'guest') return k('only the guest uploads samples.');
+        return s.run.state === 'sending' ? null : 'Nothing decoded yet.';
+      case 'samples-complete':
+        if (s.role === 'guest') return s.run.state === 'sending' ? null : 'Nothing decoded yet.';
+        return s.run.state === 'waiting-samples' ? null : 'Your own capture is not finished yet.';
+      case 'receive-samples': case 'samples-timeout': case 'paste-samples':
+        if (s.role !== 'host') return k('the host owns the result.');
+        if (action === 'samples-timeout') return s.run.state === 'waiting-samples' ? null : 'Your own capture is not finished yet.';
+        return (s.run.state === 'waiting-samples' || s.run.state === 'timeout')
+          ? null : 'Your own capture is not finished yet.';
+      case 'report':
+        if (s.role !== 'host') return k('the host owns the result, and you are shown no numbers by design.');
+        return s.result ? null : 'No result yet.';
+      case 'reset': return null;
+      case 'stop-spout': return s.self.spout === 'publishing' ? null : 'Nothing is publishing.';
+      default: return 'Unknown action ' + action + '.';
+    }
+  }
+
+  // ---- the prerequisite list the UI renders and “Arm” is gated on -------
+  function prerequisites (s) {
+    const ok = s.self;
+    return [
+      { what: 'tool installed',            ok: ok.installed, note: ok.folderOk ? '' : 'started from inside the project tree — Spout will be denied (F165)' },
+      { what: 'pattern publishing (Spout)', ok: ok.spout === 'publishing', note: ok.spout === 'denied' ? 'Spout refused: err=5, low mandatory label' : '' },
+      { what: 'OBS collection prepared',   ok: ok.obsPrepared, note: ok.obsPlugin ? '' : 'Spout2 plugin missing' },
+      { what: 'OBS collection active',     ok: ok.obsActive },
+      { what: 'canvas is 1920x1080',       ok: ok.canvasOk === true, note: ok.canvasOk === false ? 'read BaseCX/BaseCY from the profile' : '' },
+      { what: 'virtual camera on',         ok: ok.vcam },
+      { what: 'camera is OBS Virtual Camera', ok: ok.device === 'obs', note: ok.device === 'webcam' ? 'a webcam was selected' : '' },
+      { what: 'both halves decode',        ok: !!ok.geometry },
+      { what: 'partner connected',         ok: s.pair.state === 'connected', note: s.pair.note },
+      { what: 'clock offset measured',     ok: s.offset.state === 'direct' || s.offset.state === 'relay',
+        note: s.offset.state === 'failed' ? 'never measured — the start instant cannot be placed' : '' },
+    ];
+  }
+
+  // ---- the arithmetic: the one dangerous line, isolated ---------------
+  function oneWay (deltaMs, offsetMs, direction) {
+    // offset = B_clock - A_clock. Bringing a B reading onto A's clock subtracts it,
+    // so B->A (measured on A) is delta + offset; A->B (measured on B) is delta - offset.
+    return direction === 'BtoA' ? deltaMs + offsetMs : deltaMs - offsetMs;
+  }
+
+  function computeResult (s) {
+    const off = s.offset.ms;
+    const dA = 38.6, dB = 41.2;               // stub delta p50 per direction
+    const bToA = oneWay(dA, off, 'BtoA');
+    const aToB = oneWay(dB, off, 'AtoB');
+    const unc = s.offset.unc;
+    const p50 = Math.max(bToA, aToB);
+    const verdict = unc >= p50 / 2 ? 'unusable'
+      : unc >= p50 / 4 ? 'read-with-care' : 'ok';
+    return {
+      bToA, aToB, unc, off, verdict,
+      deltaA: dA, deltaB: dB,
+      n: STUB.samples, rejected: STUB.rejected,
+      // cross-machine frame accounting, the sound replacement for gap_frames
+      publishedByB: STUB.samples + 3, arrivedAtA: STUB.samples,
+      overlap: 0.94, lostBtoA: 2, lostAtoB: 1,
+      offsetFree: s.pair.channel === 'manual' ? 'not run' : 'solo rehearse (Mode B): 39.4 ms one-way estimate',
+    };
+  }
+
+  function reduce (state, action) {
+    const why = legal(state, action);
+    if (why) {
+      state.log.push({ t: state.log.length, kind: 'refused', text: action + ' — refused: ' + why });
+      return state;
+    }
+    const fn = T[action];
+    if (fn) { fn(state); state.log.push({ t: state.log.length, kind: 'ok', text: action + ' — done' }); }
+    return state;
+  }
+
+  // ---- free-play button list -------------------------------------------
+  const FREE = [
+    ['install', 'Start the tool (checklist)'],
+    ['run-from-tree', 'Start it from inside the project tree'],
+    ['obs-missing', 'OBS has never been run'],
+    ['obs-plugin-missing', 'OBS Spout2 plugin missing'],
+    ['publish-spout', 'Publish test pattern (Spout)'],
+    ['spout-denied', 'Spout refuses (err=5)'],
+    ['pair-start', 'Pair: create / join'],
+    ['pair-connected', 'Partner connects'],
+    ['pair-blocked', 'Rendezvous server blocked'],
+    ['pair-manual', 'Pair by pasting the blob'],
+    ['pair-timeout', 'The code expires'],
+    ['pair-bad-version', 'Partner speaks a different pattern version'],
+    ['prepare-obs', 'Prepare OBS scene'],
+    ['obs-active', 'User switched the collection in OBS'],
+    ['canvas-other', 'Base canvas is not 1920x1080'],
+    ['vcam-on', 'Virtual camera started'],
+    ['select-obs', 'Select OBS Virtual Camera'],
+    ['select-webcam', 'Select a webcam by mistake'],
+    ['probe-ok', 'Probe geometry: both halves decode'],
+    ['probe-left-only', 'Probe: left decodes, right does not'],
+    ['probe-none', 'Probe: neither half decodes'],
+    ['offset-direct', 'Measure clocks — direct TCP'],
+    ['offset-relay', 'Measure clocks — via the relay'],
+    ['offset-fail', 'Measure clocks — no answer'],
+    ['arm', 'Arm the run'],
+    ['start', 'Start run (20 s)'],
+    ['capture-done', 'Capture finished'],
+    ['decode-done', 'Decode finished'],
+    ['send-samples', 'Guest: send samples'],
+    ['receive-samples', 'Host: samples arrived'],
+    ['samples-timeout', 'Host: samples never arrived'],
+    ['paste-samples', 'Host: paste the samples blob'],
+    ['capture-too-short', 'Capture too short to decode'],
+    ['report', 'Export the report'],
+    ['reset', 'Reset everything'],
+  ];
+
+  // ---- guided scenarios. Steps are real actions; the page clicks them. --
+  const SCENARIOS = [
+    {
+      id: 'happy', title: '1 · Happy path (both roles)',
+      blurb: 'Setup is identical on both machines; only the rail diverges. Switch role at the top and run this again to see the guest’s side: the same nine steps, then no numbers at all.',
+      steps: [
+        ['install', 'Start the tool'],
+        ['publish-spout', 'Publish the test pattern'],
+        ['pair-start', 'Create a code (host) / join with it (guest)', 'Create a code', 'Join with the code'],
+        ['pair-connected', 'Partner connects', 'Partner connects', 'already connected — nothing to do'],
+        ['prepare-obs', 'Prepare the OBS scene (bakes the partner’s URL)'],
+        ['obs-active', 'Switch to it in OBS'],
+        ['vcam-on', 'Start the OBS virtual camera'],
+        ['select-obs', 'Choose OBS Virtual Camera'],
+        ['probe-ok', 'Preview: both halves decode'],
+        ['offset-direct', 'Measure clocks — direct TCP'],
+        ['arm', 'Arm'],
+        ['start', 'Start the 20 s run'],
+        ['capture-done', 'Capture finishes (nothing decoded yet)'],
+        ['decode-done', 'Decode the ring'],
+        ['samples-complete', 'The samples come back', 'Wait for the partner’s samples', 'Upload the samples'],
+        ['report', 'Export the report', 'Export the report', null, null, 'host'],
+      ],
+    },
+    {
+      id: 'camera', title: '2 · Wrong camera selected',
+      blurb: 'The dropdown was left on the webcam. The tool learns this from the frames, not from the name alone, and refuses to arm.',
+      steps: [
+        ['install', 'Start the tool'],
+        ['publish-spout', 'Publish the test pattern'],
+        ['pair-start', 'Create a code'],
+        ['pair-connected', 'Partner connects'],
+        ['prepare-obs', 'Prepare the OBS scene'],
+        ['obs-active', 'Switch to it in OBS'],
+        ['vcam-on', 'Start the virtual camera'],
+        ['select-obs', 'It works: OBS Virtual Camera selected'],
+        ['probe-ok', 'Probe: both halves decode'],
+        ['select-webcam', 'Now select “HD Webcam C920” by mistake'],
+        ['probe-none', 'Probe: neither half decodes any more'],
+        ['arm', 'Try to arm anyway — refused', null, null, 'refuse'],
+        ['select-obs', 'Choose OBS Virtual Camera instead'],
+        ['probe-ok', 'Probe again: both halves decode'],
+        ['offset-direct', 'Measure clocks'],
+        ['arm', 'Arm — now legal'],
+      ],
+    },
+    {
+      id: 'partner', title: '3 · Partner never connects',
+      blurb: 'The code expired, or the rendezvous server is blocked. Both escapes exist, because magic-wormhole is a third party this repo has never actually exercised.',
+      steps: [
+        ['install', 'Start the tool'],
+        ['publish-spout', 'Publish the test pattern'],
+        ['pair-start', 'Create a code'],
+        ['pair-timeout', 'Wait — the code expires with no partner'],
+        ['pair-start', 'Create a new code'],
+        ['pair-blocked', 'The rendezvous server is unreachable'],
+        ['pair-manual', 'Pair by pasting the blob by hand'],
+        ['prepare-obs', 'Prepare the OBS scene (needs the partner’s URL — this is why pairing comes first)'],
+      ],
+    },
+    {
+      id: 'pattern', title: '4 · Pattern not where the decoder looks',
+      blurb: 'The canvas is not what the collection was authored for. The tool reads the profile, probes two geometries, and names the exact OBS setting instead of guessing.',
+      steps: [
+        ['install', 'Start the tool'],
+        ['canvas-other', 'Read the profile: BaseCX=2560 BaseCY=1440'],
+        ['publish-spout', 'Publish the test pattern'],
+        ['pair-start', 'Create a code'],
+        ['pair-connected', 'Partner connects'],
+        ['prepare-obs', 'Prepare the OBS scene'],
+        ['obs-active', 'Switch to it in OBS'],
+        ['vcam-on', 'Start the virtual camera'],
+        ['select-obs', 'Choose OBS Virtual Camera'],
+        ['probe-scaled', 'Probe: the scaled geometry decodes'],
+        ['probe-ok', 'Probe: the 1:1 geometry decodes instead'],
+        ['probe-left-only', 'Left decodes, right does not — the partner’s stream is not arriving'],
+      ],
+    },
+    {
+      id: 'offset', title: '5 · Offset never measured / too uncertain',
+      blurb: 'The point of the whole design. The synchronized start is placed on the host’s clock and corrected by the offset, so no offset means no run. A relayed offset is allowed but the uncertainty refuses the figure when it swamps it.',
+      steps: [
+        ['install', 'Start the tool'],
+        ['publish-spout', 'Publish the test pattern'],
+        ['pair-start', 'Create a code'],
+        ['pair-connected', 'Partner connects'],
+        ['prepare-obs', 'Prepare the OBS scene'],
+        ['obs-active', 'Switch to it in OBS'],
+        ['vcam-on', 'Start the virtual camera'],
+        ['select-obs', 'Choose OBS Virtual Camera'],
+        ['probe-ok', 'Probe: both halves decode'],
+        ['offset-fail', 'Measure clocks — the partner never answers'],
+        ['arm', 'Try to arm — refused, and the reason names the offset', null, null, 'refuse'],
+        ['offset-relay', 'Fall back to the relay: offset measured, ±59 ms'],
+        ['arm', 'Arm — legal, but the uncertainty is now the story'],
+        ['start', 'Run it anyway'],
+        ['capture-done', 'Capture finishes'],
+        ['decode-done', 'Decode finishes'],
+        ['samples-complete', 'The samples come back'],
+        ['report', 'Export — the result says “not usable as a latency”', null, null, null, 'host'],
+      ],
+    },
+    {
+      id: 'short', title: '6 · Capture too short / nothing decodes',
+      blurb: 'The refusal path. Counts and reasons, never a percentile — the same rule the probe follows when nothing decoded.',
+      steps: [
+        ['install', 'Start the tool'],
+        ['publish-spout', 'Publish the test pattern'],
+        ['pair-start', 'Create a code'],
+        ['pair-connected', 'Partner connects'],
+        ['prepare-obs', 'Prepare the OBS scene'],
+        ['obs-active', 'Switch to it in OBS'],
+        ['vcam-on', 'Start the virtual camera'],
+        ['select-obs', 'Choose OBS Virtual Camera'],
+        ['probe-ok', 'Probe: both halves decode'],
+        ['offset-direct', 'Measure clocks'],
+        ['arm', 'Arm'],
+        ['start', 'Start the run'],
+        ['capture-too-short', 'Capture ends with almost nothing decodable'],
+      ],
+    },
+    {
+      id: 'spout', title: '7 · Spout refused (err=5)',
+      blurb: 'The exe was unzipped into the project tree. Spout’s registry write is denied from a Low mandatory label, so no OBS source could ever see the sender — and the fix is to move the folder, not to click something.',
+      steps: [
+        ['run-from-tree', 'Start the tool from inside the project tree'],
+        ['publish-spout', 'Publish the test pattern'],
+        ['spout-denied', 'Spout refuses: OpenFileMapping(ALL) err=5'],
+        ['pair-start', 'Try to pair — refused', null, null, 'refuse'],
+        ['obs-plugin-missing', 'Also: the OBS Spout2 plugin is missing on the partner’s machine'],
+      ],
+    },
+    {
+      id: 'lost', title: '8 · The samples never come back',
+      blurb: 'The host’s own half is intact; the return path is not. The tool keeps what it has, names what is missing, and never prints a one-way figure it cannot correct.',
+      steps: [
+        ['install', 'Start the tool'],
+        ['publish-spout', 'Publish the test pattern'],
+        ['pair-start', 'Create a code'],
+        ['pair-connected', 'Partner connects'],
+        ['prepare-obs', 'Prepare the OBS scene'],
+        ['obs-active', 'Switch to it in OBS'],
+        ['vcam-on', 'Start the virtual camera'],
+        ['select-obs', 'Choose OBS Virtual Camera'],
+        ['probe-ok', 'Probe: both halves decode'],
+        ['offset-direct', 'Measure clocks'],
+        ['arm', 'Arm'],
+        ['start', 'Start the run'],
+        ['capture-done', 'Capture finishes'],
+        ['decode-done', 'Decode finishes'],
+        ['samples-timeout', '90 s pass with no samples', null, null, null, 'host'],
+        ['paste-samples', 'Paste the guest’s samples text by hand', null, null, null, 'host'],
+        ['report', 'Export — channel: manual paste', null, null, null, 'host'],
+      ],
+    },
+  ];
+
+  return { initial, legal, reduce, prerequisites, computeResult, oneWay, FREE, SCENARIOS, STUB };
+})();
+</script>
+
+<!-- ================= the page: a thin shell over Model ================= -->
+<script>
+(() => {
+  'use strict';
+
+  let state = Model.initial('host');
+  let scenario = Model.SCENARIOS[0];
+  let stepIndex = 0;
+
+  const $ = (id) => document.getElementById(id);
+  const el = (tag, cls, text) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text != null) n.textContent = text; return n; };
+  const chip = (text, kind) => { const n = el('span', 'chip' + (kind ? ' ' + kind : ''), text); return n; };
+
+  // ---- preview: stub frame drawn by hand -------------------------------
+  function drawPreview () {
+    const c = $('preview'), g = c.getContext('2d');
+    const W = c.width, H = c.height, half = W / 2;
+    g.clearRect(0, 0, W, H);
+    const pattern = (x0, hue, live) => {
+      g.fillStyle = live ? '#0a0f14' : '#141821';
+      g.fillRect(x0, 0, half, H);
+      for (let r = 0; r < 18; r++) {
+        for (let col = 0; col < 32; col++) {
+          const cellW = (half * 0.5) / 32, cellH = (H * 0.5) / 18;
+          const v = ((r * 7 + col * 13) % 5) > 2 ? 235 : 18;
+          if (!live) { g.fillStyle = '#1b212b'; }
+          else { g.fillStyle = 'rgb(' + v + ',' + v + ',' + v + ')'; }
+          g.fillRect(x0 + half * 0.06 + col * cellW, H * 0.08 + r * cellH, cellW - 0.6, cellH - 0.6);
+        }
+      }
+      if (!live) {
+        g.strokeStyle = '#e0574b'; g.lineWidth = 4;
+        g.strokeRect(x0 + 6, 6, half - 12, H - 12);
+        g.fillStyle = '#e0574b'; g.font = 'bold 20px system-ui'; g.textAlign = 'center';
+        g.fillText('no pattern', x0 + half / 2, H / 2);
+      } else {
+        g.fillStyle = hue; g.font = 'bold 12px system-ui'; g.textAlign = 'left';
+        g.fillText('STUB', x0 + 10, H - 12);
+      }
+    };
+    const leftLive = state.self.leftBadge, rightLive = state.self.rightBadge;
+    pattern(0, '#31c8b4', leftLive);
+    pattern(half, '#9db4ff', rightLive);
+    g.strokeStyle = '#31c8b4'; g.lineWidth = 2; g.beginPath(); g.moveTo(half, 0); g.lineTo(half, H); g.stroke();
+    g.fillStyle = '#93a1b1'; g.font = '11px system-ui'; g.textAlign = 'left';
+    g.fillText('your pattern (Spout, own clock)', 8, 16);
+    g.fillText('partner’s pattern (arrived, partner’s clock)', half + 8, 16);
+    // watermark
+    g.save(); g.translate(W / 2, H / 2); g.rotate(-0.18);
+    g.fillStyle = 'rgba(240,220,168,0.30)'; g.font = 'bold 42px system-ui'; g.textAlign = 'center';
+    g.fillText('STUB DATA', 0, 0); g.restore();
+  }
+
+  // ---- renderers --------------------------------------------------------
+  function renderChecklist () {
+    const ul = $('checklist'); ul.textContent = '';
+    Model.prerequisites(state).forEach(r => {
+      const li = el('li');
+      const d = el('span', 'dot ' + (r.ok ? 'ok' : 'bad'), r.ok ? '✓' : '!');
+      const wrap = el('div');
+      wrap.appendChild(el('div', null, r.what));
+      if (r.note) wrap.appendChild(el('div', 'tiny muted', r.note));
+      li.appendChild(d); li.appendChild(wrap); ul.appendChild(li);
+    });
+    const missing = Model.prerequisites(state).filter(r => !r.ok);
+    $('armwhy').textContent = missing.length
+      ? 'Arm is disabled until: ' + missing.map(m => m.what).join('; ') + '.'
+      : 'Everything green: the run can be armed.';
+  }
+
+  function renderFreeplay () {
+    const box = $('freeplay'); box.textContent = '';
+    Model.FREE.forEach(([action, label]) => {
+      const why = Model.legal(state, action);
+      const b = el('button', 'wide' + (why ? '' : ''), label + (why ? '  ⃠' : ''));
+      b.title = why || 'legal now';
+      b.onclick = () => { Model.reduce(state, action); stepIndex = matchStep(action, stepIndex); renderAll(); };
+      box.appendChild(b);
+    });
+  }
+
+  function matchStep (action, idx) {
+    const steps = scenario.steps;
+    if (idx < steps.length && steps[idx][0] === action) return idx + 1;
+    const at = steps.findIndex(s => s[0] === action);
+    return at >= 0 ? at + 1 : idx;
+  }
+
+  function renderRail () {
+    const box = $('rail'); box.textContent = '';
+    const host = state.role === 'host';
+    $('railtitle').textContent = host ? 'Host rail — triggers, computes, reports' : 'Guest rail — publishes, captures, uploads';
+    const rows = [];
+
+    if (host) {
+      rows.push(['Create invite', 'pair-start', state.pair.state === 'idle', state.pair.code ? 'code: ' + state.pair.code : 'allocates a magic-wormhole code']);
+      rows.push(['Measure clocks', 'offset-direct', state.pair.state === 'connected', 'direct TCP first, relay as the fallback']);
+      rows.push(['Arm', 'arm', true, 'enabled only when every prerequisite is green']);
+      rows.push(['Start run (20 s)', 'start', true, 'sends the start instant, corrected by the offset']);
+      rows.push(['Samples arrived', 'receive-samples', true, 'chunks ≤48 KB, acknowledged']);
+      rows.push(['Export report', 'report', true, 'JSON with both sides’ raw samples']);
+    } else {
+      rows.push(['Join with a code', 'pair-start', state.pair.state === 'idle', 'or paste the invite text']);
+      rows.push(['Wait for the host to arm', null, false, 'a single status line; no decisions']);
+      rows.push(['Run: 20 s', 'start', true, 'both sides start at the same instant']);
+      rows.push(['Send samples', 'send-samples', true, 'and copy them as text if the relay is blocked']);
+      rows.push(['Done', null, false, 'no numbers are shown on this side, by design']);
+    }
+
+    rows.forEach(([label, action, enabled, note]) => {
+      const why = action ? Model.legal(state, action) : 'not an action';
+      const b = el('button', 'wide' + (enabled && !why ? ' primary' : ''), label + (why ? '  ⃠' : ''));
+      b.title = why || '';
+      if (action) b.onclick = () => { Model.reduce(state, action); stepIndex = matchStep(action, stepIndex); renderAll(); };
+      box.appendChild(b);
+      box.appendChild(el('div', 'tiny muted', note));
+      box.appendChild(el('div', '', ''));
+    });
+
+    if (state.pair.state === 'waiting') {
+      const w = el('div', 'banner warn');
+      w.innerHTML = '<b>Waiting for the partner.</b> Give them the code. If the rendezvous server is blocked, ' +
+        'use <b>Copy invite text instead</b> — the probe’s manual blob path exists for exactly this.';
+      box.appendChild(w);
+    }
+    if (state.self.spout === 'denied') {
+      const w = el('div', 'banner bad');
+      w.innerHTML = '<b>Spout refused (err=5).</b> This process started from inside the project tree, which carries a ' +
+        'Low mandatory label, so <code>OpenFileMapping(ALL)</code> on Spout’s sender registry is denied. ' +
+        'Move the folder to your Desktop and start it again — no OBS source can see a sender that never registered.';
+      box.appendChild(w);
+    }
+    if (state.self.device === 'webcam') {
+      const w = el('div', 'banner bad');
+      w.innerHTML = '<b>Frames are arriving from “HD Webcam C920”.</b> That is not the OBS virtual camera, so there is ' +
+        'no pattern in it and neither half decodes. Choose <b>OBS Virtual Camera</b>.';
+      box.appendChild(w);
+    }
+    if (state.offset.state === 'failed') {
+      const w = el('div', 'banner bad');
+      w.innerHTML = '<b>No offset, no run.</b> The agreed start instant is placed on the host’s clock and corrected by ' +
+        'the offset, so without one the two capture windows cannot be made to overlap. Retry direct, or use the relay.';
+      box.appendChild(w);
+    }
+    if (state.run.state === 'refused') {
+      const w = el('div', 'banner bad');
+      w.innerHTML = '<b>Too few samples to report.</b> 6 samples from 1204 frames read, 1198 rejected — ' +
+        '<code>registration failed</code> 1198. The right half is not where the decoder is looking; see the geometry chip above. ' +
+        'No percentile is printed, and a mean never is.';
+      box.appendChild(w);
+    }
+    if (state.run.state === 'sent') {
+      const w = el('div', 'banner ok');
+      w.innerHTML = '<b>Samples sent. Alice has the result.</b> Nothing numeric is shown here: the side that only ' +
+        'answered the handshake holds an offset that was never measured on it, so any one-way figure here would carry no correction.';
+      box.appendChild(w);
+    }
+  }
+
+  function renderOffset () {
+    const p = $('offsetpanel'); p.textContent = '';
+    const o = state.offset;
+    const kv = (k, v, cls) => { p.appendChild(el('div', null, k)); p.appendChild(el('div', 'num ' + (cls || ''), v)); };
+    kv('state', o.state);
+    kv('offset (B − A)', o.state === 'unmeasured' || o.state === 'failed' ? '—' : (o.ms > 0 ? '+' : '') + o.ms.toFixed(3) + ' ms');
+    kv('method', o.method || '—');
+    kv('rtt / jitter', o.state === 'unmeasured' || o.state === 'failed' ? '—' : o.rtt.toFixed(1) + ' / ' + o.jitter.toFixed(1) + ' ms');
+    kv('offset spread', o.state === 'unmeasured' || o.state === 'failed' ? '—' : o.spread.toFixed(1) + ' ms');
+    kv('± uncertainty', o.state === 'unmeasured' || o.state === 'failed' ? '—' : '±' + o.unc.toFixed(1) + ' ms',
+       o.unc >= 25 ? 'bad' : o.unc >= 5 ? 'warn' : 'ok');
+    kv('channel', state.pair.channel || '—');
+    if (o.state === 'relay') {
+      const b = el('div', 'banner warn'); b.style.gridColumn = '1 / -1';
+      b.innerHTML = '<b>Relayed handshake.</b> The relay sits inside the measurement, so its round trip is the offset’s error bar ' +
+        '(<code>relay_uncertainty_s = max(jitter, rtt) / 2</code>). Treat the one-way figures accordingly — the tool refuses to ' +
+        'headline one the uncertainty swamps.';
+      p.appendChild(b);
+    }
+  }
+
+  function renderRun () {
+    const p = $('runpanel'); p.textContent = '';
+    const kv = (k, v) => { p.appendChild(el('div', null, k)); p.appendChild(el('div', 'num', v)); };
+    kv('run state', state.run.state);
+    kv('length', state.run.seconds + ' s');
+    kv('samples decoded', state.run.samples ? String(state.run.samples) : '—');
+    kv('rejected', state.run.samples ? String(state.run.rejected) : '—');
+    kv('capture rate', state.run.captureRateHz ? state.run.captureRateHz.toFixed(1) + ' Hz' : '—');
+    kv('decode rate', state.run.decodeRateHz ? state.run.decodeRateHz.toFixed(1) + ' Hz' : '—');
+    kv('ring drops', state.run.dropped ? String(state.run.dropped) : '—');
+    if (state.run.reason) { const b = el('div', 'banner warn'); b.style.gridColumn = '1 / -1'; b.textContent = state.run.reason; p.appendChild(b); }
+  }
+
+  function renderResult () {
+    const p = $('resultpanel'); p.textContent = '';
+    if (state.role === 'guest') {
+      p.appendChild(el('p', 'tiny muted', 'The guest is shown no result. Samples were uploaded; the host owns the arithmetic.'));
+      return;
+    }
+    if (!state.result) {
+      p.appendChild(el('p', 'tiny muted', state.run.state === 'timeout'
+        ? 'Your own capture is intact. The partner’s samples never arrived, so only one direction can be described — and a one-way figure without its correction is not printed.'
+        : 'Nothing measured yet.'));
+      if (state.run.state === 'timeout') {
+        const t = el('table'); const tb = el('tbody');
+        [['B → A (your view of the partner)', '—'], ['A → B (partner’s view of you)', 'no samples'],
+         ['offset applied', state.offset.ms.toFixed(3) + ' ms'], ['your own delta p50', '38.6 ms']]
+          .forEach(([k, v]) => { const tr = el('tr'); tr.appendChild(el('td', null, k)); tr.appendChild(el('td', 'num', v)); tb.appendChild(tr); });
+        t.appendChild(tb); p.appendChild(t);
+      }
+      return;
+    }
+    const r = state.result;
+    const table = el('table');
+    const tb = el('tbody');
+    const row = (k, v, cls) => { const tr = el('tr'); tr.appendChild(el('td', null, k)); const td = el('td', 'num ' + (cls || ''), v); tr.appendChild(td); tb.appendChild(tr); };
+    row('B → A one-way (what you watch)', r.bToA.toFixed(1) + ' ms', 'ok');
+    row('A → B one-way (what they watch)', r.aToB.toFixed(1) + ' ms', 'ok');
+    row('delta_A + offset', r.deltaA.toFixed(1) + ' + ' + r.off.toFixed(3));
+    row('delta_B − offset', r.deltaB.toFixed(1) + ' − ' + r.off.toFixed(3));
+    row('offset ± uncertainty', '±' + r.unc.toFixed(1) + ' ms', r.unc >= 25 ? 'bad' : 'warn');
+    row('samples / rejected', r.n + ' / ' + r.rejected);
+    row('frames lost B → A', r.lostBtoA + ' of ' + r.publishedByB + ' published (' + Math.round(r.overlap * 100) + '% window overlap)');
+    row('frames lost A → B', String(r.lostAtoB));
+    row('offset-free cross-check', r.offsetFree);
+    table.appendChild(tb); p.appendChild(table);
+
+    const b = el('div', 'banner ' + (r.verdict === 'ok' ? 'ok' : r.verdict === 'read-with-care' ? 'warn' : 'bad'));
+    b.style.marginTop = '10px';
+    b.innerHTML = r.verdict === 'ok'
+      ? 'The offset is small against the figure, so the figure stands with its error bar.'
+      : r.verdict === 'read-with-care'
+        ? '<b>Read with the error bar.</b> The offset’s uncertainty is a quarter of the figure or more; the number is real but coarse.'
+        : '<b>Not usable as a latency.</b> The clock offset is uncertain by ±' + r.unc.toFixed(1) +
+          ' ms against a ' + r.bToA.toFixed(1) + ' ms figure. The two machines’ clocks could not be related more tightly than the ' +
+          'quantity being measured. Re-run with a direct offset handshake, or treat this as “tens of ms”.';
+    p.appendChild(b);
+    p.appendChild(el('p', 'tiny muted', 'Mean is never printed. The ramp phase is a sampling diagnostic, not a finer clock.'));
+  }
+
+  function renderSummary () {
+    const s = state.self;
+    const line = (prefix) => [
+      'spout ' + (s.spout === 'publishing' ? 'live' : s.spout),
+      'obs ' + (s.obsActive ? 'active' : s.obsPrepared ? 'written' : '—'),
+      'vcam ' + (s.vcam ? 'on' : 'off'),
+      'cam ' + (s.device || '—'),
+      'geom ' + (s.geometry || '—'),
+      'pair ' + state.pair.state,
+      'offset ' + state.offset.state,
+      'run ' + state.run.state,
+    ].join(' · ');
+    $('a-summary').textContent = state.role === 'host' ? line() : 'partner (stub)';
+    $('b-summary').textContent = state.role === 'guest' ? line() : 'partner (stub)';
+    $('a-summary').className = 'chip ' + (state.role === 'host' ? 'ok' : '');
+    $('b-summary').className = 'chip ' + (state.role === 'guest' ? 'ok' : '');
+  }
+
+  function renderBadges () {
+    const l = $('badge-left'), r = $('badge-right');
+    l.textContent = 'LEFT: ' + (state.self.leftBadge ? 'your pattern — decoding, 18 ms old' : 'no pattern');
+    l.className = 'chip ' + (state.self.leftBadge ? 'ok' : 'bad');
+    r.textContent = 'RIGHT: ' + (state.self.rightBadge ? 'partner’s pattern — decoding, 74 ms old' : 'no pattern');
+    r.className = 'chip ' + (state.self.rightBadge ? 'ok' : 'bad');
+    $('geomchip').textContent = 'geometry: ' + (state.self.geometry || 'not probed');
+    $('queuechip').textContent = 'ring: 8 slots, drop-oldest · ' + (state.run.dropped || 0) + ' dropped';
+  }
+
+  function renderPayload () {
+    const p = $('payloadpanel'); p.textContent = '';
+    const kv = (k, v) => { p.appendChild(el('div', null, k)); p.appendChild(el('div', 'num', v)); };
+    kv('shape', 'i, counter_own, counter_partner, delta, utc_own, utc_partner, phase_own, phase_partner, captured_utc');
+    kv('samples', '441 (stub)');
+    kv('raw JSON', '≈ 31 KB  (arithmetic, not measured)');
+    kv('gzip + base64', '≈ 8.4 KB  (arithmetic, not measured)');
+    kv('mechanics', '≤48 KB chunks, acknowledged');
+    kv('fallback', 'Copy samples text → paste on the host');
+    kv('frames instead', '6.22 MB each at 1920x1080 — why samples, not frames');
+  }
+
+  function renderLog () {
+    const box = $('log'); box.textContent = '';
+    state.log.slice(-40).reverse().forEach(e => {
+      const d = el('div');
+      d.appendChild(el('span', 't', String(e.t).padStart(3, '0') + '  '));
+      d.appendChild(el('span', e.kind === 'refused' ? 'bad' : '', e.text));
+      if (e.kind === 'refused') d.lastChild.style.color = 'var(--bad)';
+      box.appendChild(d);
+    });
+  }
+
+  function renderTabs () {
+    const box = $('tabs'); box.textContent = '';
+    Model.SCENARIOS.forEach(sc => {
+      const b = el('button', null, sc.title);
+      b.setAttribute('aria-selected', String(sc.id === scenario.id));
+      b.onclick = () => { scenario = sc; stepIndex = 0; state = Model.initial(state.role); renderAll(); };
+      box.appendChild(b);
+    });
+  }
+
+  function renderScenarios () {
+    const box = $('scenarios'); box.textContent = '';
+    const wrap = el('div', 'scenario on');
+    wrap.appendChild(el('p', 'tiny', scenario.blurb));
+    scenario.steps.forEach((step, i) => {
+      const [action, label, hostLabel, guestLabel, expect, only] = step;
+      const shown = state.role === 'host' ? (hostLabel || label) : (guestLabel || label);
+      const offRole = only && only !== state.role;
+      const b = el('button', 'stepbtn' + (i === stepIndex && !offRole ? ' next' : '') + (i < stepIndex ? ' done' : ''),
+        (i + 1) + '. ' + shown + (offRole ? '   (' + only + ' only)' : ''));
+      b.onclick = () => { Model.reduce(state, action); stepIndex = i + 1; renderAll(); };
+      wrap.appendChild(b);
+      if (offRole) return;
+      const why = Model.legal(state, action);
+      if (why && expect !== 'refuse') wrap.appendChild(el('div', 'tiny muted', '        blocked right now: ' + why));
+      if (!why && expect === 'refuse') wrap.appendChild(el('div', 'tiny muted', '        this step is expected to be refused; it is not.'));
+    });
+    box.appendChild(wrap);
+  }
+
+  function renderAll () {
+    renderChecklist(); renderFreeplay(); renderRail(); renderOffset(); renderRun();
+    renderResult(); renderSummary(); renderBadges(); renderPayload(); renderLog();
+    renderTabs(); renderScenarios(); drawPreview();
+    $('rolehost').setAttribute('aria-pressed', String(state.role === 'host'));
+    $('roleguest').setAttribute('aria-pressed', String(state.role === 'guest'));
+  }
+
+  // ---- wiring -----------------------------------------------------------
+  $('rolehost').onclick = () => { state = Model.initial('host'); stepIndex = 0; renderAll(); };
+  $('roleguest').onclick = () => { state = Model.initial('guest'); stepIndex = 0; renderAll(); };
+
+  renderAll();
+})();
+</script>
+</body>
+</html>
