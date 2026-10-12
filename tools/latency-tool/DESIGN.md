@@ -868,6 +868,34 @@ the block straddles and the publisher refuses. The publisher must therefore run 
 or wider**; this is enforced in code, not merely discouraged, and it is why the design states
 that resolution as a requirement.
 
+### Owner review of the prototype, 2026-10-11
+
+Verdict: *"that looks mostly fine for the test tool"*, with two additions.
+
+1. **A "Start Spout sender" button, above the preview window.** The tool publishes the pattern
+   itself; the user must not be asked to run anything from a terminal.
+2. **A "Start Game Capture" button**, launching the application *with whatever environment
+   arguments logging needs*. The button is expected to bring the app up configured and
+   instrumented, not to leave the user to set it up by hand.
+
+**The environment knowledge those buttons have to encode**, all of it learned by running the
+application on this machine rather than read from its documentation:
+
+- `GAME_CAPTURE_PIPELINE_DIAG=1` — enables the `[PipelineDiag]` window every 5 s.
+- **`GAME_CAPTURE_RTC_LOG` must be left unset or empty.** Any value at all *enables* verbose
+  libdatachannel logging, and one session written that way produced a **74 MB** log. Setting it
+  to `0` does not disable it.
+- `VERSUS_FRAME_TRACE=<path>` writes a per-frame trace and **truncates the file on open**, so
+  every run needs its own path or the previous run's evidence is destroyed.
+- The app must be launched **from a folder outside the workspace tree**. This repository carries
+  a Low mandatory label and Spout's sender registry write is denied from a process started
+  inside it (`OpenFileMapping(ALL)` fails with err=5). The same applies to the pattern sender
+  the tool publishes: running the tool from inside the tree is a development-only arrangement,
+  and it will show the err=5 message rather than a picture.
+- The application already accepts a fully specified headless command; read its real flags from
+  `native-qt/src/main.cpp` around lines 230-410 rather than assuming them, and pass the room,
+  stream id and password there.
+
 1. **May the tool launch Game Capture itself?** `native-qt/src/main.cpp` already
    accepts a fully specified headless command:
    `game-capture.exe --headless --source=spout --spout-sender=latency-tool
