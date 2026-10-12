@@ -41,6 +41,7 @@ SCENE_NAME          = "Game Capture Test"
 BROWSER_ID          = "browser_source"
 SPOUT_ID            = "spout_capture"
 SHADER_FILTER_ID    = "shader_filter"
+SHADER_FILTER_NAME  = "SBS Alpha Unpack"
 SHADER_FILE_NAME    = "sbs-alpha-unpack.shader"
 
 -- The official OBS resource page for the shader filter plugin.  Deliberately the
@@ -181,55 +182,49 @@ end
 
 -- Attach the shader filter and configure it.
 --
--- Deliberately built out of the fewest, dullest API calls available: add the filter, look
--- it up by name, set its settings.  No enumeration of anything.  The enumeration route
--- crashed OBS outright (see the note above), and every additional call here is another
--- chance to fault inside C where Lua cannot protect itself.  A read-only name lookup that
--- fails returns nil, which is reported with the manual instructions rather than leaving a
--- silent half-configured filter.
+-- Two corrections from real runs, both mine:
+--
+-- 1. obs_source_filter_add() takes a filter SOURCE, not a filter id string. The first
+--    version passed SHADER_FILTER_ID and OBS raised, which the message then misreported
+--    as "OBS refused to add the filter - maybe the plugin is missing" when the plugin was
+--    installed and the argument was simply the wrong type.
+-- 2. Creating the filter with its settings in one call removes the need to look it up
+--    again afterwards, so there is no obs_source_get_filter_by_name() step at all - fewer
+--    calls into C to get wrong, and the settings cannot be applied to the wrong filter.
+--
+-- A nil return from obs_source_create() is the honest answer to "is the plugin
+-- available": that is what a missing or disabled filter type produces, and it is the check
+-- the enumeration call was originally, fatally, trying to be.
 local function apply_shader(source, shader_file)
-    local added = pcall(function() obs.obs_source_filter_add(source, SHADER_FILTER_ID) end)
-    if not added then
-        log_warn("OBS refused to add the '" .. SHADER_FILTER_ID .. "' filter to a browser " ..
-                 "source, so the unpack shader is not applied. If OBS has no 'User-defined " ..
-                 "shader' filter available, install the plugin: " .. SHADER_FILTER_PAGE)
+    local settings = obs.obs_data_create()
+    obs.obs_data_set_bool(settings, "from_file", true)
+    obs.obs_data_set_string(settings, "shader_file_name", shader_file)
+    obs.obs_data_set_bool(settings, "override_entire_effect", false)
+    -- Contract with the publisher's packer: the mask half is BT.601 limited-range luma,
+    -- the colour half is straight (unassociated) alpha.
+    obs.obs_data_set_bool(settings, "limited_range", true)
+    obs.obs_data_set_bool(settings, "unmultiply", false)
+    obs.obs_data_set_bool(settings, "blank_right_half", true)
+    obs.obs_data_set_double(settings, "split_point", 0.5)
+    obs.obs_data_set_double(settings, "alpha_gain", 1.0)
+    obs.obs_data_set_double(settings, "alpha_lift", 0.0)
+    obs.obs_data_set_int(settings, "debug_view", 0)
+
+    local filter = obs.obs_source_create(SHADER_FILTER_ID, SHADER_FILTER_NAME, settings, nil)
+    obs.obs_data_release(settings)
+    if filter == nil then
+        log_warn("OBS has no '" .. SHADER_FILTER_ID .. "' filter, so the unpack shader cannot " ..
+                 "be applied and the source will show the packed frame. The obs-shaderfilter " ..
+                 "plugin provides it: " .. SHADER_FILTER_PAGE)
         return false
     end
 
-    local found = nil
-    if type(obs.obs_source_get_filter_by_name) == "function" then
-        -- The plugin's default filter name.  Localised in a non-English OBS, in which case
-        -- this fails harmlessly and the manual note below covers it.
-        pcall(function() found = obs.obs_source_get_filter_by_name(source, "User-defined shader") end)
-    end
-    if found == nil then
-        log_warn("The shader filter was added but could not be found again to configure it. " ..
-                 "Open the browser source's Filters, select the shader filter, and set 'Load " ..
-                 "shader text from file' with the file: " .. shader_file)
-        return false
-    end
-
-    local ok = pcall(function()
-        local s = obs.obs_data_create()
-        obs.obs_data_set_bool(s, "from_file", true)
-        obs.obs_data_set_string(s, "shader_file_name", shader_file)
-        obs.obs_data_set_bool(s, "override_entire_effect", false)
-        -- Contract with the publisher's packer: the mask half is BT.601 limited-range
-        -- luma, the colour half is straight (unassociated) alpha.
-        obs.obs_data_set_bool(s, "limited_range", true)
-        obs.obs_data_set_bool(s, "unmultiply", false)
-        obs.obs_data_set_bool(s, "blank_right_half", true)
-        obs.obs_data_set_double(s, "split_point", 0.5)
-        obs.obs_data_set_double(s, "alpha_gain", 1.0)
-        obs.obs_data_set_double(s, "alpha_lift", 0.0)
-        obs.obs_data_set_int(s, "debug_view", 0)
-        obs.obs_source_update(found, s)
-        obs.obs_data_release(s)
-    end)
+    local ok = pcall(function() obs.obs_source_filter_add(source, filter) end)
+    obs.obs_source_release(filter)
     if not ok then
-        log_warn("The shader filter was found but OBS refused its settings. Set them by hand: " ..
-                 "shader file " .. shader_file .. ", limited range on, unmultiply off, " ..
-                 "blank right half on, split point 0.5.")
+        log_warn("The shader filter was created but OBS would not attach it to the browser " ..
+                 "source. Attach it by hand: right-click the source > Filters > + > " ..
+                 "User-defined shader, then set the shader file to " .. shader_file)
         return false
     end
     return true
@@ -301,16 +296,21 @@ local function on_create(_, _)
         return false
     end
 
+    local shader_applied = 0
+    local sources_added = 0
+
     local full_source = add_browser(scene, "VDO.Ninja packed 3840x1080", viewer_url,
                                     3840, 1080, 1920)
     if full_source ~= nil then
-        apply_shader(full_source, shader_file)
+        sources_added = sources_added + 1
+        if apply_shader(full_source, shader_file) then shader_applied = shader_applied + 1 end
     end
 
     local small_source, small_item = add_browser(scene, "VDO.Ninja packed 2560x720 (720p sender)",
                                                   viewer_url, 2560, 720, 1280)
     if small_source ~= nil then
-        apply_shader(small_source, shader_file)
+        sources_added = sources_added + 1
+        if apply_shader(small_source, shader_file) then shader_applied = shader_applied + 1 end
         -- Hidden, because only one of the two matches the sender. Unhide this one if
         -- your sender is the 1280x720 configuration.
         if small_item ~= nil then
@@ -337,10 +337,19 @@ local function on_create(_, _)
 
     obs.obs_scene_release(scene)
 
-    log_info("Created the scene '" .. name .. "'. The packed browser source is there at both " ..
-             "wire sizes with the shader applied and cropped to the picture half: keep the one " ..
-             "that matches your sender, and hide or delete the other. Press Ctrl+F in OBS to " ..
-             "fit it to your canvas. Nothing in your existing scenes was modified.")
+    if shader_applied == sources_added and sources_added > 0 then
+        log_info("Created the scene '" .. name .. "': " .. sources_added .. " browser source(s), " ..
+                 "each carrying the unpack shader and cropped to the picture half. Keep the one " ..
+                 "that matches your sender and hide or delete the other. Press Ctrl+F in OBS to " ..
+                 "fit it to your canvas. Nothing in your existing scenes was modified.")
+    else
+        log_warn("Created the scene '" .. name .. "' with " .. sources_added .. " browser " ..
+                 "source(s), but the unpack shader was applied to only " .. shader_applied ..
+                 " of them. The picture will still appear - the left half is the colour - but " ..
+                 "transparency will not. See the messages above for the cause, and set the " ..
+                 "shader by hand if needed: right-click the source > Filters > + > " ..
+                 "User-defined shader, shader file " .. shader_file .. ".")
+    end
     return false
 end
 
