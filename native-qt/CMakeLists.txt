@@ -663,8 +663,11 @@ if(VERSUS_BUILD_TESTS)
     add_test(NAME WebRtcClientTest COMMAND test_webrtc_client)
     versus_set_qt_test_environment(WebRtcClientTest)
     # Concurrency regressions must fail the gate instead of hanging ctest/CI
-    # indefinitely if a future is blocked by a real transport deadlock.
-    set_tests_properties(WebRtcClientTest PROPERTIES TIMEOUT 30)
+    # indefinitely if a future is blocked by a real transport deadlock. 30s was
+    # too close to the runtime: the suite measures ~29.6s on this machine even
+    # before the v0.2.65 merge, so it timed out on noise. 120s keeps the
+    # deadlock guard meaningful while leaving that headroom.
+    set_tests_properties(WebRtcClientTest PROPERTIES TIMEOUT 120)
 
     # Gate: app-level send-pacing plumbing, metrics, health and diagnostics
     add_executable(test_send_pacing_runtime tests/test_send_pacing_runtime.cpp)
