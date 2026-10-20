@@ -50,6 +50,9 @@ def save(path: str, run: CapturedRun) -> Dict[str, object]:
             "sample_every": run.sample_every,
             "ramp_hz": run.ramp_hz,
             "capture_label": run.capture_label,
+            "bytes_held": run.bytes_held,
+            "truncated": run.truncated,
+            "stop_reason": run.stop_reason,
         })),
     )
     return {
@@ -90,5 +93,8 @@ def load(path: str, ref_xy: Optional[Tuple[int, int]] = None,
             sample_every=int(meta.get("sample_every", 1)),
             ramp_hz=float(meta.get("ramp_hz", 240.0)),
             capture_label=str(meta.get("capture_label", "")),
+            bytes_held=int(meta.get("bytes_held", 0)),
+            truncated=bool(meta.get("truncated", False)),
+            stop_reason=str(meta.get("stop_reason", "")),
         )
     return run

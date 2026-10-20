@@ -216,12 +216,23 @@ def _send_line(sock: socket.socket, obj: dict) -> None:
     sock.sendall((json.dumps(obj) + "\n").encode("utf-8"))
 
 
+MAX_HANDSHAKE_LINE_BYTES = 64 * 1024
+"""Cap on one handshake line.
+
+The host binds the handshake socket to ``0.0.0.0`` by default, so this read half is
+reachable by anyone who can reach the port.  A peer that sends bytes and never a
+newline would otherwise grow this buffer until the process is killed.
+"""
+
+
 def _read_line(sock: socket.socket, buf: bytearray) -> dict:
     while b"\n" not in buf:
         chunk = sock.recv(4096)
         if not chunk:
             raise CoordError("the partner closed the connection during the handshake")
         buf.extend(chunk)
+        if len(buf) > MAX_HANDSHAKE_LINE_BYTES:
+            raise CoordError("handshake line exceeds 64 KB")
     line, _, rest = bytes(buf).partition(b"\n")
     buf.clear()
     buf.extend(rest)
@@ -230,13 +241,19 @@ def _read_line(sock: socket.socket, buf: bytearray) -> dict:
 
 def serve_offset_handshake(bind: str = "0.0.0.0", port: int = 0,
                            samples: int = 9, ready: Optional[Callable[[str], None]] = None,
-                           timeout_s: float = 120.0) -> Tuple[OffsetResult, str]:
+                           timeout_s: float = 120.0,
+                           drift_s: float = 0.0) -> Tuple[OffsetResult, str]:
     """Host side: accept one partner and run the four-timestamp exchange.
 
     Direct TCP is the preferred transport; the exchange is the same four
     timestamps whether it runs here or over the coordination channel, but a relay
     sits inside the measurement, so a relayed run reports the round trip and its
     jitter as the offset's error bar.
+
+    ``drift_s`` is added to this machine's own clock readings (``--drift-offset-ms``).
+    It exists to prove the exchange MEASURES a wrong clock instead of hiding it: the
+    round trip is unaffected, because both readings of a pair move together, and the
+    offset moves by exactly the drift.
     """
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -248,7 +265,7 @@ def serve_offset_handshake(bind: str = "0.0.0.0", port: int = 0,
         ready(f"{host}:{real_port}")
 
     def sample_fn() -> TimeSample:
-        return _host_sample(sock, buf)
+        return _host_sample(sock, buf, drift_s)
 
     sock = None
     buf = bytearray()
@@ -266,25 +283,31 @@ def serve_offset_handshake(bind: str = "0.0.0.0", port: int = 0,
     return result, f"{host}:{real_port}"
 
 
-def _host_sample(sock: socket.socket, buf: bytearray) -> TimeSample:
-    t1 = time.time()
+def _host_sample(sock: socket.socket, buf: bytearray,
+                 drift_s: float = 0.0) -> TimeSample:
+    t1 = time.time() + drift_s
     _send_line(sock, {"t1": t1})
     msg = _read_line(sock, buf)
-    t4 = time.time()
+    t4 = time.time() + drift_s
     return TimeSample(t1=t1, t2=float(msg["t2"]), t3=float(msg["t3"]), t4=t4)
 
 
 def run_offset_client(host: str, port: int, samples: int = 9,
-                      timeout_s: float = 120.0) -> OffsetResult:
-    """Partner side: connect and answer the four-timestamp exchange."""
+                      timeout_s: float = 120.0, drift_s: float = 0.0) -> OffsetResult:
+    """Partner side: connect and answer the four-timestamp exchange.
+
+    ``drift_s`` is added to this machine's clock readings, the same way the host's
+    flag works: the host then measures an offset that contains the drift, which is
+    what proves the exchange is measuring rather than ignoring the clock.
+    """
     sock = socket.create_connection((host, port), timeout=timeout_s)
     sock.settimeout(timeout_s)
     buf = bytearray()
     try:
         for _ in range(samples):
             msg = _read_line(sock, buf)
-            t2 = time.time()
-            t3 = time.time()
+            t2 = time.time() + drift_s
+            t3 = time.time() + drift_s
             # t2 and t3 bracket nothing on this side: the host owns the
             # measurement, and the partner's processing time is what the
             # (t3 - t2) term removes from the delay.

@@ -41,13 +41,28 @@ std::string toHex(const std::vector<uint8_t> &bytes) {
     return oss.str();
 }
 
+// Reject rather than coerce: strtoul silently maps a non-hex pair to 0 and an
+// odd length drops its last nibble, so corrupt input would decode to a
+// different value of the same shape instead of failing.
 std::vector<uint8_t> fromHex(const std::string &hex) {
+    if (hex.size() % 2 != 0) {
+        return {};
+    }
+    const auto nibble = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
     std::vector<uint8_t> out;
     out.reserve(hex.size() / 2);
-    for (size_t i = 0; i + 1 < hex.size(); i += 2) {
-        std::string byteString = hex.substr(i, 2);
-        uint8_t byte = static_cast<uint8_t>(std::strtoul(byteString.c_str(), nullptr, 16));
-        out.push_back(byte);
+    for (size_t i = 0; i < hex.size(); i += 2) {
+        const int high = nibble(hex[i]);
+        const int low = nibble(hex[i + 1]);
+        if (high < 0 || low < 0) {
+            return {};
+        }
+        out.push_back(static_cast<uint8_t>((high << 4) | low));
     }
     return out;
 }
@@ -393,6 +408,11 @@ bool aesDecryptCbc(const std::string &cipherHex, const std::string &vectorHex, c
     if (iv.size() != 16) {
         return false;
     }
+    // fromHex now fails closed, so an invalid payload arrives empty or with a
+    // length that is not a whole number of AES blocks.
+    if (cipherBytes.empty() || cipherBytes.size() % 16 != 0) {
+        return false;
+    }
 
     auto keyBytes = sha256Bytes(phrase);
     mbedtls_aes_context aes;
@@ -417,6 +437,15 @@ bool aesDecryptCbc(const std::string &cipherHex, const std::string &vectorHex, c
     if (padding == 0 || padding > 16 || padding > output.size()) {
         mbedtls_aes_free(&aes);
         return false;
+    }
+    // Check every padding byte, not just the last one. CBC is unauthenticated,
+    // so verifying only output.back() lets a flipped tail byte survive as
+    // attacker-chosen plaintext.
+    for (size_t index = output.size() - padding; index < output.size(); ++index) {
+        if (output[index] != padding) {
+            mbedtls_aes_free(&aes);
+            return false;
+        }
     }
     output.resize(output.size() - padding);
 

@@ -20,7 +20,11 @@ The checks are:
 10. the ramp's step reaching ``delta_ms``;
 11. the capture bundle surviving a write and read;
 12. the offset handshake correcting a wrong clock, and a result that was not
-    measured on this side refusing to produce a one-way figure.
+    measured on this side refusing to produce a one-way figure;
+13. the offset handshake's read half refusing a line that never ends, which is
+    reachable from 0.0.0.0 by anyone on the network;
+14. Mode A's capture pass stopping at its byte budget, and a capture asked for
+    no duration and no frame cap refusing instead of looping forever.
 """
 
 from __future__ import annotations
@@ -129,6 +133,9 @@ def run_selftest(verbose: bool = False) -> Report:
     _check_duplicate_captures(rep)
     _check_midnight_rollover(rep)
     _check_delta_uses_the_ms_field(rep)
+    _check_handshake_line_cap(rep)
+    _check_mode_a_byte_budget(rep)
+    _check_frame_budget_guard(rep)
     return rep
 
 
@@ -541,6 +548,12 @@ def _check_bundle_roundtrip(rep: Report) -> None:
                 break
         if loaded.captured_utc_ms != run.captured_utc_ms:
             problems.append("capture instants did not survive the round trip")
+        if loaded.stop_reason != run.stop_reason:
+            problems.append(
+                f"why the capture ended did not survive the round trip: "
+                f"{run.stop_reason!r} -> {loaded.stop_reason!r}. A truncated capture "
+                "reopened later would claim the full duration ran"
+            )
         after = run_mode_a_decode(loaded).summary()
         for key in ("n", "rejected"):
             if after.get(key) != before.get(key):
@@ -1059,3 +1072,136 @@ def _check_delta_uses_the_ms_field(rep: Report) -> None:
     )
 
 
+
+
+def _check_handshake_line_cap(rep: Report) -> None:
+    """A handshake line that never ends must be refused, not buffered forever.
+
+    ``coord._read_line`` is the read half of the offset handshake, and the host
+    binds that socket to ``0.0.0.0`` by default: anyone who can reach the port can
+    send bytes with no newline in them.  Without a cap the accumulated buffer grows
+    until the process is killed, which is a denial of service on the host running
+    the measurement.  The socket is faked here so the check needs no network.
+    """
+    from .coord import CoordError, _read_line
+
+    class _Drip:
+        """A socket that keeps handing back one chunk and never a newline."""
+
+        def __init__(self, chunk: bytes) -> None:
+            self.chunk = chunk
+            self.calls = 0
+
+        def recv(self, n: int) -> bytes:
+            self.calls += 1
+            if self.calls > 2000:      # ~8 MB: far past any legitimate line
+                raise AssertionError(
+                    f"_read_line read {self.calls} chunks with no newline and never "
+                    "refused: there is no length cap on the handshake line"
+                )
+            return self.chunk
+
+    problems: List[str] = []
+    sock = _Drip(b"x" * 4096)
+    try:
+        _read_line(sock, bytearray())
+        problems.append("a handshake line with no newline in it was accepted")
+    except CoordError as exc:
+        text = str(exc)
+        if "exceeds 64 KB" not in text:
+            problems.append(f"refused with the wrong reason: {text}")
+        else:
+            detail = f"refused after {sock.calls} x 4096-byte chunks: {text}"
+    except AssertionError as exc:
+        problems.append(str(exc))
+    rep.add(
+        "a handshake line longer than 64 KB is refused, not buffered forever",
+        not problems,
+        "\n".join(problems) if problems else detail,
+    )
+
+
+def _check_mode_a_byte_budget(rep: Report) -> None:
+    """Mode A's capture pass must stop at a byte budget, not only at a duration.
+
+    ``capture.capture_frames`` has had a ``max_bytes`` cap; ``run_mode_a_capture``
+    appends every frame with no accounting at all, so a long or zero-duration
+    capture grows until the machine runs out of memory.  The budget is checked
+    after each stored frame, exactly as the other pass does it.
+    """
+    from .capture import SyntheticSource
+    from .modes import run_mode_a_capture
+
+    problems: List[str] = []
+    details: List[str] = []
+    frames = [np.zeros((540, 1920, 3), dtype=np.uint8) for _ in range(6)]
+    frame_bytes = int(frames[0].nbytes)
+    budget = frame_bytes * 3
+    run = None
+    try:
+        run = run_mode_a_capture(SyntheticSource(frames), (0, 0), (960, 0), 0.0,
+                                 stop_on_null=False, max_bytes=budget)
+    except TypeError as exc:
+        problems.append(f"run_mode_a_capture has no byte budget: {exc}")
+    if run is not None:
+        details.append(f"budget {budget} bytes over 6 frames of {frame_bytes} bytes; "
+                       f"{len(run.frames)} stored, bytes_held {run.bytes_held}")
+        if len(run.frames) != 3:
+            problems.append(f"stored {len(run.frames)} frames against a budget of 3 "
+                            f"frames' bytes: the pass ignored max_bytes")
+        if run.bytes_held != budget:
+            problems.append(f"bytes_held is {run.bytes_held}, not the {budget} the "
+                            "stored frames actually cost")
+        if not run.truncated:
+            problems.append("the run does not say it was truncated by the byte budget")
+        elif "byte" not in run.stop_reason:
+            problems.append(f"stop_reason {run.stop_reason!r} does not name the byte "
+                            "budget as the reason the capture ended")
+    rep.add(
+        "Mode A's capture pass stops at its byte budget",
+        not problems,
+        "\n".join(problems) if problems else "; ".join(details),
+    )
+
+
+def _check_frame_budget_guard(rep: Report) -> None:
+    """``--seconds 0 --max-frames 0`` must refuse, not capture forever.
+
+    The CLI turns ``--max-frames 0`` into ``None`` and a zero duration is falsy in
+    the capture loops, so that pair leaves ``while True:`` with no exit at all.  The
+    guard has to fire before a capture source is opened: opening a camera to then
+    loop on it forever is the failure this refuses.
+    """
+    from unittest import mock
+
+    from . import cli
+
+    def _must_not_open(args):
+        raise AssertionError(
+            "the capture source was opened before the frame budget was checked: "
+            "--seconds 0 --max-frames 0 has no stopping condition"
+        )
+
+    problems: List[str] = []
+    details: List[str] = []
+    for argv, name in ((["capture", "--out", "unused.npz"], "capture"),
+                       (["measure"], "measure")):
+        try:
+            with mock.patch.object(cli, "_open_capture", _must_not_open):
+                cli.main(argv + ["--seconds", "0", "--max-frames", "0"])
+            problems.append(f"{name}: --seconds 0 --max-frames 0 was accepted")
+        except SystemExit as exc:
+            text = str(exc)
+            if "--max-frames" not in text:
+                problems.append(f"{name}: refused, but for another reason: {text}")
+            else:
+                details.append(f"{name}: {text}")
+        except AssertionError as exc:
+            problems.append(f"{name}: {exc}")
+        except Exception as exc:  # noqa: BLE001 - any other failure is a failure
+            problems.append(f"{name}: {type(exc).__name__}: {exc}")
+    rep.add(
+        "--seconds 0 --max-frames 0 refuses instead of capturing forever",
+        not problems,
+        "\n".join(problems) if problems else "; ".join(details),
+    )

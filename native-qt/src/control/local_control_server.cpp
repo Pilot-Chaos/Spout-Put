@@ -507,10 +507,21 @@ void LocalControlServer::routeRequest(QTcpSocket *socket, const HttpRequest &req
                 sendError(socket, 500, "Diagnostics provider unavailable");
                 return;
             }
-            QString pathOut = body.value("path").toString();
-            if (pathOut.isEmpty()) {
+            // Confine output to config_.reportDir. This command creates parent
+            // directories and overwrites the target, so a caller-supplied path
+            // with a separator or ".." would write anywhere the user can.
+            const QString requested = body.value("path").toString().trimmed();
+            QString pathOut;
+            if (requested.isEmpty()) {
                 QDir().mkpath(config_.reportDir);
                 pathOut = QDir(config_.reportDir).filePath(QString("diagnostics-%1.json").arg(uniqueReportFileSuffix()));
+            } else if (requested != QFileInfo(requested).fileName() ||
+                       !requested.endsWith(".json", Qt::CaseInsensitive)) {
+                sendError(socket, 400, "Diagnostics path must be a plain .json file name inside the report directory");
+                return;
+            } else {
+                QDir().mkpath(config_.reportDir);
+                pathOut = QDir(config_.reportDir).filePath(requested);
             }
             if (!ensureParentDir(pathOut)) {
                 sendError(socket, 500, "Could not create diagnostics output directory");

@@ -3679,14 +3679,16 @@ class VideoEncoder::Impl {
             externalOutputBuffer_.erase(externalOutputBuffer_.begin(), externalOutputBuffer_.begin() + 12);
             return false;
         }
-        if (externalOutputBuffer_.size() < static_cast<size_t>(12 + frameSize)) {
+        // Folded in size_t: a corrupt 32-bit length must not wrap the check.
+        const size_t packetBytes = detail::externalIvfPacketBytes(frameSize);
+        if (externalOutputBuffer_.size() < packetBytes) {
             return false;
         }
 
         output.data.assign(externalOutputBuffer_.begin() + 12,
-                           externalOutputBuffer_.begin() + 12 + frameSize);
+                           externalOutputBuffer_.begin() + packetBytes);
         externalOutputBuffer_.erase(externalOutputBuffer_.begin(),
-                                    externalOutputBuffer_.begin() + 12 + frameSize);
+                                    externalOutputBuffer_.begin() + packetBytes);
         int64_t queuedSourceTimestamp = 0;
         if (externalPendingOutputPts_.tryPop(queuedSourceTimestamp)) {
             output.pts = queuedSourceTimestamp;

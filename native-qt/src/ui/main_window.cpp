@@ -1,4 +1,4 @@
-﻿#include "versus/ui/main_window.h"
+#include "versus/ui/main_window.h"
 
 #include "versus/ui/update_checker.h"
 #include "versus/webrtc/pacing_policy.h"
@@ -804,8 +804,10 @@ MainWindow::MainWindow(
                 reconnectNoticeActive_ = false;
 
                 if (core_ && isLive_) {
-                    core_->stopLive();
-                    core_->stopCapture();
+                    // Route through the asynchronous stop path: calling stopLive()/
+                    // stopCapture() here joins worker threads on the GUI thread, and
+                    // runs concurrently with a user-initiated stop otherwise.
+                    requestStop();
                 }
                 isLive_ = false;
                 if (statsTimer_) {

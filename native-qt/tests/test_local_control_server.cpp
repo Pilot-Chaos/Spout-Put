@@ -85,6 +85,7 @@ class TestLocalControlServer : public QObject {
     void testStopCommand();
     void testRefreshPeerTransportsCommand();
     void testFailedStartDoesNotRemoveDiscovery();
+    void testExportDiagnosticsIsConfinedToReportDir();
 };
 
 void TestLocalControlServer::testHealthAndDiscovery() {
@@ -396,6 +397,38 @@ void TestLocalControlServer::testFailedStartDoesNotRemoveDiscovery() {
     }
 
     QVERIFY(QFile::exists(discoveryPath));
+}
+
+// export_diagnostics accepted an arbitrary absolute "path" from the request and
+// created its parent directory before overwriting the file, so any local client
+// holding the token could write anywhere the user can. Diagnostics output must
+// stay inside reportDir, exactly as issue_report already does.
+void TestLocalControlServer::testExportDiagnosticsIsConfinedToReportDir() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+
+    versus::control::LocalControlServer server;
+    server.setDiagnosticsProvider([]() {
+        return QByteArray(R"({"schema":"diagnostics"})");
+    });
+
+    versus::control::LocalControlServerConfig config;
+    config.token = "test-token";
+    config.discoveryPath = dir.filePath("control.json");
+    config.reportDir = dir.filePath("reports");
+    QVERIFY(server.start(config));
+
+    const QString victim = dir.filePath("outside/victim.json");
+    QVERIFY(!QFile::exists(victim));
+
+    const QByteArray traversal =
+        httpRequest(server.port(),
+                    authPost("/commands",
+                             QJsonDocument(QJsonObject{{"command", "export_diagnostics"}, {"path", victim}})
+                                 .toJson(QJsonDocument::Compact)));
+    Q_UNUSED(traversal);
+    QVERIFY2(!QFile::exists(victim), "export_diagnostics must not write outside reportDir");
+    QVERIFY2(!QFileInfo(victim).dir().exists(), "export_diagnostics must not create directories outside reportDir");
 }
 
 QTEST_MAIN(TestLocalControlServer)

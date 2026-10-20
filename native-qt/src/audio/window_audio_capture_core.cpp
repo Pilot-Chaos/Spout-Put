@@ -408,6 +408,13 @@ class ActivateAudioInterfaceHandler
   public:
     ActivateAudioInterfaceHandler() { event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr); }
 
+    ~ActivateAudioInterfaceHandler() {
+        if (event_) {
+            CloseHandle(event_);
+            event_ = nullptr;
+        }
+    }
+
     HRESULT GetActivateResult(IAudioClient **client, DWORD timeoutMs = 5000) {
         if (!event_) {
             return E_FAIL;

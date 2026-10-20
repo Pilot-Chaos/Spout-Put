@@ -2,6 +2,7 @@
 #include <QtTest/QtTest>
 
 #include <algorithm>
+#include <cstdint>
 #include <iterator>
 #include <string>
 #include <vector>
@@ -41,6 +42,7 @@ class TestExternalFfmpegArgs : public QObject {
     void testMaxrateAgreesWithTheNativeCallerFormula();
     void testRateControlCurveAcrossTheRange();
     void testTransportAndRateControlFlagsAreUnchanged();
+    void testIvfPacketLengthCannotWrapAt32Bits();
 };
 
 namespace {
@@ -50,6 +52,7 @@ using versus::video::detail::buildExternalFfmpegArgs;
 using versus::video::detail::ExternalFfmpegArgsRequest;
 using versus::video::detail::externalFfmpegBufferSizeKbps;
 using versus::video::detail::externalFfmpegMaxRateKbps;
+using versus::video::detail::externalIvfPacketBytes;
 
 // The value token that follows the LAST `name` in argv, or an empty string when
 // the option is absent.
@@ -486,6 +489,26 @@ void TestExternalFfmpegArgs::testTransportAndRateControlFlagsAreUnchanged() {
     QCOMPARE(optionValue(args, "-aud"), QStringLiteral("1"));
     QCOMPARE(optionValue(args, "-f"), QStringLiteral("h264"));
     QVERIFY(hasOption(args, "h264_metadata=aud=insert,dump_extra=freq=keyframe"));
+}
+
+// An IVF frame packet is a 12-byte frame header plus the payload. A corrupt or
+// truncated external ffmpeg stream can declare any 32-bit length, so the total
+// must be computed in size_t: `12 + frameSize` in unsigned int wraps mod 2^32
+// for frameSize >= 0xFFFFFFF4 and turns the reader's bounds check into "fits".
+void TestExternalFfmpegArgs::testIvfPacketLengthCannotWrapAt32Bits() {
+    QCOMPARE(externalIvfPacketBytes(0u), std::size_t(12));
+    QCOMPARE(externalIvfPacketBytes(1000u), std::size_t(1012));
+
+    // The wrap cases: the total must stay above the 32-bit range, so it can
+    // never fall inside a real buffer and pass the reader's size check.
+    for (const std::uint32_t wrapped :
+         {0xFFFFFFF4u, 0xFFFFFFF5u, 0xFFFFFFFEu, 0xFFFFFFFFu}) {
+        const std::size_t total = externalIvfPacketBytes(wrapped);
+        QVERIFY2(total > std::size_t(0xFFFFFFFFu),
+                 "a wrapped length must exceed the 32-bit range, not collapse into it");
+        QVERIFY2(total > std::size_t(12),
+                 "a wrapped length must never pass the reader's buffer-size check");
+    }
 }
 
 QTEST_MAIN(TestExternalFfmpegArgs)

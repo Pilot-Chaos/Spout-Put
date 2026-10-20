@@ -1510,12 +1510,9 @@ bool VersusApp::goLive(const StartOptions &options) {
         resolvedStreamId = "gamecapture_" + std::to_string(std::chrono::system_clock::now().time_since_epoch().count());
     }
     std::string resolvedRemoteControlToken = options.remoteControlToken;
-    if (remoteControlEnabled_.load(std::memory_order_relaxed) && resolvedRemoteControlToken.empty()) {
-        if (!options.password.empty() && options.password != "false" && options.password != "0" && options.password != "off") {
-            resolvedRemoteControlToken = options.password;
-        } else {
-            resolvedRemoteControlToken = resolvedStreamId;
-        }
+    if (resolvedRemoteControlToken.empty() &&
+        !options.password.empty() && options.password != "false" && options.password != "0" && options.password != "off") {
+        resolvedRemoteControlToken = options.password;
     }
     {
         std::lock_guard<std::mutex> lock(lifecycleStateMutex_);
@@ -1523,7 +1520,14 @@ bool VersusApp::goLive(const StartOptions &options) {
         remoteControlToken_ = resolvedRemoteControlToken;
     }
     if (remoteControlEnabled_.load(std::memory_order_relaxed)) {
-        spdlog::info("[App] Remote control enabled (tokenLength={})", resolvedRemoteControlToken.size());
+        if (resolvedRemoteControlToken.empty()) {
+            // Falling back to the stream id would "protect" control with a value
+            // every viewer already knows, so refuse control instead.
+            spdlog::warn("[App] Remote control is enabled but no --remote-token or stream password is set; "
+                         "peer control commands will be denied.");
+        } else {
+            spdlog::info("[App] Remote control enabled (tokenLength={})", resolvedRemoteControlToken.size());
+        }
     }
 
     spdlog::info("[App] Publishing stream: {}", resolvedStreamId);
@@ -4026,21 +4030,12 @@ void VersusApp::setupSignalingCallbacks() {
 }
 
 bool VersusApp::isControlMessageAuthorized(const std::shared_ptr<PeerSession> &peer, const std::string &token) const {
-    if (peer &&
-        peer->roomMode &&
-        peer->roleValid.load(std::memory_order_relaxed) &&
-        peer->role.load(std::memory_order_relaxed) == PeerRole::Director) {
-        return remoteControlEnabled_.load(std::memory_order_relaxed);
-    }
-
-    if (!remoteControlEnabled_.load(std::memory_order_relaxed)) {
-        return false;
-    }
-    const std::string remoteControlToken = lifecycleStateSnapshot().remoteControlToken;
-    if (remoteControlToken.empty()) {
-        return true;
-    }
-    return token == remoteControlToken;
+    // The peer role is deliberately not consulted: a room peer asserts its own
+    // role over its data channel, so a Director flag here is attacker-supplied.
+    (void)peer;
+    return app::isRemoteControlAuthorized(remoteControlEnabled_.load(std::memory_order_relaxed),
+                                          token,
+                                          lifecycleStateSnapshot().remoteControlToken);
 }
 
 bool VersusApp::applyRuntimeVideoControl(int bitrateKbps,
@@ -5600,9 +5595,7 @@ void VersusApp::handlePeerDataMessage(const std::shared_ptr<PeerSession> &peer, 
         peer->roomMode &&
         peer->roleValid.load(std::memory_order_relaxed) &&
         peer->role.load(std::memory_order_relaxed) == PeerRole::Director;
-    const bool sharedControlAuthorized = directorAuthorized
-        ? remoteControlEnabled_.load(std::memory_order_relaxed)
-        : controlAuthorized;
+    const bool sharedControlAuthorized = controlAuthorized;
     auto sendRejectedControl = [this, &peer](const char *rejectedName,
                                              const char *reason,
                                              const char *message) {
@@ -5694,7 +5687,7 @@ void VersusApp::handlePeerDataMessage(const std::shared_ptr<PeerSession> &peer, 
     }
 
     if (audioSettingsRequested || videoSettingsRequested) {
-        if (!directorAuthorized) {
+        if (!directorAuthorized || !sharedControlAuthorized) {
             spdlog::warn("[App] Rejected unauthorized Control Center settings request from {}", peer->uuid);
             if (audioSettingsRequested) {
                 sendRejectedControl(
@@ -5884,10 +5877,10 @@ void VersusApp::handlePeerDataMessage(const std::shared_ptr<PeerSession> &peer, 
             "This VDO.Ninja Control Center command is not supported by Game Capture.");
     }
     if (msg.contains("getConnectionMap") && jsonBoolLike(msg["getConnectionMap"], true)) {
-        if (!directorAuthorized) {
+        if (!sharedControlAuthorized) {
             spdlog::warn("[App] Rejected unauthorized VDO control getConnectionMap from {}", peer->uuid);
         }
-        sendPeerConnectionMap(peer, msg, directorAuthorized);
+        sendPeerConnectionMap(peer, msg, sharedControlAuthorized);
         return;
     }
     if (msg.contains("reconnectPeer")) {

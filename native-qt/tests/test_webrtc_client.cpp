@@ -352,10 +352,15 @@ class VersusAppTestAccess {
         return app.lastPeerOperationOverloadLogMs_.load(std::memory_order_relaxed);
     }
 
-    static void enableTokenlessRemoteControl(VersusApp &app) {
+    // Remote control fails closed: an empty configured token authorizes nothing
+    // (it can no longer fall back to the stream id, which every viewer knows),
+    // so fixtures must configure a real token and supply it in the message.
+    static constexpr const char *kRemoteControlToken = "test-remote-token";
+
+    static void enableRemoteControlWithToken(VersusApp &app) {
         app.remoteControlEnabled_.store(true, std::memory_order_relaxed);
         std::lock_guard<std::mutex> lock(app.lifecycleStateMutex_);
-        app.remoteControlToken_.clear();
+        app.remoteControlToken_ = kRemoteControlToken;
     }
 
     static void setWaitingForKeyframe(const OpaquePeer &opaque, bool value) {
@@ -1459,11 +1464,11 @@ void TestWebRtcClient::testSharedBitrateDoesNotSuspendCurrentRoute() {
     auto app = std::make_shared<versus::app::VersusApp>();
     const auto peer = Access::createPeer(*app, "-shared-bitrate-route");
     QVERIFY(peer);
-    Access::enableTokenlessRemoteControl(*app);
+    Access::enableRemoteControlWithToken(*app);
     for (bool alreadyWaiting : {false, true}) {
         Access::setWaitingForKeyframe(peer, alreadyWaiting);
         versus::webrtc::WebRtcClientTestAccess::invokeDataMessageCallback(
-            *Access::client(peer), R"({"targetBitrate":4000})", Access::generation(peer));
+            *Access::client(peer), R"({"targetBitrate":4000,"remote":"test-remote-token"})", Access::generation(peer));
         QVERIFY(Access::waitUntilIdle(*app, std::chrono::seconds(3)));
         QCOMPARE(Access::configuredVideo(*app).bitrate, 4000);
         QCOMPARE(Access::waitingForKeyframe(peer), alreadyWaiting);
@@ -4768,7 +4773,7 @@ void TestWebRtcClient::testRuntimeVideoControlDoesNotInvertPeerAndVideoLocks() {
     QVERIFY(client);
     const uint64_t generation = versus::app::VersusAppTestAccess::generation(peer);
     QVERIFY(generation != 0);
-    versus::app::VersusAppTestAccess::enableTokenlessRemoteControl(*app);
+    versus::app::VersusAppTestAccess::enableRemoteControlWithToken(*app);
     const auto runControl = [&](const std::string &message) {
         auto state = std::make_shared<InterleavingState>();
         versus::app::VersusAppTestAccess::setOperationHook(
@@ -4824,10 +4829,10 @@ void TestWebRtcClient::testRuntimeVideoControlDoesNotInvertPeerAndVideoLocks() {
         return outcome;
     };
 
-    const Outcome bitrate = runControl(R"({"action":"bitrate","value":777})");
+    const Outcome bitrate = runControl(R"({"action":"bitrate","value":777,"remote":"test-remote-token"})");
     const Outcome resolution = runControl(
-        R"({"requestResolution":{"w":1280,"h":720}})");
-    const Outcome fps = runControl(R"({"requestResolution":{"f":30}})");
+        R"({"requestResolution":{"w":1280,"h":720},"remote":"test-remote-token"})");
+    const Outcome fps = runControl(R"({"requestResolution":{"f":30},"remote":"test-remote-token"})");
     BoundedTask shutdownTask([app]() { app->shutdown(); });
     const bool shutdownCompleted = shutdownTask.waitFor(std::chrono::seconds(3));
     shutdownTask.finishWithoutBlocking();
@@ -4868,7 +4873,7 @@ void TestWebRtcClient::testRemoteHangupDoesNotJoinWhileHoldingPeerLock() {
     QVERIFY(client);
     const uint64_t generation = versus::app::VersusAppTestAccess::generation(peer);
     QVERIFY(generation != 0);
-    versus::app::VersusAppTestAccess::enableTokenlessRemoteControl(*app);
+    versus::app::VersusAppTestAccess::enableRemoteControlWithToken(*app);
     versus::app::VersusAppTestAccess::setOperationHook(
         *app,
         [state, generation](const std::string &,
@@ -4892,7 +4897,7 @@ void TestWebRtcClient::testRemoteHangupDoesNotJoinWhileHoldingPeerLock() {
     const auto callbackStart = std::chrono::steady_clock::now();
     versus::webrtc::WebRtcClientTestAccess::invokeDataMessageCallback(
         *client,
-        R"({"hangup":true})",
+        R"({"hangup":true,"remote":"test-remote-token"})",
         generation);
     const auto callbackElapsed = std::chrono::steady_clock::now() - callbackStart;
     state->callbackReturned.store(true, std::memory_order_release);

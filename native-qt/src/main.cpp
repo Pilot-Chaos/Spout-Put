@@ -487,7 +487,7 @@ int main(int argc, char *argv[]) {
     } catch (...) {
         // Fall back to default logger
     }
-    if (const char *rtcLog = std::getenv("GAME_CAPTURE_RTC_LOG"); rtcLog && *rtcLog) {
+    if (const char *rtcLog = std::getenv("GAME_CAPTURE_RTC_LOG"); boolEnvEnabled(rtcLog)) {
         std::string normalized = rtcLog;
         std::transform(normalized.begin(), normalized.end(), normalized.begin(), [](unsigned char ch) {
             return static_cast<char>(std::tolower(ch));

@@ -110,6 +110,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help="seconds from now for the agreed start instant")
     h.add_argument("--offset-port", type=int, default=0,
                    help="TCP port for the offset handshake; 0 picks a free one")
+    # ``cmd_host`` reads this for both halves of the exchange, and it was never
+    # declared: every non-manual ``host`` run died with AttributeError as soon as the
+    # partner's payload was awaited, so the reply could never be sent either.
+    h.add_argument("--timeout", type=float, default=180.0)
 
     j = sub.add_parser("join", help="join coordination with a code or a pasted payload")
     j.add_argument("--code", default="", help="the spoken code, e.g. 7-crossover-clockwork")
@@ -246,18 +250,36 @@ def _open_capture(args):
     return capture_mod.open_source(args.capture, **kw)
 
 
+def _frame_budget(seconds: float, max_frames: int, what: str) -> Optional[int]:
+    """The frame cap for a capture loop, refusing a pair that cannot end.
+
+    ``--max-frames 0`` means "no cap" and a zero duration is falsy in the capture
+    loops, so ``--seconds 0 --max-frames 0`` leaves ``while True:`` with nothing to
+    break on.  That is a capture that runs until the process is killed, so it is
+    refused before a capture source is opened rather than after.
+    """
+    if seconds <= 0 and not max_frames:
+        raise SystemExit(
+            f"refusing to {what}: --seconds 0 with --max-frames 0 has no stopping "
+            "condition, so the capture would run until the process is killed. Give a "
+            "positive --seconds, or a positive --max-frames."
+        )
+    return max_frames or None
+
+
 def cmd_measure(args) -> int:
     if args.protocol_version != protocol.PROTOCOL_VERSION:
         raise SystemExit(
             f"refusing to measure: this build speaks {protocol.PROTOCOL_VERSION!r}, "
             f"--protocol-version says {args.protocol_version!r}"
         )
+    max_frames = _frame_budget(args.seconds, args.max_frames, "measure")
     src = _open_capture(args)
     try:
         if args.mode == "A":
             res = modes.run_mode_a(
                 src, args.reference, args.received, args.seconds,
-                max_frames=args.max_frames or None,
+                max_frames=max_frames,
                 progress=_progress,
                 stop_on_null=args.capture in ("file",),
                 sample_every=args.sample_every,
@@ -342,6 +364,11 @@ def cmd_host(args) -> int:
         print(f"partner joined as {partner.role!r}")
         payload.offsets["partner"] = partner.offsets
         payload.channel = "magic-wormhole"
+        # The partner sent its payload and is waiting for this one: without a reply
+        # ``join --code`` gets nothing -- no start instant, no stream URL and no
+        # handshake endpoint -- and hangs until its timeout.  Sent before anything is
+        # printed so a refused send falls into the same manual fallback below.
+        channel.send(payload.to_json(), timeout=args.timeout)
         print("payload:")
         print(payload.to_json())
     except coord.CoordError as exc:
@@ -379,8 +406,10 @@ def cmd_join(args) -> int:
 
 
 def cmd_offset(args) -> int:
+    drift_s = args.drift_offset_ms / 1000.0
     if args.host:
-        result, addr = coord.serve_offset_handshake(samples=args.samples, ready=None)
+        result, addr = coord.serve_offset_handshake(samples=args.samples, ready=None,
+                                                    drift_s=drift_s)
         print(f"offset host listening on {addr}")
         out = modes._offset_dict(result)
         print(json.dumps(out, indent=2))
@@ -391,7 +420,7 @@ def cmd_offset(args) -> int:
         raise SystemExit("pass --host to serve, or --client host:port to connect")
     host, _, port = args.client.partition(":")
     coord.run_offset_client(host, int(port or 0), samples=args.samples,
-                            timeout_s=args.timeout)
+                            timeout_s=args.timeout, drift_s=drift_s)
     print("client side done")
     return 0
 
@@ -400,11 +429,12 @@ def cmd_capture(args) -> int:
     """Pass one: read frames as fast as the source gives them and store them."""
     from . import bundle
 
+    max_frames = _frame_budget(args.seconds, args.max_frames, "capture")
     src = _open_capture(args)
     try:
         run = modes.run_mode_a_capture(
             src, args.reference, args.received, args.seconds,
-            max_frames=args.max_frames or None,
+            max_frames=max_frames,
             stop_on_null=args.capture in ("file",),
             sample_every=args.sample_every,
             ramp_hz=args.ramp_hz,

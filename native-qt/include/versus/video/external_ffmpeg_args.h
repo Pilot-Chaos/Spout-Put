@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -83,6 +85,15 @@ struct ExternalFfmpegArgsRequest {
 // so the low-latency, adaptive-quantisation, pixel-format and rate-control
 // guarantees can be pinned by a test.
 std::vector<std::string> buildExternalFfmpegArgs(const ExternalFfmpegArgsRequest &request);
+
+// Total bytes of one IVF frame packet: a 12-byte frame header plus the payload.
+// The 32-bit payload length comes from the external encoder's stream, so this
+// must be computed in size_t: `12 + frameSize` in unsigned int wraps mod 2^32
+// for frameSize >= 0xFFFFFFF4, which would make the reader's bounds check pass
+// and hand ~4 GiB out-of-bounds iterators to assign()/erase().
+inline std::size_t externalIvfPacketBytes(std::uint32_t frameSize) {
+    return std::size_t{12} + static_cast<std::size_t>(frameSize);
+}
 
 }  // namespace detail
 }  // namespace versus::video

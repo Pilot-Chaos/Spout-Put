@@ -78,6 +78,9 @@ class CapturedRun:
     capture_label: str = ""
     reference_label: str = ""
     ramp_hz: float = 240.0
+    bytes_held: int = 0
+    truncated: bool = False
+    stop_reason: str = ""
 
     def summary(self) -> Dict[str, object]:
         return {
@@ -89,6 +92,9 @@ class CapturedRun:
                                 if self.capture_rate_hz else None),
             "sample_every": self.sample_every,
             "ramp_hz": self.ramp_hz,
+            "bytes_held": self.bytes_held,
+            "truncated": self.truncated,
+            "stop_reason": self.stop_reason,
             "capture_source": self.capture_label,
             "note": "capture-only pass: nothing was decoded, so the capture could "
                     "run as fast as the source delivers frames",
@@ -324,6 +330,7 @@ def _hist(vals: List[int]) -> Dict[str, int]:
 def run_mode_a_capture(capture, ref_xy: Tuple[int, int], recv_xy: Tuple[int, int],
                        duration_s: float,
                        max_frames: Optional[int] = None,
+                       max_bytes: int = 3_000_000_000,
                        stop_on_null: bool = True,
                        sample_every: int = 1,
                        ramp_hz: float = 240.0) -> "CapturedRun":
@@ -338,6 +345,12 @@ def run_mode_a_capture(capture, ref_xy: Tuple[int, int], recv_xy: Tuple[int, int
     ``ramp_hz`` is the publisher's ramp rate.  It is not decoded from the picture
     -- the phase field carries the step, not the rate -- so it travels with the
     capture and is what the second pass folds the phase in against.
+
+    Returns when ``duration_s`` elapses, ``max_frames`` frames are stored or the
+    stored frames' total size reaches ``max_bytes``; ``stop_reason`` says which.
+    The byte budget is the same one ``capture_frames`` carries, and it is here for
+    the same reason: a 1920x1080 BGR frame costs 6.2 MB, so an unbounded capture
+    grows until the machine runs out of memory.
     """
     run = CapturedRun(capture_label=getattr(capture, "label", "unknown"),
                       reference_label="", ref_xy=ref_xy, recv_xy=recv_xy)
@@ -348,21 +361,30 @@ def run_mode_a_capture(capture, ref_xy: Tuple[int, int], recv_xy: Tuple[int, int
     picked = 0
     while True:
         if duration_s and time.perf_counter() - t0 >= duration_s:
+            run.stop_reason = "duration reached"
             break
         if max_frames is not None and idx >= max_frames:
+            run.stop_reason = f"max_frames {max_frames} reached"
+            break
+        if run.bytes_held >= max_bytes:
+            run.truncated = True
+            run.stop_reason = f"byte budget {max_bytes} reached"
             break
         frame = capture.read()
         idx += 1
         if frame is None:
             run.frames_null += 1
             if stop_on_null or run.frames_null > 120:
+                run.stop_reason = "the source returned no frame"
                 break
             continue
         run.frames_read += 1
         picked += 1
         if picked % run.sample_every:
             continue
-        run.frames.append(np.ascontiguousarray(frame))
+        stored = np.ascontiguousarray(frame)
+        run.frames.append(stored)
+        run.bytes_held += int(stored.nbytes)
         run.captured_mono_s.append(time.perf_counter())
         run.captured_utc_ms.append(int(time.time() * 1000))
     run.capture_seconds = time.perf_counter() - t0
