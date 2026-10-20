@@ -50,7 +50,11 @@
 --     password.  Those "ghost peers" pollute the sender's own readings and burn the
 --     receiver's resources for a stream nobody is watching.
 
-obs = obslua
+-- The binding name is not stable across OBS builds: some populate `obs`, some only
+-- the legacy `obslua`, and whatever is missing is nil. `obs = obslua` (the old form)
+-- therefore NILs `obs` outright on a build where `obslua` is absent - which is what
+-- happened on 32.2.2, where `obs` itself was the nil one. Prefer whichever exists.
+obs = obslua or obs
 
 SCENE_NAME          = "Game Capture Test"
 BROWSER_ID          = "browser_source"

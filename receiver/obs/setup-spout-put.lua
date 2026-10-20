@@ -55,6 +55,19 @@ local SHADER_FILTER_DLLS = {
     "%APPDATA%\\obs-studio\\plugins\\obs-shaderfilter\\bin\\64bit\\obs-shaderfilter.dll",
 }
 
+-- The binding name is not stable across OBS builds: some populate `obs`, some only
+-- the legacy `obslua`, and the name that is absent is nil. Resolving it once into a
+-- file-local means every function below has a usable binding regardless, and nothing
+-- is written into the global table. Observed on OBS 32.2.2: `obs` was nil at load
+-- while `obslua` held the API, so a bare `obs.` call failed with "attempt to index
+-- global 'obs' (a nil value)".
+local obs = obslua or obs
+if obs == nil then
+    -- Loaded outside OBS. There is no logging to report this through, and the
+    -- callbacks will not run either; leaving obs nil just makes the failure obvious.
+    obs = {}
+end
+
 -- ---------------------------------------------------------------- script state --
 
 local viewer_url = ""
