@@ -62,6 +62,9 @@ local SHADER_FILTER_DLLS = {
 -- while `obslua` held the API, so a bare `obs.` call failed with "attempt to index
 -- global 'obs' (a nil value)".
 local obs = obslua or obs
+-- Stated in the log on load, so "is OBS running the copy I think it is" is answerable
+-- from the log alone. Bump this whenever the script changes.
+SCRIPT_BUILD = "2026-10-20c"
 if obs == nil then
     -- Loaded outside OBS. There is no logging to report this through, and the
     -- callbacks will not run either; leaving obs nil just makes the failure obvious.
@@ -426,6 +429,12 @@ function script_update(settings)
 end
 
 function script_load(settings)
+    -- Which copy OBS actually loaded, stated in the log. A stale file left on disk is
+    -- otherwise invisible: the log reports the line numbers of whatever ran, not its
+    -- content, so an outdated script looks like a live bug in the current one.
+    pcall(function()
+        log_info("setup-spout-put.lua " .. SCRIPT_BUILD .. " loaded")
+    end)
     -- Nothing here is allowed to abort the load: a failure in one check must not cost
     -- the user the rest of the script's diagnostics.
     pcall(function()
