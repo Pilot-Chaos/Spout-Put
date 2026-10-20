@@ -11,6 +11,10 @@
 -- the button. It creates a NEW scene and never touches an existing one, so a streamer
 -- can run it on their own machine without risk to their setup.
 --
+-- THIS FILE IS THE LATENCY/TESTING HALF of the setup. For plain real-world viewing -
+-- no local Spout source, sources named <name>1080 / <name>720 in a reusable
+-- "Spout-Put" scene - use setup-spout-put.lua beside this one instead.
+--
 -- What it creates:
 --   * a scene named SCENE_NAME containing
 --       - a browser source for the packed stream, cropped to the picture half and
@@ -473,10 +477,16 @@ function script_properties()
     obs.obs_properties_add_button(props, "create", "Create the test scene", on_create)
     obs.obs_properties_add_button(props, "remove", "Remove the test scene", on_remove)
 
-    obs.obs_properties_add_text(props, "shaderfilter_page",
+    obs.obs_properties_add_text(props, "shaderfilter_hint",
         "The unpack shader needs the obs-shaderfilter plugin by Exeldro. If OBS has no " ..
-        "'User-defined shader' filter, install it from the official OBS resource page, then " ..
-        "run this again: " .. SHADER_FILTER_PAGE, obs.OBS_TEXT_INFO)
+        "'User-defined shader' filter, install it from the link below, then run this again.",
+        obs.OBS_TEXT_INFO)
+    -- Deliberately an editable field and not OBS_TEXT_INFO. A label cannot be selected,
+    -- which made the one actionable thing on this panel - the URL - impossible to copy
+    -- with the mouse. This is a real text box: click it, Ctrl+A, Ctrl+C.
+    obs.obs_properties_add_text(props, "shaderfilter_page",
+        "obs-shaderfilter download page (selectable - click it, then Ctrl+A and Ctrl+C)",
+        obs.OBS_TEXT_DEFAULT)
 
     return props
 end
@@ -486,6 +496,7 @@ function script_defaults(settings)
     obs.obs_data_set_default_bool(settings, "add_spout", false)
     obs.obs_data_set_default_string(settings, "spout_sender", "latency-probe")
     obs.obs_data_set_default_bool(settings, "switch_scene", false)
+    obs.obs_data_set_default_string(settings, "shaderfilter_page", SHADER_FILTER_PAGE)
 end
 
 function script_update(settings)
