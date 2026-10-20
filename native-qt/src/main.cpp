@@ -1,5 +1,6 @@
 #include <QApplication>
 #include <QIcon>
+#include <QScreen>
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QLockFile>
@@ -185,6 +186,7 @@ QJsonArray audioInputListToJson(const std::vector<versus::audio::AudioDeviceInfo
 int main(int argc, char *argv[]) {
     // Check for --headless mode
     bool headless = false;
+    versus::output::Config outputConfig;
     std::string streamId = "steve123";
     std::string password;
     std::string room;
@@ -207,6 +209,11 @@ int main(int argc, char *argv[]) {
     int height = 0;
     int fps = 0;
     int bitrateKbps = 0;
+    int audioBitrateKbps = versus::defaults::AudioBitrateKbps;
+    int audioChannels = 2;
+    bool pcmAudio = false;
+    bool audioRed = false;
+    bool audioRedSpecified = false;
     int durationMs = 120000;
     int maxViewers = 10;
     bool remoteControlEnabled = false;
@@ -231,6 +238,27 @@ int main(int argc, char *argv[]) {
         std::string arg = argv[i];
         if (arg == "--headless") {
             headless = true;
+        } else if (arg.rfind("--output=", 0) == 0) {
+            try { outputConfig.protocol = versus::output::parseProtocol(arg.substr(9)); }
+            catch (const std::exception &error) { spdlog::error("{}", error.what()); return 2; }
+        } else if (arg.rfind("--output-url=", 0) == 0) {
+            outputConfig.url = arg.substr(13);
+        } else if (arg.rfind("--output-token=", 0) == 0) {
+            outputConfig.bearerToken = arg.substr(15);
+        } else if (arg.rfind("--output-key=", 0) == 0) {
+            outputConfig.streamKey = arg.substr(13);
+        } else if (arg.rfind("--srt-stream-id=", 0) == 0) {
+            outputConfig.streamId = arg.substr(16);
+        } else if (arg.rfind("--srt-passphrase=", 0) == 0) {
+            outputConfig.passphrase = arg.substr(17);
+        } else if (arg.rfind("--srt-latency-ms=", 0) == 0) {
+            const auto value = parsePositiveInteger(arg.substr(17));
+            if (!value || *value < 20 || *value > 8000) { spdlog::error("SRT latency must be 20 to 8000 ms"); return 2; }
+            outputConfig.latencyMs = *value;
+        } else if (arg.rfind("--aac-bitrate-kbps=", 0) == 0) {
+            const auto value = parsePositiveInteger(arg.substr(19));
+            if (!value || *value < 32 || *value > 320) { spdlog::error("AAC bitrate must be 32 to 320 kbps"); return 2; }
+            outputConfig.aacBitrateKbps = *value;
         } else if (arg.find("--stream=") == 0) {
             streamId = arg.substr(9);
         } else if (arg.find("--password=") == 0) {
@@ -291,6 +319,36 @@ int main(int argc, char *argv[]) {
             spoutSenderArg = arg.substr(15);
         } else if (arg.find("--camera=") == 0) {
             cameraFilterArg = arg.substr(9);
+        } else if (arg.find("--audio-codec=") == 0) {
+            const auto codec = arg.substr(14);
+            if (codec != "opus" && codec != "pcm") {
+                spdlog::error("--audio-codec must be opus|pcm");
+                return 2;
+            }
+            pcmAudio = codec == "pcm";
+        } else if (arg == "--audio-red") {
+            audioRed = true;
+            audioRedSpecified = true;
+        } else if (arg == "--no-audio-red") {
+            audioRed = false;
+            audioRedSpecified = true;
+        } else if (arg.find("--audio-bitrate-kbps=") == 0) {
+            const auto parsed = parsePositiveInteger(arg.substr(21));
+            if (!parsed || *parsed < 6 || *parsed > 510) {
+                spdlog::error("--audio-bitrate-kbps must be an integer from 6 to 510");
+                return 2;
+            }
+            audioBitrateKbps = *parsed;
+        } else if (arg.find("--audio-channels=") == 0) {
+            const std::string value = arg.substr(17);
+            if (value == "mono" || value == "1") {
+                audioChannels = 1;
+            } else if (value == "stereo" || value == "2") {
+                audioChannels = 2;
+            } else {
+                spdlog::error("--audio-channels must be mono|stereo|1|2");
+                return 2;
+            }
         } else if (arg.find("--audio-source=") == 0) {
             audioSourceArg = arg.substr(15);
             std::string normalized = audioSourceArg;
@@ -539,9 +597,9 @@ int main(int argc, char *argv[]) {
         spdlog::info("[Main] Defaulting audio source to none for Spout video source");
     } else if (videoSourceMode == versus::app::VideoSourceMode::Camera &&
                audioSourceArg == "selected-window") {
-        audioSourceArg = "default-microphone";
-        audioSourceMode = versus::app::AudioSourceMode::DefaultMicrophone;
-        spdlog::info("[Main] Defaulting audio source to microphone for Camera video source");
+        audioSourceArg = "none";
+        audioSourceMode = versus::app::AudioSourceMode::None;
+        spdlog::info("[Main] Camera audio is off unless explicitly selected");
     }
 
     QApplication app(argc, argv);
@@ -750,12 +808,13 @@ int main(int argc, char *argv[]) {
     }
     if (fps > 0) {
         encoderOverride.frameRate = fps;
+        encoderOverride.gopSize = fps;
         hasVideoConfigOverride = true;
     }
     if (bitrateKbps > 0) {
         encoderOverride.bitrate = bitrateKbps;
-        encoderOverride.minBitrate = std::max(500, bitrateKbps / 2);
-        encoderOverride.maxBitrate = std::max(bitrateKbps + 4000, (bitrateKbps * 3) / 2);
+        encoderOverride.minBitrate = std::min(bitrateKbps, std::max(500, bitrateKbps / 2));
+        encoderOverride.maxBitrate = bitrateKbps;
         hasVideoConfigOverride = true;
     }
     if (!ffmpegPathArg.empty()) {
@@ -767,6 +826,23 @@ int main(int argc, char *argv[]) {
         hasVideoConfigOverride = true;
     }
 
+    if (outputConfig.protocol == versus::output::Protocol::VdoNinja &&
+        (!outputConfig.url.empty() || !outputConfig.bearerToken.empty() || !outputConfig.streamKey.empty() ||
+         !outputConfig.streamId.empty() || !outputConfig.passphrase.empty())) {
+        spdlog::error("Select --output=whip, srt, rtmp, rtsp, rtsp-udp, udp or rist when supplying external output settings"); return 2;
+    }
+    if (outputConfig.protocol != versus::output::Protocol::VdoNinja) {
+        if (!headless) { spdlog::error("Use advanced output settings in the GUI, or add --headless for output arguments"); return 2; }
+        const auto error = versus::output::validateConfig(outputConfig);
+        if (!error.empty()) { spdlog::error("{}", error); return 2; }
+        if ((!videoCodecArg.empty() && videoCodecArg != "h264") || alphaWorkflowEnabled || pcmAudio || audioRed) {
+            spdlog::error("External outputs require H.264 and Opus/AAC; alpha, PCM and RED are available with VDO.Ninja"); return 2;
+        }
+        encoderOverride.codec = versus::video::VideoCodec::H264;
+        encoderOverride.enableAlpha = false;
+        encoderOverride.bFrames = 0;
+        hasVideoConfigOverride = true;
+    }
     if (hasVideoConfigOverride) {
         spdlog::info("[Main] Applying video config override: encoder={} codec={} resolution={}x{} fps={} bitrate={}kbps alpha={} alphaBackground={} alphaPacking={}",
                      videoEncoderArg.empty() ? "default" : videoEncoderArg,
@@ -781,6 +857,20 @@ int main(int argc, char *argv[]) {
         core.setVideoConfig(encoderOverride);
     }
     core.setAudioSourceMode(audioSourceMode);
+    // Protect ordinary Opus publishing against isolated loss. External
+    // protocols and PCM retain their own transport/negotiation contracts.
+    if (!audioRedSpecified && !pcmAudio &&
+        outputConfig.protocol == versus::output::Protocol::VdoNinja) {
+        audioRed = true;
+    }
+    if (pcmAudio && audioRed) {
+        spdlog::error("--audio-red currently supports Opus only; PCM RED is not negotiated by the viewer");
+        return 2;
+    }
+    if (!core.setAudioEncodingConfig(audioBitrateKbps, audioChannels, pcmAudio, audioRed)) {
+        spdlog::error("Failed to apply audio encoding settings");
+        return 2;
+    }
     core.setVideoSourceMode(videoSourceMode);
     core.setIncludeMicrophone(includeMicrophone);
     core.setMicrophoneDeviceId(microphoneDeviceId);
@@ -814,6 +904,7 @@ int main(int argc, char *argv[]) {
 
         // Configure
         versus::app::StartOptions options;
+        options.output = outputConfig;
         options.server = server;
         options.streamId = streamId;
         options.password = password;
@@ -825,6 +916,22 @@ int main(int argc, char *argv[]) {
         options.remoteControlToken = remoteControlToken;
         options.roomModeLqEnabled = roomModeLqEnabled;
         options.iceMode = iceMode;
+        if (outputConfig.protocol != versus::output::Protocol::VdoNinja) {
+            options.streamId.clear(); options.room.clear(); options.password.clear();
+            options.remoteControlEnabled = false; options.remoteControlToken.clear(); options.roomModeLqEnabled = false;
+        }
+        QTimer outputHealthTimer;
+        if (outputConfig.protocol != versus::output::Protocol::VdoNinja) {
+            QObject::connect(&outputHealthTimer, &QTimer::timeout, [&core, &writeDiagnostics]() {
+                const auto status = core.getOutputStatus();
+                if (status.state == versus::output::State::Error) {
+                    spdlog::error("[Output] {}", status.message);
+                    writeDiagnostics("output-error");
+                    QApplication::exit(3);
+                }
+            });
+            outputHealthTimer.start(500);
+        }
 
         QTimer::singleShot(
             1000,
@@ -977,7 +1084,14 @@ int main(int argc, char *argv[]) {
     // Normal GUI mode
     versus::ui::MainWindow window(&core);
     guiWindow = &window;
-    window.show();
+    // Keep first launch usable on small screens and at high display scaling.
+    // The content already scrolls; maximize rather than shrink its controls.
+    const auto *screen = window.screen();
+    const auto available = screen ? screen->availableGeometry().size() - QSize(16, 48) : QSize();
+    if (screen && (window.width() > available.width() || window.height() > available.height()))
+        window.showMaximized();
+    else
+        window.show();
     const int result = app.exec();
     if (app.property("force_exit_without_shutdown").toBool()) {
         forceExitProcess(result);

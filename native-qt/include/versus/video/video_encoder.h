@@ -1,5 +1,7 @@
 #pragma once
 
+#include "versus/media_defaults.h"
+
 #include <atomic>
 #include <cstdint>
 #include <deque>
@@ -94,13 +96,13 @@ struct EncoderConfig {
     // configs, where the field is false on both sides - but a future one would see
     // a spurious change.
     bool prefersNv12Frames = false;
-    int width = 1920;
-    int height = 1080;
-    int frameRate = 60;
-    int bitrate = 12000;
-    int minBitrate = 8000;
-    int maxBitrate = 20000;
-    int gopSize = 60;
+    int width = defaults::VideoWidth;
+    int height = defaults::VideoHeight;
+    int frameRate = defaults::VideoFps;
+    int bitrate = defaults::VideoBitrateKbps;
+    int minBitrate = defaults::VideoBitrateKbps / 2;
+    int maxBitrate = defaults::VideoBitrateKbps;
+    int gopSize = defaults::VideoFps;
     int bFrames = 0;
     bool lowLatency = true;
     bool operator==(const EncoderConfig &) const = default;

@@ -28,6 +28,7 @@ cmake_install.cmake
 compile_commands.json
 *.cmake
 !CMakeLists.txt
+!native-qt/cmake/*.cmake
 
 # Visual Studio
 *.vcxproj*
@@ -96,3 +97,18 @@ dev-resources/
 /.review-agy/
 /.dsh-acl-recovery/
 /.superpowers/
+# Local credentials and signing material (templates may be committed)
+.env
+.env.*
+!.env.example
+!.env.sample
+!.env.template
+*.pfx
+*.p12
+*.pem
+*.key
+id_rsa
+id_ed25519
+id_ecdsa
+.netrc
+.npmrc

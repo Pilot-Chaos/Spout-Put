@@ -31,8 +31,10 @@
 #include "versus/video/video_encoder.h"
 #include "versus/video/window_capture.h"
 #include "versus/audio/opus_encoder.h"
+#include "versus/audio/pcm_encoder.h"
 #include "versus/audio/window_audio_capture_core.h"
 #include "versus/audio/audio_format_converter.h"
+#include "versus/output/output_session.h"
 
 namespace versus::app {
 
@@ -204,6 +206,7 @@ struct SourceHealth {
 };
 
 struct StartOptions {
+    output::Config output;
     std::string room;
     std::string password;
     std::string label;
@@ -273,8 +276,11 @@ class VersusApp {
     void setVideoConfig(const versus::video::EncoderConfig &config);
     void setAudioSourceMode(AudioSourceMode mode);
     void setIncludeMicrophone(bool enabled);
+    void setMicrophoneMuted(bool muted);
     void setMicrophoneDeviceId(const std::string &deviceId);
     void setAudioMixConfig(float primaryGain, float additionalGain, bool limiterEnabled);
+    // Configure the next capture session. Remote overrides never replace this baseline.
+    bool setAudioEncodingConfig(int bitrateKbps, int channels, bool pcm = false, bool red = false);
     std::string getVideoEncoderName() const;
     std::string getRequestedVideoEncoderMode() const;
     std::string getVideoEncoderCategory() const;
@@ -298,6 +304,8 @@ class VersusApp {
     bool isLive() const { return live_; }
 
     std::string getShareLink() const;
+    output::Status getOutputStatus() const;
+    bool isExternalOutput() const { return static_cast<bool>(externalOutput_.load()); }
     void onRuntimeEvent(RuntimeEventCallback cb);
 
   private:
@@ -415,7 +423,7 @@ class VersusApp {
     void updateAudioLevelMeters(const std::vector<float> &samples,
                                 std::atomic<float> &rmsTarget,
                                 std::atomic<float> &peakTarget);
-    void encodeNormalizedAudio(std::vector<float> &normalizedSamples);
+    void encodeNormalizedAudio(std::vector<float> &normalizedSamples, int64_t captureTime100ns = 0);
     StreamMetrics buildStreamMetricsSnapshot(
         bool updateRecentWindow,
         const PeerCounts *peerCountsOverride = nullptr) const;
@@ -600,6 +608,7 @@ class VersusApp {
     LifecycleStateSnapshot lifecycleStateSnapshot() const;
 
     std::atomic<bool> live_{false};
+    std::atomic<std::shared_ptr<output::Session>> externalOutput_;
     std::atomic<bool> capturing_{false};
     std::atomic<bool> stopRequested_{false};
     std::atomic<bool> reconnecting_{false};
@@ -608,6 +617,8 @@ class VersusApp {
     std::atomic<bool> captureBackendFailureNotified_{false};
     std::atomic<int64_t> lastKeyframeSendMs_{0};
     std::atomic<int64_t> lastPrimaryAudioChunkMs_{0};
+    std::atomic<int64_t> lastAdditionalAudioChunkMs_{0};
+    std::atomic<int64_t> lastMixedAudioChunkMs_{0};
     GenerationTaggedPeerOperationExecutor peerOperationExecutor_;
     std::atomic<int64_t> lastPeerOperationOverloadLogMs_{0};
     mutable std::mutex peerCallbackTestHookMutex_;
@@ -636,6 +647,7 @@ class VersusApp {
     std::atomic<float> primaryAudioPeak_{0.0f};
     std::atomic<float> additionalAudioLevelRms_{0.0f};
     std::atomic<float> additionalAudioPeak_{0.0f};
+    std::atomic<bool> microphoneMuted_{false};
     std::atomic<float> primaryAudioGain_{1.0f};
     std::atomic<float> additionalAudioGain_{1.0f};
     std::atomic<bool> audioLimiterEnabled_{true};
@@ -669,7 +681,11 @@ class VersusApp {
     // belongs to, so a peer created later inherits both together.
     std::atomic<int> sendPacingMaxQueueMs_{
         static_cast<int>(webrtc::kSendPacingMaxQueueSeconds * 1000.0)};
-    std::atomic<int> audioEncoderBitrateKbps_{192};
+    std::atomic<int> audioEncoderBitrateKbps_{defaults::AudioBitrateKbps};
+    std::atomic<int> configuredAudioBitrateKbps_{defaults::AudioBitrateKbps};
+    std::atomic<int> audioOutputChannels_{2};
+    std::atomic<bool> pcmAudio_{false};
+    std::atomic<bool> audioRed_{false};
     std::atomic<int64_t> metricsStartMs_{0};
     std::atomic<int> lastSentWidth_{0};
     std::atomic<int> lastSentHeight_{0};
@@ -959,14 +975,14 @@ class VersusApp {
     versus::video::EncoderConfig videoConfig_{};
     mutable std::mutex captureErrorMutex_;
     std::string lastCaptureError_;
-    std::atomic<int> configuredVideoBitrateKbps_{12000};
+    std::atomic<int> configuredVideoBitrateKbps_{defaults::VideoBitrateKbps};
     mutable std::mutex videoSendMutex_;
     // Serialize remote preparations without blocking the output worker.
     std::mutex runtimeVideoControlMutex_;
     mutable std::mutex videoStateSnapshotMutex_;
     mutable VideoStateSnapshot cachedVideoStateSnapshot_;
     std::mutex latestVideoFrameMutex_;
-    std::shared_ptr<const versus::video::CapturedFrame> pendingVideoFrame_;
+    std::deque<std::shared_ptr<const versus::video::CapturedFrame>> pendingVideoFrames_;
     std::shared_ptr<const versus::video::CapturedFrame> cachedVideoFrame_;
     int activeHqWidth_ = 0;
     int activeHqHeight_ = 0;
@@ -1051,6 +1067,7 @@ class VersusApp {
     versus::audio::AudioResamplerState additionalAudioResampler_;
     versus::audio::WindowAudioCaptureCore microphoneAudioCapture_;
     versus::audio::OpusEncoder opusEncoder_;
+    versus::audio::PcmEncoder pcmEncoder_;
     versus::signaling::VdoSignaling signaling_;
 };
 

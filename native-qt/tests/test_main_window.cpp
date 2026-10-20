@@ -113,7 +113,7 @@ void addSpinBoxWheelContractRows() {
     QTest::addColumn<int>("initialValue");
 
     QTest::newRow("custom-bitrate")
-        << QStringLiteral("customBitrateSpin") << 12000;
+        << QStringLiteral("customBitrateSpin") << 4000;
     QTest::newRow("max-viewers")
         << QStringLiteral("viewerLimitSpin") << 10;
     QTest::newRow("game-audio-gain")
@@ -237,6 +237,7 @@ private slots:
     void cleanup();
 
     void testInitialState();
+    void testCustomResolutionPersistence();
     void testDarkThemeApplied();
     void testGoLiveButtonDisabledInitially();
     void testGoLiveButtonEnabledAfterSelection();
@@ -264,7 +265,8 @@ private slots:
     void testCameraBasicOptions();
     void testPersistedCameraOptions();
     void testPersistedSpoutModeUsesNoAudio();
-    void testPersistedCameraModeUsesMicrophone();
+    void testPersistedCameraModeLeavesMicrophoneOff();
+    void testMissingSavedMicrophoneDisablesCapture();
     void testSpoutSelectionPreviewMessaging();
     void testCameraSelectionPreviewMessaging();
     void testIceModeOptions();
@@ -275,6 +277,7 @@ private slots:
     void testInvalidPersistedIceModeDefaultsToAuto();
     void testAudioSourceOptions();
     void testAudioMixControls();
+    void testAudioEncodingPersistenceAndReset();
     void testRoomModeQualityToggle();
     void testRoomQualityAvailabilityExplanationInitialState();
     void testRoomQualityUnavailableUi_data();
@@ -292,6 +295,7 @@ private slots:
     void testRoomQualityH265LatentAlphaEffectiveUi_data();
     void testRoomQualityH265LatentAlphaEffectiveUi();
     void testBitrateOptions();
+    void testStreamingDefaultsAndSavedChoices();
     void testCustomBitrateControl();
     void testAudioMeterExists();
     void testAudioSourceMetersExist();
@@ -355,6 +359,25 @@ void TestMainWindow::testInitialState() {
     QCOMPARE(window_->windowTitle(), QString("Game Capture - Powered by VDO.Ninja"));
     QVERIFY(window_->width() >= 900);
     QVERIFY(window_->height() <= 760);
+}
+
+void TestMainWindow::testCustomResolutionPersistence() {
+    auto *resolution = window_->findChild<QComboBox *>("resolutionSelect");
+    QVERIFY(resolution && resolution->isEditable());
+    QVERIFY(resolution->findData("3840x2160") >= 0);
+    QCOMPARE(resolution->currentText(), QString("1280x720"));
+    resolution->setEditText(" 3440 X 1440 ");
+    QSettings settings(QSettings::IniFormat, QSettings::UserScope, "VDO.Ninja", "Game Capture");
+    QCOMPARE(settings.value("video/resolution").toString(), QString("3440x1440"));
+    for (const auto &invalid : {"", "1921x1080", "8192x8192", "0x0", "-1920x1080", "1920x", "160x89"}) {
+        resolution->setEditText(QString::fromLatin1(invalid));
+        QCOMPARE(settings.value("video/resolution").toString(), QString("3440x1440"));
+    }
+    delete window_; window_ = new versus::ui::MainWindow(nullptr);
+    resolution = window_->findChild<QComboBox *>("resolutionSelect");
+    QCOMPARE(resolution->currentText(), QString("3440x1440"));
+    QVERIFY(versus::ui::MainWindowTestAccess::resetPersistedSettingsToDefaults(*window_));
+    QCOMPARE(resolution->currentText(), QString("1280x720"));
 }
 
 void TestMainWindow::testDarkThemeApplied() {
@@ -490,7 +513,7 @@ void TestMainWindow::testResetDefaultsRestoresFreshInstallState() {
     QVERIFY(!advancedToggle->isChecked());
     QCOMPARE(codec->currentData().toString(), QString("h264"));
     QCOMPARE(encoder->currentData().toString(), QString("auto"));
-    QCOMPARE(resolution->currentData().toString(), QString("1920x1080"));
+    QCOMPARE(resolution->currentData().toString(), QString("1280x720"));
     QCOMPARE(fps->currentData().toInt(), 60);
     QCOMPARE(viewerLimit->value(), 10);
     QVERIFY(!remoteControl->isChecked());
@@ -585,6 +608,46 @@ void TestMainWindow::testResolutionOptions() {
     }
 }
 
+void TestMainWindow::testStreamingDefaultsAndSavedChoices() {
+    auto *fps = window_->findChild<QComboBox *>("fpsSelect");
+    auto *bitrate = window_->findChild<QComboBox *>("bitrateSelect");
+    auto *encoder = window_->findChild<QComboBox *>("encoderSelect");
+    auto *audio = window_->findChild<QSpinBox *>("audioBitrateSpin");
+    auto *aac = window_->findChild<QSpinBox *>("aacBitrateSpin");
+    QVERIFY(fps && bitrate && encoder && audio && aac);
+    QCOMPARE(fps->currentData().toInt(), 60);
+    // Fork default: media_defaults.h carries 1080p60/12000, not upstream's 4000.
+    QCOMPARE(bitrate->currentData().toInt(), 12000);
+    QCOMPARE(encoder->currentData().toString(), QString("auto"));
+    QCOMPARE(audio->value(), 128);
+    QCOMPARE(aac->value(), 128);
+    // GUI construction and CLI/core construction share the same policy.
+    const auto ui = versus::ui::MainWindowTestAccess::buildEncoderConfigFromUi(
+        *window_, 1280, 720, 0, 0);
+    const versus::video::EncoderConfig core;
+    QCOMPARE(ui.frameRate, core.frameRate);
+    QCOMPARE(ui.bitrate, core.bitrate);
+    QCOMPARE(ui.maxBitrate, core.maxBitrate);
+    QCOMPARE(ui.gopSize, core.gopSize);
+    QCOMPARE(ui.bFrames, 0);
+    QVERIFY(!ui.explicitEncoderSelection);
+    const auto portrait = versus::ui::MainWindowTestAccess::buildEncoderConfigFromUi(
+        *window_, 720, 1280, 30, 2500);
+    QCOMPARE(portrait.gopSize, 30);
+    QCOMPARE(portrait.bitrate, 2500);
+    // Upgrading must preserve explicit choices, including the old audio default.
+    fps->setCurrentIndex(fps->findData(60));
+    bitrate->setCurrentIndex(bitrate->findData(6000));
+    encoder->setCurrentIndex(encoder->findData("software"));
+    audio->setValue(192);
+    delete window_;
+    window_ = new versus::ui::MainWindow(nullptr);
+    QCOMPARE(window_->findChild<QComboBox *>("fpsSelect")->currentData().toInt(), 60);
+    QCOMPARE(window_->findChild<QComboBox *>("bitrateSelect")->currentData().toInt(), 6000);
+    QCOMPARE(window_->findChild<QComboBox *>("encoderSelect")->currentData().toString(), QString("software"));
+    QCOMPARE(window_->findChild<QSpinBox *>("audioBitrateSpin")->value(), 192);
+}
+
 void TestMainWindow::testBitrateOptions() {
     auto comboBoxes = window_->findChildren<QComboBox*>();
 
@@ -615,8 +678,9 @@ void TestMainWindow::testBitrateOptions() {
         QVERIFY2(found, qPrintable(QString("Bitrate %1 not found").arg(bitrate)));
     }
 
-    // Check that High (12000) is selected by default
-    QVERIFY(bitrateCombo->currentText().contains("12000"));
+    // New sessions use this fork's default. Pinned to the single source
+    // (media_defaults.h) rather than a literal, so it cannot drift from it.
+    QCOMPARE(bitrateCombo->currentData().toInt(), versus::defaults::VideoBitrateKbps);
 }
 
 void TestMainWindow::testVideoSourceModeControl() {
@@ -649,7 +713,7 @@ void TestMainWindow::testVideoSourceModeControl() {
     QVERIFY(sourceCombo->itemText(cameraIndex).contains("webcam", Qt::CaseInsensitive));
     sourceCombo->setCurrentIndex(cameraIndex);
     QCOMPARE(sourceCombo->currentData().toString(), QString("camera"));
-    QCOMPARE(audioCombo->currentData().toString(), QString("default-microphone"));
+    QCOMPARE(audioCombo->currentData().toString(), QString("none"));
 
     const int windowIndex = sourceCombo->findData("window");
     QVERIFY(windowIndex >= 0);
@@ -732,7 +796,7 @@ void TestMainWindow::testPersistedSpoutModeUsesNoAudio() {
     QCOMPARE(audioCombo->currentData().toString(), QString("none"));
 }
 
-void TestMainWindow::testPersistedCameraModeUsesMicrophone() {
+void TestMainWindow::testPersistedCameraModeLeavesMicrophoneOff() {
     delete window_;
     window_ = nullptr;
 
@@ -750,8 +814,23 @@ void TestMainWindow::testPersistedCameraModeUsesMicrophone() {
     QVERIFY(audioCombo != nullptr);
     QVERIFY(microphoneCombo != nullptr);
     QCOMPARE(sourceCombo->currentData().toString(), QString("camera"));
-    QCOMPARE(audioCombo->currentData().toString(), QString("default-microphone"));
-    QVERIFY(microphoneCombo->toolTip().contains("Camera mode", Qt::CaseInsensitive));
+    QCOMPARE(audioCombo->currentData().toString(), QString("none"));
+    QVERIFY(microphoneCombo->toolTip().contains("No microphone", Qt::CaseInsensitive));
+}
+
+void TestMainWindow::testMissingSavedMicrophoneDisablesCapture() {
+    delete window_;
+    window_ = nullptr;
+    QSettings settings(QSettings::IniFormat, QSettings::UserScope, "VDO.Ninja", "Game Capture");
+    settings.setValue("audio/source", "default-microphone");
+    settings.setValue("audio/includeMicrophone", true);
+    settings.setValue("audio/microphoneDeviceId", "disconnected-fixture-device");
+    settings.sync();
+    window_ = new versus::ui::MainWindow(nullptr);
+    QCOMPARE(window_->findChild<QComboBox*>("microphoneDeviceSelect")->currentData().toString(), QString("none"));
+    QCOMPARE(window_->findChild<QComboBox*>("audioSourceSelect")->currentData().toString(), QString("none"));
+    QVERIFY(!window_->findChild<QCheckBox*>("includeMicrophoneCheck")->isChecked());
+    QVERIFY(!window_->findChild<QPushButton*>("microphoneMuteButton")->isEnabled());
 }
 
 void TestMainWindow::testSpoutSelectionPreviewMessaging() {
@@ -801,7 +880,7 @@ void TestMainWindow::testCameraSelectionPreviewMessaging() {
     const int cameraIndex = sourceCombo->findData("camera");
     QVERIFY(cameraIndex >= 0);
     sourceCombo->setCurrentIndex(cameraIndex);
-    QCOMPARE(audioCombo->currentData().toString(), QString("default-microphone"));
+    QCOMPARE(audioCombo->currentData().toString(), QString("none"));
 
     std::vector<versus::video::WindowInfo> cameras;
     versus::video::WindowInfo camera;
@@ -819,7 +898,7 @@ void TestMainWindow::testCameraSelectionPreviewMessaging() {
     QVERIFY(preview->text().contains("Camera selected"));
     QVERIFY(preview->text().contains("Test Webcam"));
     QVERIFY(preview->text().contains("Microphone:"));
-    QVERIFY(preview->text().contains("primary audio"));
+    QVERIFY(preview->text().contains("Audio is disabled"));
     QVERIFY(preview->text().contains("opens when streaming starts"));
 }
 
@@ -905,7 +984,57 @@ void TestMainWindow::testAudioSourceOptions() {
     auto *microphoneCombo = window_->findChild<QComboBox*>("microphoneDeviceSelect");
     QVERIFY(microphoneCombo != nullptr);
     QVERIFY(microphoneCombo->count() >= 1);
-    QCOMPARE(microphoneCombo->itemData(0).toString(), QString());
+    QCOMPARE(microphoneCombo->itemData(0).toString(), QString("none"));
+    auto *mute = window_->findChild<QPushButton*>("microphoneMuteButton");
+    QVERIFY(mute && !mute->isEnabled());
+    microphoneCombo->setCurrentIndex(microphoneCombo->findData(QString()));
+    QVERIFY(includeMicCheck->isChecked());
+    QVERIFY(mute->isEnabled());
+    mute->click();
+    QVERIFY(mute->isChecked());
+    microphoneCombo->setCurrentIndex(0);
+    QVERIFY(!includeMicCheck->isChecked());
+    QVERIFY(!mute->isEnabled());
+}
+
+void TestMainWindow::testAudioEncodingPersistenceAndReset() {
+    auto *bitrate = window_->findChild<QSpinBox *>("audioBitrateSpin");
+    auto *channels = window_->findChild<QComboBox *>("audioChannelsSelect");
+    auto *codec = window_->findChild<QComboBox *>("audioCodecSelect");
+    auto *red = window_->findChild<QCheckBox *>("audioRedCheck");
+    auto *toggle = window_->findChild<QCheckBox *>("audioEncodingToggle");
+    QVERIFY(codec && red && toggle);
+    QVERIFY(!toggle->isChecked());
+    QVERIFY(bitrate && channels);
+    QCOMPARE(bitrate->value(), 128);
+    QCOMPARE(channels->currentData().toInt(), 2);
+    QVERIFY(red->isChecked());
+    bitrate->setValue(320);
+    channels->setCurrentIndex(channels->findData(1));
+    red->setChecked(false);
+    codec->setCurrentIndex(codec->findData("pcm"));
+    QVERIFY(!bitrate->isEnabled() && !red->isEnabled());
+    delete window_;
+    window_ = new versus::ui::MainWindow(nullptr);
+    bitrate = window_->findChild<QSpinBox *>("audioBitrateSpin");
+    channels = window_->findChild<QComboBox *>("audioChannelsSelect");
+    codec = window_->findChild<QComboBox *>("audioCodecSelect");
+    red = window_->findChild<QCheckBox *>("audioRedCheck");
+    QCOMPARE(codec->currentData().toString(), QString("pcm"));
+    QVERIFY(!red->isChecked() && !red->isEnabled());
+    QVERIFY(!window_->findChild<QCheckBox *>("audioEncodingToggle")->isChecked());
+    codec->setCurrentIndex(codec->findData("opus"));
+    QCOMPARE(bitrate->value(), 320);
+    QCOMPARE(channels->currentData().toInt(), 1);
+    versus::ui::MainWindowTestAccess::setConfigControlsEnabled(*window_, false);
+    QVERIFY(!bitrate->isEnabled() && !channels->isEnabled());
+    versus::ui::MainWindowTestAccess::setConfigControlsEnabled(*window_, true);
+    QVERIFY(bitrate->isEnabled() && channels->isEnabled());
+    QVERIFY(versus::ui::MainWindowTestAccess::resetPersistedSettingsToDefaults(*window_));
+    QCOMPARE(bitrate->value(), 128);
+    QCOMPARE(channels->currentData().toInt(), 2);
+    QCOMPARE(codec->currentData().toString(), QString("opus"));
+    QVERIFY(red->isChecked());
 }
 
 void TestMainWindow::testAudioMixControls() {

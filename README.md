@@ -1,83 +1,44 @@
-# Game Capture (Windows)
+# Game Capture
 
-Game Capture is a free, open-source Windows app for streaming games, app windows, webcams, and Spout2 video to VDO.Ninja and OBS. It supports hardware encoding, window audio capture, and optional transparency through the OBS native receiver.
+A free, open-source app for streaming games, app windows, and webcams to **VDO.Ninja and OBS**. Native Qt, hardware encoding, window audio capture, and shareable viewer links.
 
-[Download for Windows](https://github.com/steveseguin/game-capture/releases/latest) | [Website](https://steveseguin.github.io/game-capture/gamecapture.html) | [Setup guide](https://docs.vdo.ninja/guides/using-game-capture-with-vdo.ninja) | [Report an issue](https://github.com/steveseguin/game-capture/issues)
+**Windows is stable. macOS is available as an experimental Apple Silicon beta.**
 
-## Why Teams Use It
+## Downloads
 
-- Window audio capture without virtual audio cables.
-- Camera/webcam video with selectable microphone or other Windows input devices.
-- Hardware-accelerated encoding and bitrate presets for game feeds.
-- Dual-stream routing (HQ/LQ) for room roles and monitor paths.
-- Multiple viewers from a single HD encode workflow.
-- Native Qt app without an Electron runtime.
-- Simple OBS alternative for guest-side feed publishing.
-- VDO.Ninja-compatible links and room workflows.
+| Platform | Download | Status |
+| --- | --- | --- |
+| **Windows 64-bit** | [Installer](https://github.com/steveseguin/game-capture/releases/latest/download/game-capture-setup.exe) · [Portable](https://github.com/steveseguin/game-capture/releases/latest/download/game-capture-portable.exe) · [ZIP](https://github.com/steveseguin/game-capture/releases/latest/download/game-capture-win64.zip) | Stable / production |
+| **macOS — Apple Silicon** | [Download Mac ZIP](https://github.com/steveseguin/game-capture/releases/download/macos-v0.2.64-beta.2/game-capture-macos-arm64-0.2.64-beta.2.zip) | **0.2.64 Beta 2 — Experimental** |
 
-## Quick Start
+[Windows release notes](https://github.com/steveseguin/game-capture/releases/latest) · [Mac release notes, source & checksums](https://github.com/steveseguin/game-capture/releases/tag/macos-v0.2.64-beta.2)
 
-1. [Download the Windows installer](https://github.com/steveseguin/game-capture/releases/latest/download/game-capture-setup.exe), or choose the portable version from the release page.
-2. Launch Game Capture and pick a game window, camera/webcam, or Spout2 sender.
-3. Enter a stream ID (or paste a full VDO.Ninja URL) and go live.
-4. Open a generated viewer link in a browser or OBS. For transparent playback, follow the [alpha workflow](#alpha-workflow).
+[![Game Capture on macOS with a demo window selected and Go Live controls](docs/macos-app-screenshot.png)](https://steveseguin.github.io/game-capture/macos-guide.html)
 
-While streaming, capture/encoder settings are intentionally locked to prevent mid-stream drift between UI and runtime state. Stop first to change advanced settings.
-Logs are available via `Help -> Open Log Folder` (`%LOCALAPPDATA%\GameCapture\logs`).
+*macOS experimental beta shown.*
 
-The footer shows the installed version and quietly checks GitHub for a newer stable
-release about once a day. It shows **You're up to date** after a successful check,
-or **New version available: vX.Y.Z** with a **Releases** link that opens the project's
-release overview in your default browser. Prereleases and drafts are excluded.
-Failed checks show **Update check unavailable**. Check attempts and release metadata
-are remembered across restarts; checks send no settings, credentials, or media.
-Updates are never downloaded or installed automatically.
+## Quick start
 
-## Camera / Webcam Sources
+1. Download the version for your computer. On Mac, extract the ZIP and move **Game Capture.app** to Applications.
+2. Open the app, select a window or camera, and choose audio if needed. Grant capture permissions when prompted.
+3. Enter a stream ID or paste a VDO.Ninja URL, then click **Go Live**.
+4. Share the generated viewer link or open it in OBS.
 
-1. Set `Video Source` to `Camera / Webcam`.
-2. Choose the camera, resolution, frame rate, and `Microphone / Input` device.
-3. Paste a Stream ID or VDO.Ninja URL, then go live.
+### Windows
 
-Camera mode selects the chosen microphone/input as the primary audio source by default. Once live, `Selected Source Preview` shows the local camera feed seen by the publisher. Microphone inputs from 8–384 kHz, mono through multichannel, and 16/24/32-bit PCM or 32-bit float are converted to the 48 kHz stereo format used for WebRTC. Advanced settings can switch to system output, disable audio, or mix the microphone with another audio source. Windows can list installed virtual cameras even when their sender is inactive; Game Capture waits for a real first frame and stops startup with an actionable error instead of publishing a blank source. The same bounded error path handles disconnected cameras and cameras already owned by another app. If a device is missing, enable desktop camera or microphone access in Windows Privacy & security settings and click Refresh.
+The production version supports Windows hardware encoders, Spout2 sources, optional OBS transparency, and additional output destinations including WHIP, SRT, and RTMP. See the [Windows guide](docs/windows-guide.md) for audio, output settings, and troubleshooting.
 
-## Spout2 / VTuber Sources
-
-Game Capture can publish a local Spout2 sender from VTube Studio, Warudo, VSeeFace, VNyan, and other Windows avatar or graphics apps. This avoids capturing the app's controls and preserves transparent pixels for the alpha or chroma workflow.
-
-1. Enable Spout or Spout2 output in the source app and keep it running.
-2. In Game Capture, set `Video Source` to `Spout2 (avatar apps)`.
-3. Select the sender, enter the VDO.Ninja stream or room details, and go live.
-4. Use H.264 for normal video, `VP9 (OBS Alpha Preview)` for true transparency, or `Alpha Background -> Chroma background` for a hardware-encoded chroma-key feed.
-
-Spout2 carries video only. Game Capture defaults Spout2 sources to no audio, so choose an output mix or microphone separately when needed. If the sender is missing, enable its Spout output and refresh the list. If it appears but renders black, configure Game Capture and the sender app to use the same GPU in Windows Graphics settings.
-
-See the [Game Capture and Spout2 setup guide](https://docs.vdo.ninja/guides/using-game-capture-with-vdo.ninja) for the receiver choices and troubleshooting steps.
-
-## Local Control
-
-For same-user automation and local issue collection, the compiled app can expose an opt-in loopback JSON API with `--local-control`. It provides diagnostics, recent logs, source discovery, issue-report export, stop, and quit commands. See the [local control API reference](docs/local-control-api.md).
-
-An optional [MCP bridge for AI assistants](docs/ai-control.md) adds structured launch, status, monitoring, source discovery, recovery, and firewall inspection tools. It works with the packaged app and avoids screen scraping for routine control and diagnosis.
-
-The Windows installer adds an inbound UDP firewall rule for its installed executable. Portable copies do not add a rule; see [firewall verification](docs/ai-control.md#windows-firewall) when diagnosing direct-connection problems.
-
-## Logs and Crash Reports
+### Logs and crash reports
 
 - Runtime logs are written to `%LOCALAPPDATA%\GameCapture\logs\game-capture-debug.log`. Each launch rolls the previous log aside to `game-capture-debug.1.log` (then `.2`, `.3`, and so on) rather than overwriting it, and the four most recent files, 512 MB each, are kept.
 - On Windows, hard crashes write best-effort reports to `%LOCALAPPDATA%\GameCapture\crashes`.
 - A crash report includes a small `.json` summary and a `.dmp` minidump. If startup or Go Live fails, attach the latest log and crash report when filing an issue.
 
-## Alpha Workflow
+### macOS beta
 
-- For transparent playback in OBS, choose `VP9 (OBS Alpha Preview)` and enable the alpha workflow.
-- VP9 alpha requires `ffmpeg.exe` with libvpx/VP9 support. Windows releases include a pinned LGPL FFmpeg bundle under `ffmpeg/bin/ffmpeg.exe`; advanced users can override it with `--ffmpeg-path` or the FFmpeg Path setting.
-- Transparent playback in OBS requires the [VDO.Ninja OBS plugin](https://github.com/steveseguin/ninja-obs-plugin) with `Use Native Receiver (Experimental)` enabled. OBS Browser Sources and normal browser viewers do not composite the alpha track.
-- Compatible OBS VDO.Ninja native receivers automatically upgrade that stream to dual-track VP9 transparency.
-- Browser viewers remain compatible, but they stay standard color video.
-- For hardware encoding compatibility, leave VP9 alpha disabled and use `Alpha Background -> Chroma background`. Game Capture composites transparent Spout2/window pixels over the selected color before H.264/NVENC encode, so the receiver can chroma-key the feed.
-- If you need the broadest viewer compatibility, leave alpha disabled.
-- AV1 alpha-preserving encode remains experimental and is not the current OBS transparency path.
+Apple Silicon (M-series) only, built for **macOS 14.2+**. Uses **Apple VideoToolbox** hardware H.264 or **x264** software H.264. The app is Developer ID signed and notarized. See the [Mac setup guide](https://steveseguin.github.io/game-capture/macos-guide.html) for installation, permissions, audio, and troubleshooting.
+
+This is an early port with incomplete feature parity. Minimum-OS and clean-machine compatibility remain unverified; packaged workflows were tested on an M1 running macOS 26.4.1. See the [Mac testing status and open findings](docs/macos-beta2-validation-2026-10-17.md) before using it. [Unreleased candidate results](docs/macos-independent-receiver-2026-10-17.md) track ongoing improvements.
 
 ### Side-by-side (SBS) alpha packing
 
@@ -189,121 +150,14 @@ Explicit NVENC/QSV can fall below 30 FPS at 4K on the reviewed host. Auto/H.264 
 
 VP9 alpha is CPU-encoded and software-heavy because Game Capture encodes both the color video and a second alpha video track. The default VP9 settings already use libvpx realtime mode with the fastest `-cpu-used 8` setting. If the encoder overloads, lower output resolution/FPS first; `1080p30` or `720p60` are safer starting points than `1080p60`. Advanced users can use `FFmpeg Options` to override output options; for example, `-g 30 -keyint_min 30` can reduce all-keyframe cost, but recovery after packet loss or late joins may be slower.
 
-## Downloads
+## Help and development
 
-Latest release:
-- https://github.com/steveseguin/game-capture/releases/latest
+- [Website](https://steveseguin.github.io/game-capture/gamecapture.html) · [Screenshots & demos](media-assets/README.md) · [Setup guide](https://docs.vdo.ninja/guides/using-game-capture-with-vdo.ninja)
+- [Report an issue](https://github.com/steveseguin/game-capture/issues) — include your OS, source, encoder, and logs from **Help → Open Log Folder**. Remove credentials before sharing logs.
+- [Local control API](docs/local-control-api.md) · [AI / MCP automation](docs/ai-control.md)
+- [Build & validation guide](docs/developer-guide.md) · [Release playbook](docs/RELEASES.md) · [Local security guards](docs/development-security.md)
+- [Contributing](CONTRIBUTING.md) — includes contributor license terms.
 
-Stable direct-download asset names (safe for website links):
-- `game-capture-setup.exe`
-- `game-capture-portable.exe`
-- `game-capture-win64.zip`
+Free and open source under [AGPL-3.0](LICENSE).
 
-Versioned assets are also published each release:
-- `game-capture-<version>-setup.exe`
-- `game-capture-<version>-portable.exe`
-- `game-capture-<version>-win64.zip`
-
-## Build (Windows)
-
-Prerequisites:
-- Visual Studio 2022 (C++)
-- CMake 3.24+
-- Qt6
-
-```powershell
-cd native-qt
-mkdir build
-cd build
-cmake .. -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_TOOLCHAIN_FILE=C:/vcpkg/scripts/buildsystems/vcpkg.cmake
-ninja
-```
-
-## Testing
-
-Primary QA plans and gates live in `native-qt/qa/`.
-
-Release readiness also runs the packaged Windows desktop workflow, checking
-unwanted sound requests, source selection/removal, FFmpeg failure responsiveness,
-local diagnostics, H.264/VP9 GUI streaming with browser playback, and tray reminders.
-It requires Node.js/Playwright (including Chromium), an interactive Windows desktop,
-and 64-bit Python 3 with Tk support. Its runner installs pinned observer dependencies
-into `native-qt/.cache/desktop-ui-python` on first use. Close existing Game Capture
-sessions before running it; the workflow restores application preferences afterward.
-
-The desktop workflow can also exercise Windows 10's missing optional borderless
-capture interface in the real app. Frame capture, H.264/VP9 encoding, and browser
-playback still run normally:
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\native-qt\e2e\run-desktop-ui-e2e.ps1 `
-  -PublisherPath C:\path\to\packaged\game-capture.exe `
-  -ProbeHelperPath .\native-qt\build-review2\bin\ffmpeg_probe_hang_helper.exe `
-  -DenyBorderlessInterface
-```
-
-On Windows 11, use `-ObserveCaptureCompatibility` instead to verify the supported
-borderless API path. Fault injection covers the missing-interface condition; it
-does not replace execution on a Windows 10 host.
-
-Fast gate:
-
-```powershell
-$firefox = (Resolve-Path (Join-Path $env:ProgramFiles "Mozilla Firefox\firefox.exe")).Path
-powershell -NoProfile -ExecutionPolicy Bypass -File .\native-qt\qa\run-fast-gate.ps1 -BuildDir build-review2 -Configuration Release -FirefoxPath $firefox
-```
-
-Release readiness:
-
-```powershell
-$package = (Resolve-Path .\native-qt\dist\game-capture-0.2.60-win64).Path
-$publisher = Join-Path $package "game-capture.exe"
-$manifest = Join-Path $package "release-artifact-manifest.json"
-$manifestSha256 = (Get-FileHash -LiteralPath $manifest -Algorithm SHA256).Hash.ToLowerInvariant()
-$firefox = (Resolve-Path (Join-Path $env:ProgramFiles "Mozilla Firefox\firefox.exe")).Path
-powershell -NoProfile -ExecutionPolicy Bypass -File .\native-qt\qa\run-release-readiness.ps1 `
-  -BuildDir build-review2 -Configuration Release -PublisherPath $publisher `
-  -ArtifactManifestPath $manifest -ArtifactManifestSha256 $manifestSha256 -FirefoxPath $firefox
-```
-
-Packaged signaling and interoperability workflows:
-
-```powershell
-cd native-qt
-npm run e2e:signaling-regressions
-npm run e2e:signaling-regressions:negotiation:edge
-npm run e2e:signaling-regressions:lifecycle:edge
-npm run e2e:control-center:edge
-npm run e2e:control-center:firefox
-npm run e2e:ninja-plugin-alpha
-```
-
-The signaling regression workflow runs a staged `dist/game-capture-*-win64/game-capture.exe`
-against a local VDO-compatible WebSocket server and a real Edge/Firefox WebRTC peer. It covers
-initial-offer timing, duplicate offer requests, stale answers, data-channel setup, stable first-offer
-VP9 alpha reservation and capability activation, and failed-peer ICE restart recovery. The Control Center workflows use the real
-VDO.Ninja director page. The ninja-plugin alpha workflow uses packaged Game Capture, a synthetic
-Spout RGBA sender, portable OBS, and pixel-level transparency validation.
-The signaling and Control Center commands resolve the package matching the version in `CMakeLists.txt`, verify its
-release manifest, and bind `spout_test_sender.exe` from the build directory recorded in that
-manifest. Pass `-- --build-dir=<directory>` only to override that binding explicitly.
-The named Edge negotiation and lifecycle commands are host-contained subsets that pin the scenario
-in the npm script; use them when external TURN-registry coverage is not intended.
-The Firefox Control Center workflow selects VP9 and disables the H.264-only room LQ tier because
-Playwright's Firefox runtime does not expose platform H.264; the Edge workflow covers default H.264.
-
-## Releases
-
-Use the [release playbook](docs/RELEASES.md) for the exact release checklist, including fixed asset names, signing commands, VirusTotal commands, and troubleshooting.
-
-## Contributing
-
-Read [CONTRIBUTING.md](CONTRIBUTING.md) before opening PRs. Contributor terms include CLA/license grant requirements for this repository.
-
-## Repository Scope
-
-This repo is focused on the native Windows app (`native-qt`) and supporting release/docs flow.
-
-## License
-
-Free and open source (AGPL-3.0). See [LICENSE](LICENSE).
+Encoding: **[Illustrated settings guide: resolution, bitrate, WHIP and CPU/GPU costs](https://steveseguin.github.io/game-capture/encoder-guide/)** · [Default policy](docs/streaming-defaults.md).

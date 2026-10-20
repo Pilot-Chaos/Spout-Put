@@ -223,7 +223,7 @@ async function main() {
     if(opts['frame-identity']==='1')fs.appendFileSync(html,frameIdentity.sourceScript);
     const fixtureServer=await require('./browser-fixture-server').start(html,playbackVideo);
     fixtureServers.add(fixtureServer);
-    sourceBrowser=await chromium.launch({headless:false,args:[`--window-size=${width},${height+120}`,'--autoplay-policy=no-user-gesture-required','--disable-background-timer-throttling','--disable-renderer-backgrounding']});
+    sourceBrowser=await chromium.launch({channel:opts['browser-channel'],headless:false,args:[`--window-size=${width},${height+120}`,'--autoplay-policy=no-user-gesture-required','--disable-background-timer-throttling','--disable-renderer-backgrounding']});
     browsers.add(sourceBrowser);
     // WGC captures the physical window, not Playwright's emulated viewport.
     // Let responsive layout follow the real client area when Windows constrains
@@ -235,7 +235,7 @@ async function main() {
   const toneArgs=['-NoProfile','-ExecutionPolicy','Bypass','-File',path.join(__dirname,'audio-test-tone.ps1'),'-DurationMs',String(fixtureDuration),'-Amplitude','0.08'];
   let tone=launch('powershell.exe',toneArgs,'tone');
   await sleep(2500);
-  const browser=await chromium.launch({headless:true,args:['--autoplay-policy=no-user-gesture-required','--mute-audio']});
+  const browser=await chromium.launch({channel:opts['browser-channel'],headless:true,args:['--autoplay-policy=no-user-gesture-required','--mute-audio']});
   browsers.add(browser);
   let proxy, proxyPort, blockedUntil=0, proxyConnections=0;
   const udpRelay=opts['native-loss']?require('./udp-loss-relay').create():null;
@@ -322,6 +322,7 @@ async function main() {
         '--local-control','--local-control-port=0',`--local-control-discovery=${controlPath}`,
         `--diagnostics-out=${path.join(run,name+'-exit.json')}`],name,
         {LOCALAPPDATA:run,QT_PLUGIN_PATH:path.dirname(publisher),QT_QPA_PLATFORM_PLUGIN_PATH:path.join(path.dirname(publisher),'platforms'),
+          ...(opts['rejected-capture-trace']==='1'?{VERSUS_TRACE_REJECTED_CAPTURE:'1'}:{}),
           ...(opts['frame-trace']==='1'?{VERSUS_FRAME_TRACE:path.join(run,name+'-frames.csv'),
             ...(opts['obs-plugin-repo']?{VERSUS_FRAME_TRACE_PATTERN:'alpha-moving-edge'}:{})}:{})});
       let control,context,page,lossCdp,obsAlpha;
@@ -396,6 +397,11 @@ async function main() {
           result.identityRecording.coverage=result.identityRecording.receiver.frames/decoded;
           if(!decoded||result.identityRecording.coverage<.98||result.identityRecording.coverage>1.02)
             throw Error('Recording frame count does not cover the receiver decoding window');
+          const expectedFreshFps=Math.min(fps,result.identityRecording.source.changesPerSecond);
+          const freshRatio=result.identityRecording.receiver.changesPerSecond/expectedFreshFps;
+          result.freshFrameDelivery={expectedFreshFps,ratio:freshRatio,passed:freshRatio>=.95};
+          if(opts['require-fresh-frames']==='1'&&!result.freshFrameDelivery.passed)
+            throw Error('Distinct source-frame delivery fell below 95%: '+JSON.stringify(result.freshFrameDelivery));
         }
         if(opts['color-check']==='1') {
           result.colors=await colorProbe(page);

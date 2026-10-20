@@ -26,11 +26,15 @@ struct EncodedAudioPacket {
     int64_t pts = 0;
     uint32_t sampleRate = 48000;
     uint16_t channels = 2;
+    bool pcm = false;
 };
 
 struct PeerConfig {
     std::vector<IceServerConfig> iceServers;
     IceMode iceMode = IceMode::All;
+    // WHIP may need an offer to discover TURN credentials in the POST response.
+    // The transport still enforces Relay policy; no direct pair is permitted.
+    bool allowRelayDiscovery = false;
     TurnRegistryProvenance turnRegistry;
     enum class VideoCodec {
         H264,
@@ -43,6 +47,13 @@ struct PeerConfig {
     bool enableDataChannel = true;
     bool initialVideo = false;
     bool initialAudio = false;
+    int audioChannels = 2;
+    bool pcmAudio = false;
+    bool audioRed = false;
+    // Native WHIP only; VDO.Ninja retains its existing transport policy.
+    int videoBitrateKbps = 0;
+    int recoveryHistoryMs = 1500;
+    int playoutDelayMs = 500;
     bool initialAlpha = false;
     // Keep an inactive alpha m-line before data until the receiver opts in.
     bool reserveAlphaTrack = false;
@@ -83,6 +94,15 @@ enum class SelectedIcePath {
 
 const char *selectedIcePathName(SelectedIcePath path);
 
+struct ReceiverFeedbackStatus {
+    int64_t ageMs = -1;
+    int64_t timeoutMs = 0;
+    uint64_t reports = 0;
+    int videoPlayoutMs = 0;
+    bool videoNack = false, videoPli = false, videoRtx = false, audioRed = false;
+    uint64_t retransmitted = 0, repairMisses = 0;
+};
+
 struct MediaPlanChange {
     bool changed = false;
     bool videoAdded = false;
@@ -119,6 +139,9 @@ class WebRtcClient {
 
     bool setRemoteDescription(const std::string &sdp, const std::string &type);
     std::string createOffer();
+    // WHIP can post a complete offer after gathering, without trickle PATCHes.
+    bool iceGatheringComplete() const;
+    std::string localDescriptionWithCandidates() const;
     std::string createAnswer(const std::string &offer);
     bool addRemoteCandidate(const std::string &candidate, const std::string &mid, int mlineIndex);
 
@@ -202,7 +225,7 @@ class WebRtcClient {
 
     bool sendVideo(const EncodedVideoPacket &packet);
     bool sendAlphaVideo(const EncodedVideoPacket &packet);
-    bool sendAudio(const EncodedAudioPacket &packet);
+    bool sendAudio(const EncodedAudioPacket &packet, size_t *payloadBytesSent = nullptr);
     bool sendDataMessage(const std::string &message);
     bool isDataChannelOpen() const;
     ConnectionState connectionState() const;
@@ -226,9 +249,11 @@ class WebRtcClient {
     // microsecond RTT to whole milliseconds and also zeroes the field when no
     // primary destination exists. See round_trip_time_policy.h.
     std::optional<int> roundTripTimeMs() const;
+    ReceiverFeedbackStatus receiverFeedback() const;
 
   private:
     friend class WebRtcClientTestAccess;
+    void configureAudioFromDescription(const std::string &sdp);
 
     void setConcurrencyTestHooks(std::function<void(uint64_t)> beforeVideoSend,
                                  std::function<void(uint64_t)> beforeCallbackAdmission,

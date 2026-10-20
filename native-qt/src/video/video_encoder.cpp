@@ -52,6 +52,7 @@ extern "C" {
 #include <codecapi.h>
 #include <mferror.h>
 #include <d3d11.h>
+#include <dxgi1_2.h>
 #include <strmif.h>  // For ICodecAPI
 #include <wrl/client.h>
 
@@ -59,6 +60,7 @@ extern "C" {
 #pragma comment(lib, "mfuuid.lib")
 #pragma comment(lib, "mf.lib")
 #pragma comment(lib, "d3d11.lib")
+#pragma comment(lib, "dxgi.lib")
 #endif
 #endif
 
@@ -1893,11 +1895,13 @@ class VideoEncoder::Impl {
         lastEncodeFailureKind_.store(EncodeFailureKind::None, std::memory_order_relaxed);
         activeCodec_.store(VideoCodec::H264, std::memory_order_relaxed);
 
-        // Use the bundled QSV pipeline for explicit Intel selection: the Intel
-        // asynchronous MFT can fail warmup in this synchronous MF pipeline.
+        // Use the vendor FFmpeg pipeline for explicit Intel/AMD selection.
+        // The generic Windows H.264 MFT is not proof of a vendor encoder;
+        // AMD AMF is exposed by FFmpeg even when no AMD MFT is registered.
         const bool requireExternalFfmpeg =
             config_.forceFfmpegNvenc || config_.codec != VideoCodec::H264 ||
-            (config_.explicitEncoderSelection && config_.preferredHardware == HardwareEncoder::QuickSync);
+            (config_.explicitEncoderSelection &&
+             (config_.preferredHardware == HardwareEncoder::QuickSync || config_.preferredHardware == HardwareEncoder::AMF));
         if (requireExternalFfmpeg && initializeExternalFfmpegNvenc()) {
             initialized_ = true;
             usingHardware_ = externalUsingHardware_;
@@ -1943,7 +1947,14 @@ class VideoEncoder::Impl {
         mfStarted_ = true;
 
         const auto candidates = orderedEncoderCandidates();
+        bool autoAmfAttempted = false;
+        const auto tryAutoAmf = [&]() {
+            if (autoAmfAttempted) return false;
+            autoAmfAttempted = true;
+            return initializeAutoAmfFallback(prepareHandover);
+        };
         if (candidates.empty()) {
+            if (tryAutoAmf()) return true;
             spdlog::error("[VideoEncoder] No H264 encoder found");
             shutdownMf();
             releaseCom();
@@ -1952,6 +1963,9 @@ class VideoEncoder::Impl {
 
         HRESULT lastHr = E_FAIL;
         for (const auto &candidate : candidates) {
+            // AMD drivers can provide AMF without registering a hardware MFT.
+            // Preserve working MFTs, but try AMF before spending CPU in software.
+            if (!candidate.hardware && tryAutoAmf()) return true;
             resetCurrentTransform();
             shutdownCurrentActivation();
             spdlog::info("[VideoEncoder] Trying {} encoder: {}",
@@ -2066,6 +2080,7 @@ class VideoEncoder::Impl {
             lastHr = E_FAIL;
         }
 
+        if (tryAutoAmf()) return true;
         spdlog::error("[VideoEncoder] Failed to initialize any encoder candidate (last hr=0x{:08x})",
                       static_cast<unsigned>(lastHr));
         resetCurrentTransform();
@@ -2075,6 +2090,55 @@ class VideoEncoder::Impl {
         activeCodec_.store(VideoCodec::H264, std::memory_order_relaxed);
         shutdownMf();
         releaseCom();
+        return false;
+    }
+
+    bool initializeAutoAmfFallback(bool prepareHandover) {
+        if (prepareHandover || config_.explicitEncoderSelection ||
+            config_.preferredHardware == HardwareEncoder::None ||
+            config_.codec != VideoCodec::H264) return false;
+
+        // Avoid probing missing vendor runtimes on non-AMD computers. Enumerate
+        // every physical adapter: AMD need not own the primary display.
+        ComPtr<IDXGIFactory1> factory;
+        if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(factory.GetAddressOf())))) return false;
+        bool hasAmd = false;
+        for (UINT index = 0; ; ++index) {
+            ComPtr<IDXGIAdapter1> adapter;
+            if (FAILED(factory->EnumAdapters1(index, adapter.GetAddressOf()))) break;
+            DXGI_ADAPTER_DESC1 description{};
+            if (SUCCEEDED(adapter->GetDesc1(&description)) && description.VendorId == 0x1002 &&
+                !(description.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) {
+                hasAmd = true;
+                break;
+            }
+        }
+        if (!hasAmd) return false;
+
+        resetCurrentTransform();
+        shutdownCurrentActivation();
+        const auto previousHardware = config_.preferredHardware;
+        config_.preferredHardware = HardwareEncoder::AMF;
+        spdlog::info("[VideoEncoder] Auto: no usable hardware MFT; trying AMD AMF before software");
+        if (initializeExternalFfmpegNvenc()) {
+            initialized_ = true;
+            usingHardware_ = externalUsingHardware_;
+            setActiveEncoderName(externalEncoderName_);
+            activeCodec_.store(config_.codec, std::memory_order_relaxed);
+            // Retain AMD in the backend configuration through the fresh-process
+            // reset, bitrate changes and restarts. The public request stays Auto.
+            if (runWarmupProbeAndPrepareLivePipeline()) {
+                frameCount_ = 0;
+                spdlog::info("[VideoEncoder] Auto selected hardware encoder: {}", activeEncoderName());
+                return true;
+            }
+        }
+        shutdownExternalFfmpegNvenc();
+        initialized_ = false;
+        usingHardware_ = false;
+        setActiveEncoderName("");
+        config_.preferredHardware = previousHardware;
+        spdlog::warn("[VideoEncoder] AMD AMF unavailable or unhealthy; Auto will continue with software");
         return false;
     }
 
@@ -2677,9 +2741,8 @@ class VideoEncoder::Impl {
             ? std::max(1, std::min(std::max(1, config_.gopSize), frameRate))
             : std::max(1, config_.gopSize);
         const int bFrames = std::max(0, config_.bFrames);
-        // The VBV buffer depth is twice maxrate and is derived inside
-        // buildExternalFfmpegArgs from the maxrate chosen here; see
-        // externalFfmpegBufferSizeKbps.
+        const int bufferSize = std::max(maxBitrate, bitrate) * 2;
+        const auto softwareWorkers = std::clamp(std::thread::hardware_concurrency() / 2, 1u, 4u);
 
         std::string encoderName;
         auto chooseEncoder = [&](const char *nvenc,
@@ -2744,25 +2807,273 @@ class VideoEncoder::Impl {
             externalInputIsNv12_ = false;
             externalInputIsGray_ = true;
         }
-        detail::ExternalFfmpegArgsRequest argsRequest;
-        argsRequest.codec = config_.codec;
-        argsRequest.enableAlpha = config_.enableAlpha;
-        argsRequest.lowLatency = config_.lowLatency;
-        argsRequest.requireEveryFrameKeyframe = config_.requireEveryFrameKeyframe;
-        argsRequest.width = width;
-        argsRequest.height = height;
-        argsRequest.frameRate = frameRate;
-        argsRequest.bitrateKbps = bitrate;
-        argsRequest.maxBitrateKbps = maxBitrate;
-        argsRequest.gop = gop;
-        argsRequest.bFrames = bFrames;
-        argsRequest.handoverPrimingFrames = handoverPrimingFrames_;
-        argsRequest.encoderName = encoderName;
-        argsRequest.inputIsNv12 = externalInputIsNv12_;
-        argsRequest.inputIsGray = externalInputIsGray_;
-        argsRequest.hardwareEncoder = externalUsingHardware_;
-        argsRequest.customOptions = splitCommandArgs(config_.ffmpegOptions);
-        std::vector<std::string> args = detail::buildExternalFfmpegArgs(argsRequest);
+        const char *inputPixelFormat = externalInputIsGray_ ? "gray" : (externalInputIsNv12_ ? "nv12" : "bgra");
+        const auto extraArgs = splitCommandArgs(config_.ffmpegOptions);
+        const bool customVideoPipeline = std::any_of(extraArgs.begin(), extraArgs.end(), [](const std::string &arg) {
+            const auto option = detail::normalizeFfmpegOption(arg);
+            return option.valid && (option.name == "vf" || option.name == "filter" ||
+                option.name == "filter_complex" || option.name == "filter_complex_script" ||
+                option.name == "filter_script" || option.name == "init_hw_device" ||
+                option.name == "filter_hw_device" || option.name == "pix_fmt" ||
+                option.name == "c" || option.name == "codec" || option.name == "vcodec");
+        });
+        const bool qsvHardwareUpload = encoderName == "h264_qsv" && !customVideoPipeline;
+
+        std::vector<std::string> args = {
+            "-hide_banner",
+            "-loglevel", "error",
+            "-nostats",
+            "-filter_threads", "1",
+            // Keep the frame consumed by rawvideo stream analysis. nobuffer
+            // discards it, delaying startup until a second input arrives and
+            // shifting the FIFO input-PTS/output-packet association by a frame.
+            "-f", "rawvideo",
+            "-pix_fmt", inputPixelFormat,
+            "-video_size", std::to_string(width) + "x" + std::to_string(height),
+            "-framerate", std::to_string(frameRate),
+            "-i", "-",
+            "-an",
+            "-c:v", encoderName,
+            "-b:v", std::to_string(bitrate) + "k",
+            "-maxrate", std::to_string(maxBitrate) + "k",
+            "-bufsize", std::to_string(bufferSize) + "k",
+        };
+        // Match the Constrained Baseline RTP offer and the native MF path.
+        // Advanced options may override this for a receiver known to accept High.
+        if (config_.codec == VideoCodec::H264) {
+            args.insert(args.end(), {"-profile:v",
+                encoderName == "h264_amf" ? "constrained_baseline" : "baseline"});
+        }
+        if (qsvHardwareUpload) {
+            // Pool raw decoder input before hardware upload. Direct raw-frame
+            // upload still grows driver memory on affected Intel drivers; a
+            // software copy alone does not replace hardware surface allocation.
+            // A dynamic upload pool uses individual textures: fixed render-target
+            // texture arrays fail creation on these same devices (E_INVALIDARG).
+            args.insert(args.begin(), {"-init_hw_device", "d3d11va=gcIntel:,vendor_id=0x8086",
+                                      "-init_hw_device", "qsv=gcQsv@gcIntel",
+                                      "-filter_hw_device", "gcQsv"});
+            args.insert(args.end(), {"-vf",
+                "copy,setparams=range=limited:color_primaries=bt709:color_trc=iec61966-2-1:colorspace=smpte170m,hwupload"});
+            spdlog::info("[FFmpegEncoder] QSV H.264 uses dynamic D3D11 hardware upload");
+        }
+        // VP9 uses -g 1 (all-keyframes) for sync-safe streaming; other codecs use GOP-based keyframes.
+        if (config_.codec != VideoCodec::VP9) {
+            args.push_back("-g");
+            args.push_back(std::to_string(gop));
+            args.push_back("-force_key_frames");
+            // The first post-preparation input must start a new prediction
+            // chain. Preparation frames are never sent to a receiver.
+            if (encoderName == "h264_amf") {
+                // AMF's periodic I frames are not necessarily IDRs. External
+                // encoders cannot service PLI without restarting the process,
+                // so force independently decodable frames at the requested
+                // GOP interval (at most one second in low-latency mode).
+                args.push_back(std::string(handoverPrimingFrames_ > 0
+                    ? "expr:eq(n,8)+eq(mod(n," : "expr:eq(mod(n,") +
+                    std::to_string(gop) + "),0)");
+            } else {
+                args.push_back(handoverPrimingFrames_ > 0
+                    ? "expr:eq(n,8)+gte(t,n_forced*2.5)"
+                    : "expr:gte(t,n_forced*2.5)");
+            }
+        }
+        if (encoderName.find("_nvenc") != std::string::npos) {
+            args.push_back("-preset");
+            // The legacy llhq alias is not exposed by newer AV1 NVENC builds.
+            // p4 plus the low-latency tune is the supported cross-codec equivalent.
+            args.push_back("p4");
+            args.insert(args.end(), {"-multipass", "disabled", "-spatial-aq", "0", "-temporal-aq", "0"});
+            args.push_back("-tune");
+            args.push_back("ll");
+            args.push_back("-zerolatency");
+            args.push_back("1");
+            // zeroReorderDelay does not disable FFmpeg's separate asynchronous
+            // output queue. Avoid holding extra frames in low-latency H.264.
+            if (config_.codec == VideoCodec::H264 && config_.lowLatency && bFrames == 0) {
+                args.insert(args.end(), {"-delay", "0"});
+            }
+            args.push_back("-rc");
+            args.push_back("cbr");
+            args.push_back("-strict_gop");
+            args.push_back("1");
+            args.push_back("-rc-lookahead");
+            args.push_back("0");
+            args.push_back("-bf");
+            args.push_back(std::to_string(bFrames));
+            if (config_.codec == VideoCodec::H264 || config_.codec == VideoCodec::H265) {
+                args.push_back("-forced-idr");
+                args.push_back("1");
+                args.push_back("-aud");
+                args.push_back("1");
+            }
+        } else if (encoderName.find("_qsv") != std::string::npos) {
+            // Raw elementary output is correlated with input PTS in FIFO order.
+            // QSV permits B frames by default; reordering breaks that mapping.
+            args.insert(args.end(), {"-preset", "veryfast", "-bf", "0", "-async_depth", "1"});
+            if (config_.codec == VideoCodec::H264) {
+                args.insert(args.end(), {"-look_ahead", "0"});
+            }
+            if (config_.codec == VideoCodec::H264 || config_.codec == VideoCodec::H265) {
+                args.insert(args.end(), {"-forced_idr", "1"});
+            }
+        } else if (encoderName.find("_amf") != std::string::npos) {
+            // Elementary packets are matched to input timestamps in FIFO order.
+            // AMF's transcoding defaults can reorder/delay frames and ordinary
+            // forced I frames do not reset a receiver's prediction chain.
+            args.insert(args.end(), {"-usage", "lowlatency", "-quality", "balanced",
+                "-rc", "cbr", "-enforce_hrd", "1", "-async_depth", "1"});
+            if (config_.codec == VideoCodec::H264) {
+                args.insert(args.end(), {"-bf", "0", "-forced_idr", "1", "-aud", "1",
+                    "-header_spacing", "1"});
+            } else if (config_.codec == VideoCodec::H265) {
+                args.insert(args.end(), {"-forced_idr", "1", "-aud", "1",
+                    "-header_insertion_mode", "idr"});
+            }
+        } else if (encoderName == "libx264") {
+            args.insert(args.end(), {"-threads", std::to_string(softwareWorkers), "-bf", "0"});
+            args.push_back("-preset");
+            args.push_back("veryfast");
+            args.push_back("-tune");
+            args.push_back("zerolatency");
+        } else if (encoderName == "libx265") {
+            args.insert(args.end(), {"-x265-params", "pools=" + std::to_string(softwareWorkers) +
+                ":frame-threads=1:bframes=0:rc-lookahead=0"});
+            args.push_back("-preset");
+            args.push_back("veryfast");
+            args.push_back("-tune");
+            args.push_back("zerolatency");
+        } else if (encoderName == "libaom-av1") {
+            args.insert(args.end(), {"-usage", "realtime", "-threads", std::to_string(softwareWorkers)});
+            args.push_back("-cpu-used");
+            args.push_back("8");
+            args.push_back("-row-mt");
+            args.push_back("1");
+            args.push_back("-lag-in-frames");
+            args.push_back("0");
+        } else if (encoderName == "libvpx-vp9") {
+            // Real-time low-latency VP9 settings.
+            // Use all-keyframes so viewers can recover without relying on RTCP PLI handling.
+            // Match minrate to bitrate and maxrate to select libvpx CBR.
+            const int vp9Threads = recommendedRealtimeVp9Threads(width, height);
+            spdlog::info("[FFmpegEncoder] libvpx-vp9 realtime threads={} row-mt=1 tile-columns=2 tile-rows=1 frame-parallel=1",
+                         vp9Threads);
+            args.push_back("-deadline");
+            args.push_back("realtime");
+            args.push_back("-cpu-used");
+            args.push_back("8");
+            args.push_back("-threads");
+            args.push_back(std::to_string(vp9Threads));
+            args.push_back("-lag-in-frames");
+            args.push_back("0");
+            args.push_back("-row-mt");
+            args.push_back("1");
+            args.push_back("-tile-columns");
+            args.push_back("2");
+            args.push_back("-tile-rows");
+            args.push_back("1");
+            args.push_back("-frame-parallel");
+            args.push_back("1");
+            if (!config_.requireEveryFrameKeyframe) {
+                // Ordinary VP9 keeps the historical all-keyframe default, but
+                // advanced users may override it below. Protected alpha mode
+                // appends its non-overrideable contract after custom options.
+                args.push_back("-g");
+                args.push_back("1");
+                args.push_back("-keyint_min");
+                args.push_back("1");
+            }
+            args.push_back("-minrate");
+            args.push_back(std::to_string(bitrate) + "k");
+            // Every default VP9 frame is intra. libvpx's keyframe boost must
+            // not repeatedly exceed the average per-frame CBR budget. This
+            // limits the frame target, not the exact encoded packet size.
+            args.push_back("-max-intra-rate");
+            args.push_back("100");
+            if (config_.requireEveryFrameKeyframe) {
+                // libvpx's cold-start CBR quantizer can shift even a solid color
+                // by 13 channel levels before its rate control settles. Bound
+                // that loss for synchronized color/alpha tracks without adding
+                // buffered frames or weakening the existing intra-rate budget.
+                args.push_back("-qmax");
+                args.push_back("56");
+            }
+        }
+
+        if (config_.codec == VideoCodec::AV1) {
+            if (config_.enableAlpha && !externalUsingHardware_) {
+                args.push_back("-pix_fmt");
+                args.push_back("yuva420p");
+            } else {
+                if (config_.enableAlpha && externalUsingHardware_) {
+                    spdlog::warn("[FFmpegEncoder] Alpha workflow requested but AV1 hardware encoders do not preserve alpha");
+                }
+                args.push_back("-pix_fmt");
+                args.push_back("yuv420p");
+            }
+        } else if (config_.codec == VideoCodec::VP9) {
+            args.push_back("-pix_fmt");
+            args.push_back("yuv420p");
+            if (config_.enableAlpha) {
+                // Alpha encoder: full color range so Y=0 maps to transparent and Y=255 to opaque.
+                // FFmpeg expects the CLI token "pc" here rather than "full".
+                args.push_back("-color_range");
+                args.push_back("pc");
+            }
+        } else {
+            args.push_back("-pix_fmt");
+            args.push_back(qsvHardwareUpload ? "qsv" : "nv12");
+        }
+
+        if (externalInputIsNv12_) {
+            // convertBGRAtoNV12 produces limited-range BT.601 from SDR sRGB.
+            // Untagged HD streams may be decoded as BT.709, shifting colors.
+            args.insert(args.end(), {"-colorspace", "smpte170m",
+                                     "-color_primaries", "bt709",
+                                     "-color_trc", "iec61966-2-1",
+                                     "-color_range", "tv"});
+        }
+
+        if (config_.codec == VideoCodec::VP9 && config_.requireEveryFrameKeyframe) {
+            auto protectedOptions = detail::appendProtectedVp9Options(
+                std::move(args),
+                extraArgs);
+            args = std::move(protectedOptions.args);
+            for (const auto &rejected : protectedOptions.rejectedOptions) {
+                spdlog::warn(
+                    "[FFmpegEncoder] Ignoring VP9 option '{}' because dual-track alpha requires libvpx-vp9, zero lag, and every frame to be a keyframe",
+                    rejected);
+            }
+        } else {
+            args.insert(args.end(), extraArgs.begin(), extraArgs.end());
+        }
+        if (config_.codec == VideoCodec::H264) {
+            args.push_back("-bsf:v");
+            // AMF emits its live SPS/PPS after the AUD (-header_spacing 1).
+            // Its initialization extradata can have different VUI metadata.
+            // dump_extra prepends that stale SPS before the AUD, attaching it
+            // to the preceding access unit in our pipe parser. External
+            // outputs then reconnect on every GOP as the SPS alternates.
+            args.push_back(encoderName == "h264_amf"
+                ? "h264_metadata=aud=insert"
+                : "h264_metadata=aud=insert,dump_extra=freq=keyframe");
+            args.push_back("-f");
+            args.push_back("h264");
+        } else if (config_.codec == VideoCodec::H265) {
+            // AMF already inserts AUDs via -aud 1. Some AMD drivers expose
+            // extradata without a VPS, which makes hevc_metadata abort before
+            // the first packet even though the in-band VPS/SPS/PPS are valid.
+            if (encoderName != "hevc_amf") {
+                args.push_back("-bsf:v");
+                args.push_back("hevc_metadata=aud=insert");
+            }
+            args.push_back("-f");
+            args.push_back("hevc");
+        } else if (config_.codec == VideoCodec::AV1 || config_.codec == VideoCodec::VP9) {
+            args.push_back("-f");
+            args.push_back("ivf");
+        }
+        args.push_back("-");
 
         std::wstring command = quoteCommandArg(externalFfmpegPath_.wstring());
         for (const auto &arg : args) {
@@ -3913,9 +4224,16 @@ class VideoEncoder::Impl {
         // therefore zero - do not wait - but the parse below still has to run:
         // it is what crosses the prepared handover boundary, and while
         // handoverFirstLivePacket_ is true it is the ONLY parse, because the
-        // wait loop's body never executes. Preparation has already proved this
-        // process healthy: waiting here only delays admission of that next
-        // fresh input.
+        // wait loop's body never executes.
+        // Hardware encoding and pipe IO already run asynchronously. Once the
+        // pipeline is producing packets, waiting here for a later access unit
+        // can hold up the very next input it needs and exceed a 60 fps slot.
+        // Keep the bounded input/PTS queues intact; collect ready output now
+        // and let the output pacer admit the next frame on time.
+        // Length-delimited IVF output does not need a following frame boundary;
+        // retain its existing wait to avoid adding a frame of delivery latency.
+        if (externalUsingHardware_ && config_.lowLatency && externalOutputFormat_ == ExternalOutputFormat::AnnexB &&
+            externalFirstPacketLogged_ && !externalWarmupInProgress_) waitBudgetMs = 0;
         if (handoverFirstLivePacket_) waitBudgetMs = 0;
         // No previous identity means no Annex-B access unit can be completed by
         // this call, so there is nothing to wait for: the target identity cannot
@@ -4163,9 +4481,9 @@ class VideoEncoder::Impl {
         type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
         setCommonFrameAttributes(type);
         type->SetUINT32(MF_MT_AVG_BITRATE, static_cast<UINT32>(std::max(1, config_.bitrate) * 1000));
-        if (!usingHardware_) {
-            type->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Base);
-        }
+        // Match the Baseline RTP offer on hardware as well as software. Leaving
+        // the hardware media type untouched allowed an MFT to emit Main.
+        type->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Base);
     }
 
     void configureInputType(IMFMediaType *type, const GUID &subtype) {
@@ -4360,9 +4678,18 @@ class VideoEncoder::Impl {
         }
 
         codecApi_ = codecApi;
-        const ULONG gopSize = static_cast<ULONG>(std::max(1, config_.gopSize));
+        const ULONG gopSize = static_cast<ULONG>(config_.lowLatency
+            ? std::max(1, std::min(config_.gopSize, config_.frameRate))
+            : std::max(1, config_.gopSize));
         if (!setCodecApiUi4(CODECAPI_AVEncMPVGOPSize, gopSize)) {
             spdlog::warn("[VideoEncoder] Failed to set GOP size");
+        }
+
+        // The native path must request the same no-reordering contract as
+        // FFmpeg. Older MFTs may expose only AVLowLatencyMode/Baseline.
+        if (!setCodecApiUi4(CODECAPI_AVEncMPVDefaultBPictureCount,
+                           static_cast<ULONG>(std::max(0, config_.bFrames)))) {
+            spdlog::debug("[VideoEncoder] Explicit B-picture count unsupported");
         }
 
         VARIANT lowLatency;
@@ -4373,6 +4700,27 @@ class VideoEncoder::Impl {
         VariantClear(&lowLatency);
         if (FAILED(hr)) {
             spdlog::debug("[VideoEncoder] AVLowLatencyMode unsupported hr=0x{:08x}", static_cast<unsigned>(hr));
+        }
+
+        // An average target alone leaves the Windows encoder in unconstrained
+        // VBR. Select CBR explicitly so motion cannot spend an unbounded burst.
+        if (!setCodecApiUi4(CODECAPI_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_CBR)) {
+            spdlog::warn("[VideoEncoder] Encoder does not accept CBR rate control");
+        }
+        // A one-second reservoir accommodates keyframes; this is not a network
+        // pacer and transport/audio overhead is additional to the video target.
+        setCodecApiUi4(CODECAPI_AVEncCommonBufferSize,
+                       static_cast<ULONG>(std::max(1, config_.bitrate) * 1000 / 8));
+        if (!usingHardware_) {
+            // Favor the game over exhaustive motion search. MF uses a numeric
+            // complexity control, not x264 presets. Keep slice workers bounded
+            // on high-core-count hosts, and leave capacity on smaller machines.
+            const unsigned cores = std::max(1u, std::thread::hardware_concurrency());
+            const ULONG workers = std::clamp(cores / 2, 1u, 4u);
+            const bool speedSet = setCodecApiUi4(CODECAPI_AVEncCommonQualityVsSpeed, 0);
+            const bool threadsSet = setCodecApiUi4(CODECAPI_AVEncNumWorkerThreads, workers);
+            spdlog::info("[VideoEncoder] Software realtime complexity=0 accepted={} workers={} accepted={}",
+                         speedSet, workers, threadsSet);
         }
 
         setCodecApiUi4(CODECAPI_AVEncCommonMeanBitRate, static_cast<ULONG>(std::max(1, config_.bitrate) * 1000));

@@ -91,6 +91,14 @@ int64_t steadyNowMs() {
         .count();
 }
 
+float currentAudioMeter(const std::atomic<float> &level, const std::atomic<int64_t> &lastChunk) {
+    const auto last = lastChunk.load(std::memory_order_relaxed);
+    // A dead device does not deliver zero-valued samples. Expire its last
+    // reading so the UI/API never present a frozen meter as live audio.
+    return last > 0 && steadyNowMs() - last <= kPrimaryAudioActiveWindowMs
+        ? level.load(std::memory_order_relaxed) : 0.0f;
+}
+
 struct PeerCallbackSchedule {
     GenerationTaggedPeerOperationExecutor::Priority priority =
         GenerationTaggedPeerOperationExecutor::Priority::Ordinary;
@@ -864,6 +872,8 @@ bool VersusApp::startCapture(VideoSourceMode mode, const std::string &sourceId) 
     additionalAudioLevelRms_.store(0.0f, std::memory_order_relaxed);
     additionalAudioPeak_.store(0.0f, std::memory_order_relaxed);
     lastPrimaryAudioChunkMs_.store(0, std::memory_order_relaxed);
+    lastAdditionalAudioChunkMs_.store(0, std::memory_order_relaxed);
+    lastMixedAudioChunkMs_.store(0, std::memory_order_relaxed);
     videoBytesSent_.store(0, std::memory_order_relaxed);
     audioBytesSent_.store(0, std::memory_order_relaxed);
     videoFramesCaptured_.store(0, std::memory_order_relaxed);
@@ -921,7 +931,7 @@ bool VersusApp::startCapture(VideoSourceMode mode, const std::string &sourceId) 
     }
     {
         std::lock_guard<std::mutex> lock(latestVideoFrameMutex_);
-        pendingVideoFrame_.reset();
+        pendingVideoFrames_.clear();
         cachedVideoFrame_.reset();
     }
     const auto frameCallback = [this](video::CapturedFrame frame) {
@@ -929,8 +939,8 @@ bool VersusApp::startCapture(VideoSourceMode mode, const std::string &sourceId) 
     };
     windowCapture_.setFrameCallback(frameCallback);
     windowCapture_.setFrameAdmissionCallback([this]() {
-        // Capture is rate-limited before readback and handleVideoFrame replaces
-        // a single pending image. Keep the latest image even while encoding;
+        // Capture is rate-limited before readback and handleVideoFrame retains
+        // at most two pending images. Keep fresh images even while encoding;
         // rejecting it based on output-thread phase lowers motion cadence.
         return !live_.load(std::memory_order_acquire) ||
             encodeThreadRunning_.load(std::memory_order_acquire);
@@ -1025,10 +1035,13 @@ bool VersusApp::startCapture(VideoSourceMode mode, const std::string &sourceId) 
         config = videoConfig_;
     }
     if (config.width == 0 || config.height == 0) {
-        config.width = 1920;
-        config.height = 1080;
-        config.frameRate = 60;
-        config.bitrate = 12000;
+        config.width = defaults::VideoWidth;
+        config.height = defaults::VideoHeight;
+        config.frameRate = defaults::VideoFps;
+        config.bitrate = defaults::VideoBitrateKbps;
+        config.minBitrate = config.bitrate / 2;
+        config.maxBitrate = config.bitrate;
+        config.gopSize = config.frameRate;
     }
     const video::EncoderConfig requestedConfig = config;
     const bool alphaRequested = usesVp9AlphaTrack(requestedConfig);
@@ -1202,13 +1215,21 @@ bool VersusApp::startCapture(VideoSourceMode mode, const std::string &sourceId) 
         }
     }
 
-    audio::AudioEncoderConfig audioConfig;
-    audioConfig.sampleRate = 48000;
-    audioConfig.channels = 2;
-    audioConfig.bitrate = audioEncoderBitrateKbps_.load(std::memory_order_relaxed);
-    opusEncoder_.initialize(audioConfig);
-
-    capturing_ = true;
+    {
+        std::lock_guard<std::mutex> encodeLock(audioEncodeMutex_);
+        audio::AudioEncoderConfig audioConfig;
+        audioConfig.bitrate = configuredAudioBitrateKbps_.load(std::memory_order_relaxed);
+        audioConfig.outputChannels = audioOutputChannels_.load(std::memory_order_relaxed);
+        // Keep both RED copies below the MTU even at the highest Opus bitrate.
+        audioConfig.packetDurationMs = audioRed_.load(std::memory_order_relaxed) ? 5 : 10;
+        pcmEncoder_.reset(audioConfig.outputChannels);
+        if (!opusEncoder_.initialize(audioConfig)) {
+            spdlog::error("[App] Failed to initialize audio encoder");
+            return false;
+        }
+        audioEncoderBitrateKbps_.store(audioConfig.bitrate, std::memory_order_relaxed);
+        capturing_ = true;
+    }
     startEncodeThread();
     startVideoMaintenanceThread();
     startupRollback.armed = false;
@@ -1256,7 +1277,13 @@ void VersusApp::stopCapture() {
         additionalAudioSampleRate_ = 0;
         additionalAudioChannels_ = 0;
     }
-    opusEncoder_.shutdown();
+    {
+        std::lock_guard<std::mutex> encodeLock(audioEncodeMutex_);
+        opusEncoder_.shutdown();
+        capturing_ = false;
+        audioEncoderBitrateKbps_.store(
+            configuredAudioBitrateKbps_.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    }
     audioLevelRms_.store(0.0f, std::memory_order_relaxed);
     audioPeak_.store(0.0f, std::memory_order_relaxed);
     primaryAudioLevelRms_.store(0.0f, std::memory_order_relaxed);
@@ -1264,6 +1291,8 @@ void VersusApp::stopCapture() {
     additionalAudioLevelRms_.store(0.0f, std::memory_order_relaxed);
     additionalAudioPeak_.store(0.0f, std::memory_order_relaxed);
     lastPrimaryAudioChunkMs_.store(0, std::memory_order_relaxed);
+    lastAdditionalAudioChunkMs_.store(0, std::memory_order_relaxed);
+    lastMixedAudioChunkMs_.store(0, std::memory_order_relaxed);
     videoTrackActive_.store(false);
     pendingGlobalKeyframe_.store(false);
     captureBackendFailureNotified_.store(false, std::memory_order_relaxed);
@@ -1272,7 +1301,7 @@ void VersusApp::stopCapture() {
     capturing_ = false;
     {
         std::lock_guard<std::mutex> lock(latestVideoFrameMutex_);
-        pendingVideoFrame_.reset();
+        pendingVideoFrames_.clear();
         cachedVideoFrame_.reset();
     }
 }
@@ -1343,15 +1372,40 @@ void VersusApp::setIncludeMicrophone(bool enabled) {
     includeMicrophone_ = enabled;
 }
 
+void VersusApp::setMicrophoneMuted(bool muted) {
+    microphoneMuted_.store(muted, std::memory_order_relaxed);
+    if (muted) {
+        std::lock_guard<std::mutex> lock(additionalAudioMutex_);
+        additionalAudioBuffer_.clear();
+    }
+}
+
 void VersusApp::setMicrophoneDeviceId(const std::string &deviceId) {
     std::lock_guard<std::mutex> lock(lifecycleStateMutex_);
-    microphoneDeviceId_ = deviceId;
+    microphoneDeviceId_ = deviceId == "none" ? std::string() : deviceId;
+    if (deviceId == "none") {
+        includeMicrophone_ = false;
+        if (audioSourceMode_ == AudioSourceMode::DefaultMicrophone) audioSourceMode_ = AudioSourceMode::None;
+    }
 }
 
 void VersusApp::setAudioMixConfig(float primaryGain, float additionalGain, bool limiterEnabled) {
     primaryAudioGain_.store(std::clamp(primaryGain, 0.0f, 2.0f), std::memory_order_relaxed);
     additionalAudioGain_.store(std::clamp(additionalGain, 0.0f, 2.0f), std::memory_order_relaxed);
     audioLimiterEnabled_.store(limiterEnabled, std::memory_order_relaxed);
+}
+
+bool VersusApp::setAudioEncodingConfig(int bitrateKbps, int channels, bool pcm, bool red) {
+    std::lock_guard<std::mutex> encodeLock(audioEncodeMutex_);
+    if (capturing_ || bitrateKbps < 6 || bitrateKbps > 510 || (channels != 1 && channels != 2)) {
+        return false;
+    }
+    configuredAudioBitrateKbps_.store(bitrateKbps, std::memory_order_relaxed);
+    audioEncoderBitrateKbps_.store(bitrateKbps, std::memory_order_relaxed);
+    audioOutputChannels_.store(channels, std::memory_order_relaxed);
+    pcmAudio_.store(pcm, std::memory_order_relaxed);
+    audioRed_.store(red && !pcm, std::memory_order_relaxed);
+    return true;
 }
 
 bool VersusApp::goLive(const StartOptions &options) {
@@ -1411,6 +1465,36 @@ bool VersusApp::goLive(const StartOptions &options) {
 
     maxViewers_.store(std::max(0, options.maxViewers), std::memory_order_relaxed);
     remoteControlEnabled_.store(options.remoteControlEnabled, std::memory_order_relaxed);
+    if (options.output.protocol != output::Protocol::VdoNinja) {
+        const auto error = output::validateConfig(options.output);
+        const auto videoState = videoStateSnapshot();
+        if (!error.empty() || videoState.config.codec != video::VideoCodec::H264 || videoState.config.enableAlpha ||
+            pcmAudio_.load() || audioRed_.load()) {
+            emitRuntimeEvent(error.empty() ? "External outputs require H.264 video and Opus/AAC audio without alpha or RED." : error, true);
+            stopLive(); return false;
+        }
+        const auto lifecycle = lifecycleStateSnapshot();
+        output::MediaConfig media;
+        media.width = videoState.config.width; media.height = videoState.config.height; media.fps = videoState.config.frameRate;
+        media.videoBitrateKbps = videoState.config.bitrate;
+        media.audioChannels = audioOutputChannels_.load();
+        media.audioEnabled = lifecycle.audioSourceMode != AudioSourceMode::None || lifecycle.includeMicrophone;
+        media.iceMode = options.iceMode;
+        media.ffmpegPath = video::VideoEncoder::resolveFfmpegPath(videoState.config.ffmpegPath);
+        auto destination = std::make_shared<output::Session>(options.output, media, [this] {
+            pendingGlobalKeyframe_.store(true, std::memory_order_relaxed);
+        });
+        if (!destination->start()) {
+            emitRuntimeEvent(destination->status().message, true);
+            stopLive(); return false;
+        }
+        remoteControlEnabled_.store(false);
+        externalOutput_.store(std::move(destination));
+        live_ = true;
+        startVideoMaintenanceThread();
+        spdlog::info("[Output] Starting {}", output::destinationLabel(options.output));
+        return true;
+    }
     webrtc::ResolvedIceConfig resolvedIce;
     try {
         resolvedIce = webrtc::resolveIceConfig(options.iceMode);
@@ -1545,11 +1629,7 @@ bool VersusApp::goLive(const StartOptions &options) {
         return false;
     }
 
-    std::string viewUrl;
-    {
-        std::lock_guard<std::mutex> lock(signalingOpsMutex_);
-        viewUrl = signaling_.getViewUrl();
-    }
+    const std::string viewUrl = getShareLink();
     spdlog::info("[App] ========================================");
     spdlog::info("[App] VIEW URL: {}", redactPasswordQueryValue(viewUrl));
     spdlog::info("[App] ========================================");
@@ -1562,6 +1642,7 @@ bool VersusApp::goLive(const StartOptions &options) {
 
 void VersusApp::stopLive() {
     const bool wasLive = live_.exchange(false);
+    auto external = externalOutput_.exchange({});
     stopRequested_.store(true);
     cancelDuplicateOfferRechecks(true, "stop-live");
     reconnecting_.store(false);
@@ -1569,7 +1650,8 @@ void VersusApp::stopLive() {
     pendingGlobalKeyframe_.store(false);
     stopSignalingRecoveryThread();
     stopVideoMaintenanceThread();
-    if (wasLive) {
+    if (external) external->stop();
+    if (wasLive && !external) {
         std::lock_guard<std::mutex> lock(signalingOpsMutex_);
         signaling_.unpublish();
         signaling_.disconnect();
@@ -1579,8 +1661,25 @@ void VersusApp::stopLive() {
 }
 
 std::string VersusApp::getShareLink() const {
+    if (isExternalOutput()) return {};
     std::lock_guard<std::mutex> lock(signalingOpsMutex_);
-    return signaling_.getViewUrl();
+    std::string url = signaling_.getViewUrl();
+    if (!url.empty()) {
+        // Browser viewers otherwise default to mono. ab is the receiver's
+        // bitrate ceiling, allowing the full encoder range and live overrides;
+        // the publisher remains responsible for the actual selected bitrate.
+        url += audioOutputChannels_.load(std::memory_order_relaxed) == 1
+            ? "&stereo=0&ab=510"
+            : "&stereo=1&ab=510";
+        if (pcmAudio_.load(std::memory_order_relaxed)) url += "&audiocodec=pcm";
+        else if (audioRed_.load(std::memory_order_relaxed)) url += "&audiocodec=red";
+    }
+    return url;
+}
+
+output::Status VersusApp::getOutputStatus() const {
+    auto external = externalOutput_.load();
+    return external ? external->status() : output::Status{};
 }
 
 void VersusApp::onRuntimeEvent(RuntimeEventCallback cb) {
@@ -1635,27 +1734,27 @@ bool VersusApp::isHardwareVideoEncoder() const {
 }
 
 float VersusApp::getAudioLevelRms() const {
-    return audioLevelRms_.load(std::memory_order_relaxed);
+    return currentAudioMeter(audioLevelRms_, lastMixedAudioChunkMs_);
 }
 
 float VersusApp::getAudioPeak() const {
-    return audioPeak_.load(std::memory_order_relaxed);
+    return currentAudioMeter(audioPeak_, lastMixedAudioChunkMs_);
 }
 
 float VersusApp::getPrimaryAudioLevelRms() const {
-    return primaryAudioLevelRms_.load(std::memory_order_relaxed);
+    return currentAudioMeter(primaryAudioLevelRms_, lastPrimaryAudioChunkMs_);
 }
 
 float VersusApp::getPrimaryAudioPeak() const {
-    return primaryAudioPeak_.load(std::memory_order_relaxed);
+    return currentAudioMeter(primaryAudioPeak_, lastPrimaryAudioChunkMs_);
 }
 
 float VersusApp::getAdditionalAudioLevelRms() const {
-    return additionalAudioLevelRms_.load(std::memory_order_relaxed);
+    return currentAudioMeter(additionalAudioLevelRms_, lastAdditionalAudioChunkMs_);
 }
 
 float VersusApp::getAdditionalAudioPeak() const {
-    return additionalAudioPeak_.load(std::memory_order_relaxed);
+    return currentAudioMeter(additionalAudioPeak_, lastAdditionalAudioChunkMs_);
 }
 
 void VersusApp::resetMetricsWindow(int64_t nowMs) {
@@ -1797,6 +1896,11 @@ StreamMetrics VersusApp::buildStreamMetricsSnapshot(
     metrics.lqPeerCount = counts.lq;
     metrics.activeVideoPeers = counts.activeVideo;
     metrics.activeAudioPeers = counts.activeAudio;
+    if (auto external = externalOutput_.load()) {
+        const bool connected = external->status().state == output::State::Live;
+        metrics.peerCount = metrics.hqPeerCount = metrics.activeVideoPeers = connected ? 1 : 0;
+        metrics.activeAudioPeers = connected && external->wantsAudio() ? 1 : 0;
+    }
     metrics.videoFramesCaptured = videoFramesCaptured_.load(std::memory_order_relaxed);
     metrics.videoFramesSent = videoFrames;
     metrics.videoFramesDropped = droppedFrames;
@@ -2467,18 +2571,26 @@ std::string VersusApp::buildDiagnosticsJson() const {
     root["audio"] = {
         {"source_mode", audioSourceModeName(diagnosticsAudioSourceMode)},
         {"include_microphone", diagnosticsIncludeMicrophone},
+        {"microphone_muted", microphoneMuted_.load(std::memory_order_relaxed)},
         {"active_microphone_source", diagnosticsMicrophoneSource},
         {"configured_opus_bitrate_kbps", audioEncoderBitrateKbps_.load(std::memory_order_relaxed)},
+        {"preferred_opus_bitrate_kbps", configuredAudioBitrateKbps_.load(std::memory_order_relaxed)},
+        {"codec", pcmAudio_.load() ? "pcm" : "opus"},
+        {"sample_rate", pcmAudio_.load() && audioOutputChannels_.load() == 2 ? 32000 : 48000},
+        {"red_requested", audioRed_.load()},
+        {"output_channels", audioOutputChannels_.load(std::memory_order_relaxed)},
         {"primary_gain", primaryAudioGain_.load(std::memory_order_relaxed)},
         {"additional_gain", additionalAudioGain_.load(std::memory_order_relaxed)},
         {"limiter_enabled", audioLimiterEnabled_.load(std::memory_order_relaxed)},
-        {"level_rms", audioLevelRms_.load(std::memory_order_relaxed)},
-        {"peak", audioPeak_.load(std::memory_order_relaxed)},
-        {"primary_level_rms", primaryAudioLevelRms_.load(std::memory_order_relaxed)},
-        {"primary_peak", primaryAudioPeak_.load(std::memory_order_relaxed)},
-        {"additional_level_rms", additionalAudioLevelRms_.load(std::memory_order_relaxed)},
-        {"additional_peak", additionalAudioPeak_.load(std::memory_order_relaxed)},
+        {"level_rms", getAudioLevelRms()},
+        {"peak", getAudioPeak()},
+        {"primary_level_rms", getPrimaryAudioLevelRms()},
+        {"primary_peak", getPrimaryAudioPeak()},
+        {"additional_level_rms", getAdditionalAudioLevelRms()},
+        {"additional_peak", getAdditionalAudioPeak()},
         {"last_primary_audio_chunk_ms", lastPrimaryAudioChunkMs_.load(std::memory_order_relaxed)},
+        {"last_additional_audio_chunk_ms", lastAdditionalAudioChunkMs_.load(std::memory_order_relaxed)},
+        {"last_mixed_audio_chunk_ms", lastMixedAudioChunkMs_.load(std::memory_order_relaxed)},
         {"send_failures", audioSendFailures_.load(std::memory_order_relaxed)}
     };
     {
@@ -2716,6 +2828,26 @@ std::string VersusApp::buildDiagnosticsJson() const {
         root["peers"].push_back(std::move(item));
     }
 
+    if (auto external = externalOutput_.load()) {
+        const auto status = external->status();
+        const auto config = lifecycleStateSnapshot().startOptions.output;
+        const bool audioEnabled = diagnosticsAudioSourceMode != AudioSourceMode::None || diagnosticsIncludeMicrophone;
+        root["audio"]["codec"] = audioEnabled ? (external->usesPcmInput() ? "aac" : "opus") : "none";
+        root["output"] = {{"protocol", output::protocolName(config.protocol)},
+            {"destination", output::destinationLabel(config)}, {"state", static_cast<int>(status.state)},
+            {"message", status.message}, {"reconnects", status.reconnects}, {"queued_bytes", status.queuedBytes},
+            {"video_packets", status.videoPackets}, {"audio_packets", status.audioPackets},
+            {"video_input_bytes", status.videoBytes}, {"audio_input_bytes", status.audioBytes},
+            {"muxer_pid", status.processId},
+            {"ice_path", status.icePath}, {"receiver_reports", status.receiverReports},
+            {"receiver_report_age_ms", status.receiverReportAgeMs},
+            {"receiver_report_timeout_ms", status.receiverReportTimeoutMs},
+            {"video_nack", status.videoNack}, {"video_pli", status.videoPli},
+            {"video_playout_ms", status.videoPlayoutMs}, {"video_rtx", status.videoRtx},
+            {"retransmitted_packets", status.retransmitted}, {"repair_cache_misses", status.repairMisses},
+            {"audio_codec", audioEnabled ? (external->usesPcmInput() ? "AAC" : "Opus") : "none"},
+            {"configured_aac_bitrate_kbps", config.aacBitrateKbps}};
+    }
     return root.dump(2);
 }
 
@@ -2847,7 +2979,7 @@ void VersusApp::startAudioCapture(uint32_t selectedWindowProcessId) {
         std::lock_guard<std::mutex> lock(lifecycleStateMutex_);
         return activeMicrophoneSourceName_;
     };
-    setActiveMicrophoneSource(microphoneDeviceId.empty() ? "default-microphone" : "selected-microphone");
+    setActiveMicrophoneSource("none");
 
     const auto primaryCallback = [this](versus::audio::StreamChunk &&chunk) {
         handlePrimaryAudioChunk(std::move(chunk));
@@ -2863,7 +2995,7 @@ void VersusApp::startAudioCapture(uint32_t selectedWindowProcessId) {
         if (capture.sampleRate != 48000 || capture.channels != 2) {
             const std::string message =
                 "Audio source " + source + " is " + std::to_string(capture.sampleRate) + " Hz/" +
-                std::to_string(capture.channels) + " channel(s); converting to 48 kHz stereo for WebRTC.";
+                std::to_string(capture.channels) + " channel(s); converting to 48 kHz for mixing and Opus encoding.";
             spdlog::warn("[Audio] {}", message);
             if (capture.sampleRate > 96000 || capture.channels > 2) {
                 emitRuntimeEvent(message, false);
@@ -2886,25 +3018,32 @@ void VersusApp::startAudioCapture(uint32_t selectedWindowProcessId) {
 
     const auto startMicrophone = [&](const audio::WindowAudioCaptureCore::StreamCallback &callback,
                                      const char *role) {
+        // Gate the microphone before either primary or additional routing, so
+        // live mute also covers fallback-to-primary without muting game audio.
+        const auto gatedCallback = [this, callback](audio::StreamChunk &&chunk) {
+            if (microphoneMuted_.load(std::memory_order_relaxed))
+                std::fill(chunk.samples.begin(), chunk.samples.end(), 0.0f);
+            callback(std::move(chunk));
+        };
         const std::string requestedLabel = resolveMicrophoneLabel();
         audio::CaptureResult micResult;
         if (!microphoneDeviceId.empty()) {
-            micResult = microphoneAudioCapture_.StartInputDeviceStreamCapture(microphoneDeviceId, callback);
+            micResult = microphoneAudioCapture_.StartInputDeviceStreamCapture(microphoneDeviceId, gatedCallback);
             if (!micResult.success) {
-                spdlog::warn("[Audio] {} microphone capture device='{}' failed: {}; falling back to default input",
+                spdlog::warn("[Audio] {} microphone capture device='{}' failed: {}; selected input remains off",
                              role,
                              requestedLabel,
                              micResult.error.empty() ? "unknown error" : micResult.error);
-                emitRuntimeEvent("Selected microphone/input was unavailable; using Windows default microphone/input.", false);
-                setActiveMicrophoneSource("default-microphone");
-                micResult = microphoneAudioCapture_.StartDefaultEndpointStreamCapture(
-                    audio::DefaultAudioEndpoint::MultimediaInput, callback);
+                // A saved device disappearing is not consent to capture another
+                // microphone. Keep video and other audio running, but never
+                // substitute the Windows default for an explicit selection.
+                emitRuntimeEvent("Selected microphone/input is unavailable. Microphone audio is off; reconnect it or select another input.", false);
             } else {
                 setActiveMicrophoneSource(requestedLabel);
             }
         } else {
             micResult = microphoneAudioCapture_.StartDefaultEndpointStreamCapture(
-                audio::DefaultAudioEndpoint::MultimediaInput, callback);
+                audio::DefaultAudioEndpoint::MultimediaInput, gatedCallback);
             setActiveMicrophoneSource("default-microphone");
         }
 
@@ -2998,6 +3137,7 @@ void VersusApp::handleAdditionalAudioChunk(versus::audio::StreamChunk &&chunk) {
     }
     applyAudioGain(normalizedSamples, additionalAudioGain_.load(std::memory_order_relaxed));
     updateAudioLevelMeters(normalizedSamples, additionalAudioLevelRms_, additionalAudioPeak_);
+    lastAdditionalAudioChunkMs_.store(steadyNowMs(), std::memory_order_relaxed);
 
     std::vector<float> standaloneSamples;
     const int64_t lastPrimaryMs = lastPrimaryAudioChunkMs_.load(std::memory_order_relaxed);
@@ -3028,7 +3168,7 @@ void VersusApp::handleAdditionalAudioChunk(versus::audio::StreamChunk &&chunk) {
     }
 
     if (!standaloneSamples.empty()) {
-        encodeNormalizedAudio(standaloneSamples);
+        encodeNormalizedAudio(standaloneSamples, chunk.captureTime100ns);
     }
 }
 
@@ -3053,17 +3193,16 @@ void VersusApp::handlePrimaryAudioChunk(versus::audio::StreamChunk &&chunk) {
     if (!live_) {
         return;
     }
-    lastPrimaryAudioChunkMs_.store(steadyNowMs(), std::memory_order_relaxed);
-
     std::vector<float> normalizedSamples = audio::normalizeAudioForOpus(chunk, &primaryAudioResampler_);
     if (normalizedSamples.empty()) {
         return;
     }
     applyAudioGain(normalizedSamples, primaryAudioGain_.load(std::memory_order_relaxed));
     updateAudioLevelMeters(normalizedSamples, primaryAudioLevelRms_, primaryAudioPeak_);
+    lastPrimaryAudioChunkMs_.store(steadyNowMs(), std::memory_order_relaxed);
     mixAdditionalAudioInto(normalizedSamples, 48000, 2);
 
-    encodeNormalizedAudio(normalizedSamples);
+    encodeNormalizedAudio(normalizedSamples, chunk.captureTime100ns);
 }
 
 void VersusApp::applyAudioGain(std::vector<float> &samples, float gain) const {
@@ -3133,7 +3272,7 @@ void VersusApp::updateAudioLevelMeters(const std::vector<float> &samples,
     peakTarget.store(std::clamp(decayedPeak, 0.0f, 1.0f), std::memory_order_relaxed);
 }
 
-void VersusApp::encodeNormalizedAudio(std::vector<float> &normalizedSamples) {
+void VersusApp::encodeNormalizedAudio(std::vector<float> &normalizedSamples, int64_t captureTime100ns) {
     if (!live_ || normalizedSamples.empty()) {
         return;
     }
@@ -3144,13 +3283,27 @@ void VersusApp::encodeNormalizedAudio(std::vector<float> &normalizedSamples) {
 
     applyAudioLimiter(normalizedSamples);
     updateAudioLevelMeters(normalizedSamples, audioLevelRms_, audioPeak_);
+    lastMixedAudioChunkMs_.store(steadyNowMs(), std::memory_order_relaxed);
 
     constexpr uint32_t kOpusSampleRate = 48000;
     constexpr uint32_t kOpusChannels = 2;
     const size_t frames = normalizedSamples.size() / kOpusChannels;
     const int64_t chunkDuration100ns =
         static_cast<int64_t>(frames) * 10000000LL / static_cast<int64_t>(kOpusSampleRate);
-    const int64_t pts = audioPts100ns_.fetch_add(chunkDuration100ns);
+    // Anchor the sample clock to the capture clock, not stream startup or the
+    // time a queued packet happens to be sent. Keep device/callback jitter out
+    // of individual packets, but re-anchor after a real capture interruption.
+    if (captureTime100ns <= 0) {
+        captureTime100ns = outputFrameTimestamp100ns(std::chrono::steady_clock::now()) - chunkDuration100ns;
+    }
+    int64_t pts = audioPts100ns_.load();
+    if (!pts || std::abs(captureTime100ns - pts) > 500000) pts = captureTime100ns;
+    audioPts100ns_.store(pts + chunkDuration100ns);
+    if (auto external = externalOutput_.load(); external && external->usesPcmInput()) {
+        if (external->wantsAudio() && !external->sendPcm(normalizedSamples, pts))
+            audioSendFailures_.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
     if (!hasAnyActiveAudioTrack()) {
         return;
     }
@@ -3159,6 +3312,17 @@ void VersusApp::encodeNormalizedAudio(std::vector<float> &normalizedSamples) {
                         static_cast<int>(kOpusSampleRate),
                         static_cast<int>(kOpusChannels),
                         pts);
+    if (pcmAudio_.load(std::memory_order_relaxed)) {
+        pcmEncoder_.encode(normalizedSamples, pts, [this](const audio::EncodedAudioPacket &packet) {
+            webrtc::EncodedAudioPacket out;
+            out.data = packet.data;
+            out.pts = packet.pts;
+            out.sampleRate = packet.sampleRate;
+            out.channels = static_cast<uint16_t>(packet.channels);
+            out.pcm = true;
+            sendAudioPacketToPeers(out);
+        });
+    }
 }
 
 void VersusApp::setupCallbacks() {
@@ -3741,6 +3905,9 @@ void VersusApp::setupSignalingCallbacks() {
         // Audio follows the local source: a reserved audio section is sticky
         // once negotiated, so a silent publisher must not reserve one.
         applyInitialMediaSectionsToPeerConfig(peerConfig);
+        peerConfig.audioChannels = audioOutputChannels_.load(std::memory_order_relaxed);
+        peerConfig.pcmAudio = pcmAudio_.load(std::memory_order_relaxed);
+        peerConfig.audioRed = audioRed_.load(std::memory_order_relaxed);
         // Reserve the optional alpha transceiver in the first offer. Adding it
         // behind an already-negotiated data m-line and then rebuilding a fresh
         // libdatachannel transport would reorder the m-lines on ICE recovery.
@@ -4061,7 +4228,7 @@ bool VersusApp::applyRuntimeVideoControl(int bitrateKbps,
         const int clamped = std::clamp(bitrateKbps, 250, 100000);
         nextConfig.bitrate = clamped;
         nextConfig.minBitrate = std::max(250, clamped / 2);
-        nextConfig.maxBitrate = std::max(nextConfig.maxBitrate, std::max(clamped + 4000, (clamped * 3) / 2));
+        nextConfig.maxBitrate = clamped;
     }
 
     const bool hasResolutionRequest = width > 0 || height > 0;
@@ -4370,14 +4537,16 @@ bool VersusApp::applyRuntimeVideoControl(int bitrateKbps,
 }
 
 bool VersusApp::applyRuntimeAudioControl(int bitrateKbps) {
-    const int targetKbps = bitrateKbps <= 0 ? 192 : std::clamp(bitrateKbps, 6, 510);
+    std::lock_guard<std::mutex> encodeLock(audioEncodeMutex_);
+    const int targetKbps = bitrateKbps <= 0
+        ? configuredAudioBitrateKbps_.load(std::memory_order_relaxed)
+        : std::clamp(bitrateKbps, 6, 510);
 
     if (!capturing_) {
         audioEncoderBitrateKbps_.store(targetKbps, std::memory_order_relaxed);
         return true;
     }
 
-    std::lock_guard<std::mutex> encodeLock(audioEncodeMutex_);
     if (!opusEncoder_.setBitrate(targetKbps)) {
         return false;
     }
@@ -5107,7 +5276,7 @@ void VersusApp::sendPeerAudioOptions(const std::shared_ptr<PeerSession> &peer) {
         track["audioConstraints"] = nlohmann::json::object();
         track["currentAudioConstraints"] = {
             {"sampleRate", 48000},
-            {"channelCount", 2}
+            {"channelCount", audioOutputChannels_.load(std::memory_order_relaxed)}
         };
         track["equalizer"] = false;
         track["lowcut"] = false;
@@ -6911,14 +7080,16 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
     }
     decisionLock.unlock();
 
-    if (hqPeers.empty() && lqPeers.empty()) {
+    const auto external = externalOutput_.load();
+    const bool externalVideo = external && external->wantsVideo();
+    if (hqPeers.empty() && lqPeers.empty() && !externalVideo) {
         shutdownLqEncoderLocked();
         return false;
     }
 
     const int64_t nowMs = steadyNowMs();
 
-    if (!hqPeers.empty()) {
+    if (!hqPeers.empty() || externalVideo) {
         if (!adaptHqEncoderToFrameLocked(frame, nowMs)) {
             return false;
         }
@@ -6984,7 +7155,7 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
         }
     }
 
-    if (!hqPeers.empty()) {
+    if (!hqPeers.empty() || externalVideo) {
         const bool externalFfmpegEncoder =
             videoEncoder_.activeEncoderName().find("FFmpeg") != std::string::npos;
         auto fallbackUnstableSoftwareCodec = [&](const char *reason) {
@@ -7588,6 +7759,14 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
         packet.data = hqPacket.data;
         packet.pts = hqPacket.sourceTimestamp;
         packet.isKeyframe = hqPacket.isKeyframe;
+        if (externalVideo) {
+            if (external->sendVideo(packet, primaryFrameWidth, primaryFrameHeight)) {
+                sentAny = true; videoBytesSentThisCall += packet.data.size();
+                primaryPtsSentThisCall.push_back(packet.pts);
+                sentWidth = primaryFrameWidth; sentHeight = primaryFrameHeight;
+                sentKeyframe = packet.isKeyframe;
+            } else videoSendFailures_.fetch_add(1, std::memory_order_relaxed);
+        }
         for (const auto &peer : hqPeers) {
             if (!peer || !peer->client) {
                 continue;
@@ -8061,10 +8240,11 @@ void VersusApp::handleVideoFrame(video::CapturedFrame frame) {
     {
         std::lock_guard<std::mutex> notifyLock(encodeNotifyMutex_);
         std::lock_guard<std::mutex> lock(latestVideoFrameMutex_);
-        if (encodeFrameReady_) {
+        if (pendingVideoFrames_.size() >= 2) {
+            pendingVideoFrames_.pop_front();
             videoFramesDropped_.fetch_add(1, std::memory_order_relaxed);
         }
-        pendingVideoFrame_ = sharedFrame;
+        pendingVideoFrames_.push_back(sharedFrame);
         cachedVideoFrame_ = sharedFrame;
         encodeFrameReady_ = true;
     }
@@ -8697,13 +8877,17 @@ void VersusApp::startEncodeThread() {
                 if (!encodeThreadRunning_.load()) {
                     break;
                 }
-                encodeFrameReady_ = false;
                 // Consume the frame and its readiness flag atomically with
                 // capture publication. A late notification for an already
                 // consumed image must not suppress the next fresh-frame wait.
                 std::lock_guard<std::mutex> frameLock(latestVideoFrameMutex_);
-                phases.fresh = pendingVideoFrame_ != nullptr;
-                frame = pendingVideoFrame_ ? std::move(pendingVideoFrame_) : cachedVideoFrame_;
+                if (pendingVideoFrames_.empty()) {
+                    frame = cachedVideoFrame_;
+                } else {
+                    frame = std::move(pendingVideoFrames_.front());
+                    pendingVideoFrames_.pop_front();
+                }
+                encodeFrameReady_ = !pendingVideoFrames_.empty();
             }
             // Both frame-age figures are taken at the hand-off above, where the
             // consumed frame and the clock are both in hand. captureEntryTimestamp
@@ -8852,11 +9036,13 @@ void VersusApp::refreshPeerTrackObservations(
 }
 
 bool VersusApp::hasAnyActiveVideoTrack() const {
+    if (auto external = externalOutput_.load()) return external->wantsVideo();
     refreshPeerTrackObservations(true, false);
     return roomQualityDiagnosticsSnapshot().counts.activeVideo > 0;
 }
 
 bool VersusApp::hasAnyActiveAudioTrack() const {
+    if (auto external = externalOutput_.load()) return external->wantsAudio();
     refreshPeerTrackObservations(false, true);
     return roomQualityDiagnosticsSnapshot().counts.activeAudio > 0;
 }
@@ -9032,6 +9218,15 @@ VersusApp::LifecycleStateSnapshot VersusApp::lifecycleStateSnapshot() const {
 }
 
 void VersusApp::sendAudioPacketToPeers(const versus::webrtc::EncodedAudioPacket &packet) {
+    if (auto external = externalOutput_.load()) {
+        if (!external->usesPcmInput() && external->wantsAudio()) {
+            if (external->sendOpus(packet)) {
+                audioBytesSent_.fetch_add(packet.data.size(), std::memory_order_relaxed);
+                audioPacketsSent_.fetch_add(1, std::memory_order_relaxed);
+            } else audioSendFailures_.fetch_add(1, std::memory_order_relaxed);
+        }
+        return;
+    }
     refreshPeerTrackObservations(false, true);
     const RoomQualityDiagnosticsSnapshot roomQualitySnapshot =
         roomQualityDiagnosticsSnapshot();
@@ -9053,10 +9248,12 @@ void VersusApp::sendAudioPacketToPeers(const versus::webrtc::EncodedAudioPacket 
         if (!peer->client) {
             continue;
         }
-        if (peer->client->sendAudio(packet)) {
-            bytesSent += packet.data.size();
+        size_t payloadBytes = 0;
+        if (peer->client->sendAudio(packet, &payloadBytes)) {
+            if (!payloadBytes) continue; // Other codec selected by this viewer.
+            bytesSent += payloadBytes;
             packetsSent++;
-            peer->audioBytesSent.fetch_add(packet.data.size(), std::memory_order_relaxed);
+            peer->audioBytesSent.fetch_add(payloadBytes, std::memory_order_relaxed);
             peer->audioPacketsSent.fetch_add(1, std::memory_order_relaxed);
         } else {
             audioSendFailures_.fetch_add(1, std::memory_order_relaxed);

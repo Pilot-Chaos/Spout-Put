@@ -314,7 +314,8 @@ void TestSendPacingRuntime::testRaisingTheBitrateMidSessionReRatesThePacer() {
 
     app.setSendPacingEnabled(true);
     const int defaultRate = client->sendPacingKbps();
-    QCOMPARE(defaultRate, versus::webrtc::sendPacingKbps(20000, 12000));
+    const versus::video::EncoderConfig configDefaults{};
+    QCOMPARE(defaultRate, versus::webrtc::sendPacingKbps(configDefaults.maxBitrate, configDefaults.bitrate));
     QVERIFY2(client->sendPacingEnabled(), "Pacing was off before the bitrate change");
 
     app.setVideoConfig(videoConfigWithBitrates(40000, 40000));
@@ -349,7 +350,8 @@ void TestSendPacingRuntime::testRuntimeBitrateControlReRatesThePacer() {
 
     app.setSendPacingEnabled(true);
     const int defaultRate = client->sendPacingKbps();
-    QCOMPARE(defaultRate, versus::webrtc::sendPacingKbps(20000, 12000));
+    const versus::video::EncoderConfig configDefaults{};
+    QCOMPARE(defaultRate, versus::webrtc::sendPacingKbps(configDefaults.maxBitrate, configDefaults.bitrate));
 
     QVERIFY(VersusAppTestAccess::applyRuntimeVideoControl(app, 40000));
 

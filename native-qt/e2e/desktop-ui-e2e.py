@@ -31,7 +31,15 @@ def source_window():
         label.config(text="Desktop workflow source\n" + str(time.monotonic()))
         root.after(100, tick)
     tick()
-    root.mainloop()
+    tone = next((arg.split('=', 1)[1] for arg in sys.argv if arg.startswith('--tone-file=')), None)
+    if tone:
+        import winsound
+        winsound.PlaySound(tone, winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_LOOP)
+    try:
+        root.mainloop()
+    finally:
+        if tone:
+            winsound.PlaySound(None, 0)
 
 
 def snapshot(path):
@@ -168,6 +176,8 @@ def main():
     parser.add_argument("--deny-borderless-interface", action="store_true",
                         help="Return Windows 10's E_NOINTERFACE for the real capture session's optional border API")
     parser.add_argument("--observe-capture-compatibility", action="store_true")
+    parser.add_argument("--record-system-audio", action="store_true",
+                        help="Save actual Windows loopback during quiet UI workflows (requires soundcard/NumPy)")
     args = parser.parse_args()
     exe = Path(args.publisher).resolve(strict=True)
     helper = Path(args.probe_helper).resolve(strict=True)
@@ -192,8 +202,32 @@ def main():
     user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
     user32.IsWindowVisible.argtypes = [wintypes.HWND]
     stop_monitor = threading.Event()
+    stop_audio = threading.Event()
     monitor_thread = None
     samples = []
+    system_audio = {"blocks": []}
+    audio_thread = None
+
+    def record_system_audio():
+        try:
+            import numpy as np
+            import soundcard as sc
+            import wave
+            speaker = sc.default_speaker()
+            device = sc.get_microphone(id=speaker.id, include_loopback=True)
+            with wave.open(str(run_dir / "system-output.wav"), "wb") as wav:
+                wav.setnchannels(2)
+                wav.setsampwidth(2)
+                wav.setframerate(48000)
+                with device.recorder(samplerate=48000, channels=[0, 1]) as recorder:
+                    system_audio["device"] = speaker.name
+                    while not stop_audio.is_set():
+                        block = recorder.record(numframes=4800)
+                        system_audio["blocks"].append({"wall": time.time(), "phase": phase,
+                            "peak": float(np.max(np.abs(block)))})
+                        wav.writeframes(np.clip(block * 32767, -32768, 32767).astype('<i2').tobytes())
+        except BaseException as error:
+            system_audio["error"] = str(error)
 
     def check(name, passed, detail=None):
         checks.append({"name": name, "passed": bool(passed), "detail": detail})
@@ -202,6 +236,11 @@ def main():
             raise AssertionError(name + (": " + str(detail) if detail else ""))
 
     try:
+        if args.record_system_audio:
+            audio_thread = threading.Thread(target=record_system_audio, daemon=True)
+            audio_thread.start()
+            wait_for(lambda: "device" in system_audio or "error" in system_audio, "system audio observer")
+            check("system-audio-observer-started", "error" not in system_audio, system_audio.get("error"))
         for group, name, value in [("video", "sourceMode", "window"), ("video", "codec", "h264"),
                                    ("video", "encoderMode", "auto"), ("video", "alphaWorkflow", "false"),
                                    ("video", "resolution", "960x540"), ("video", "fps", "30"),
@@ -248,17 +287,47 @@ def main():
             return named("ffmpegStatusLabel").window_text()
 
         def choose_combo(combo, text):
-            combo.click_input()
+            # Source changes and asynchronous probe results can move controls.
+            # Scroll the actual control into view and re-resolve its geometry;
+            # UIA focus alone does not reliably scroll Qt controls into view.
+            automation_id = combo.element_info.automation_id
             # Qt's popup is a separate window. Wait for its actual option and
             # click it instead of sending navigation keys before it has focus.
             def option():
                 return next((c for w in app.windows() for c in w.descendants(control_type="ListItem")
                              if c.window_text() == text and c.is_visible()), None)
+            for attempt in range(3):
+                previous = None
+                for _ in range(40):
+                    combo = next(c for c in window.descendants()
+                                 if c.element_info.automation_id == automation_id)
+                    rect = combo.rectangle()
+                    bounds = window.rectangle()
+                    if bounds.top + 35 < rect.top and rect.bottom < bounds.bottom - 25:
+                        if rect == previous:
+                            break
+                        previous = rect
+                    else:
+                        previous = None
+                        window.wheel_mouse_input(coords=(bounds.width() - 25, 150),
+                                                 wheel_dist=2 if rect.top <= bounds.top + 35 else -2)
+                    time.sleep(.2)
+                else:
+                    raise AssertionError("Combo not reachable: " + automation_id)
+                combo.click_input()
+                deadline = time.monotonic() + 2
+                while time.monotonic() < deadline and option() is None:
+                    time.sleep(.1)
+                if option() is not None:
+                    break
+                window.type_keys("{ESC}")
             wait_for(lambda: option() is not None, "combo option: " + text)
             option().click_input()
+            wait_for(lambda: combo.selected_text() == text, "selected combo option: " + text)
 
         check("sound-observers-attached", {"PlaySoundW", "MessageBeep", "Beep", "QAccessible::updateAccessibility"}
               <= {e.get("api") for e in events if e.get("kind") == "hook"})
+        window.capture_as_image().save(run_dir / "startup.png")
         phase = "source-selection"
         combo = named("sourceModeSelect")
         choose_combo(combo, "Spout2 (avatar apps)")
@@ -337,6 +406,7 @@ def main():
         wait_for(lambda: "timed out" in status(), "startup failure status")
         wait_for(lambda: named("goLiveButton").is_enabled(), "start controls restored")
         check("failed-start-restores-editing", named("ffmpegPathInput").is_enabled())
+        window.capture_as_image().save(run_dir / "failed-start.png")
 
         phase = "ffmpeg-stale-result"
         field.set_edit_text("")
@@ -390,6 +460,7 @@ def main():
                                     creationflags=subprocess.CREATE_NO_WINDOW)
             print(viewer.stdout, flush=True)
             check(selected_codec + "-gui-start-decodes-in-browser", viewer.returncode == 0, viewer.stderr)
+            window.capture_as_image().save(run_dir / (selected_codec + "-live.png"))
             if args.deny_borderless_interface or args.observe_capture_compatibility:
                 capture_events = events[capture_event_start:]
                 sessions = [e for e in capture_events if e.get("kind") == "capture_session_created"]
@@ -420,6 +491,7 @@ def main():
         check("source-removal-disables-start", not named("goLiveButton").is_enabled())
         time.sleep(4)
         check("ordinary-workflows-request-no-sounds", not any(e.get("kind") == "sound" for e in events))
+        window.capture_as_image().save(run_dir / "stopped.png")
         check("ordinary-workflows-request-no-system-alerts", not any(e.get("event") == 2 for e in events))
         check("status-accessibility-announcements-preserved", any(e.get("event") == 0x80d0 for e in events))
 
@@ -428,11 +500,14 @@ def main():
         for _ in range(2):
             window.close()
             wait_for(lambda: not user32.IsWindowVisible(hwnd), "window hides to tray")
+            time.sleep(.75)  # Include shell notification audio in loopback coverage.
             # Deliver the same shell notification as activating this tray icon.
             user32.PostMessageW(int(tray["hwnd"], 16), tray["callback"], 0, (tray["id"] << 16) | 0x400)
             wait_for(lambda: bool(user32.IsWindowVisible(hwnd)), "tray activation restores window")
-        reminders = [e for e in events if e.get("kind") == "tray" and "Still running" in e.get("message", "")]
-        check("tray-reminder-once-per-session", len(reminders) == 1, len(reminders))
+            time.sleep(.75)
+        reminders = [e for e in events if e.get("kind") == "tray" and e.get("message")]
+        check("tray-workflows-request-no-notification-balloons", len(reminders) == 0, reminders)
+        check("tray-workflows-request-no-sounds", not any(e.get("kind") == "sound" for e in events))
         check("observer-had-no-errors", not any(e.get("type") == "error" for e in events))
 
         phase = "quit-during-probe"
@@ -462,8 +537,19 @@ def main():
         raise
     finally:
         stop_monitor.set()
+        stop_audio.set()
         if monitor_thread:
             monitor_thread.join(timeout=2)
+        if audio_thread:
+            audio_thread.join(timeout=3)
+            required_phases = {"startup", "ffmpeg-failed-start", "gui-streaming",
+                               "background-source-disappears", "close-to-tray", "quit-during-probe"}
+            observed_phases = {block["phase"] for block in system_audio["blocks"]}
+            system_audio["missingPhases"] = sorted(required_phases - observed_phases)
+            system_audio["complete"] = (not system_audio["missingPhases"] and
+                                        not audio_thread.is_alive() and "error" not in system_audio)
+            if not system_audio["complete"]:
+                failure = failure or "System audio observation was incomplete"
         if pid:
             try:
                 device.kill(pid)
@@ -476,11 +562,14 @@ def main():
         restored = snapshot(SETTINGS_KEY) == saved
         report = {"ok": failure is None and restored, "error": failure, "publisher": str(exe),
                   "sha256": hashlib.sha256(exe.read_bytes()).hexdigest(), "settingsRestored": restored,
-                  "checks": checks, "events": events, "responsiveness": samples}
+                  "checks": checks, "events": events, "responsiveness": samples,
+                  "systemAudio": system_audio if args.record_system_audio else None}
         (run_dir / "results.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
         print("Desktop workflow report: " + str(run_dir / "results.json"), flush=True)
         if not restored:
             raise RuntimeError("Settings were not restored")
+        if args.record_system_audio and not system_audio.get("complete"):
+            raise RuntimeError("System audio observation was incomplete")
 
 
 if __name__ == "__main__":
