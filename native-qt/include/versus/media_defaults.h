@@ -6,10 +6,14 @@
 // Saved profiles and explicit user settings take precedence.
 //
 // Fork divergence from upstream: this fork ships 1080p60 at a 12000 kbps
-// ceiling because it targets VP9 alpha streaming, where every local release
-// validation and document assumes those figures. Upstream v0.2.65 ships
-// 1280x720 at 4000 here. Change these numbers, not the call sites: they are the
-// single source of truth every consumer reads.
+// ceiling because side-by-side alpha packing is the project's alpha path, and a
+// 1920x1080 base is encoded as a 3840x1080 frame - colour in one half, alpha mask
+// in the other - so the default has to carry a doubled pixel count. The packed
+// bitrate guidance is 1.5x for that doubling, and packing uses hardware-
+// encodable codecs (AV1 default, H.264 NVENC fallback) precisely to avoid the
+// software VP9 dual-track path. Upstream v0.2.65 ships 1280x720 at 4000 here.
+// Change these numbers, not the call sites: they are the single source of truth
+// every consumer reads.
 namespace versus::defaults {
 inline constexpr int VideoWidth = 1920;
 inline constexpr int VideoHeight = 1080;
