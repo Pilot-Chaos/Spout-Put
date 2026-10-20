@@ -550,7 +550,10 @@ if(VERSUS_BUILD_TESTS)
     target_link_libraries(test_room_quality_runtime PRIVATE versus-lib Qt6::Test)
     add_test(NAME RoomQualityRuntimeTest COMMAND test_room_quality_runtime)
     versus_set_qt_test_environment(RoomQualityRuntimeTest)
-    set_tests_properties(RoomQualityRuntimeTest PROPERTIES TIMEOUT 15)
+    # 15s was under-provisioned on this machine: the suite takes ~20.5s and timed
+    # out at 15.05s on the pristine pre-merge tree too, so this is the budget, not
+    # a regression. 60s leaves headroom without hiding a hang.
+    set_tests_properties(RoomQualityRuntimeTest PROPERTIES TIMEOUT 60)
 
     # Gate: exact temporal pairing for independently encoded primary/alpha media
     add_executable(test_alpha_frame_pairer tests/test_alpha_frame_pairer.cpp)

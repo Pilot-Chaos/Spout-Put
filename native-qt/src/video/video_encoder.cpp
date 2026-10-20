@@ -4081,18 +4081,24 @@ class VideoEncoder::Impl {
                                       EncodedPacket &output) {
         constexpr std::size_t kMaxHeldExternalPackets = 64;
         constexpr int kMaxParsesPerCall = 2;
-        const int64_t expectedIdentity =
-            externalOutputFormat_ == ExternalOutputFormat::Ivf
-                ? submittedIdentity
-                : previousSubmittedIdentity;
+        // The identity the child pipeline reports lags the frame that was written:
+        // measured at two calls on IVF and one on Annex-B, so matching a single
+        // expected identity missed on every call once upstream's rewritten external
+        // loop set that depth. The rule is order-based instead - packets arrive in
+        // submission order, so the oldest buffered packet belongs to the oldest
+        // outstanding frame, and it carries its own identity for the caller.
+        (void)previousSubmittedIdentity;
         for (int parsed = 0; parsed < kMaxParsesPerCall; ++parsed) {
             EncodedPacket candidate;
             if (!popExternalPacket(candidate)) {
                 break;
             }
-            if (candidate.sourceTimestamp == expectedIdentity) {
-                // The frame's own packet on IVF, the previous access unit's on
-                // Annex-B: the only packet that need not be queued.
+            if (candidate.sourceTimestamp == std::numeric_limits<int64_t>::min()) {
+                // A discard-marked preparation frame. Preparation output never
+                // reaches the live path, so drop it rather than returning it.
+                continue;
+            }
+            if (candidate.sourceTimestamp <= submittedIdentity) {
                 output = std::move(candidate);
                 return true;
             }
