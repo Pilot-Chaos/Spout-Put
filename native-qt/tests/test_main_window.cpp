@@ -264,8 +264,23 @@ bool positionWheelTarget(QScrollArea *scrollArea, QWidget *target) {
         widgetIsOrDescendsFrom(QApplication::widgetAt(globalCenter), target);
 }
 
-}  // namespace
+void selectOffPacking(versus::ui::MainWindow *window) {
+    if (auto *packing = versus::ui::MainWindowTestAccess::alphaPackingSelect(*window)) {
+        const int index = packing->findData(QStringLiteral("none"));
+        if (index >= 0) packing->setCurrentIndex(index);
+        QCoreApplication::processEvents();
+    }
+}
 
+void selectH264(versus::ui::MainWindow *window) {
+    if (auto *codec = window->findChild<QComboBox *>(QStringLiteral("codecSelect"))) {
+        const int index = codec->findData(QStringLiteral("h264"));
+        if (index >= 0) codec->setCurrentIndex(index);
+        QCoreApplication::processEvents();
+    }
+}
+
+}  // namespace
 class TestMainWindow : public QObject {
     Q_OBJECT
 
@@ -298,6 +313,9 @@ private slots:
     void testParseStreamTargetInput();
     void testSectionsExistAndPersist();
     void testAdvancedToggleIsGone();
+    void testCodecOrderIsAv1First();
+    void testFreshInstallDefaultsSbsPacking();
+    void testSavedCodecIsPreserved();
     void testRemoteControlControls();
     void testResolutionOptions();
     void testVideoSourceModeControl();
@@ -346,7 +364,7 @@ private slots:
     void testAlphaBackgroundControls();
     void testFfmpegAlphaStatusMessaging();
     void testAlphaWorkflowMessaging();
-    void testAlphaPackingComboDefaultsOffAndRoundTrips();
+    void testAlphaPackingDefaultsSbsAndRoundTrips();
     void testPackedBitrateAutoScaleAppliesAndClamps();
     void testAlphaPackingForcesNoBackgroundCompositing();
     void testSendPacingCheckboxExistsAndDefaultsOff();
@@ -566,7 +584,7 @@ void TestMainWindow::testResetDefaultsRestoresFreshInstallState() {
     QCOMPARE(roomInput->text(), QString());
     QCOMPARE(labelInput->text(), QString());
     QVERIFY(!advancedToggle->isChecked());
-    QCOMPARE(codec->currentData().toString(), QString("h264"));
+    QCOMPARE(codec->currentData().toString(), QString("av1"));
     QCOMPARE(encoder->currentData().toString(), QString("auto"));
     QCOMPARE(resolution->currentData().toString(), QString("1280x720"));
     QCOMPARE(fps->currentData().toInt(), 60);
@@ -581,7 +599,7 @@ void TestMainWindow::testResetDefaultsRestoresFreshInstallState() {
 
     settings.sync();
     QVERIFY(!settings.contains("test/obsoleteValue"));
-    QCOMPARE(settings.value("video/codec").toString(), QString("h264"));
+    QCOMPARE(settings.value("video/codec").toString(), QString("av1"));
     QCOMPARE(settings.value("video/encoderMode").toString(), QString("auto"));
 }
 
@@ -1110,6 +1128,7 @@ void TestMainWindow::testAudioMixControls() {
 }
 
 void TestMainWindow::testRoomModeQualityToggle() {
+    selectH264(window_);
     auto *roomModeLqCheck = window_->findChild<QCheckBox*>("roomModeLqCheck");
     QVERIFY(roomModeLqCheck != nullptr);
     QVERIFY(roomModeLqCheck->isChecked());
@@ -1117,6 +1136,8 @@ void TestMainWindow::testRoomModeQualityToggle() {
 }
 
 void TestMainWindow::testRoomQualityAvailabilityExplanationInitialState() {
+    selectH264(window_);
+    selectOffPacking(window_);
     auto *roomQuality = window_->findChild<QCheckBox *>("roomModeLqCheck");
     auto *codec = window_->findChild<QComboBox *>("codecSelect");
     auto *explanation =
@@ -1162,6 +1183,7 @@ void TestMainWindow::testRoomQualityUnavailableUi() {
     auto *codec = window_->findChild<QComboBox *>("codecSelect");
     QVERIFY(roomQuality != nullptr);
     QVERIFY(codec != nullptr);
+    selectH264(window_);
     QVERIFY(roomQuality->isEnabled());
     QVERIFY(roomQuality->isChecked());
 
@@ -1214,6 +1236,7 @@ void TestMainWindow::testRoomQualityLatentPreferenceSurvivesRestart() {
     auto *codec = window_->findChild<QComboBox *>("codecSelect");
     QVERIFY(roomQuality != nullptr);
     QVERIFY(codec != nullptr);
+    selectH264(window_);
     QVERIFY(roomQuality->isChecked());
 
     QSignalSpy roomQualityToggles(roomQuality, &QCheckBox::toggled);
@@ -1250,6 +1273,7 @@ void TestMainWindow::testRoomQualityFalsePreferenceRemainsFalse() {
     QVERIFY(roomQuality != nullptr);
     QVERIFY(codec != nullptr);
 
+    selectH264(window_);
     roomQuality->setChecked(false);
     QSignalSpy roomQualityToggles(roomQuality, &QCheckBox::toggled);
     codec->setCurrentIndex(codec->findData(QStringLiteral("vp9")));
@@ -1307,6 +1331,7 @@ void TestMainWindow::testRoomQualityStartUsesLatentPreference() {
     QVERIFY(codec != nullptr);
     QVERIFY(alpha != nullptr);
     QVERIFY(encoder != nullptr);
+    selectH264(window_);
 
     if (roomQuality->isChecked() != requested) {
         roomQuality->click();
@@ -1371,6 +1396,7 @@ void TestMainWindow::testRoomQualityConfigLockWinsCodecSync() {
     QVERIFY(codec != nullptr);
     QVERIFY(alpha != nullptr);
     QVERIFY(encoder != nullptr);
+    selectH264(window_);
 
     alpha->setChecked(true);
     encoder->setCurrentIndex(encoder->findData(QStringLiteral("software")));
@@ -1680,6 +1706,8 @@ void TestMainWindow::testRoomQualityH265LatentAlphaEffectiveUi_data() {
 }
 
 void TestMainWindow::testRoomQualityH265LatentAlphaEffectiveUi() {
+    selectH264(window_);
+    selectOffPacking(window_);
     QFETCH(QString, backgroundValue);
     QFETCH(bool, expectedColorEnabled);
     QFETCH(int, expectedBackgroundMode);
@@ -1705,6 +1733,7 @@ void TestMainWindow::testRoomQualityH265LatentAlphaEffectiveUi() {
     QVERIFY(ffmpegPath != nullptr);
     QVERIFY(ffmpegOptions != nullptr);
     QVERIFY(ffmpegStatus != nullptr);
+    selectH264(window_);
     QVERIFY(sourceMode != nullptr);
     QVERIFY(windowList != nullptr);
     QVERIFY(preview != nullptr);
@@ -2402,6 +2431,7 @@ void TestMainWindow::testFfmpegAdvancedControls() {
     auto *optionsInput = window_->findChild<QLineEdit*>("ffmpegOptionsInput");
     QVERIFY(pathInput != nullptr);
     QVERIFY(optionsInput != nullptr);
+    selectH264(window_);
     QVERIFY(!pathInput->isEnabled());
     QVERIFY(!optionsInput->isEnabled());
 
@@ -2429,6 +2459,8 @@ void TestMainWindow::testFfmpegAdvancedControls() {
 }
 
 void TestMainWindow::testCodecControls() {
+    selectH264(window_);
+    selectOffPacking(window_);
     auto *codecCombo = window_->findChild<QComboBox*>("codecSelect");
     auto *encoderCombo = window_->findChild<QComboBox*>("encoderSelect");
     auto *ffmpegPathInput = window_->findChild<QLineEdit*>("ffmpegPathInput");
@@ -2458,6 +2490,8 @@ void TestMainWindow::testCodecControls() {
 }
 
 void TestMainWindow::testAlphaBackgroundControls() {
+    selectH264(window_);
+    selectOffPacking(window_);
     auto *codecCombo = window_->findChild<QComboBox*>("codecSelect");
     auto *alphaCheck = window_->findChild<QCheckBox*>("alphaWorkflowCheck");
     auto *modeCombo = window_->findChild<QComboBox*>("alphaBackgroundModeSelect");
@@ -2466,6 +2500,7 @@ void TestMainWindow::testAlphaBackgroundControls() {
     QVERIFY(alphaCheck != nullptr);
     QVERIFY(modeCombo != nullptr);
     QVERIFY(colorButton != nullptr);
+    selectH264(window_);
 
     QVERIFY(modeCombo->findData("none") >= 0);
     QVERIFY(modeCombo->findData("chroma") >= 0);
@@ -2487,12 +2522,15 @@ void TestMainWindow::testAlphaBackgroundControls() {
 }
 
 void TestMainWindow::testFfmpegAlphaStatusMessaging() {
+    selectH264(window_);
+    selectOffPacking(window_);
     auto *codecCombo = window_->findChild<QComboBox*>("codecSelect");
     auto *alphaCheck = window_->findChild<QCheckBox*>("alphaWorkflowCheck");
     auto *statusLabel = window_->findChild<QLabel*>("ffmpegStatusLabel");
     QVERIFY(codecCombo != nullptr);
     QVERIFY(alphaCheck != nullptr);
     QVERIFY(statusLabel != nullptr);
+    selectH264(window_);
 
     const int vp9Index = codecCombo->findData("vp9");
     QVERIFY(vp9Index >= 0);
@@ -2527,6 +2565,8 @@ void TestMainWindow::testFfmpegAlphaStatusMessaging() {
 }
 
 void TestMainWindow::testAlphaWorkflowMessaging() {
+    selectH264(window_);
+    selectOffPacking(window_);
     auto *codecCombo = window_->findChild<QComboBox*>("codecSelect");
     auto *alphaCheck = window_->findChild<QCheckBox*>("alphaWorkflowCheck");
     QVERIFY(codecCombo != nullptr);
@@ -2534,7 +2574,7 @@ void TestMainWindow::testAlphaWorkflowMessaging() {
 
     const int vp9Index = codecCombo->findData("vp9");
     QVERIFY(vp9Index >= 0);
-    QVERIFY(codecCombo->itemText(vp9Index).contains("OBS Alpha"));
+    QVERIFY(codecCombo->itemText(vp9Index).contains("legacy"));
 
     codecCombo->setCurrentIndex(vp9Index);
     QVERIFY(alphaCheck->isEnabled());
@@ -2558,7 +2598,7 @@ void TestMainWindow::testAlphaWorkflowMessaging() {
     QVERIFY(alphaCheck->toolTip().contains("use VP9"));
 }
 
-void TestMainWindow::testAlphaPackingComboDefaultsOffAndRoundTrips() {
+void TestMainWindow::testAlphaPackingDefaultsSbsAndRoundTrips() {
     auto *packingCombo = versus::ui::MainWindowTestAccess::alphaPackingSelect(*window_);
     QVERIFY(packingCombo != nullptr);
 
@@ -2568,12 +2608,12 @@ void TestMainWindow::testAlphaPackingComboDefaultsOffAndRoundTrips() {
     QCOMPARE(packingCombo->itemText(1),
              QString("Side-by-side horizontal (2x width, unpack at receiver)"));
     QCOMPARE(packingCombo->itemData(1).toString(), QString("side-by-side-horizontal"));
-    QCOMPARE(packingCombo->currentIndex(), 0);
-    QCOMPARE(packingCombo->currentData().toString(), QString("none"));
+    QCOMPARE(packingCombo->currentIndex(), 1);
+    QCOMPARE(packingCombo->currentData().toString(), QString("side-by-side-horizontal"));
 
     versus::video::EncoderConfig config =
         versus::ui::MainWindowTestAccess::buildEncoderConfigFromUi(*window_, 1920, 1080, 60, 12000);
-    QCOMPARE(config.alphaPacking, versus::video::AlphaPacking::None);
+    QCOMPARE(config.alphaPacking, versus::video::AlphaPacking::SideBySideHorizontal);
 
     packingCombo->setCurrentIndex(1);
     config = versus::ui::MainWindowTestAccess::buildEncoderConfigFromUi(*window_, 1920, 1080, 60, 12000);
@@ -3467,6 +3507,41 @@ void TestMainWindow::testLiveDisablesQualityChips()
     auto *save = window_->findChild<QPushButton *>(QStringLiteral("qualityPresetSave"));
     QVERIFY(save != nullptr);
     QVERIFY(!save->isEnabled());
+}
+
+void TestMainWindow::testCodecOrderIsAv1First()
+{
+    auto *codec = window_->findChild<QComboBox *>(QStringLiteral("codecSelect"));
+    QVERIFY(codec != nullptr);
+    QVERIFY(codec->count() >= 4);
+    QCOMPARE(codec->itemData(0).toString(), QStringLiteral("av1"));
+    QCOMPARE(codec->itemData(1).toString(), QStringLiteral("h264"));
+    QCOMPARE(codec->itemData(2).toString(), QStringLiteral("vp9"));
+    QCOMPARE(codec->itemData(3).toString(), QStringLiteral("h265"));
+    QCOMPARE(codec->currentData().toString(), QStringLiteral("av1"));
+    QVERIFY(codec->itemText(2).contains(QStringLiteral("legacy")));
+    QVERIFY(codec->itemText(3).contains(QStringLiteral("non-functional")));
+}
+
+void TestMainWindow::testFreshInstallDefaultsSbsPacking()
+{
+    auto *packing = versus::ui::MainWindowTestAccess::alphaPackingSelect(*window_);
+    QVERIFY(packing != nullptr);
+    QCOMPARE(packing->currentData().toString(), QStringLiteral("side-by-side-horizontal"));
+}
+
+void TestMainWindow::testSavedCodecIsPreserved()
+{
+    QSettings settings = presets::uiSettings();
+    settings.setValue(QStringLiteral("video/codec"), QStringLiteral("h264"));
+    settings.sync();
+
+    delete window_;
+    window_ = new versus::ui::MainWindow(nullptr);
+
+    auto *codec = window_->findChild<QComboBox *>(QStringLiteral("codecSelect"));
+    QVERIFY(codec != nullptr);
+    QCOMPARE(codec->currentData().toString(), QStringLiteral("h264"));
 }
 
 QTEST_MAIN(TestMainWindow)

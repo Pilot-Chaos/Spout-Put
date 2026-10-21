@@ -1064,7 +1064,7 @@ void MainWindow::loadPersistedSettings() {
         storedIceModeStatus.toStdString(),
         iceModeSelect_ ? iceModeSelect_->currentData().toString().toStdString() : "all");
     restoreComboByData(encoderSelect_, settings.value("video/encoderMode", "auto"));
-    restoreComboByData(codecSelect_, settings.value("video/codec", "h264"));
+    restoreComboByData(codecSelect_, settings.value("video/codec", "av1"));
     restoreComboByData(sourceModeSelect_, settings.value("video/sourceMode", "window"));
     if (cameraOptionsPanel_ && sourceModeSelect_) {
         cameraOptionsPanel_->setVisible(
@@ -1100,7 +1100,7 @@ void MainWindow::loadPersistedSettings() {
         restoreComboByData(alphaBackgroundModeSelect_, settings.value("video/alphaBackgroundMode", "none"));
     }
     if (alphaPackingSelect_) {
-        restoreComboByData(alphaPackingSelect_, settings.value("video/alphaPacking", "none"));
+        restoreComboByData(alphaPackingSelect_, settings.value("video/alphaPacking", "side-by-side-horizontal"));
     }
     if (packedBitrateAutoScaleCheck_) {
         packedBitrateAutoScaleCheck_->setChecked(
@@ -2126,10 +2126,10 @@ void MainWindow::setupUI() {
 
     codecSelect_ = new QComboBox(this);
     codecSelect_->setObjectName("codecSelect");
-    codecSelect_->addItem("H.264 (Compatibility)", QVariant("h264"));
-    codecSelect_->addItem("H.265 / HEVC (Experimental, auto fallback)", QVariant("h265"));
-    codecSelect_->addItem("AV1 (Experimental, auto fallback)", QVariant("av1"));
-    codecSelect_->addItem("VP9 (OBS Alpha Preview, auto fallback)", QVariant("vp9"));
+    codecSelect_->addItem("AV1 (experimental, auto fallback)", QVariant("av1"));
+    codecSelect_->addItem("H.264 (compatibility)", QVariant("h264"));
+    codecSelect_->addItem("VP9 (legacy, keep off)", QVariant("vp9"));
+    codecSelect_->addItem("HEVC (non-functional in this build)", QVariant("h265"));
     installComboWheelGuard(codecSelect_);
     encodingForm_->addRow("Video Codec", codecSelect_);
 
