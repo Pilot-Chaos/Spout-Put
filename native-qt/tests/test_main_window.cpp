@@ -24,6 +24,9 @@
 
 #include "versus/app/versus_app.h"
 #include "versus/ui/main_window.h"
+#include "versus/ui/preset_store.h"
+
+namespace presets = versus::ui::presets;
 #include "versus/ui/window_list_widget.h"
 #include "versus/ui/stats_panel.h"
 
@@ -87,6 +90,21 @@ class MainWindowTestAccess {
         window.isLive_ = live;
     }
 
+    static void applyConnectionPreset(MainWindow &window, int slot) {
+        window.applyConnectionPreset(slot);
+    }
+
+    static void saveConnectionPresetAs(MainWindow &window, int slot, const QString &name) {
+        window.saveConnectionPresetAs(slot, name);
+    }
+
+    static int activeConnectionSlot(const MainWindow &window) {
+        return window.activeConnectionSlot_;
+    }
+
+    static void removeEmptyTrailingSlots(MainWindow &window) {
+        window.removeEmptyTrailingSlots();
+    }
     static QSpinBox *wheelContractSpinBox(
         MainWindow &window,
         const QString &objectName) {
@@ -323,6 +341,15 @@ private slots:
     void testSendPacingDisabledForVp9WithAStatedReason();
     void testSendPacingPersistedOnSurvivesTheVp9Detour();
     void testOperatorLabelOmitsPacerStatsWhenRequestedButNotInEffect();
+
+    void testConnectionPresetBarDefaultsToSixSlots();
+    void testConnectionPresetSaveAndApplyRestoresFields();
+    void testConnectionPresetApplyResetsPasswordReveal();
+    void testConnectionPresetLongNameElided();
+    void testConnectionPresetBarRendersPersistedSlotCount();
+    void testConnectionPresetBarDisabledWhileLive();
+    void testConnectionPresetGrowsWhenAllFilled();
+    void testConnectionPresetRemoveEmptyTrailingSlots();
 
 private:
     QTemporaryDir settingsDir_;
@@ -3158,6 +3185,182 @@ void TestMainWindow::testOperatorLabelOmitsPacerStatsWhenRequestedButNotInEffect
              qPrintable(QString("No pacer is running, so no pacer line belongs here: %1")
                             .arg(issueLabel->text())));
     QVERIFY(!issueLabel->text().contains(QStringLiteral("4096")));
+}
+
+void TestMainWindow::testConnectionPresetBarDefaultsToSixSlots()
+{
+    int visible = 0;
+    for (auto *button : window_->findChildren<QPushButton *>()) {
+        if (!button->objectName().startsWith(QStringLiteral("connectionPresetSlot"))) continue;
+        if (button->isHidden()) continue;
+        ++visible;
+        QCOMPARE(button->text(), QStringLiteral("Empty"));
+    }
+    QCOMPARE(visible, presets::kDefaultConnectionSlots);
+
+    auto *add = window_->findChild<QPushButton *>(QStringLiteral("connectionPresetAddSlots"));
+    QVERIFY(add != nullptr);
+    QVERIFY(add->isHidden());
+}
+
+void TestMainWindow::testConnectionPresetSaveAndApplyRestoresFields()
+{
+    auto *stream = window_->findChild<QLineEdit *>(QStringLiteral("streamIdInput"));
+    auto *room = window_->findChild<QLineEdit *>(QStringLiteral("roomInput"));
+    auto *password = window_->findChild<QLineEdit *>(QStringLiteral("passwordInput"));
+    auto *label = window_->findChild<QLineEdit *>(QStringLiteral("streamLabelInput"));
+    auto *audio = window_->findChild<QComboBox *>(QStringLiteral("audioSourceSelect"));
+    auto *mic = window_->findChild<QCheckBox *>(QStringLiteral("includeMicrophoneCheck"));
+    QVERIFY(stream && room && password && label && audio && mic);
+
+    stream->setText(QStringLiteral("NINJATEST2"));
+    room->setText(QStringLiteral("PixiMeatTest1"));
+    password->setText(QStringLiteral("p+1 secret"));
+    label->setText(QStringLiteral("Collab"));
+    const int noneIndex = audio->findData(QStringLiteral("none"));
+    QVERIFY(noneIndex >= 0);
+    audio->setCurrentIndex(noneIndex);
+    mic->setChecked(true);
+
+    versus::ui::MainWindowTestAccess::saveConnectionPresetAs(*window_, 0, QStringLiteral("Alice"));
+    QCOMPARE(versus::ui::MainWindowTestAccess::activeConnectionSlot(*window_), 0);
+
+    stream->setText(QStringLiteral("other"));
+    room->setText(QStringLiteral("other"));
+    password->setText(QString());
+    label->clear();
+    audio->setCurrentIndex(0);
+    mic->setChecked(false);
+
+    versus::ui::MainWindowTestAccess::applyConnectionPreset(*window_, 0);
+    QCOMPARE(stream->text(), QStringLiteral("NINJATEST2"));
+    QCOMPARE(room->text(), QStringLiteral("PixiMeatTest1"));
+    QCOMPARE(password->text(), QStringLiteral("p+1 secret"));
+    QCOMPARE(label->text(), QStringLiteral("Collab"));
+    QCOMPARE(audio->currentData().toString(), QStringLiteral("none"));
+    QVERIFY(mic->isChecked());
+}
+
+void TestMainWindow::testConnectionPresetApplyResetsPasswordReveal()
+{
+    auto *password = window_->findChild<QLineEdit *>(QStringLiteral("passwordInput"));
+    auto *reveal = window_->findChild<QPushButton *>(QStringLiteral("passwordRevealButton"));
+    QVERIFY(password && reveal);
+
+    password->setText(QStringLiteral("secret"));
+    versus::ui::MainWindowTestAccess::saveConnectionPresetAs(*window_, 0, QStringLiteral("Alice"));
+
+    reveal->setChecked(true);
+    QCOMPARE(password->echoMode(), QLineEdit::Normal);
+
+    versus::ui::MainWindowTestAccess::applyConnectionPreset(*window_, 0);
+    QCOMPARE(password->echoMode(), QLineEdit::Password);
+    QVERIFY(!reveal->isChecked());
+}
+
+void TestMainWindow::testConnectionPresetLongNameElided()
+{
+    auto *stream = window_->findChild<QLineEdit *>(QStringLiteral("streamIdInput"));
+    auto *password = window_->findChild<QLineEdit *>(QStringLiteral("passwordInput"));
+    QVERIFY(stream && password);
+    stream->setText(QStringLiteral("abc"));
+    password->setText(QStringLiteral("pw"));
+
+    const QString longName(40, QLatin1Char('A'));
+    versus::ui::MainWindowTestAccess::saveConnectionPresetAs(*window_, 0, longName);
+
+    auto *slot = window_->findChild<QPushButton *>(QStringLiteral("connectionPresetSlot0"));
+    QVERIFY(slot != nullptr);
+    QVERIFY(slot->text().size() <= 18);
+    QVERIFY(slot->text().endsWith(QChar(0x2026)));
+    QVERIFY(slot->toolTip().contains(longName));
+    QVERIFY(slot->toolTip().contains(QString(QChar(0x2022)).repeated(3)));
+}
+
+void TestMainWindow::testConnectionPresetBarRendersPersistedSlotCount()
+{
+    QSettings settings = presets::uiSettings();
+    presets::setSlotCount(settings, presets::StoreKind::Connection, 12);
+
+    auto *stream = window_->findChild<QLineEdit *>(QStringLiteral("streamIdInput"));
+    QVERIFY(stream != nullptr);
+    for (int i = 0; i < 4; ++i) {
+        stream->setText(QStringLiteral("stream%1").arg(i));
+        versus::ui::MainWindowTestAccess::saveConnectionPresetAs(*window_, i, QStringLiteral("Preset %1").arg(i));
+    }
+
+    delete window_;
+    window_ = new versus::ui::MainWindow(nullptr);
+
+    int visible = 0;
+    for (auto *button : window_->findChildren<QPushButton *>()) {
+        if (!button->objectName().startsWith(QStringLiteral("connectionPresetSlot"))) continue;
+        if (button->isHidden()) continue;
+        ++visible;
+    }
+    QCOMPARE(visible, 12);
+
+    QSettings check = presets::uiSettings();
+    QCOMPARE(presets::slotCount(check, presets::StoreKind::Connection), 12);
+    auto *add = window_->findChild<QPushButton *>(QStringLiteral("connectionPresetAddSlots"));
+    QVERIFY(add && add->isHidden());
+}
+
+void TestMainWindow::testConnectionPresetBarDisabledWhileLive()
+{
+    versus::ui::MainWindowTestAccess::setLive(*window_, true);
+    versus::ui::MainWindowTestAccess::setConfigControlsEnabled(*window_, false);
+
+    auto *slot = window_->findChild<QPushButton *>(QStringLiteral("connectionPresetSlot0"));
+    QVERIFY(slot != nullptr);
+    QVERIFY(!slot->isEnabled());
+}
+
+void TestMainWindow::testConnectionPresetGrowsWhenAllFilled()
+{
+    auto *stream = window_->findChild<QLineEdit *>(QStringLiteral("streamIdInput"));
+    QVERIFY(stream != nullptr);
+    for (int i = 0; i < presets::kDefaultConnectionSlots; ++i) {
+        stream->setText(QStringLiteral("stream%1").arg(i));
+        versus::ui::MainWindowTestAccess::saveConnectionPresetAs(*window_, i, QStringLiteral("P%1").arg(i));
+    }
+
+    auto *add = window_->findChild<QPushButton *>(QStringLiteral("connectionPresetAddSlots"));
+    QVERIFY(add != nullptr);
+    QVERIFY(!add->isHidden());
+    add->click();
+
+    int visible = 0;
+    for (auto *button : window_->findChildren<QPushButton *>()) {
+        if (!button->objectName().startsWith(QStringLiteral("connectionPresetSlot"))) continue;
+        if (button->isHidden()) continue;
+        ++visible;
+    }
+    QCOMPARE(visible, 12);
+}
+
+void TestMainWindow::testConnectionPresetRemoveEmptyTrailingSlots()
+{
+    QSettings settings = presets::uiSettings();
+    presets::setSlotCount(settings, presets::StoreKind::Connection, 12);
+
+    auto *stream = window_->findChild<QLineEdit *>(QStringLiteral("streamIdInput"));
+    QVERIFY(stream != nullptr);
+    stream->setText(QStringLiteral("abc"));
+    versus::ui::MainWindowTestAccess::saveConnectionPresetAs(*window_, 0, QStringLiteral("P"));
+
+    versus::ui::MainWindowTestAccess::removeEmptyTrailingSlots(*window_);
+
+    QSettings check = presets::uiSettings();
+    QCOMPARE(presets::slotCount(check, presets::StoreKind::Connection), 6);
+
+    int visible = 0;
+    for (auto *button : window_->findChildren<QPushButton *>()) {
+        if (!button->objectName().startsWith(QStringLiteral("connectionPresetSlot"))) continue;
+        if (button->isHidden()) continue;
+        ++visible;
+    }
+    QCOMPARE(visible, 6);
 }
 
 QTEST_MAIN(TestMainWindow)

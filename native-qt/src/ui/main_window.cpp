@@ -27,6 +27,7 @@
 #include <QHBoxLayout>
 #include <QIcon>
 #include <QImage>
+#include <QInputDialog>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -41,6 +42,7 @@
 #include <QToolTip>
 #include <QScrollArea>
 #include <QScrollBar>
+#include <QShortcut>
 #include <QSaveFile>
 #include <QSignalBlocker>
 #include <QSpinBox>
@@ -1155,7 +1157,10 @@ void MainWindow::loadPersistedSettings() {
     previousOutput_ = "vdo";
     { QSignalBlocker block(outputSelect_); restoreComboByData(outputSelect_, settings.value("output/protocol", "vdo")); }
     switchOutputProtocol();
+    activeConnectionSlot_ = settings.value("ui/activeConnectionPreset", -1).toInt();
+    activeQualityOverride_ = settings.value("ui/activeQualityOverride", -1).toInt();
     syncCodecUiState();
+    refreshConnectionPresetBar();
     loadingPersistedSettings_ = false;
     resetOperatorHealthUi();
 }
@@ -1166,6 +1171,8 @@ void MainWindow::savePersistedSettings() {
     }
 
     QSettings settings = presets::uiSettings();
+    settings.setValue("ui/activeConnectionPreset", activeConnectionSlot_);
+    settings.setValue("ui/activeQualityOverride", activeQualityOverride_);
     settings.setValue("window/geometry", saveGeometry());
     settings.setValue("stream/target", streamIdInput_ ? streamIdInput_->text().trimmed() : QString());
     settings.setValue("stream/room", roomInput_ ? roomInput_->text().trimmed() : QString());
@@ -1731,6 +1738,10 @@ void MainWindow::setupUI() {
     heroSubTitle->setStyleSheet(QString("color: %1;").arg(COLOR_TEXT_DIM));
     heroSubTitle->setWordWrap(true);
     layout->addWidget(heroSubTitle);
+
+    // Connection presets sit directly under the live heading, above the identity fields
+    // they restore.
+    buildConnectionPresetBar(layout);
 
     // Basic settings form
     vdoTargetPanel_ = new QWidget(this);
@@ -4533,6 +4544,12 @@ void MainWindow::setConfigControlsEnabled(bool enabled) {
     if (codecSelect_) {
         codecSelect_->setEnabled(enabled);
     }
+    for (auto *slotButton : connectionPresetSlots_) {
+        if (slotButton) slotButton->setEnabled(enabled);
+    }
+    if (connectionPresetSave_) connectionPresetSave_->setEnabled(enabled);
+    if (connectionPresetAddSlots_) connectionPresetAddSlots_->setEnabled(enabled);
+
     if (enabled) {
         onBitratePresetChanged(bitrateSelect_ ? bitrateSelect_->currentIndex() : 0);
     }
@@ -4753,6 +4770,365 @@ void MainWindow::refreshPublisherCameraPreview() {
         targetSize,
         Qt::KeepAspectRatio,
         Qt::SmoothTransformation));
+}
+
+void MainWindow::buildConnectionPresetBar(QVBoxLayout *layout)
+{
+    connectionPresetBar_ = new QWidget(this);
+    connectionPresetBar_->setObjectName("connectionPresetBar");
+    auto *outer = new QVBoxLayout(connectionPresetBar_);
+    outer->setContentsMargins(0, 0, 0, 0);
+    outer->setSpacing(4);
+
+    auto *grid = new QGridLayout();
+    grid->setSpacing(4);
+    for (int i = 0; i < presets::kMaxConnectionSlots; ++i) {
+        auto *button = new QPushButton(connectionPresetBar_);
+        button->setObjectName(QStringLiteral("connectionPresetSlot") + QString::number(i));
+        button->setMinimumHeight(28);
+        button->setCursor(Qt::PointingHandCursor);
+        button->setContextMenuPolicy(Qt::CustomContextMenu);
+        connect(button, &QPushButton::clicked, this, [this, i]() {
+            if (configControlsEnabled_) applyConnectionPreset(i);
+        });
+        connect(button, &QWidget::customContextMenuRequested, this,
+                [this, i, button](const QPoint &position) {
+            if (!configControlsEnabled_) return;
+            QSettings settings = presets::uiSettings();
+            const int count = presets::slotCount(settings, presets::StoreKind::Connection);
+            if (i >= count) return;
+            const auto preset = presets::loadConnection(settings, i);
+            QMenu menu(this);
+            menu.addAction(QStringLiteral("Rename…"), this, [this, i, preset]() {
+                bool ok = false;
+                const QString current = preset ? preset->name : QString();
+                const QString name = QInputDialog::getText(this, QStringLiteral("Rename preset"),
+                                                           QStringLiteral("Preset name"),
+                                                           QLineEdit::Normal, current, &ok);
+                if (!ok || name.trimmed().isEmpty()) return;
+                QSettings settings = presets::uiSettings();
+                auto updated = presets::loadConnection(settings, i);
+                if (!updated) return;
+                updated->name = name.trimmed();
+                presets::saveConnection(settings, i, *updated);
+                refreshConnectionPresetBar();
+            });
+            if (preset) {
+                menu.addAction(QStringLiteral("Overwrite with current fields"), this,
+                               [this, i, preset]() {
+                    QSettings settings = presets::uiSettings();
+                    if (presets::loadConnection(settings, i)) {
+                        saveConnectionPresetAs(i, preset->name);
+                    }
+                });
+                menu.addAction(QStringLiteral("Clear"), this, [this, i]() {
+                    if (QMessageBox::question(this, QStringLiteral("Clear preset"),
+                                              QStringLiteral("Clear this preset slot?")) !=
+                        QMessageBox::Yes) {
+                        return;
+                    }
+                    clearConnectionPreset(i);
+                });
+            }
+            QSettings trailing = presets::uiSettings();
+            const int slotCount = presets::slotCount(trailing, presets::StoreKind::Connection);
+            if (slotCount > presets::kDefaultConnectionSlots &&
+                !presets::loadConnection(trailing, slotCount - 1).has_value()) {
+                menu.addAction(QStringLiteral("Remove empty slots"), this,
+                               [this]() { removeEmptyTrailingSlots(); });
+            }
+            menu.exec(button->mapToGlobal(position));
+        });
+        grid->addWidget(button, i / 6, i % 6);
+        connectionPresetSlots_.append(button);
+    }
+    outer->addLayout(grid);
+
+    auto *actions = new QHBoxLayout();
+    connectionPresetSave_ = new QPushButton(QStringLiteral("Save preset…"), connectionPresetBar_);
+    connectionPresetSave_->setObjectName("connectionPresetSave");
+    connectionPresetSave_->setCursor(Qt::PointingHandCursor);
+    connect(connectionPresetSave_, &QPushButton::clicked, this, [this]() {
+        int target = activeConnectionSlot_;
+        QSettings settings = presets::uiSettings();
+        const int count = presets::slotCount(settings, presets::StoreKind::Connection);
+        if (target < 0) {
+            for (int i = 0; i < count; ++i) {
+                QSettings probe = presets::uiSettings();
+                if (!presets::loadConnection(probe, i).has_value()) {
+                    target = i;
+                    break;
+                }
+            }
+        }
+        if (target < 0) {
+            QMessageBox::information(
+                this, QStringLiteral("Save preset"),
+                QStringLiteral("Every preset slot is full. Right-click a slot to overwrite it."));
+            return;
+        }
+        saveConnectionPreset(target);
+    });
+    actions->addWidget(connectionPresetSave_);
+
+    connectionPresetAddSlots_ = new QPushButton(QStringLiteral("Add slots"), connectionPresetBar_);
+    connectionPresetAddSlots_->setObjectName("connectionPresetAddSlots");
+    connectionPresetAddSlots_->setCursor(Qt::PointingHandCursor);
+    connect(connectionPresetAddSlots_, &QPushButton::clicked, this, [this]() {
+        QSettings settings = presets::uiSettings();
+        presets::growSlots(settings, presets::StoreKind::Connection);
+        refreshConnectionPresetBar();
+    });
+    actions->addWidget(connectionPresetAddSlots_);
+    actions->addStretch(1);
+    outer->addLayout(actions);
+
+    layout->addWidget(connectionPresetBar_);
+
+    for (int i = 0; i < 9; ++i) {
+        auto *shortcut = new QShortcut(QKeySequence(QStringLiteral("Ctrl+%1").arg(i + 1)), this);
+        connect(shortcut, &QShortcut::activated, this, [this, i]() {
+            if (!configControlsEnabled_) return;
+            QSettings shortcutSettings = presets::uiSettings();
+            if (i >= presets::slotCount(shortcutSettings, presets::StoreKind::Connection)) {
+                return;
+            }
+            applyConnectionPreset(i);
+        });
+    }
+}
+
+void MainWindow::refreshConnectionPresetBar()
+{
+    if (!connectionPresetBar_) return;
+
+    QSettings settings = presets::uiSettings();
+    const int count = presets::slotCount(settings, presets::StoreKind::Connection);
+
+    std::optional<presets::ConnectionPreset> activePreset;
+    if (activeConnectionSlot_ >= 0) {
+        activePreset = presets::loadConnection(settings, activeConnectionSlot_);
+    }
+    std::optional<presets::QualitySettings> overrideValues;
+    QString overrideName;
+    if (activeQualityOverride_ >= 0) {
+        if (const auto overridePreset = presets::loadQuality(settings, activeQualityOverride_)) {
+            overrideValues = overridePreset->quality;
+            overrideName = overridePreset->name;
+        }
+    }
+    const presets::ChipState activeState =
+        presets::chipState(activePreset, activeQualityOverride_, currentIdentity(),
+                           currentQuality(), overrideValues, overrideName);
+
+    bool allFilled = true;
+    for (int i = 0; i < connectionPresetSlots_.size(); ++i) {
+        auto *button = connectionPresetSlots_[i];
+        const bool visible = i < count;
+        button->setVisible(visible);
+        if (!visible) continue;
+
+        const auto preset = presets::loadConnection(settings, i);
+        if (!preset) {
+            button->setText(QStringLiteral("Empty"));
+            button->setToolTip(QStringLiteral("Save a preset into this slot"));
+            button->setProperty("presetActive", false);
+            allFilled = false;
+        } else {
+            QString label = preset->name;
+            if (i == activeConnectionSlot_ && activeState.identityDirty) label += QStringLiteral(" *");
+            if (label.size() > 18) label = label.left(17) + QChar(0x2026);
+            button->setText(label);
+            button->setToolTip(QStringLiteral("%1\nroom: %2\npassword: %3\n%4")
+                                   .arg(preset->name, preset->identity.room,
+                                        presets::maskedPassword(preset->identity.password),
+                                        presets::presetSummary(*preset)));
+            button->setProperty("presetActive", i == activeConnectionSlot_);
+        }
+        button->style()->unpolish(button);
+        button->style()->polish(button);
+        button->setEnabled(configControlsEnabled_);
+    }
+
+    if (connectionPresetAddSlots_) {
+        connectionPresetAddSlots_->setVisible(allFilled &&
+                                              count < presets::kMaxConnectionSlots);
+        connectionPresetAddSlots_->setEnabled(configControlsEnabled_);
+    }
+    if (connectionPresetSave_) connectionPresetSave_->setEnabled(configControlsEnabled_);
+}
+
+presets::IdentitySettings MainWindow::currentIdentity() const
+{
+    presets::IdentitySettings identity;
+    identity.stream = streamIdInput_ ? streamIdInput_->text().trimmed() : QString();
+    identity.room = roomInput_ ? roomInput_->text().trimmed() : QString();
+    identity.password = passwordInput_ ? passwordInput_->text() : QString();
+    identity.label = labelInput_ ? labelInput_->text() : QString();
+    identity.audioSource = audioSourceSelect_ ? audioSourceSelect_->currentData().toString()
+                                              : QStringLiteral("selected-window");
+    identity.includeMicrophone = includeMicrophoneCheck_ && includeMicrophoneCheck_->isChecked();
+    identity.microphoneDeviceId =
+        microphoneDeviceSelect_ ? microphoneDeviceSelect_->currentData().toString() : QString();
+    return identity;
+}
+
+presets::QualitySettings MainWindow::currentQuality() const
+{
+    presets::QualitySettings quality;
+    quality.resolution = resolutionSelect_ ? resolutionSelect_->currentText().trimmed()
+                                           : quality.resolution;
+    quality.fps = fpsSelect_ ? fpsSelect_->currentData().toInt() : quality.fps;
+    quality.bitratePresetKbps =
+        bitrateSelect_ ? bitrateSelect_->currentData().toInt() : quality.bitratePresetKbps;
+    quality.customBitrateKbps =
+        customBitrateSpin_ ? customBitrateSpin_->value() : quality.customBitrateKbps;
+    quality.encoderMode = encoderSelect_ ? encoderSelect_->currentData().toString()
+                                         : quality.encoderMode;
+    return quality;
+}
+
+void MainWindow::applyIdentityToUi(const presets::IdentitySettings &identity)
+{
+    if (streamIdInput_) streamIdInput_->setText(identity.stream);
+    if (roomInput_) roomInput_->setText(identity.room);
+    if (passwordInput_) {
+        passwordInput_->setText(identity.password);
+        if (passwordRevealButton_) passwordRevealButton_->setChecked(false);
+        passwordInput_->setEchoMode(QLineEdit::Password);
+    }
+    if (labelInput_) labelInput_->setText(identity.label);
+    if (audioSourceSelect_) {
+        const int index = audioSourceSelect_->findData(identity.audioSource);
+        if (index >= 0) audioSourceSelect_->setCurrentIndex(index);
+    }
+    if (includeMicrophoneCheck_) includeMicrophoneCheck_->setChecked(identity.includeMicrophone);
+    if (microphoneDeviceSelect_ && !identity.microphoneDeviceId.isEmpty()) {
+        const int index = microphoneDeviceSelect_->findData(identity.microphoneDeviceId);
+        if (index >= 0) microphoneDeviceSelect_->setCurrentIndex(index);
+    }
+}
+
+void MainWindow::applyQualityToUi(const presets::QualitySettings &quality)
+{
+    if (resolutionSelect_) resolutionSelect_->setEditText(quality.resolution);
+    if (fpsSelect_) {
+        const int index = fpsSelect_->findData(quality.fps);
+        if (index >= 0) fpsSelect_->setCurrentIndex(index);
+    }
+    if (bitrateSelect_) {
+        int index = bitrateSelect_->findData(quality.bitratePresetKbps);
+        if (index < 0) index = bitrateSelect_->findData(-1);
+        if (index >= 0) bitrateSelect_->setCurrentIndex(index);
+    }
+    if (customBitrateSpin_) customBitrateSpin_->setValue(quality.customBitrateKbps);
+    if (encoderSelect_) {
+        const int index = encoderSelect_->findData(quality.encoderMode);
+        if (index >= 0) encoderSelect_->setCurrentIndex(index);
+    }
+}
+
+void MainWindow::persistActivePresetSlots()
+{
+    QSettings settings = presets::uiSettings();
+    settings.setValue(QStringLiteral("ui/activeConnectionPreset"), activeConnectionSlot_);
+    settings.setValue(QStringLiteral("ui/activeQualityOverride"), activeQualityOverride_);
+    settings.sync();
+}
+
+void MainWindow::applyConnectionPreset(int slot)
+{
+    QSettings settings = presets::uiSettings();
+    const auto preset = presets::loadConnection(settings, slot);
+    if (!preset) return;
+
+    applyIdentityToUi(preset->identity);
+
+    std::optional<presets::QualitySettings> overrideValues;
+    if (activeQualityOverride_ >= 0) {
+        if (const auto overridePreset = presets::loadQuality(settings, activeQualityOverride_)) {
+            overrideValues = overridePreset->quality;
+        }
+    }
+    const bool keepOverride = overrideValues.has_value() &&
+                              !presets::qualityEquals(*overrideValues, preset->quality);
+    if (!keepOverride) activeQualityOverride_ = -1;
+    applyQualityToUi(keepOverride ? *overrideValues : preset->quality);
+
+    activeConnectionSlot_ = slot;
+    persistActivePresetSlots();
+    savePersistedSettings();
+    refreshConnectionPresetBar();
+}
+
+void MainWindow::saveConnectionPresetAs(int slot, const QString &name)
+{
+    presets::ConnectionPreset preset;
+    preset.name = name;
+    preset.identity = currentIdentity();
+    preset.quality = currentQuality();
+
+    QSettings settings = presets::uiSettings();
+    presets::saveConnection(settings, slot, preset);
+    activeConnectionSlot_ = slot;
+    persistActivePresetSlots();
+    refreshConnectionPresetBar();
+}
+
+void MainWindow::saveConnectionPreset(int slot)
+{
+    presets::ConnectionPreset current;
+    current.name = QString();
+    current.identity = currentIdentity();
+    current.quality = currentQuality();
+
+    QString defaultName = current.identity.room;
+    if (defaultName.isEmpty()) defaultName = current.identity.stream;
+    if (defaultName.isEmpty()) defaultName = QStringLiteral("Preset %1").arg(slot + 1);
+
+    bool ok = false;
+    const QString name = QInputDialog::getText(
+        this, QStringLiteral("Save preset"),
+        QStringLiteral("Preset name\n%1").arg(presets::saveDialogSummary(current)),
+        QLineEdit::Normal, defaultName, &ok);
+    if (!ok || name.trimmed().isEmpty()) return;
+
+    QSettings settings = presets::uiSettings();
+    if (presets::loadConnection(settings, slot).has_value()) {
+        if (QMessageBox::question(this, QStringLiteral("Overwrite preset"),
+                                  QStringLiteral("Overwrite the preset in this slot?")) !=
+            QMessageBox::Yes) {
+            return;
+        }
+    }
+    saveConnectionPresetAs(slot, name.trimmed());
+}
+
+void MainWindow::clearConnectionPreset(int slot)
+{
+    QSettings settings = presets::uiSettings();
+    presets::clearSlot(settings, presets::StoreKind::Connection, slot);
+    if (activeConnectionSlot_ == slot) {
+        activeConnectionSlot_ = -1;
+        persistActivePresetSlots();
+    }
+    refreshConnectionPresetBar();
+}
+
+void MainWindow::removeEmptyTrailingSlots()
+{
+    QSettings settings = presets::uiSettings();
+    int count = presets::slotCount(settings, presets::StoreKind::Connection);
+    while (count > presets::kDefaultConnectionSlots &&
+           !presets::loadConnection(settings, count - 1).has_value()) {
+        --count;
+        presets::setSlotCount(settings, presets::StoreKind::Connection, count);
+    }
+    if (activeConnectionSlot_ >= count) {
+        activeConnectionSlot_ = -1;
+        persistActivePresetSlots();
+    }
+    refreshConnectionPresetBar();
 }
 
 void MainWindow::closeEvent(QCloseEvent *event) {

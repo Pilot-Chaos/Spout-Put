@@ -18,10 +18,14 @@
 #include <QColor>
 #include <QFormLayout>
 #include <QHash>
+#include <QVector>
 
 #include "versus/app/versus_app.h"
+#include "versus/ui/preset_store.h"
 #include "versus/ui/window_list_widget.h"
 #include "versus/ui/stats_panel.h"
+
+class QVBoxLayout;
 
 namespace versus::ui {
 
@@ -114,6 +118,18 @@ class MainWindow : public QMainWindow {
     void updateAudioMeter(QProgressBar *meter, QLabel *label, float rms, float peak);
     void updateTrayLiveIndicator(bool live);
     void setConfigControlsEnabled(bool enabled);
+    void buildConnectionPresetBar(QVBoxLayout *layout);
+    void refreshConnectionPresetBar();
+    void applyConnectionPreset(int slot);
+    void saveConnectionPresetAs(int slot, const QString &name);
+    void saveConnectionPreset(int slot);
+    void clearConnectionPreset(int slot);
+    void removeEmptyTrailingSlots();
+    presets::IdentitySettings currentIdentity() const;
+    presets::QualitySettings currentQuality() const;
+    void applyIdentityToUi(const presets::IdentitySettings &identity);
+    void applyQualityToUi(const presets::QualitySettings &quality);
+    void persistActivePresetSlots();
     void closeEvent(QCloseEvent *event) override;
 
     versus::app::VersusApp *core_ = nullptr;
@@ -132,6 +148,14 @@ class MainWindow : public QMainWindow {
     QComboBox *cameraFpsSelect_ = nullptr;
     QCheckBox *advancedToggle_ = nullptr;
     QWidget *advancedPanel_ = nullptr;
+    // Connection preset bar: 24 buttons exist up front (6 shown by default); the slot
+    // count decides visibility, so growing the bar never rebuilds the widget tree.
+    QWidget *connectionPresetBar_ = nullptr;
+    QVector<QPushButton *> connectionPresetSlots_;
+    QPushButton *connectionPresetAddSlots_ = nullptr;
+    QPushButton *connectionPresetSave_ = nullptr;
+    int activeConnectionSlot_ = -1;
+    int activeQualityOverride_ = -1;
     QComboBox *resolutionSelect_ = nullptr;
     QComboBox *fpsSelect_ = nullptr;
     QComboBox *bitrateSelect_ = nullptr;
