@@ -11,6 +11,8 @@
 #include <QComboBox>
 #include <QSpinBox>
 #include <QCheckBox>
+#include <QClipboard>
+#include <QGuiApplication>
 #include <QDir>
 #include <QProgressBar>
 #include <QScrollArea>
@@ -316,6 +318,9 @@ private slots:
     void testCodecOrderIsAv1First();
     void testFreshInstallDefaultsSbsPacking();
     void testSavedCodecIsPreserved();
+    void testShareCopyEnabledBeforeLive();
+    void testShareCopyWarnsWhenLinkChanges();
+    void testInvalidClipboardShowsNotice();
     void testRemoteControlControls();
     void testResolutionOptions();
     void testVideoSourceModeControl();
@@ -2422,8 +2427,10 @@ void TestMainWindow::testShareLinkButtonsExist() {
     auto *openButton = window_->findChild<QPushButton*>("shareOpenButton");
     QVERIFY(copyButton != nullptr);
     QVERIFY(openButton != nullptr);
-    QVERIFY(!copyButton->isEnabled());
-    QVERIFY(!openButton->isEnabled());
+    QVERIFY2(!copyButton->isEnabled(), "Copy needs a derivable link");
+    QVERIFY2(openButton->isEnabled(), "Open works from the clipboard at any time");
+    QVERIFY(window_->findChild<QLabel*>("shareStaleWarning") != nullptr);
+    QVERIFY(window_->findChild<QLabel*>("shareLinkNotice") != nullptr);
 }
 
 void TestMainWindow::testFfmpegAdvancedControls() {
@@ -3542,6 +3549,64 @@ void TestMainWindow::testSavedCodecIsPreserved()
     auto *codec = window_->findChild<QComboBox *>(QStringLiteral("codecSelect"));
     QVERIFY(codec != nullptr);
     QCOMPARE(codec->currentData().toString(), QStringLiteral("h264"));
+}
+
+void TestMainWindow::testShareCopyEnabledBeforeLive()
+{
+    auto *stream = window_->findChild<QLineEdit *>(QStringLiteral("streamIdInput"));
+    auto *room = window_->findChild<QLineEdit *>(QStringLiteral("roomInput"));
+    auto *copy = window_->findChild<QPushButton *>(QStringLiteral("shareCopyButton"));
+    QVERIFY(stream && room && copy);
+    QVERIFY(!copy->isEnabled());
+
+    stream->setText(QStringLiteral("abc"));
+    room->setText(QStringLiteral("room1"));
+    QCoreApplication::processEvents();
+    QVERIFY(copy->isEnabled());
+
+    copy->click();
+    const QString copied = QGuiApplication::clipboard()->text();
+    QVERIFY2(copied.startsWith(QStringLiteral("https://vdo.ninja/?view=abc")), qPrintable(copied));
+    QVERIFY2(copied.contains(QStringLiteral("&room=room1&solo")), qPrintable(copied));
+}
+
+void TestMainWindow::testShareCopyWarnsWhenLinkChanges()
+{
+    auto *stream = window_->findChild<QLineEdit *>(QStringLiteral("streamIdInput"));
+    auto *room = window_->findChild<QLineEdit *>(QStringLiteral("roomInput"));
+    auto *copy = window_->findChild<QPushButton *>(QStringLiteral("shareCopyButton"));
+    auto *warning = window_->findChild<QLabel *>(QStringLiteral("shareStaleWarning"));
+    QVERIFY(stream && room && copy && warning);
+
+    stream->setText(QStringLiteral("abc"));
+    room->setText(QStringLiteral("room1"));
+    QCoreApplication::processEvents();
+    copy->click();
+    QVERIFY(warning->isHidden());
+
+    room->setText(QStringLiteral("room2"));
+    QCoreApplication::processEvents();
+    QVERIFY(!warning->isHidden());
+    QVERIFY(warning->text().contains(QStringLiteral("changed")));
+
+    copy->click();
+    QVERIFY(warning->isHidden());
+}
+
+void TestMainWindow::testInvalidClipboardShowsNotice()
+{
+    auto *stream = window_->findChild<QLineEdit *>(QStringLiteral("streamIdInput"));
+    auto *open = window_->findChild<QPushButton *>(QStringLiteral("shareOpenButton"));
+    auto *notice = window_->findChild<QLabel *>(QStringLiteral("shareLinkNotice"));
+    QVERIFY(stream && open && notice);
+
+    stream->setText(QStringLiteral("keepme"));
+    QGuiApplication::clipboard()->setText(QStringLiteral("not a vdo link"));
+    open->click();
+
+    QVERIFY(!notice->isHidden());
+    QVERIFY(notice->text().contains(QStringLiteral("no VDO.Ninja link")));
+    QCOMPARE(stream->text(), QStringLiteral("keepme"));
 }
 
 QTEST_MAIN(TestMainWindow)

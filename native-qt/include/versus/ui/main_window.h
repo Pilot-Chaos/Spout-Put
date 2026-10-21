@@ -139,6 +139,9 @@ class MainWindow : public QMainWindow {
     void ensureQualityDefaults();
     void updatePresetProvenance();
     void buildQualityChipRow(QWidget *parent, QFormLayout *form);
+    QString candidateShareLink() const;
+    void updateShareLinkState();
+    void openClipboardCollabLink();
     void closeEvent(QCloseEvent *event) override;
 
     versus::app::VersusApp *core_ = nullptr;
@@ -238,6 +241,9 @@ class MainWindow : public QMainWindow {
     QLineEdit *ffmpegOptionsInput_ = nullptr;
     QLabel *statusLabel_ = nullptr;
     QLabel *shareLabel_ = nullptr;
+    QLabel *shareStaleWarning_ = nullptr;
+    QLabel *shareLinkNotice_ = nullptr;
+    QString lastCopiedShareLink_;
     QPushButton *copyShareLinkButton_ = nullptr;
     QPushButton *openShareLinkButton_ = nullptr;
     QLabel *previewLabel_ = nullptr;

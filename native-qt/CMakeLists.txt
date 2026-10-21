@@ -165,6 +165,7 @@ set(VERSUS_SOURCES
     src/ui/stats_panel.cpp
     src/ui/preset_store.cpp
     src/ui/collapsible_section.cpp
+    src/ui/share_link.cpp
     src/signaling/vdo_signaling.cpp
     src/webrtc/webrtc_client.cpp
     src/output/output_config.cpp
@@ -195,6 +196,7 @@ set(VERSUS_HEADERS
     include/versus/ui/stats_panel.h
     include/versus/ui/preset_store.h
     include/versus/ui/collapsible_section.h
+    include/versus/ui/share_link.h
     include/versus/signaling/vdo_signaling.h
     include/versus/webrtc/webrtc_client.h
     include/versus/output/output_session.h
@@ -395,6 +397,7 @@ if(VERSUS_BUILD_TESTS)
         src/ui/stats_panel.cpp
         src/ui/preset_store.cpp
         src/ui/collapsible_section.cpp
+        src/ui/share_link.cpp
         src/signaling/vdo_signaling.cpp
         src/webrtc/webrtc_client.cpp
         src/output/output_config.cpp
@@ -713,6 +716,13 @@ if(VERSUS_BUILD_TESTS)
     target_link_libraries(test_collapsible_section PRIVATE versus-lib Qt6::Test)
     add_test(NAME CollapsibleSectionTest COMMAND test_collapsible_section)
     versus_set_qt_test_environment(CollapsibleSectionTest)
+
+    # Test: share-link parsing and URL construction
+    add_executable(test_share_link tests/test_share_link.cpp)
+    set_target_properties(test_share_link PROPERTIES AUTOMOC ON)
+    target_link_libraries(test_share_link PRIVATE versus-lib Qt6::Test)
+    add_test(NAME ShareLinkTest COMMAND test_share_link)
+    versus_set_qt_test_environment(ShareLinkTest)
 
     # Test: MainWindow
     add_executable(test_main_window tests/test_main_window.cpp)

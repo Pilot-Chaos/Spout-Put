@@ -2,6 +2,7 @@
 
 #include "versus/ui/collapsible_section.h"
 #include "versus/ui/preset_store.h"
+#include "versus/ui/share_link.h"
 #include "versus/ui/update_checker.h"
 #include "versus/webrtc/pacing_policy.h"
 
@@ -1163,6 +1164,7 @@ void MainWindow::loadPersistedSettings() {
     refreshConnectionPresetBar();
     refreshQualityPresetChips();
     updatePresetProvenance();
+    updateShareLinkState();
     loadingPersistedSettings_ = false;
     resetOperatorHealthUi();
 }
@@ -1308,7 +1310,10 @@ void MainWindow::onResetToDefaults() {
 void MainWindow::connectPersistedSettingSignals() {
     auto saveNow = [this]() {
         savePersistedSettings();
-        if (!loadingPersistedSettings_) updatePresetProvenance();
+        if (!loadingPersistedSettings_) {
+            updatePresetProvenance();
+            updateShareLinkState();
+        }
         if (!isLive_) resetOperatorHealthUi();
     };
     for (auto *field : {outputUrlInput_, outputSecretInput_, outputStreamIdInput_})
@@ -1468,28 +1473,20 @@ void MainWindow::setupMenuBar() {
     copyShareLinkAction_ = fileMenu->addAction("Copy Share Link");
     copyShareLinkAction_->setEnabled(false);
     connect(copyShareLinkAction_, &QAction::triggered, this, [this]() {
-        if (!core_) {
-            return;
-        }
-        const QString shareLink = QString::fromStdString(core_->getShareLink());
+        const QString shareLink = candidateShareLink();
         if (shareLink.isEmpty()) {
             return;
         }
         QGuiApplication::clipboard()->setText(shareLink);
+        lastCopiedShareLink_ = shareLink;
+        updateShareLinkState();
         updateStatus("Share link copied to clipboard", "ready");
     });
 
     openShareLinkAction_ = fileMenu->addAction("Open Share Link");
     openShareLinkAction_->setEnabled(false);
     connect(openShareLinkAction_, &QAction::triggered, this, [this]() {
-        if (!core_) {
-            return;
-        }
-        const QString shareLink = QString::fromStdString(core_->getShareLink());
-        if (shareLink.isEmpty()) {
-            return;
-        }
-        QDesktopServices::openUrl(QUrl(shareLink));
+        openClipboardCollabLink();
     });
 
     fileMenu->addSeparator();
@@ -2418,8 +2415,8 @@ void MainWindow::setupUI() {
     copyShareLinkButton_ = new QPushButton("Copy Link", this);
     copyShareLinkButton_->setObjectName("shareCopyButton");
     copyShareLinkButton_->setAccessibleDescription(
-        "Copies the viewer link after streaming starts.");
-    copyShareLinkButton_->setToolTip("Available after streaming starts");
+        "Copies the viewer link for the current stream/room; available before going live.");
+    copyShareLinkButton_->setToolTip("Copies the viewer link for the current stream/room. Works before going live.");
     copyShareLinkButton_->setEnabled(false);
     connect(copyShareLinkButton_, &QPushButton::clicked, this, [this]() {
         if (copyShareLinkAction_) {
@@ -2431,8 +2428,8 @@ void MainWindow::setupUI() {
     openShareLinkButton_ = new QPushButton("Open Link", this);
     openShareLinkButton_->setObjectName("shareOpenButton");
     openShareLinkButton_->setAccessibleDescription(
-        "Opens the viewer link after streaming starts.");
-    openShareLinkButton_->setToolTip("Available after streaming starts");
+        "Opens a new sender link using room and password from the clipboard.");
+    openShareLinkButton_->setToolTip("Opens a new VDO.Ninja sender link using the room and password copied from a collaborator.");
     openShareLinkButton_->setEnabled(false);
     connect(openShareLinkButton_, &QPushButton::clicked, this, [this]() {
         if (openShareLinkAction_) {
@@ -2442,6 +2439,22 @@ void MainWindow::setupUI() {
     shareActionsLayout->addWidget(openShareLinkButton_);
     shareActionsLayout->addStretch();
     layout->addLayout(shareActionsLayout);
+
+    shareStaleWarning_ = new QLabel(this);
+    shareStaleWarning_->setObjectName("shareStaleWarning");
+    shareStaleWarning_->setAlignment(Qt::AlignCenter);
+    shareStaleWarning_->setWordWrap(true);
+    shareStaleWarning_->setStyleSheet(QString("color: %1;").arg(COLOR_YELLOW));
+    shareStaleWarning_->hide();
+    layout->addWidget(shareStaleWarning_);
+
+    shareLinkNotice_ = new QLabel(this);
+    shareLinkNotice_->setObjectName("shareLinkNotice");
+    shareLinkNotice_->setAlignment(Qt::AlignCenter);
+    shareLinkNotice_->setWordWrap(true);
+    shareLinkNotice_->setStyleSheet(QString("color: %1;").arg(COLOR_TEXT_DIM));
+    shareLinkNotice_->hide();
+    layout->addWidget(shareLinkNotice_);
 
     // Stats panel (hidden initially)
     statsPanel_ = new StatsPanel(this);
@@ -2566,28 +2579,20 @@ void MainWindow::setupTrayIcon() {
     copyShareLinkTrayAction_ = trayMenu_->addAction("Copy Share Link");
     copyShareLinkTrayAction_->setEnabled(false);
     connect(copyShareLinkTrayAction_, &QAction::triggered, this, [this]() {
-        if (!core_) {
-            return;
-        }
-        const QString shareLink = QString::fromStdString(core_->getShareLink());
+        const QString shareLink = candidateShareLink();
         if (shareLink.isEmpty()) {
             return;
         }
         QGuiApplication::clipboard()->setText(shareLink);
+        lastCopiedShareLink_ = shareLink;
+        updateShareLinkState();
         updateStatus("Share link copied to clipboard", "ready");
     });
 
     openShareLinkTrayAction_ = trayMenu_->addAction("Open Share Link");
     openShareLinkTrayAction_->setEnabled(false);
     connect(openShareLinkTrayAction_, &QAction::triggered, this, [this]() {
-        if (!core_) {
-            return;
-        }
-        const QString shareLink = QString::fromStdString(core_->getShareLink());
-        if (shareLink.isEmpty()) {
-            return;
-        }
-        QDesktopServices::openUrl(QUrl(shareLink));
+        openClipboardCollabLink();
     });
 
     trayMenu_->addSeparator();
@@ -3154,15 +3159,7 @@ void MainWindow::onGoLiveClicked() {
                 }
 
                 self->updateStatus("Stopped", "idle");
-                if (self->shareLabel_) {
-                    self->shareLabel_->clear();
-                }
-                if (self->copyShareLinkButton_) {
-                    self->copyShareLinkButton_->setEnabled(false);
-                }
-                if (self->openShareLinkButton_) {
-                    self->openShareLinkButton_->setEnabled(false);
-                }
+                self->updateShareLinkState();
                 if (self->statsPanel_) {
                     self->statsPanel_->setVisible(false);
                     self->statsPanel_->clear();
@@ -3176,18 +3173,6 @@ void MainWindow::onGoLiveClicked() {
 
                 if (self->trayIcon_) {
                     self->updateTrayLiveIndicator(false);
-                }
-                if (self->copyShareLinkAction_) {
-                    self->copyShareLinkAction_->setEnabled(false);
-                }
-                if (self->copyShareLinkTrayAction_) {
-                    self->copyShareLinkTrayAction_->setEnabled(false);
-                }
-                if (self->openShareLinkAction_) {
-                    self->openShareLinkAction_->setEnabled(false);
-                }
-                if (self->openShareLinkTrayAction_) {
-                    self->openShareLinkTrayAction_->setEnabled(false);
                 }
 
                 if (self->windowListWidget_) {
@@ -3454,38 +3439,7 @@ void MainWindow::onGoLiveClicked() {
                     self->core_->isExternalOutput() ? "connecting" : "live");
                 self->refreshPublisherCameraPreview();
 
-                const QString shareLink = QString::fromStdString(self->core_->getShareLink());
-                if (self->shareLabel_) {
-                    if (shareLink.isEmpty()) {
-                        self->shareLabel_->clear();
-                    } else {
-                        const QString escapedLink = shareLink.toHtmlEscaped();
-                        self->shareLabel_->setText(
-                            QString("<a href=\"%1\" style=\"color: %2; text-decoration: underline;\">%1</a>")
-                                .arg(escapedLink, COLOR_ACCENT));
-                    }
-                    self->shareLabel_->setTextFormat(Qt::RichText);
-                    self->shareLabel_->setTextInteractionFlags(Qt::TextBrowserInteraction);
-                    self->shareLabel_->setOpenExternalLinks(true);
-                }
-                if (self->copyShareLinkButton_) {
-                    self->copyShareLinkButton_->setEnabled(!shareLink.isEmpty());
-                }
-                if (self->openShareLinkButton_) {
-                    self->openShareLinkButton_->setEnabled(!shareLink.isEmpty());
-                }
-                if (self->copyShareLinkAction_) {
-                    self->copyShareLinkAction_->setEnabled(!shareLink.isEmpty());
-                }
-                if (self->copyShareLinkTrayAction_) {
-                    self->copyShareLinkTrayAction_->setEnabled(!shareLink.isEmpty());
-                }
-                if (self->openShareLinkAction_) {
-                    self->openShareLinkAction_->setEnabled(!shareLink.isEmpty());
-                }
-                if (self->openShareLinkTrayAction_) {
-                    self->openShareLinkTrayAction_->setEnabled(!shareLink.isEmpty());
-                }
+                self->updateShareLinkState();
 
                 if (self->statsPanel_) {
                     self->statsPanel_->setVisible(true);
@@ -5422,6 +5376,83 @@ void MainWindow::updatePresetProvenance()
     }
 
     refreshQualityPresetChips();
+}
+
+QString MainWindow::candidateShareLink() const
+{
+    if (core_) {
+        const QString live = QString::fromStdString(core_->getShareLink());
+        if (!live.isEmpty()) return live;
+    }
+
+    share::Link link = share::parseLink(streamIdInput_ ? streamIdInput_->text() : QString());
+    if (!link.valid) return {};
+    if (link.room.isEmpty() && roomInput_) link.room = roomInput_->text().trimmed();
+    if (link.password.isEmpty() && passwordInput_) link.password = passwordInput_->text();
+
+    share::AudioParams audio;
+    audio.channels = audioChannelsSelect_ ? audioChannelsSelect_->currentData().toInt() : 2;
+    if (audio.channels != 1 && audio.channels != 2) audio.channels = 2;
+    audio.pcm = audioCodecSelect_ &&
+                audioCodecSelect_->currentData().toString() == QStringLiteral("pcm");
+    audio.red = audioRedCheck_ && audioRedCheck_->isChecked();
+    return share::viewerUrlFor(link, audio);
+}
+
+void MainWindow::updateShareLinkState()
+{
+    const QString candidate = candidateShareLink();
+
+    if (shareLabel_) {
+        if (candidate.isEmpty()) {
+            shareLabel_->clear();
+            shareLabel_->hide();
+        } else {
+            const QString escaped = candidate.toHtmlEscaped();
+            shareLabel_->setTextFormat(Qt::RichText);
+            shareLabel_->setTextInteractionFlags(Qt::TextBrowserInteraction);
+            shareLabel_->setOpenExternalLinks(true);
+            shareLabel_->setText(
+                QStringLiteral("<a href=\"%1\" style=\"color: %2; text-decoration: underline;\">%1</a>")
+                    .arg(escaped, COLOR_ACCENT));
+            shareLabel_->show();
+        }
+    }
+
+    const bool stale = !lastCopiedShareLink_.isEmpty() && !candidate.isEmpty() &&
+                       candidate != lastCopiedShareLink_;
+    if (shareStaleWarning_) {
+        shareStaleWarning_->setText(
+            QStringLiteral("Link changed since you copied it — copy again"));
+        shareStaleWarning_->setVisible(stale);
+    }
+
+    const bool hasCandidate = !candidate.isEmpty();
+    if (copyShareLinkButton_) copyShareLinkButton_->setEnabled(hasCandidate);
+    if (openShareLinkButton_) openShareLinkButton_->setEnabled(true);
+    if (copyShareLinkAction_) copyShareLinkAction_->setEnabled(hasCandidate);
+    if (copyShareLinkTrayAction_) copyShareLinkTrayAction_->setEnabled(hasCandidate);
+    if (openShareLinkAction_) openShareLinkAction_->setEnabled(true);
+    if (openShareLinkTrayAction_) openShareLinkTrayAction_->setEnabled(true);
+}
+
+void MainWindow::openClipboardCollabLink()
+{
+    const auto result = share::pushUrlFromLink(QGuiApplication::clipboard()->text());
+    if (!result.url.isEmpty()) {
+        QDesktopServices::openUrl(QUrl(result.url));
+        if (shareLinkNotice_) shareLinkNotice_->hide();
+        updateStatus(QStringLiteral("Opened a new sender link for this room"), "ready");
+        return;
+    }
+
+    if (shareLinkNotice_) {
+        shareLinkNotice_->setText(result.error);
+        shareLinkNotice_->show();
+        QTimer::singleShot(5000, this, [this]() {
+            if (shareLinkNotice_) shareLinkNotice_->hide();
+        });
+    }
 }
 
 void MainWindow::closeEvent(QCloseEvent *event) {
