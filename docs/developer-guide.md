@@ -143,3 +143,26 @@ Use the [release playbook](RELEASES.md) for the exact release checklist, includi
 [Install the local commit/push secret guards](development-security.md) in each clone.
 GitHub QA workflows are manual-only on self-hosted Windows runners, with optional
 one-day artifact uploads. Routine changes do not start hosted QA jobs or nightly soaks.
+
+## UI presets and share links
+
+The main window keeps per-collaborator state in two preset kinds, both stored in the same
+`QSettings` INI as the rest of the UI:
+
+- **Connection presets** (6 by default, growing by 6 to 24) hold stream/URL, room, password,
+  label, audio source, mic selection and a quality snapshot. Identity blobs are DPAPI-protected
+  with the same key as output profiles. Clicking a slot applies it; right-click renames,
+  overwrites, clears, or removes empty trailing slots; `Ctrl+1..9` applies the first nine.
+- **Quality presets** (3) are a sticky override layer: applying one changes resolution, FPS,
+  bitrate and encoder mode without dirtying the connection preset, shown as `Name · Quality`
+  above GO LIVE. *Use preset quality* drops the override. An unavailable encoder mode falls
+  back to `auto` and marks the chip with `*`.
+
+Both bars follow the normal live lock (`configControlsEnabled_`), so a preset cannot be applied
+while streaming. *Reset to Defaults* clears the presets with the rest of the settings.
+
+Share links work before streaming: *Copy Link* derives the viewer URL from the fields (core link
+wins while live) and warns when the copied link would no longer match. *Open Link* reads a
+collaborator link from the clipboard and opens a new `gc-<8 hex>` push URL reusing its room and
+password; invalid clipboard text is discarded with a short notice. None of this touches the
+capture pipeline.

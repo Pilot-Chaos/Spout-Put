@@ -1290,7 +1290,7 @@ void MainWindow::onResetToDefaults() {
     const auto answer = QMessageBox::question(
         this,
         "Reset Game Capture to Defaults?",
-        "This clears saved stream details, room and password values, video, audio, remote-control settings, "
+        "This clears saved stream details, presets, room and password values, video, audio, remote-control settings, "
         "and the saved window layout.\n\n"
         "It does not uninstall Game Capture, change Windows Firewall rules, or delete logs.",
         QMessageBox::Reset | QMessageBox::Cancel,
