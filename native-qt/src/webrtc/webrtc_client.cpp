@@ -27,6 +27,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -1223,7 +1224,24 @@ bool WebRtcClient::initialize(const PeerConfig &config) {
         impl_->configuredAudioRed = config.audioRed && !config.pcmAudio;
         impl_->configuredVideoBitrateKbps = std::clamp(config.videoBitrateKbps, 0, 100000);
         impl_->configuredHistoryMs = std::clamp(config.recoveryHistoryMs, 250, 3000);
-        impl_->configuredPlayoutMs = std::clamp(config.playoutDelayMs, 0, 1000);
+        // Playout delay is what this sender asks the RECEIVER to buffer before it
+        // displays a frame, so it lands directly on the glass as latency. Upstream
+        // v0.2.65 advertises 500 ms (see PeerConfig::playoutDelayMs) and nothing in
+        // the app overrides it. GAME_CAPTURE_PLAYOUT_DELAY_MS exists so that figure
+        // can be A/B measured without a rebuild; 0 stops advertising the extension.
+        int playoutDelayMs = config.playoutDelayMs;
+        if (const char *playoutEnv = std::getenv("GAME_CAPTURE_PLAYOUT_DELAY_MS")) {
+            try {
+                playoutDelayMs = std::stoi(playoutEnv);
+            } catch (...) {
+                spdlog::warn("[WebRTC] Ignoring GAME_CAPTURE_PLAYOUT_DELAY_MS='{}' (not an integer)",
+                             playoutEnv);
+            }
+        }
+        impl_->configuredPlayoutMs = std::clamp(playoutDelayMs, 0, 1000);
+        spdlog::info("[WebRTC] Playout delay requested of the receiver: {} ms ({}extension advertised)",
+                     impl_->configuredPlayoutMs,
+                     impl_->configuredPlayoutMs > 0 ? "" : "no ");
         replacement = impl_->buildTransport(
             rtcConfig, config.iceMode, config.initialVideo, config.initialAudio, config.initialAlpha);
         if (replacement) {
@@ -1404,6 +1422,16 @@ bool WebRtcClient::setRemoteDescription(const std::string &sdp, const std::strin
                 target->videoRtpConfig->playoutDelayId = 4;
                 target->videoRtpConfig->playoutDelayMin = uint16_t((impl_->configuredPlayoutMs+9)/10);
                 target->videoRtpConfig->playoutDelayMax = uint16_t(std::max(500, impl_->configuredPlayoutMs+250)/10);
+                // The extension is only stamped on RTP once the answer negotiates it, so
+                // this line separates "we asked the viewer to buffer" from "the viewer
+                // actually buffered it" - the question that decides whether the delay is
+                // visible on the glass.
+                spdlog::info("[WebRTC] Receiver negotiated playout-delay; stamping min={}ms max={}ms",
+                             impl_->configuredPlayoutMs,
+                             std::max(500, impl_->configuredPlayoutMs + 250));
+            } else if (target->videoRecovery && impl_->configuredPlayoutMs > 0) {
+                spdlog::info("[WebRTC] Receiver did NOT negotiate playout-delay; no receiver "
+                             "buffering was requested");
             }
         }
     }
