@@ -12,7 +12,9 @@ namespace versus::ui::presets {
 inline constexpr int kDefaultConnectionSlots = 6;
 inline constexpr int kSlotGrowth = 6;
 inline constexpr int kMaxConnectionSlots = 24;
-inline constexpr int kQualitySlots = 3;
+inline constexpr int kQualitySlots = 3;       // default quality slots
+inline constexpr int kQualitySlotGrowth = 3;
+inline constexpr int kMaxQualitySlots = 9;
 
 enum class StoreKind { Connection, Quality };
 

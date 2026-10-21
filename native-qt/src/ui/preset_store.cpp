@@ -15,6 +15,7 @@ namespace {
 const QString kSettingsOrg = QStringLiteral("VDO.Ninja");
 const QString kSettingsApp = QStringLiteral("Game Capture");
 const QString kConnectionSlotCountKey = QStringLiteral("presets/connection/slotCount");
+const QString kQualitySlotCountKey = QStringLiteral("presets/quality/slotCount");
 
 QString dotSep()
 {
@@ -112,27 +113,34 @@ QString slotKey(StoreKind kind, int slot)
 
 int slotCount(QSettings &settings, StoreKind kind)
 {
-    if (kind == StoreKind::Quality) return kQualitySlots;
+    const bool connection = kind == StoreKind::Connection;
+    const QString key = connection ? kConnectionSlotCountKey : kQualitySlotCountKey;
+    const int fallback = connection ? kDefaultConnectionSlots : kQualitySlots;
+    const int maximum = connection ? kMaxConnectionSlots : kMaxQualitySlots;
     bool ok = false;
-    const int stored = settings.value(kConnectionSlotCountKey, kDefaultConnectionSlots).toInt(&ok);
-    if (!ok) return kDefaultConnectionSlots;
-    return qBound(kDefaultConnectionSlots, stored, kMaxConnectionSlots);
+    const int stored = settings.value(key, fallback).toInt(&ok);
+    if (!ok) return fallback;
+    return qBound(fallback, stored, maximum);
 }
 
 void setSlotCount(QSettings &settings, StoreKind kind, int count)
 {
-    if (kind == StoreKind::Quality) return;
-    settings.setValue(kConnectionSlotCountKey,
-                      qBound(kDefaultConnectionSlots, count, kMaxConnectionSlots));
+    const bool connection = kind == StoreKind::Connection;
+    const QString key = connection ? kConnectionSlotCountKey : kQualitySlotCountKey;
+    const int fallback = connection ? kDefaultConnectionSlots : kQualitySlots;
+    const int maximum = connection ? kMaxConnectionSlots : kMaxQualitySlots;
+    settings.setValue(key, qBound(fallback, count, maximum));
     settings.sync();
 }
 
 bool growSlots(QSettings &settings, StoreKind kind)
 {
-    if (kind == StoreKind::Quality) return false;
+    const bool connection = kind == StoreKind::Connection;
+    const int growth = connection ? kSlotGrowth : kQualitySlotGrowth;
+    const int maximum = connection ? kMaxConnectionSlots : kMaxQualitySlots;
     const int current = slotCount(settings, kind);
-    if (current >= kMaxConnectionSlots) return false;
-    setSlotCount(settings, kind, current + kSlotGrowth);
+    if (current >= maximum) return false;
+    setSlotCount(settings, kind, current + growth);
     return true;
 }
 

@@ -172,8 +172,12 @@ void TestPresetStore::slotKeyCountsAndGrowth()
     }
     QVERIFY(!presets::growSlots(settings, presets::StoreKind::Connection));
 
-    presets::setSlotCount(settings, presets::StoreKind::Quality, 9);
     QCOMPARE(presets::slotCount(settings, presets::StoreKind::Quality), 3);
+    QVERIFY(presets::growSlots(settings, presets::StoreKind::Quality));
+    QCOMPARE(presets::slotCount(settings, presets::StoreKind::Quality), 6);
+    QVERIFY(presets::growSlots(settings, presets::StoreKind::Quality));
+    QCOMPARE(presets::slotCount(settings, presets::StoreKind::Quality), 9);
+    QVERIFY(!presets::growSlots(settings, presets::StoreKind::Quality));
 }
 
 void TestPresetStore::maskedPasswordMasksNonEmptyOnly()

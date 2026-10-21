@@ -141,6 +141,7 @@ class MainWindow : public QMainWindow {
     void buildQualityChipRow(QWidget *parent, QFormLayout *form);
     QString candidateShareLink() const;
     void updateShareLinkState();
+    int chooseSaveSlot(presets::StoreKind kind);
     void openClipboardCollabLink();
     void closeEvent(QCloseEvent *event) override;
 
@@ -176,6 +177,7 @@ class MainWindow : public QMainWindow {
     QVector<QPushButton *> qualityPresetChips_;
     QPushButton *qualityPresetSave_ = nullptr;
     QPushButton *qualityPresetReset_ = nullptr;
+    QPushButton *qualityPresetAddSlots_ = nullptr;
     QLabel *goingLiveAsLabel_ = nullptr;
     QComboBox *resolutionSelect_ = nullptr;
     QComboBox *fpsSelect_ = nullptr;

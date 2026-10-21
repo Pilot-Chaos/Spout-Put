@@ -4506,6 +4506,7 @@ void MainWindow::setConfigControlsEnabled(bool enabled) {
         if (chip) chip->setEnabled(enabled);
     }
     if (qualityPresetSave_) qualityPresetSave_->setEnabled(enabled);
+    if (qualityPresetAddSlots_) qualityPresetAddSlots_->setEnabled(enabled);
     if (qualityPresetReset_ && !enabled) qualityPresetReset_->setEnabled(false);
 
     if (enabled) {
@@ -4807,18 +4808,7 @@ void MainWindow::buildConnectionPresetBar(QVBoxLayout *layout)
     connectionPresetSave_->setObjectName("connectionPresetSave");
     connectionPresetSave_->setCursor(Qt::PointingHandCursor);
     connect(connectionPresetSave_, &QPushButton::clicked, this, [this]() {
-        int target = activeConnectionSlot_;
-        QSettings settings = presets::uiSettings();
-        const int count = presets::slotCount(settings, presets::StoreKind::Connection);
-        if (target < 0) {
-            for (int i = 0; i < count; ++i) {
-                QSettings probe = presets::uiSettings();
-                if (!presets::loadConnection(probe, i).has_value()) {
-                    target = i;
-                    break;
-                }
-            }
-        }
+        const int target = chooseSaveSlot(presets::StoreKind::Connection);
         if (target < 0) {
             QMessageBox::information(
                 this, QStringLiteral("Save preset"),
@@ -5056,10 +5046,33 @@ void MainWindow::saveConnectionPreset(int slot)
         if (QMessageBox::question(this, QStringLiteral("Overwrite preset"),
                                   QStringLiteral("Overwrite the preset in this slot?")) !=
             QMessageBox::Yes) {
+            const int newSlot = chooseSaveSlot(presets::StoreKind::Connection);
+            if (newSlot < 0) {
+                QMessageBox::information(
+                    this, QStringLiteral("Save preset"),
+                    QStringLiteral("Every preset slot is full. Right-click a slot to overwrite it."));
+                return;
+            }
+            saveConnectionPresetAs(newSlot, name.trimmed());
             return;
         }
     }
     saveConnectionPresetAs(slot, name.trimmed());
+}
+
+int MainWindow::chooseSaveSlot(presets::StoreKind kind)
+{
+    QSettings settings = presets::uiSettings();
+    const int count = presets::slotCount(settings, kind);
+    for (int i = 0; i < count; ++i) {
+        const bool occupied = kind == presets::StoreKind::Connection
+                                  ? presets::loadConnection(settings, i).has_value()
+                                  : presets::loadQuality(settings, i).has_value();
+        if (!occupied) return i;
+    }
+    const int oldCount = presets::slotCount(settings, kind);
+    if (presets::growSlots(settings, kind)) return oldCount;
+    return -1;
 }
 
 void MainWindow::clearConnectionPreset(int slot)
@@ -5097,7 +5110,7 @@ void MainWindow::buildQualityChipRow(QWidget *parent, QFormLayout *form)
     rowLayout->setContentsMargins(0, 0, 0, 0);
     rowLayout->setSpacing(4);
 
-    for (int i = 0; i < presets::kQualitySlots; ++i) {
+    for (int i = 0; i < presets::kMaxQualitySlots; ++i) {
         auto *chip = new QPushButton(row);
         chip->setObjectName(QStringLiteral("qualityPresetChip") + QString::number(i));
         chip->setMinimumHeight(26);
@@ -5156,17 +5169,14 @@ void MainWindow::buildQualityChipRow(QWidget *parent, QFormLayout *form)
     qualityPresetSave_->setObjectName("qualityPresetSave");
     qualityPresetSave_->setCursor(Qt::PointingHandCursor);
     connect(qualityPresetSave_, &QPushButton::clicked, this, [this]() {
-        int target = activeQualityOverride_;
-        QSettings settings = presets::uiSettings();
+        const int target = chooseSaveSlot(presets::StoreKind::Quality);
         if (target < 0) {
-            for (int i = 0; i < presets::kQualitySlots; ++i) {
-                if (!presets::loadQuality(settings, i).has_value()) {
-                    target = i;
-                    break;
-                }
-            }
+            QMessageBox::information(
+                this, QStringLiteral("Save quality preset"),
+                QStringLiteral("Every quality slot is full. Right-click a chip to overwrite it."));
+            return;
         }
-        saveQualityPreset(target >= 0 ? target : 0);
+        saveQualityPreset(target);
     });
     rowLayout->addWidget(qualityPresetSave_);
 
@@ -5176,6 +5186,17 @@ void MainWindow::buildQualityChipRow(QWidget *parent, QFormLayout *form)
     connect(qualityPresetReset_, &QPushButton::clicked, this,
             [this]() { resetQualityToPreset(); });
     rowLayout->addWidget(qualityPresetReset_);
+
+    qualityPresetAddSlots_ = new QPushButton(QStringLiteral("Add slots"), row);
+    qualityPresetAddSlots_->setObjectName("qualityPresetAddSlots");
+    qualityPresetAddSlots_->setCursor(Qt::PointingHandCursor);
+    connect(qualityPresetAddSlots_, &QPushButton::clicked, this, [this]() {
+        QSettings settings = presets::uiSettings();
+        presets::growSlots(settings, presets::StoreKind::Quality);
+        refreshQualityPresetChips();
+        updatePresetProvenance();
+    });
+    rowLayout->addWidget(qualityPresetAddSlots_);
     rowLayout->addStretch(1);
     form->addRow(row);
 }
@@ -5199,11 +5220,17 @@ void MainWindow::refreshQualityPresetChips()
     }
     const auto state = presets::chipState(active, activeQualityOverride_, currentIdentity(),
                                           currentQuality(), overrideValues, overrideName);
+    const int count = presets::slotCount(settings, presets::StoreKind::Quality);
+    bool allFilled = true;
 
     for (int i = 0; i < qualityPresetChips_.size(); ++i) {
         auto *chip = qualityPresetChips_[i];
+        const bool visible = i < count;
+        chip->setVisible(visible);
+        if (!visible) continue;
         const auto preset = presets::loadQuality(settings, i);
         if (!preset) {
+            allFilled = false;
             chip->setText(QStringLiteral("Empty"));
             chip->setToolTip(QStringLiteral("Save a quality preset into this slot"));
             chip->setProperty("presetActive", false);
@@ -5224,6 +5251,10 @@ void MainWindow::refreshQualityPresetChips()
         chip->setEnabled(configControlsEnabled_);
     }
 
+    if (qualityPresetAddSlots_) {
+        qualityPresetAddSlots_->setVisible(allFilled && count < presets::kMaxQualitySlots);
+        qualityPresetAddSlots_->setEnabled(configControlsEnabled_);
+    }
     if (qualityPresetSave_) qualityPresetSave_->setEnabled(configControlsEnabled_);
     if (qualityPresetReset_) {
         qualityPresetReset_->setEnabled(configControlsEnabled_ && activeConnectionSlot_ >= 0 &&
@@ -5280,6 +5311,14 @@ void MainWindow::saveQualityPreset(int slot)
         if (QMessageBox::question(this, QStringLiteral("Overwrite quality preset"),
                                   QStringLiteral("Overwrite the quality preset in this slot?")) !=
             QMessageBox::Yes) {
+            const int newSlot = chooseSaveSlot(presets::StoreKind::Quality);
+            if (newSlot < 0) {
+                QMessageBox::information(
+                    this, QStringLiteral("Save quality preset"),
+                    QStringLiteral("Every quality slot is full. Right-click a chip to overwrite it."));
+                return;
+            }
+            saveQualityPresetAs(newSlot, name.trimmed());
             return;
         }
     }

@@ -75,6 +75,14 @@ class MainWindowTestAccess {
         window.applyQualityPreset(slot);
     }
 
+    static int chooseSaveSlot(MainWindow &window, presets::StoreKind kind) {
+        return window.chooseSaveSlot(kind);
+    }
+
+    static void saveQualityPresetAs(MainWindow &window, int slot, const QString &name) {
+        window.saveQualityPresetAs(slot, name);
+    }
+
     static void resetQualityToPreset(MainWindow &window) {
         window.resetQualityToPreset();
     }
@@ -321,6 +329,9 @@ private slots:
     void testShareCopyEnabledBeforeLive();
     void testShareCopyWarnsWhenLinkChanges();
     void testInvalidClipboardShowsNotice();
+    void testSavePrefersEmptySlot();
+    void testSaveGrowsWhenAllConnectionSlotsFilled();
+    void testQualitySlotsGrow();
     void testRemoteControlControls();
     void testResolutionOptions();
     void testVideoSourceModeControl();
@@ -3415,6 +3426,18 @@ void TestMainWindow::testQualityChipsExist()
     }
     QVERIFY(encoding->findChild<QPushButton *>(QStringLiteral("qualityPresetSave")) != nullptr);
     QVERIFY(encoding->findChild<QPushButton *>(QStringLiteral("qualityPresetReset")) != nullptr);
+    auto *addSlots = window_->findChild<QPushButton *>(QStringLiteral("qualityPresetAddSlots"));
+    QVERIFY(addSlots != nullptr);
+    // The three shipped quality defaults fill every visible slot, so growth is offered
+    // from the start.
+    QVERIFY(!addSlots->isHidden());
+
+    int visible = 0;
+    for (auto *button : window_->findChildren<QPushButton *>()) {
+        if (!button->objectName().startsWith(QStringLiteral("qualityPresetChip"))) continue;
+        if (!button->isHidden()) ++visible;
+    }
+    QCOMPARE(visible, presets::kQualitySlots);
 }
 
 void TestMainWindow::testQualityApplyIsSticky()
@@ -3607,6 +3630,56 @@ void TestMainWindow::testInvalidClipboardShowsNotice()
     QVERIFY(!notice->isHidden());
     QVERIFY(notice->text().contains(QStringLiteral("no VDO.Ninja link")));
     QCOMPARE(stream->text(), QStringLiteral("keepme"));
+}
+
+void TestMainWindow::testSavePrefersEmptySlot()
+{
+    auto *stream = window_->findChild<QLineEdit *>(QStringLiteral("streamIdInput"));
+    QVERIFY(stream != nullptr);
+    stream->setText(QStringLiteral("abc"));
+    versus::ui::MainWindowTestAccess::saveConnectionPresetAs(*window_, 0, QStringLiteral("Alice"));
+
+    QCOMPARE(versus::ui::MainWindowTestAccess::chooseSaveSlot(*window_,
+                                                               presets::StoreKind::Connection),
+             1);
+}
+
+void TestMainWindow::testSaveGrowsWhenAllConnectionSlotsFilled()
+{
+    auto *stream = window_->findChild<QLineEdit *>(QStringLiteral("streamIdInput"));
+    QVERIFY(stream != nullptr);
+    for (int i = 0; i < presets::kDefaultConnectionSlots; ++i) {
+        stream->setText(QStringLiteral("s%1").arg(i));
+        versus::ui::MainWindowTestAccess::saveConnectionPresetAs(*window_, i,
+                                                                 QStringLiteral("P%1").arg(i));
+    }
+
+    QCOMPARE(versus::ui::MainWindowTestAccess::chooseSaveSlot(*window_,
+                                                               presets::StoreKind::Connection),
+             presets::kDefaultConnectionSlots);
+    QSettings settings = presets::uiSettings();
+    QCOMPARE(presets::slotCount(settings, presets::StoreKind::Connection),
+             presets::kDefaultConnectionSlots + presets::kSlotGrowth);
+}
+
+void TestMainWindow::testQualitySlotsGrow()
+{
+    for (int i = 0; i < presets::kQualitySlots; ++i) {
+        versus::ui::MainWindowTestAccess::saveQualityPresetAs(
+            *window_, i, QStringLiteral("Q%1").arg(i));
+    }
+
+    auto *addSlots = window_->findChild<QPushButton *>(QStringLiteral("qualityPresetAddSlots"));
+    QVERIFY(addSlots != nullptr);
+    QVERIFY(!addSlots->isHidden());
+    addSlots->click();
+
+    int visible = 0;
+    for (auto *button : window_->findChildren<QPushButton *>()) {
+        if (!button->objectName().startsWith(QStringLiteral("qualityPresetChip"))) continue;
+        if (!button->isHidden()) ++visible;
+    }
+    QCOMPARE(visible, presets::kQualitySlots + presets::kQualitySlotGrowth);
 }
 
 QTEST_MAIN(TestMainWindow)
