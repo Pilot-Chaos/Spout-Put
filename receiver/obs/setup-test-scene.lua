@@ -60,6 +60,9 @@ SCENE_NAME          = "Game Capture Test"
 BROWSER_ID          = "browser_source"
 SPOUT_ID            = "spout_capture"
 SHADER_FILTER_ID    = "shader_filter"
+-- The plugin module that provides the filter above. obs_get_module() takes the DLL
+-- basename with no extension, which is this string.
+SHADER_FILTER_MODULE = "obs-shaderfilter"
 SHADER_FILTER_NAME  = "SBS Alpha Unpack"
 SHADER_FILE_NAME    = "sbs-alpha-unpack.shader"
 
@@ -68,6 +71,10 @@ SHADER_FILE_NAME    = "sbs-alpha-unpack.shader"
 -- themselves who is being pointed at, and that it is not a repository either of us
 -- controls.  The page itself links on to the author's releases.
 SHADER_FILTER_PAGE  = "https://obsproject.com/forum/resources/obs-shaderfilter.1736/"
+
+-- Stated in the log on load, so "is OBS running the copy I think it is" is answerable
+-- from the log alone.  Bump this whenever the script changes.
+SCRIPT_BUILD = "2026-10-21g"
 
 -- Candidates, in the order OBS itself would find them on a 64-bit Windows install.
 -- A missing DLL is not proof the filter is unavailable (a plugin can be installed
@@ -118,10 +125,12 @@ local function log_warn(msg)  obs.script_log(obs.LOG_WARNING, msg) end
 --     obs-scripting.dll!obs_lua_script_load because script_load called it.
 -- pcall does not help: it catches Lua errors, not access violations inside C.
 --
--- So detection is done two ways that cannot crash OBS: a read-only filesystem check for
--- the plugin's DLL (advisory, used only to print the right message), and - after the
--- filter has actually been added to a source - obs_source_get_filter_by_name(), a
--- read-only lookup whose failure is a nil, not a fault.
+-- So detection is done with calls that cannot crash OBS: obs_source_get_display_name()
+-- (the type query: nil when the type is absent, a string when it exists), obs_get_module()
+-- / obs_get_disabled_module() (module state; absent on older builds), and a read-only
+-- filesystem check for the plugin's DLL (advisory, used only to explain a failure).
+-- Creation is NOT a detection method: obs_source_create() returns a truthy userdata even
+-- when it logs "Failed to create source", so checking for nil cannot decide anything.
 
 -- Which of the known plugin locations exist, for the failure message.
 local function shader_filter_dll_found()
@@ -130,6 +139,82 @@ local function shader_filter_dll_found()
         if file_exists(candidate) then return expand(candidate) end
     end
     return nil
+end
+
+-- OBS tells scripts both whether a plugin module loaded and whether a source/filter type
+-- is registered. Verified from Lua in OBS 32.2.2:
+--   obs_get_module("obs-shaderfilter")           -> userdata when loaded, nil when not
+--   obs_get_disabled_module("obs-shaderfilter")  -> userdata when disabled, nil otherwise
+--   obs_source_get_display_name("shader_filter") -> "User-defined shader" when the type
+--                                                   exists, nil when it does not
+-- The module name is the DLL basename with no extension: "obs-shaderfilter.dll" returns
+-- nil. obs_source_create() must NOT be used as the test: on this build it returns a
+-- truthy userdata even when it logs "Source ID ... not found" and "Failed to create
+-- source", so a nil check never fires. An earlier version of this file trusted that
+-- check and reported the plugin as loaded with its DLL renamed.
+local function module_loaded(dll_name)
+    if obs.obs_get_module == nil then return nil end
+    return obs.obs_get_module(dll_name) ~= nil
+end
+
+local function module_disabled(dll_name)
+    if obs.obs_get_disabled_module == nil then return false end
+    return obs.obs_get_disabled_module(dll_name) ~= nil
+end
+
+-- true / false, or nil when the binding is missing on this OBS build.
+local function filter_type_registered(id)
+    if obs.obs_source_get_display_name == nil then return nil end
+    local ok, name = pcall(obs.obs_source_get_display_name, id)
+    if not ok then return false end
+    return type(name) == "string" and name ~= ""
+end
+
+-- "ready" | "disabled" | "present" | "missing".
+local function shader_filter_state()
+    local registered = filter_type_registered(SHADER_FILTER_ID)
+    if registered == true then return "ready" end
+    if module_disabled(SHADER_FILTER_MODULE) then return "disabled" end
+    if module_loaded(SHADER_FILTER_MODULE) then
+        -- A loaded module normally means the type is usable; only an explicit "false"
+        -- from the type query justifies calling it present-but-unusable.
+        if registered == nil then return "ready" end
+        return "present"
+    end
+    if shader_filter_dll_found() ~= nil then return "present" end
+    return "missing"
+end
+
+-- Plain language, one action each. An inexperienced user reads these as instructions, not
+-- diagnostics: say what is wrong and what to do about it, and stop there. Kept short on
+-- purpose - OBS renders info text in the narrow value column, so every extra line wraps.
+local function shader_filter_warning_text(state)
+    if state == "ready" then return nil end
+    if state == "disabled" then
+        return "obs-shaderfilter is disabled in OBS. Enable it, then restart OBS."
+    end
+    if state == "present" then
+        return "obs-shaderfilter is installed but unusable in this OBS. Reinstall or update " ..
+               "it, then restart OBS."
+    end
+    return "obs-shaderfilter is not installed. Install it, then restart OBS."
+end
+
+-- One line per call, at load, at create time, and whenever the Scripts panel is opened.
+-- The URL is a separate line so the warning itself stays readable in the Scripts panel.
+local function log_shader_filter_state()
+    local state = shader_filter_state()
+    if state == "ready" then
+        local dll = shader_filter_dll_found()
+        log_info("obs-shaderfilter is loaded; the unpack shader can be applied" ..
+                 (dll ~= nil and (" (plugin at " .. dll .. ")") or "."))
+    else
+        log_warn(shader_filter_warning_text(state))
+        if state ~= "disabled" then
+            log_info("obs-shaderfilter download page: " .. SHADER_FILTER_PAGE)
+        end
+    end
+    return state
 end
 
 -- The shader ships beside this script; script_path() is why that works, and why this
@@ -265,6 +350,15 @@ end
 -- available": that is what a missing or disabled filter type produces, and it is the check
 -- the enumeration call was originally, fatally, trying to be.
 local function apply_shader(source, shader_file)
+    -- Refuse before creating anything when the type is not there. On this build a failed
+    -- obs_source_create() still returns a truthy userdata (and OBS logs "Failed to create
+    -- source"), so creating first and checking for nil cannot tell failure from success.
+    local state = shader_filter_state()
+    if state ~= "ready" then
+        log_warn(shader_filter_warning_text(state))
+        return false
+    end
+
     local settings = obs.obs_data_create()
     obs.obs_data_set_bool(settings, "from_file", true)
     obs.obs_data_set_string(settings, "shader_file_name", shader_file)
@@ -276,15 +370,17 @@ local function apply_shader(source, shader_file)
     obs.obs_data_set_bool(settings, "blank_right_half", true)
     obs.obs_data_set_double(settings, "split_point", 0.5)
     obs.obs_data_set_double(settings, "alpha_gain", 1.0)
-    obs.obs_data_set_double(settings, "alpha_lift", 0.0)
+    -- Script-side default of 0.5: a half lift counteracts the small vibrancy loss the
+    -- encode/pack/unpack round trip introduces, without pinning the matte opaque. The
+    -- shader's own default stays 0.0, so a filter added by hand still starts there.
+    obs.obs_data_set_double(settings, "alpha_lift", 0.5)
     obs.obs_data_set_int(settings, "debug_view", 0)
 
     local filter = obs.obs_source_create(SHADER_FILTER_ID, SHADER_FILTER_NAME, settings, nil)
     obs.obs_data_release(settings)
     if filter == nil then
-        log_warn("OBS has no '" .. SHADER_FILTER_ID .. "' filter, so the unpack shader cannot " ..
-                 "be applied and the source will show the packed frame. The obs-shaderfilter " ..
-                 "plugin provides it: " .. SHADER_FILTER_PAGE)
+        log_warn(shader_filter_warning_text(shader_filter_state()))
+        log_warn("The source shows the packed frame (left half is colour), with no transparency.")
         return false
     end
 
@@ -338,18 +434,11 @@ local function on_create(_, _)
         return false
     end
 
-    -- Advisory only, and read-only: the plugin's DLL in the locations OBS would load it
-    -- from. It cannot decide anything (a per-user plugin install would be missed), so it
-    -- warns and continues rather than refusing. The authoritative check is whether the
-    -- filter turns up on the source after it is added, below.
-    local dll = shader_filter_dll_found()
-    if dll == nil then
-        log_warn("Heads up: the obs-shaderfilter plugin was not found in the usual " ..
-                 "locations. If the shader filter turns out to be missing, install it from " ..
-                 "the official OBS resource page and run this again: " .. SHADER_FILTER_PAGE)
-    else
-        log_info("obs-shaderfilter found at " .. dll)
-    end
+    -- Read-only state query (module API, then the DLL scan, then the create check);
+    -- warns with the specific fix. Nothing here refuses to run: a missing plugin degrades
+    -- (the packed frame stays visible) and the summary below reports how many sources
+    -- actually got the shader.
+    log_shader_filter_state()
 
     local name = SCENE_NAME
     if scene_exists(name) then
@@ -469,6 +558,26 @@ end
 function script_properties()
     local props = obs.obs_properties_create()
 
+    -- Surfaced in the Scripts panel, not only in the log: a missing or disabled plugin is
+    -- the difference between "the shader is misconfigured" and "the plugin is not there",
+    -- and the panel is where the user is already looking.
+    local state = shader_filter_state()
+    if state ~= "ready" then
+        local row = obs.obs_properties_add_text(props, "shaderfilter_warning",
+            shader_filter_warning_text(state), obs.OBS_TEXT_INFO)
+        -- OBS paints info text NORMAL, WARNING (amber) or ERROR (red). ERROR is the only
+        -- emphasis the scripting API exposes; bold is not available from a script.
+        if row ~= nil and obs.obs_property_text_set_info_type ~= nil
+                and obs.OBS_TEXT_INFO_ERROR ~= nil then
+            pcall(obs.obs_property_text_set_info_type, row, obs.OBS_TEXT_INFO_ERROR)
+        end
+        -- Deliberately an editable field, not OBS_TEXT_INFO: a label cannot be selected,
+        -- so the one actionable thing on this panel - the URL - would be impossible to
+        -- copy. Click it, Ctrl+A, Ctrl+C.
+        obs.obs_properties_add_text(props, "shaderfilter_page",
+            "Download page (click it, then Ctrl+A and Ctrl+C to copy)", obs.OBS_TEXT_DEFAULT)
+    end
+
     obs.obs_properties_add_text(props, "url",
         "VDO.Ninja viewer URL (paste the link from Game Capture)", obs.OBS_TEXT_DEFAULT)
     obs.obs_properties_add_bool(props, "add_spout",
@@ -478,19 +587,15 @@ function script_properties()
     obs.obs_properties_add_bool(props, "switch_scene",
         "Switch to the new scene when it is created")
 
-    obs.obs_properties_add_button(props, "create", "Create the test scene", on_create)
+    local create_button = obs.obs_properties_add_button(props, "create", "Create the test scene", on_create)
+    -- Blocked while the filter type is unavailable. Verified in OBS 32.2.2 that
+    -- obs_property_set_enabled() greys a button out and obs_property_enabled() reads the
+    -- new state back. Properties are rebuilt whenever this function runs, so installing
+    -- the plugin and reloading the script enables the button.
+    if create_button ~= nil and state ~= "ready" and obs.obs_property_set_enabled ~= nil then
+        pcall(obs.obs_property_set_enabled, create_button, false)
+    end
     obs.obs_properties_add_button(props, "remove", "Remove the test scene", on_remove)
-
-    obs.obs_properties_add_text(props, "shaderfilter_hint",
-        "The unpack shader needs the obs-shaderfilter plugin by Exeldro. If OBS has no " ..
-        "'User-defined shader' filter, install it from the link below, then run this again.",
-        obs.OBS_TEXT_INFO)
-    -- Deliberately an editable field and not OBS_TEXT_INFO. A label cannot be selected,
-    -- which made the one actionable thing on this panel - the URL - impossible to copy
-    -- with the mouse. This is a real text box: click it, Ctrl+A, Ctrl+C.
-    obs.obs_properties_add_text(props, "shaderfilter_page",
-        "obs-shaderfilter download page (selectable - click it, then Ctrl+A and Ctrl+C)",
-        obs.OBS_TEXT_DEFAULT)
 
     return props
 end
@@ -515,6 +620,7 @@ function script_load(settings)
     -- reported "Error calling script_load" and stopped loading at one unexpected API
     -- call, which costs the user the rest of the script's diagnostics. Failures are
     -- reported and survived instead.
+    pcall(function() log_info("setup-test-scene.lua " .. SCRIPT_BUILD .. " loaded") end)
     pcall(function()
         local shader_file = resolve_shader_path()
         if shader_file == nil then
@@ -524,14 +630,5 @@ function script_load(settings)
             log_info("Shader found at " .. shader_file)
         end
     end)
-    pcall(function()
-        local dll = shader_filter_dll_found()
-        if dll == nil then
-            log_warn("The obs-shaderfilter plugin was not found in the usual locations. If OBS " ..
-                     "has no 'User-defined shader' filter, install it from the official OBS " ..
-                     "resource page: " .. SHADER_FILTER_PAGE)
-        else
-            log_info("obs-shaderfilter found at " .. dll)
-        end
-    end)
+    pcall(function() log_shader_filter_state() end)
 end

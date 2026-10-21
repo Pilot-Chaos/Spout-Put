@@ -158,8 +158,10 @@ together — no absolute path is baked in. The scene it makes:
 - a browser source at **3840x1080** (for a 1920x1080 sender) and one at **2560x720** (for
   a 1280x720 sender), the second added hidden, both cropped to the **picture half** so
   the mask half is not on screen, both carrying the unpack shader at the publisher's
-  contract (`limited_range` on, `unmultiply` off, `blank_right_half` on, gain 1.0,
-  lift 0.0);
+  contract (`limited_range` on, `unmultiply` off, `blank_right_half` on, gain 1.0, lift
+  **0.5**). Lift is deliberately script-side: the shader's own default stays 0.0, so a
+  filter added by hand begins there, while a source this script creates starts at 0.5 —
+  a half lift that offsets the vibrancy loss the encode/pack/unpack round trip introduces;
 - optionally your own local Spout source, if you want it there to compare;
 - **nothing else.** No existing scene, source or filter is touched, and it refuses to
   use the name of a scene that already exists rather than overwrite one.
@@ -170,18 +172,29 @@ update rate) and **`shutdown true`** (the default is off, and a browser source l
 alive registers as a **peer** to any Game Capture still using the same room — the ghost
 peers described in `receiver/README.md`).
 
-**Requires the `obs-shaderfilter` plugin for the filter to exist at all.** The script
-asks OBS whether the filter type is registered before it creates anything, because a
-scene carrying a filter that does not exist looks broken rather than unshaded. If it is
-missing it prints the official resource page —
+**Requires the `obs-shaderfilter` plugin for the filter to exist at all.** The script checks
+before it creates anything: `obs_source_get_display_name` tells it whether the `shader_filter`
+type is registered, and `obs_get_module` / `obs_get_disabled_module` tell it whether the plugin
+module is loaded or disabled. It then states one of four outcomes, in the log and — when the
+plugin is not usable — at the top of the Scripts panel in OBS's red error style, with the
+download page in a selectable field directly beneath it:
 
-<https://obsproject.com/forum/resources/obs-shaderfilter.1736/>
+- **not installed** — install it, then restart OBS (the official page is logged and shown);
+- **installed but this OBS cannot use it** (wrong or outdated version) — reinstall or update it;
+- **disabled in OBS** — enable it, then restart OBS;
+- **loaded** — said once, with the DLL path.
 
-— and creates nothing. When a filter type is registered but the plugin's DLL is absent
-from the known locations, it says so specifically, which distinguishes "never installed"
-from "installed but OBS has not loaded it, restart OBS". It deliberately does **not**
-open a browser for you: a script that can run shell commands is exactly what makes
-people wary of scripts, and the URL is there to be read and copied.
+The wording is deliberately instruction-shaped rather than diagnostic: what is wrong, and the
+one action that fixes it. Bold is not exposed by the scripting API; red is OBS's `ERROR` info
+style, which is the only emphasis available. The URL field only exists while the warning does,
+and it is a real text box rather than a label so it can be selected and copied. The script
+deliberately does **not** open a browser for you: a script that can run shell commands is
+exactly what makes people wary of scripts.
+
+While the filter is unavailable the create button is disabled (`obs_property_set_enabled`), so
+the panel cannot start a run that is known to leave transparency broken. Properties are rebuilt
+whenever the dialog is opened and when scripts are reloaded, so installing the plugin and
+reloading re-enables the button without editing the script.
 
 **Status: it runs end to end in OBS 32.2.2.** The scene is created, both browser sources are
 built, the unpack shader attaches and configures, and the fit lands fullscreen — on this
@@ -194,6 +207,12 @@ recorded in the script's own header so they are not reintroduced: an access viol
 `obs_enum_filter_types` (which no Lua-level error handling can catch), a wrong argument type
 to `obs_source_filter_add` — it takes a filter *source*, not an id — a shader path joined with
 the wrong separator, and a summary line that claimed success it had not achieved.
+
+A fifth, found by the install-check tests: **`obs_source_create` returns a truthy userdata even
+when creation fails** — OBS logs "Source ID … not found" and "Failed to create source", and the
+script still sees a value, so `created == nil` can never be used as a detection method. That is
+why the check asks OBS for the type by name and why the filter is only created once the type is
+known to exist.
 
 **Not covered by that run:** a second machine; a non-English OBS, where the filter lookup
 falls back to the plugin's English default name; and the optional local Spout source.
