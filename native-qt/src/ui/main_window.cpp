@@ -1,5 +1,6 @@
 #include "versus/ui/main_window.h"
 
+#include "versus/ui/preset_store.h"
 #include "versus/ui/update_checker.h"
 #include "versus/webrtc/pacing_policy.h"
 
@@ -98,24 +99,8 @@ static QString canonicalResolution(const QString &text) {
     return QString::number(width) + 'x' + QString::number(height);
 }
 
-// Output URLs can contain credentials too. Protect the whole profile with the
-// current Windows user's key, rather than persisting just the token securely.
-static QByteArray protectOutputProfiles(const QByteArray &input, bool decrypt) {
-#ifdef _WIN32
-    if (input.isEmpty()) return {};
-    DATA_BLOB source{static_cast<DWORD>(input.size()), reinterpret_cast<BYTE *>(const_cast<char *>(input.constData()))};
-    DATA_BLOB result{};
-    const BOOL ok = decrypt
-        ? CryptUnprotectData(&source, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &result)
-        : CryptProtectData(&source, L"Game Capture outputs", nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &result);
-    if (!ok) return {};
-    QByteArray bytes(reinterpret_cast<const char *>(result.pbData), result.cbData);
-    LocalFree(result.pbData);
-    return bytes;
-#else
-    return {};
-#endif
-}
+// Output URLs can contain credentials too. protectBytes() lives in preset_store so the
+// presets use exactly the same Windows-user protection as the output profiles.
 
 static void setFormRowVisible(QFormLayout *form, QWidget *field, bool visible) {
     if (!form || !field) return;
@@ -391,12 +376,8 @@ versus::app::VideoSourceMode videoSourceModeFromUiValue(const QString &value) {
     return versus::app::VideoSourceMode::Window;
 }
 
-QSettings makeUiSettings() {
-    // The organization/application-only overload always uses NativeFormat.
-    // Explicitly honor the default so UI gates can use isolated INI files.
-    return QSettings(QSettings::defaultFormat(), QSettings::UserScope,
-                     APP_SETTINGS_ORG, APP_SETTINGS_NAME);
-}
+// Settings factory moved to preset_store::uiSettings() so presets and window state share
+// one QSettings (and one redirectable default format for tests).
 
 class ComboWheelGuard final : public QObject {
   public:
@@ -897,7 +878,7 @@ void MainWindow::showFirewallWarningIfNeeded() {
         return;
     }
 
-    QSettings settings = makeUiSettings();
+    QSettings settings = presets::uiSettings();
     const QString dismissedPath = settings.value("network/firewallWarningDismissedForPath").toString();
     if (normalizedAbsolutePath(dismissedPath) == normalizedAbsolutePath(currentExe)) {
         return;
@@ -996,7 +977,7 @@ void MainWindow::loadPersistedSettings() {
 
     loadingPersistedSettings_ = true;
 
-    QSettings settings = makeUiSettings();
+    QSettings settings = presets::uiSettings();
     preferredWindowAudioSource_ =
         settings.value("audio/windowSource", "selected-window").toString();
     const QByteArray geometry = settings.value("window/geometry").toByteArray();
@@ -1157,7 +1138,7 @@ void MainWindow::loadPersistedSettings() {
 
     onBitratePresetChanged(bitrateSelect_ ? bitrateSelect_->currentIndex() : 0);
     outputProfiles_.clear();
-    const auto profiles = QJsonDocument::fromJson(protectOutputProfiles(
+    const auto profiles = QJsonDocument::fromJson(presets::protectBytes(
         QByteArray::fromBase64(settings.value("output/profilesEncrypted").toByteArray()), true)).object();
     for (const auto &name : {QString("whip"), QString("srt"), QString("rtmp"), QString("rtsp"), QString("rtsp-udp"), QString("udp"), QString("rist")}) {
         const auto stored = profiles.value(name).toObject();
@@ -1184,7 +1165,7 @@ void MainWindow::savePersistedSettings() {
         return;
     }
 
-    QSettings settings = makeUiSettings();
+    QSettings settings = presets::uiSettings();
     settings.setValue("window/geometry", saveGeometry());
     settings.setValue("stream/target", streamIdInput_ ? streamIdInput_->text().trimmed() : QString());
     settings.setValue("stream/room", roomInput_ ? roomInput_->text().trimmed() : QString());
@@ -1243,7 +1224,7 @@ void MainWindow::savePersistedSettings() {
                 {"passphrase", QString::fromStdString(config.passphrase)}, {"latencyMs", config.latencyMs},
                 {"aacBitrateKbps", config.aacBitrateKbps}});
         }
-        const auto encrypted = protectOutputProfiles(QJsonDocument(profiles).toJson(QJsonDocument::Compact), false);
+        const auto encrypted = presets::protectBytes(QJsonDocument(profiles).toJson(QJsonDocument::Compact), false);
         if (!encrypted.isEmpty()) {
             settings.setValue("output/profilesEncrypted", encrypted.toBase64());
             settings.setValue("output/protocol", name);
@@ -1261,7 +1242,7 @@ bool MainWindow::resetPersistedSettingsToDefaults() {
         return false;
     }
 
-    QSettings settings = makeUiSettings();
+    QSettings settings = presets::uiSettings();
     settings.clear();
     settings.sync();
     if (settings.status() != QSettings::NoError) {

@@ -163,6 +163,7 @@ set(VERSUS_SOURCES
     src/ui/update_checker.cpp
     src/ui/window_list_widget.cpp
     src/ui/stats_panel.cpp
+    src/ui/preset_store.cpp
     src/signaling/vdo_signaling.cpp
     src/webrtc/webrtc_client.cpp
     src/output/output_config.cpp
@@ -191,6 +192,7 @@ set(VERSUS_HEADERS
     include/versus/ui/update_checker.h
     include/versus/ui/window_list_widget.h
     include/versus/ui/stats_panel.h
+    include/versus/ui/preset_store.h
     include/versus/signaling/vdo_signaling.h
     include/versus/webrtc/webrtc_client.h
     include/versus/output/output_session.h
@@ -389,6 +391,7 @@ if(VERSUS_BUILD_TESTS)
         src/ui/update_checker.cpp
         src/ui/window_list_widget.cpp
         src/ui/stats_panel.cpp
+        src/ui/preset_store.cpp
         src/signaling/vdo_signaling.cpp
         src/webrtc/webrtc_client.cpp
         src/output/output_config.cpp
@@ -693,6 +696,13 @@ if(VERSUS_BUILD_TESTS)
     target_link_libraries(test_stats_panel PRIVATE versus-lib Qt6::Test)
     add_test(NAME StatsPanelTest COMMAND test_stats_panel)
     versus_set_qt_test_environment(StatsPanelTest)
+
+    # Test: preset store (JSON, DPAPI protection, slot growth, provenance)
+    add_executable(test_preset_store tests/test_preset_store.cpp)
+    set_target_properties(test_preset_store PROPERTIES AUTOMOC ON)
+    target_link_libraries(test_preset_store PRIVATE versus-lib Qt6::Test)
+    add_test(NAME PresetStoreTest COMMAND test_preset_store)
+    versus_set_qt_test_environment(PresetStoreTest)
 
     # Test: MainWindow
     add_executable(test_main_window tests/test_main_window.cpp)
