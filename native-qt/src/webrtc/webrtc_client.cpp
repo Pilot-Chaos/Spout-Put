@@ -885,7 +885,18 @@ struct WebRtcClient::Impl : std::enable_shared_from_this<WebRtcClient::Impl> {
             // two queues in one chain would only add latency.
             const bool ourPacerWillOwn =
                 sendPacingSupported(codec) && sendPacingEnabled_.load(std::memory_order_acquire);
-            if (configuredVideoBitrateKbps > 0 && !ourPacerWillOwn) {
+            // Diagnostic: GAME_CAPTURE_DISABLE_VIDEO_PACER=1 keeps upstream's smoothing
+            // pacer out of the chain so its share of the latency can be measured in
+            // isolation. The operator's opt-in SendPacer is unaffected, and this is read
+            // once because an environment variable cannot change while the app runs.
+            static const bool pacerDisabledByEnv = []() {
+                const char *value = std::getenv("GAME_CAPTURE_DISABLE_VIDEO_PACER");
+                return value != nullptr && *value != '\0' && std::string(value) != "0";
+            }();
+            if (pacerDisabledByEnv) {
+                spdlog::info("[WebRTC] Video pacer disabled by GAME_CAPTURE_DISABLE_VIDEO_PACER");
+            }
+            if (configuredVideoBitrateKbps > 0 && !ourPacerWillOwn && !pacerDisabledByEnv) {
                 target->upstreamVideoPacer = std::make_shared<VideoPacer>(configuredVideoBitrateKbps);
                 packetizer->addToChain(target->upstreamVideoPacer);
             }
