@@ -1473,6 +1473,9 @@ void MainWindow::setupMenuBar() {
     copyShareLinkAction_ = fileMenu->addAction("Copy Share Link");
     copyShareLinkAction_->setEnabled(false);
     connect(copyShareLinkAction_, &QAction::triggered, this, [this]() {
+        if (!confirmShareWhileLive()) {
+            return;
+        }
         const QString shareLink = candidateShareLink();
         if (shareLink.isEmpty()) {
             return;
@@ -1486,6 +1489,9 @@ void MainWindow::setupMenuBar() {
     openShareLinkAction_ = fileMenu->addAction("Open Share Link");
     openShareLinkAction_->setEnabled(false);
     connect(openShareLinkAction_, &QAction::triggered, this, [this]() {
+        if (!confirmShareWhileLive()) {
+            return;
+        }
         openClipboardCollabLink();
     });
 
@@ -2255,12 +2261,17 @@ void MainWindow::setupUI() {
     pacingQueueLayout->addWidget(sendPacingQueueSpin_);
     pacingQueueLayout->addStretch();
     layout->addLayout(pacingQueueLayout);
-    goingLiveAsLabel_ = new QLabel(this);
+    goLiveWidget_ = new QWidget(this);
+    goLiveWidget_->setObjectName("goLiveSection");
+    auto *goLiveAreaLayout = new QVBoxLayout(goLiveWidget_);
+    goLiveAreaLayout->setContentsMargins(0, 0, 0, 0);
+    goLiveAreaLayout->setSpacing(6);
+    goingLiveAsLabel_ = new QLabel(goLiveWidget_);
     goingLiveAsLabel_->setObjectName("goingLiveAsLabel");
     goingLiveAsLabel_->setAlignment(Qt::AlignCenter);
     goingLiveAsLabel_->setWordWrap(true);
     goingLiveAsLabel_->setStyleSheet(QString("color: %1;").arg(COLOR_TEXT_DIM));
-    layout->addWidget(goingLiveAsLabel_);
+    goLiveAreaLayout->addWidget(goingLiveAsLabel_);
 
     // GO LIVE button
     auto *buttonLayout = new QHBoxLayout();
@@ -2276,7 +2287,7 @@ void MainWindow::setupUI() {
     buttonLayout->addWidget(goLiveButton_);
 
     buttonLayout->addStretch();
-    layout->addLayout(buttonLayout);
+    goLiveAreaLayout->addLayout(buttonLayout);
 
     // Status label
     statusLabel_ = new QLabel("Select a window to capture", this);
@@ -2285,7 +2296,6 @@ void MainWindow::setupUI() {
     statusLabel_->setAlignment(Qt::AlignCenter);
     statusLabel_->setWordWrap(true);
     statusLabel_->setStyleSheet(QString("color: %1;").arg(COLOR_TEXT_DIM));
-    layout->addWidget(statusLabel_);
 
     // Operator-facing connection health
     auto *healthLayout = new QGridLayout();
@@ -2318,7 +2328,6 @@ void MainWindow::setupUI() {
     connectionIssueLabel_->setStyleSheet(QString("color: %1;").arg(COLOR_TEXT_DIM));
     connectionIssueLabel_->setWordWrap(true);
     healthLayout->addWidget(connectionIssueLabel_, 4, 0, 1, 2);
-    layout->addLayout(healthLayout);
 
     // Audio source meters
     auto *audioGrid = new QGridLayout();
@@ -2397,7 +2406,11 @@ void MainWindow::setupUI() {
     audioGrid->addWidget(microphoneAudioLevelLabel_, 3, 2);
 
     audioGrid->setColumnStretch(1, 1);
-    layout->addLayout(audioGrid);
+    audioSourcesWidget_ = new QWidget(this);
+    audioSourcesWidget_->setObjectName("audioSourcesSection");
+    auto *audioSourcesLayout = new QVBoxLayout(audioSourcesWidget_);
+    audioSourcesLayout->setContentsMargins(0, 0, 0, 0);
+    audioSourcesLayout->addLayout(audioGrid);
 
     // Share link
     shareLabel_ = new QLabel("", this);
@@ -2407,7 +2420,12 @@ void MainWindow::setupUI() {
     shareLabel_->setWordWrap(true);
     shareLabel_->setOpenExternalLinks(true);
     shareLabel_->setCursor(Qt::PointingHandCursor);
-    layout->addWidget(shareLabel_);
+    shareSection_ = new QWidget(this);
+    shareSection_->setObjectName("shareLinkSection");
+    auto *shareSectionLayout = new QVBoxLayout(shareSection_);
+    shareSectionLayout->setContentsMargins(0, 0, 0, 0);
+    shareSectionLayout->setSpacing(4);
+    shareSectionLayout->addWidget(shareLabel_);
 
     auto *shareActionsLayout = new QHBoxLayout();
     shareActionsLayout->addStretch();
@@ -2438,7 +2456,7 @@ void MainWindow::setupUI() {
     });
     shareActionsLayout->addWidget(openShareLinkButton_);
     shareActionsLayout->addStretch();
-    layout->addLayout(shareActionsLayout);
+    shareSectionLayout->addLayout(shareActionsLayout);
 
     shareStaleWarning_ = new QLabel(this);
     shareStaleWarning_->setObjectName("shareStaleWarning");
@@ -2446,7 +2464,7 @@ void MainWindow::setupUI() {
     shareStaleWarning_->setWordWrap(true);
     shareStaleWarning_->setStyleSheet(QString("color: %1;").arg(COLOR_YELLOW));
     shareStaleWarning_->hide();
-    layout->addWidget(shareStaleWarning_);
+    shareSectionLayout->addWidget(shareStaleWarning_);
 
     shareLinkNotice_ = new QLabel(this);
     shareLinkNotice_->setObjectName("shareLinkNotice");
@@ -2454,7 +2472,13 @@ void MainWindow::setupUI() {
     shareLinkNotice_->setWordWrap(true);
     shareLinkNotice_->setStyleSheet(QString("color: %1;").arg(COLOR_TEXT_DIM));
     shareLinkNotice_->hide();
-    layout->addWidget(shareLinkNotice_);
+    shareSectionLayout->addWidget(shareLinkNotice_);
+
+    layout->addWidget(audioSourcesWidget_);
+    layout->addWidget(goLiveWidget_);
+    layout->addWidget(shareSection_);
+    layout->addWidget(statusLabel_);
+    layout->addLayout(healthLayout);
 
     // Stats panel (hidden initially)
     statsPanel_ = new StatsPanel(this);
@@ -2579,6 +2603,9 @@ void MainWindow::setupTrayIcon() {
     copyShareLinkTrayAction_ = trayMenu_->addAction("Copy Share Link");
     copyShareLinkTrayAction_->setEnabled(false);
     connect(copyShareLinkTrayAction_, &QAction::triggered, this, [this]() {
+        if (!confirmShareWhileLive()) {
+            return;
+        }
         const QString shareLink = candidateShareLink();
         if (shareLink.isEmpty()) {
             return;
@@ -2592,6 +2619,9 @@ void MainWindow::setupTrayIcon() {
     openShareLinkTrayAction_ = trayMenu_->addAction("Open Share Link");
     openShareLinkTrayAction_->setEnabled(false);
     connect(openShareLinkTrayAction_, &QAction::triggered, this, [this]() {
+        if (!confirmShareWhileLive()) {
+            return;
+        }
         openClipboardCollabLink();
     });
 
@@ -3724,15 +3754,22 @@ void MainWindow::onStatsTimer() {
             primaryAudioLevelLabel_,
             core_->getPrimaryAudioLevelRms(),
             core_->getPrimaryAudioPeak());
-        const bool showAdditionalMicLevel =
-            includeMicrophoneCheck_ &&
-            includeMicrophoneCheck_->isChecked() &&
-            (!audioSourceSelect_ || audioSourceSelect_->currentData().toString() != QStringLiteral("default-microphone"));
-        updateAudioMeter(
-            microphoneAudioMeter_,
-            microphoneAudioLevelLabel_,
-            showAdditionalMicLevel ? core_->getAdditionalAudioLevelRms() : 0.0f,
-            showAdditionalMicLevel ? core_->getAdditionalAudioPeak() : 0.0f);
+        const bool includeMic = includeMicrophoneCheck_ && includeMicrophoneCheck_->isChecked();
+        const QString sourceMode =
+            audioSourceSelect_ ? audioSourceSelect_->currentData().toString() : QString();
+        float micRms = 0.0f;
+        float micPeak = 0.0f;
+        if (micFeedsPrimarySource(sourceMode, includeMic)) {
+            // The microphone is routed as the primary track (default-microphone, or
+            // "none" with Include microphone); the additional meter is silent by
+            // design, so mirror the primary so the mic row is not dead.
+            micRms = core_->getPrimaryAudioLevelRms();
+            micPeak = core_->getPrimaryAudioPeak();
+        } else if (includeMic) {
+            micRms = core_->getAdditionalAudioLevelRms();
+            micPeak = core_->getAdditionalAudioPeak();
+        }
+        updateAudioMeter(microphoneAudioMeter_, microphoneAudioLevelLabel_, micRms, micPeak);
         refreshPublisherCameraPreview();
     } else {
         resetOperatorHealthUi();
@@ -4207,7 +4244,13 @@ QString MainWindow::audioSourceSummaryText() const {
         return QStringLiteral("Primary: -");
     }
     const QString text = audioSourceSelect_->currentText().trimmed();
-    if (audioSourceSelect_->currentData().toString() == "none") return QStringLiteral("Primary: No audio");
+    const QString mode = audioSourceSelect_->currentData().toString();
+    const bool includeMic = includeMicrophoneCheck_ && includeMicrophoneCheck_->isChecked();
+    if (mode == "none") {
+        if (includeMic) return QStringLiteral("Primary: Microphone/input");
+        return QStringLiteral("Primary: No audio");
+    }
+    if (mode == "default-microphone") return QStringLiteral("Primary: Microphone/input");
     const int gain = primaryAudioGainSpin_ ? primaryAudioGainSpin_->value() : 100;
     return QStringLiteral("Primary: %1 (%2%)").arg(text.isEmpty() ? QStringLiteral("-") : text).arg(gain);
 }
@@ -5417,6 +5460,23 @@ void MainWindow::updatePresetProvenance()
     refreshQualityPresetChips();
 }
 
+bool MainWindow::micFeedsPrimarySource(const QString &audioSourceMode, bool includeMicrophone)
+{
+    if (audioSourceMode == QStringLiteral("default-microphone")) return true;
+    return audioSourceMode == QStringLiteral("none") && includeMicrophone;
+}
+
+bool MainWindow::confirmShareWhileLive()
+{
+    if (!isLive_) return true;
+    return QMessageBox::warning(
+               this, QStringLiteral("Share link while live"),
+               QStringLiteral("You are live. Revealing a stream link on screen or in your "
+                              "clipboard can expose the stream to anyone who can see it.\n\n"
+                              "Continue?"),
+               QMessageBox::Yes | QMessageBox::No, QMessageBox::No) == QMessageBox::Yes;
+}
+
 QString MainWindow::candidateShareLink() const
 {
     if (core_) {
@@ -5440,6 +5500,7 @@ QString MainWindow::candidateShareLink() const
 
 void MainWindow::updateShareLinkState()
 {
+    if (shareSection_) shareSection_->setVisible(!isLive_);
     const QString candidate = candidateShareLink();
 
     if (shareLabel_) {

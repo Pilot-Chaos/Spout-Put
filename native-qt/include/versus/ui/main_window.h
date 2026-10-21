@@ -141,6 +141,8 @@ class MainWindow : public QMainWindow {
     void buildQualityChipRow(QWidget *parent, QFormLayout *form);
     QString candidateShareLink() const;
     void updateShareLinkState();
+    bool confirmShareWhileLive();
+    static bool micFeedsPrimarySource(const QString &audioSourceMode, bool includeMicrophone);
     int chooseSaveSlot(presets::StoreKind kind);
     void openClipboardCollabLink();
     void closeEvent(QCloseEvent *event) override;
@@ -244,6 +246,9 @@ class MainWindow : public QMainWindow {
     QLabel *statusLabel_ = nullptr;
     QLabel *shareLabel_ = nullptr;
     QLabel *shareStaleWarning_ = nullptr;
+    QWidget *shareSection_ = nullptr;
+    QWidget *goLiveWidget_ = nullptr;
+    QWidget *audioSourcesWidget_ = nullptr;
     QLabel *shareLinkNotice_ = nullptr;
     QString lastCopiedShareLink_;
     QPushButton *copyShareLinkButton_ = nullptr;

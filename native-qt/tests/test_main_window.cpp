@@ -75,6 +75,12 @@ class MainWindowTestAccess {
         window.applyQualityPreset(slot);
     }
 
+    static void refreshShareLinkState(MainWindow &window) { window.updateShareLinkState(); }
+
+    static bool micFeedsPrimarySource(const QString &mode, bool includeMic) {
+        return MainWindow::micFeedsPrimarySource(mode, includeMic);
+    }
+
     static int chooseSaveSlot(MainWindow &window, presets::StoreKind kind) {
         return window.chooseSaveSlot(kind);
     }
@@ -332,6 +338,9 @@ private slots:
     void testSavePrefersEmptySlot();
     void testSaveGrowsWhenAllConnectionSlotsFilled();
     void testQualitySlotsGrow();
+    void testAudioAboveGoLiveAndLinksBelowIt();
+    void testShareLinksHiddenWhileLive();
+    void testMicPrimarySourceDecision();
     void testRemoteControlControls();
     void testResolutionOptions();
     void testVideoSourceModeControl();
@@ -3680,6 +3689,60 @@ void TestMainWindow::testQualitySlotsGrow()
         if (!button->isHidden()) ++visible;
     }
     QCOMPARE(visible, presets::kQualitySlots + presets::kQualitySlotGrowth);
+}
+
+void TestMainWindow::testAudioAboveGoLiveAndLinksBelowIt()
+{
+    auto *audio = window_->findChild<QWidget *>(QStringLiteral("audioSourcesSection"));
+    auto *goLive = window_->findChild<QWidget *>(QStringLiteral("goLiveSection"));
+    auto *share = window_->findChild<QWidget *>(QStringLiteral("shareLinkSection"));
+    auto *health = window_->findChild<QLabel *>(QStringLiteral("connectionHealthLabel"));
+    QVERIFY(audio && goLive && share && health);
+
+    auto *contentLayout = audio->parentWidget()->layout();
+    QVERIFY(contentLayout != nullptr);
+    const int audioIndex = contentLayout->indexOf(audio);
+    const int goLiveIndex = contentLayout->indexOf(goLive);
+    const int shareIndex = contentLayout->indexOf(share);
+    QVERIFY(audioIndex >= 0 && goLiveIndex >= 0 && shareIndex >= 0);
+
+    int healthIndex = -1;
+    for (int i = 0; i < contentLayout->count(); ++i) {
+        QLayoutItem *item = contentLayout->itemAt(i);
+        if (item && item->layout() && item->layout()->indexOf(health) >= 0) {
+            healthIndex = i;
+            break;
+        }
+    }
+    QVERIFY(healthIndex >= 0);
+
+    QVERIFY2(audioIndex < goLiveIndex, "Audio Sources must sit above GO LIVE");
+    QVERIFY2(goLiveIndex < shareIndex, "Link buttons must sit below GO LIVE");
+    QVERIFY2(shareIndex < healthIndex, "Link buttons must sit above Connection Health");
+}
+
+void TestMainWindow::testShareLinksHiddenWhileLive()
+{
+    auto *share = window_->findChild<QWidget *>(QStringLiteral("shareLinkSection"));
+    QVERIFY(share != nullptr);
+    QVERIFY(!share->isHidden());
+
+    versus::ui::MainWindowTestAccess::setLive(*window_, true);
+    versus::ui::MainWindowTestAccess::refreshShareLinkState(*window_);
+    QVERIFY2(share->isHidden(), "Live windows must not display the stream URL");
+
+    versus::ui::MainWindowTestAccess::setLive(*window_, false);
+    versus::ui::MainWindowTestAccess::refreshShareLinkState(*window_);
+    QVERIFY(!share->isHidden());
+}
+
+void TestMainWindow::testMicPrimarySourceDecision()
+{
+    using Access = versus::ui::MainWindowTestAccess;
+    QVERIFY(Access::micFeedsPrimarySource(QStringLiteral("default-microphone"), false));
+    QVERIFY(Access::micFeedsPrimarySource(QStringLiteral("none"), true));
+    QVERIFY(!Access::micFeedsPrimarySource(QStringLiteral("none"), false));
+    QVERIFY(!Access::micFeedsPrimarySource(QStringLiteral("selected-window"), true));
 }
 
 QTEST_MAIN(TestMainWindow)
