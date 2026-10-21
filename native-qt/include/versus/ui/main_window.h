@@ -30,6 +30,7 @@ class QVBoxLayout;
 namespace versus::ui {
 
 class MainWindowTestAccess;
+class CollapsibleSection;
 
 class MainWindow : public QMainWindow {
     Q_OBJECT
@@ -70,7 +71,6 @@ class MainWindow : public QMainWindow {
     void onTrayIconActivated(QSystemTrayIcon::ActivationReason reason);
     void onStatsTimer();
     void onBitratePresetChanged(int index);
-    void onAdvancedToggleChanged(bool checked);
     void onResetToDefaults();
 
   private:
@@ -146,8 +146,13 @@ class MainWindow : public QMainWindow {
     QWidget *cameraOptionsPanel_ = nullptr;
     QComboBox *cameraResolutionSelect_ = nullptr;
     QComboBox *cameraFpsSelect_ = nullptr;
-    QCheckBox *advancedToggle_ = nullptr;
-    QWidget *advancedPanel_ = nullptr;
+    CollapsibleSection *roomSection_ = nullptr;
+    CollapsibleSection *audioSection_ = nullptr;
+    CollapsibleSection *encodingSection_ = nullptr;
+    CollapsibleSection *advancedSection_ = nullptr;
+    QFormLayout *roomForm_ = nullptr;
+    QFormLayout *audioForm_ = nullptr;
+    QFormLayout *encodingForm_ = nullptr;
     // Connection preset bar: 24 buttons exist up front (6 shown by default); the slot
     // count decides visibility, so growing the bar never rebuilds the widget tree.
     QWidget *connectionPresetBar_ = nullptr;

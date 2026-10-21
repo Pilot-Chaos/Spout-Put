@@ -23,6 +23,7 @@
 #include <algorithm>
 
 #include "versus/app/versus_app.h"
+#include "versus/ui/collapsible_section.h"
 #include "versus/ui/main_window.h"
 #include "versus/ui/preset_store.h"
 
@@ -61,11 +62,19 @@ class MainWindowTestAccess {
     }
 
     static QCheckBox *advancedToggle(MainWindow &window) {
-        return window.advancedToggle_;
+        return window.findChild<QCheckBox *>(QStringLiteral("sectionToggleAdvanced"));
     }
 
     static QWidget *advancedPanel(MainWindow &window) {
-        return window.advancedPanel_;
+        return window.advancedSection_ ? window.advancedSection_->contentWidget() : nullptr;
+    }
+
+    static void expandAllSections(MainWindow &window) {
+        for (const auto &name : {QStringLiteral("sectionToggleRoom"), QStringLiteral("sectionToggleAudio"),
+                                 QStringLiteral("sectionToggleEncoding"),
+                                 QStringLiteral("sectionToggleAdvanced")}) {
+            if (auto *toggle = window.findChild<QCheckBox *>(name)) toggle->setChecked(true);
+        }
     }
 
     static QComboBox *alphaPackingSelect(MainWindow &window) {
@@ -275,8 +284,8 @@ private slots:
     void testDisabledSpinBoxesPassWheelToPage_data();
     void testDisabledSpinBoxesPassWheelToPage();
     void testParseStreamTargetInput();
-    void testAdvancedPanelAndViewerLimit();
-    void testAdvancedPanelResizesWindowWhenClosed();
+    void testSectionsExistAndPersist();
+    void testAdvancedToggleIsGone();
     void testRemoteControlControls();
     void testResolutionOptions();
     void testVideoSourceModeControl();
@@ -473,7 +482,7 @@ void TestMainWindow::testResetDefaultsRestoresFreshInstallState() {
     auto *passwordInput = window_->findChild<QLineEdit *>("passwordInput");
     auto *roomInput = window_->findChild<QLineEdit *>("roomInput");
     auto *labelInput = window_->findChild<QLineEdit *>("streamLabelInput");
-    auto *advancedToggle = window_->findChild<QCheckBox *>("advancedToggle");
+    auto *advancedToggle = window_->findChild<QCheckBox *>("sectionToggleAdvanced");
     auto *codec = window_->findChild<QComboBox *>("codecSelect");
     auto *encoder = window_->findChild<QComboBox *>("encoderSelect");
     auto *resolution = window_->findChild<QComboBox *>("resolutionSelect");
@@ -505,7 +514,7 @@ void TestMainWindow::testResetDefaultsRestoresFreshInstallState() {
     passwordInput->setText("secret");
     roomInput->setText("custom-room");
     labelInput->setText("custom-label");
-    advancedToggle->setChecked(true);
+    versus::ui::MainWindowTestAccess::expandAllSections(*window_);
     codec->setCurrentIndex(codec->findData("av1"));
     encoder->setCurrentIndex(encoder->findData("software"));
     resolution->setCurrentIndex(resolution->findData("1280x720"));
@@ -1844,7 +1853,7 @@ void TestMainWindow::testClosedComboBoxesIgnoreWheel() {
     QVERIFY(advancedToggle != nullptr);
     QVERIFY(iceModeCombo->count() > 1);
 
-    advancedToggle->setChecked(true);
+    versus::ui::MainWindowTestAccess::expandAllSections(*window_);
     window_->resize(window_->minimumSize());
     window_->show();
     QCoreApplication::processEvents();
@@ -1871,7 +1880,7 @@ void TestMainWindow::testClosedComboBoxesIgnoreWheel() {
         iceModeCombo->setCurrentIndex(expectedIndex);
         iceModeCombo->clearFocus();
         focusAnchor->setFocus(Qt::MouseFocusReason);
-        scrollBar->setValue(middleScrollPosition);
+        scrollArea->ensureWidgetVisible(iceModeCombo);
         QCoreApplication::processEvents();
 
         if (!focusAnchor->hasFocus() || iceModeCombo->hasFocus()) {
@@ -1936,7 +1945,7 @@ void TestMainWindow::testClosedSpinBoxesIgnoreWheel() {
     auto *focusAnchor = window_->findChild<QLineEdit *>("passwordInput");
     QVERIFY(advancedToggle != nullptr);
     QVERIFY(focusAnchor != nullptr);
-    advancedToggle->setChecked(true);
+    versus::ui::MainWindowTestAccess::expandAllSections(*window_);
 
     window_->resize(window_->minimumSize());
     window_->show();
@@ -2073,9 +2082,7 @@ void TestMainWindow::testFocusedSpinBoxesUseNativeWheel() {
     QFETCH(QString, objectName);
     QFETCH(int, initialValue);
 
-    auto *advancedToggle = versus::ui::MainWindowTestAccess::advancedToggle(*window_);
-    QVERIFY(advancedToggle != nullptr);
-    advancedToggle->setChecked(true);
+    versus::ui::MainWindowTestAccess::expandAllSections(*window_);
 
     window_->resize(window_->minimumSize());
     window_->show();
@@ -2129,9 +2136,7 @@ void TestMainWindow::testDisabledSpinBoxesPassWheelToPage() {
     QFETCH(QString, objectName);
     QFETCH(int, initialValue);
 
-    auto *advancedToggle = versus::ui::MainWindowTestAccess::advancedToggle(*window_);
-    QVERIFY(advancedToggle != nullptr);
-    advancedToggle->setChecked(true);
+    versus::ui::MainWindowTestAccess::expandAllSections(*window_);
 
     window_->resize(window_->minimumSize());
     window_->show();
@@ -2235,56 +2240,33 @@ void TestMainWindow::testParseStreamTargetInput() {
     }
 }
 
-void TestMainWindow::testAdvancedPanelAndViewerLimit() {
+void TestMainWindow::testSectionsExistAndPersist() {
+    auto *room = window_->findChild<QCheckBox*>("sectionToggleRoom");
+    auto *audio = window_->findChild<QCheckBox*>("sectionToggleAudio");
+    auto *encoding = window_->findChild<QCheckBox*>("sectionToggleEncoding");
+    auto *advanced = window_->findChild<QCheckBox*>("sectionToggleAdvanced");
+    QVERIFY(room && audio && encoding && advanced);
+    QVERIFY(room->isChecked());
+    QVERIFY(!audio->isChecked());
+    QVERIFY(!encoding->isChecked());
+    QVERIFY(!advanced->isChecked());
+
+    advanced->setChecked(true);
+    QVERIFY(advanced->isChecked());
+
+    delete window_;
+    window_ = new versus::ui::MainWindow(nullptr);
+    auto *reloaded = window_->findChild<QCheckBox*>("sectionToggleAdvanced");
+    QVERIFY(reloaded != nullptr);
+    QVERIFY(reloaded->isChecked());
+}
+
+void TestMainWindow::testAdvancedToggleIsGone() {
+    QVERIFY2(window_->findChild<QCheckBox*>("advancedToggle") == nullptr,
+             "the single advanced toggle was replaced by Room/Audio/Encoding/Advanced sections");
     auto *viewerLimit = window_->findChild<QSpinBox*>("viewerLimitSpin");
     QVERIFY(viewerLimit != nullptr);
     QCOMPARE(viewerLimit->value(), 10);
-
-    auto toggles = window_->findChildren<QCheckBox*>();
-    QCheckBox *advancedToggle = nullptr;
-    for (auto *toggle : toggles) {
-        if (toggle->text().contains("advanced", Qt::CaseInsensitive)) {
-            advancedToggle = toggle;
-            break;
-        }
-    }
-    QVERIFY(advancedToggle != nullptr);
-    QVERIFY(!advancedToggle->isChecked());
-
-    advancedToggle->setChecked(true);
-    QVERIFY(advancedToggle->isChecked());
-}
-
-void TestMainWindow::testAdvancedPanelResizesWindowWhenClosed() {
-    auto toggles = window_->findChildren<QCheckBox*>();
-    QCheckBox *advancedToggle = nullptr;
-    for (auto *toggle : toggles) {
-        if (toggle->text().contains("advanced", Qt::CaseInsensitive)) {
-            advancedToggle = toggle;
-            break;
-        }
-    }
-    QVERIFY(advancedToggle != nullptr);
-
-    auto *viewerLimit = window_->findChild<QSpinBox*>("viewerLimitSpin");
-    QVERIFY(viewerLimit != nullptr);
-
-    window_->show();
-    QTRY_VERIFY_WITH_TIMEOUT(window_->isVisible(), 1000);
-    QCoreApplication::processEvents();
-
-    // Advanced controls are hidden by default.
-    QVERIFY(!advancedToggle->isChecked());
-    QVERIFY(!viewerLimit->isVisible());
-
-    // Toggling advanced settings should show/hide advanced controls.
-    advancedToggle->setChecked(true);
-    QTRY_VERIFY_WITH_TIMEOUT(advancedToggle->isChecked(), 1000);
-    QTRY_VERIFY_WITH_TIMEOUT(viewerLimit->isVisible(), 1000);
-
-    advancedToggle->setChecked(false);
-    QTRY_VERIFY_WITH_TIMEOUT(!advancedToggle->isChecked(), 1000);
-    QTRY_VERIFY_WITH_TIMEOUT(!viewerLimit->isVisible(), 1000);
 }
 
 void TestMainWindow::testRemoteControlControls() {
@@ -2319,14 +2301,7 @@ void TestMainWindow::testCustomBitrateControl() {
     }
     QVERIFY(bitrateCombo != nullptr);
 
-    auto spinBoxes = window_->findChildren<QSpinBox*>();
-    QSpinBox *customBitrate = nullptr;
-    for (auto *spin : spinBoxes) {
-        if (spin->suffix().contains("kbps", Qt::CaseInsensitive)) {
-            customBitrate = spin;
-            break;
-        }
-    }
+    auto *customBitrate = window_->findChild<QSpinBox*>("customBitrateSpin");
     QVERIFY(customBitrate != nullptr);
 
     // Custom bitrate control should be disabled for default preset.

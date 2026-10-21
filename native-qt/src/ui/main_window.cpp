@@ -1,5 +1,6 @@
 #include "versus/ui/main_window.h"
 
+#include "versus/ui/collapsible_section.h"
 #include "versus/ui/preset_store.h"
 #include "versus/ui/update_checker.h"
 #include "versus/webrtc/pacing_policy.h"
@@ -999,9 +1000,7 @@ void MainWindow::loadPersistedSettings() {
     if (labelInput_) {
         labelInput_->setText(settings.value("stream/label").toString());
     }
-    if (advancedToggle_) {
-        advancedToggle_->setChecked(settings.value("ui/advancedVisible", false).toBool());
-    }
+
     if (customBitrateSpin_) {
         customBitrateSpin_->setValue(settings.value("video/customBitrateKbps", versus::defaults::VideoBitrateKbps).toInt());
     }
@@ -1180,7 +1179,6 @@ void MainWindow::savePersistedSettings() {
     settings.setValue("stream/label", labelInput_ ? labelInput_->text() : QString());
     settings.setValue("stream/maxViewers", viewerLimitSpin_ ? viewerLimitSpin_->value() : 10);
     settings.setValue("stream/roomModeLqEnabled", roomModeLqPreference_);
-    settings.setValue("ui/advancedVisible", advancedToggle_ ? advancedToggle_->isChecked() : false);
     settings.setValue("ui/minimizeToTrayOnClose", minimizeToTrayOnClose_);
     const auto resolution = canonicalResolution(resolutionSelect_ ? resolutionSelect_->currentText() : QString("1280x720"));
     // Do not replace the last valid setting while a custom value is incomplete.
@@ -1257,6 +1255,10 @@ bool MainWindow::resetPersistedSettingsToDefaults() {
     }
 
     loadPersistedSettings();
+    if (roomSection_) roomSection_->setOpen(true);
+    if (audioSection_) audioSection_->setOpen(false);
+    if (encodingSection_) encodingSection_->setOpen(false);
+    if (advancedSection_) advancedSection_->setOpen(false);
     selectedWindowId_.clear();
     if (windowListWidget_) {
         windowListWidget_->clearSelection();
@@ -1322,9 +1324,7 @@ void MainWindow::connectPersistedSettingSignals() {
     if (labelInput_) {
         connect(labelInput_, &QLineEdit::textChanged, this, saveNow);
     }
-    if (advancedToggle_) {
-        connect(advancedToggle_, &QCheckBox::toggled, this, saveNow);
-    }
+
     if (resolutionSelect_) {
         connect(resolutionSelect_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, saveNow);
         connect(resolutionSelect_, &QComboBox::editTextChanged, this, saveNow);
@@ -1782,30 +1782,35 @@ void MainWindow::setupUI() {
     outputSummaryLabel_->hide();
     layout->addWidget(outputSummaryLabel_);
 
-    advancedToggle_ = new QCheckBox("Show advanced settings", this);
-    advancedToggle_->setObjectName("advancedToggle");
-    advancedToggle_->setChecked(false);
-    advancedToggle_->setProperty("locked", false);
-    advancedToggle_->setCursor(Qt::PointingHandCursor);
-    layout->addWidget(advancedToggle_);
+    auto *roomContent = new QWidget(this);
+    roomForm_ = new QFormLayout(roomContent);
+    roomForm_->setSpacing(8);
+    roomSection_ = new CollapsibleSection(QStringLiteral("room"), QStringLiteral("Room settings"),
+                                          roomContent, true, this);
+    layout->addWidget(roomSection_);
 
-    advancedPanel_ = new QWidget(this);
-    auto *advancedForm = advancedForm_ = new QFormLayout(advancedPanel_);
+    auto *audioContent = new QWidget(this);
+    audioForm_ = new QFormLayout(audioContent);
+    audioForm_->setSpacing(8);
+    audioSection_ = new CollapsibleSection(QStringLiteral("audio"), QStringLiteral("Audio"),
+                                           audioContent, false, this);
+    layout->addWidget(audioSection_);
+
+    auto *encodingContent = new QWidget(this);
+    encodingForm_ = new QFormLayout(encodingContent);
+    encodingForm_->setSpacing(8);
+    encodingSection_ = new CollapsibleSection(QStringLiteral("encoding"),
+                                              QStringLiteral("Encoding"), encodingContent, false,
+                                              this);
+    layout->addWidget(encodingSection_);
+
+    auto *advancedContent = new QWidget(this);
+    auto *advancedForm = advancedForm_ = new QFormLayout(advancedContent);
     advancedForm->setSpacing(8);
-    layout->addWidget(advancedPanel_);
-    advancedPanel_->setVisible(false);
-    connect(advancedToggle_, &QCheckBox::toggled, this, &MainWindow::onAdvancedToggleChanged);
-    connect(advancedToggle_, &QCheckBox::clicked, this, [this](bool) {
-        if (!advancedToggle_ || !advancedToggle_->property("locked").toBool()) {
-            return;
-        }
-        QToolTip::showText(
-            QCursor::pos(),
-            "Cannot change settings while live. Stop stream first.",
-            advancedToggle_);
-        updateStatus("Stop stream before changing advanced settings", "connecting");
-    });
-
+    advancedSection_ = new CollapsibleSection(QStringLiteral("advanced"),
+                                              QStringLiteral("Advanced"), advancedContent, false,
+                                              this);
+    layout->addWidget(advancedSection_);
     outputSelect_ = new QComboBox(this);
     outputSelect_->setObjectName("outputSelect");
     outputSelect_->setAccessibleName("Output destination");
@@ -1852,12 +1857,12 @@ void MainWindow::setupUI() {
     roomInput_->setPlaceholderText("Room ID (optional)");
     roomInput_->setToolTip(
         "Room mode can route non-scene viewers to a lower-quality tier for bandwidth compatibility. Use the room-quality toggle below to disable that behavior.");
-    advancedForm->addRow("Room", roomInput_);
+    roomForm_->addRow("Room", roomInput_);
 
     labelInput_ = new QLineEdit(this);
     labelInput_->setObjectName("streamLabelInput");
     labelInput_->setPlaceholderText("Stream label (optional)");
-    advancedForm->addRow("Label", labelInput_);
+    roomForm_->addRow("Label", labelInput_);
 
     resolutionSelect_ = new QComboBox(this);
     resolutionSelect_->setObjectName("resolutionSelect");
@@ -1876,7 +1881,7 @@ void MainWindow::setupUI() {
     resolutionSelect_->addItem("720x1280", QVariant("720x1280"));
     resolutionSelect_->setCurrentIndex(resolutionSelect_->findData("1280x720"));
     installComboWheelGuard(resolutionSelect_);
-    advancedForm->addRow("Resolution", resolutionSelect_);
+    encodingForm_->addRow("Resolution", resolutionSelect_);
 
     fpsSelect_ = new QComboBox(this);
     fpsSelect_->setObjectName("fpsSelect");
@@ -1884,7 +1889,7 @@ void MainWindow::setupUI() {
     fpsSelect_->addItem("30", QVariant(30));
     fpsSelect_->setCurrentIndex(fpsSelect_->findData(versus::defaults::VideoFps));
     installComboWheelGuard(fpsSelect_);
-    advancedForm->addRow("FPS", fpsSelect_);
+    encodingForm_->addRow("FPS", fpsSelect_);
 
     bitrateSelect_ = new QComboBox(this);
     bitrateSelect_->setObjectName("bitrateSelect");
@@ -1899,7 +1904,7 @@ void MainWindow::setupUI() {
     installComboWheelGuard(bitrateSelect_);
     connect(bitrateSelect_, QOverload<int>::of(&QComboBox::currentIndexChanged),
             this, &MainWindow::onBitratePresetChanged);
-    advancedForm->addRow("Bitrate Preset", bitrateSelect_);
+    encodingForm_->addRow("Bitrate Preset", bitrateSelect_);
 
     customBitrateSpin_ = new QSpinBox(this);
     customBitrateSpin_->setObjectName("customBitrateSpin");
@@ -1908,7 +1913,7 @@ void MainWindow::setupUI() {
     customBitrateSpin_->setSuffix(" kbps");
     customBitrateSpin_->setEnabled(false);
     installSpinWheelGuard(customBitrateSpin_);
-    advancedForm->addRow("Custom Bitrate", customBitrateSpin_);
+    encodingForm_->addRow("Custom Bitrate", customBitrateSpin_);
 
     viewerLimitSpin_ = new QSpinBox(this);
     viewerLimitSpin_->setObjectName("viewerLimitSpin");
@@ -1916,7 +1921,7 @@ void MainWindow::setupUI() {
     viewerLimitSpin_->setValue(10);
     viewerLimitSpin_->setSuffix(" viewers");
     installSpinWheelGuard(viewerLimitSpin_);
-    advancedForm->addRow("Max Viewers", viewerLimitSpin_);
+    roomForm_->addRow("Max Viewers", viewerLimitSpin_);
 
     auto *roomQualityField = new QWidget(this);
     auto *roomQualityLayout = new QVBoxLayout(roomQualityField);
@@ -1948,7 +1953,7 @@ void MainWindow::setupUI() {
     roomModeLqAvailabilityLabel_->hide();
     roomQualityLayout->addWidget(roomModeLqAvailabilityLabel_);
 
-    advancedForm->addRow("Room Quality", roomQualityField);
+    roomForm_->addRow("Room Quality", roomQualityField);
 
     iceModeSelect_ = new QComboBox(this);
     iceModeSelect_->setObjectName("iceModeSelect");
@@ -1959,7 +1964,7 @@ void MainWindow::setupUI() {
     iceModeSelect_->setToolTip(
         "Auto allows host, STUN/direct, and TURN relay candidates. ICE selects the working path automatically.");
     installComboWheelGuard(iceModeSelect_);
-    advancedForm->addRow("ICE Mode", iceModeSelect_);
+    roomForm_->addRow("ICE Mode", iceModeSelect_);
 
     audioSourceSelect_ = new QComboBox(this);
     audioSourceSelect_->setObjectName("audioSourceSelect");
@@ -1971,17 +1976,17 @@ void MainWindow::setupUI() {
     audioSourceSelect_->setToolTip(
         "Use Communications output for VOIP-style games, or Selected microphone/input for the device chosen above.");
     installComboWheelGuard(audioSourceSelect_);
-    advancedForm->addRow("Audio Source", audioSourceSelect_);
+    audioForm_->addRow("Audio Source", audioSourceSelect_);
 
     audioEncodingToggle_ = new QCheckBox("Audio encoding", this);
     audioEncodingToggle_->setObjectName("audioEncodingToggle");
     audioEncodingToggle_->setToolTip("Expand optional codec, bitrate and channel settings.");
-    advancedForm->addRow(audioEncodingToggle_);
+    audioForm_->addRow(audioEncodingToggle_);
     audioEncodingPanel_ = new QWidget(this);
     audioEncodingPanel_->setObjectName("audioEncodingPanel");
     auto *audioEncodingForm = audioEncodingForm_ = new QFormLayout(audioEncodingPanel_);
     audioEncodingForm->setContentsMargins(12, 0, 0, 0);
-    advancedForm->addRow(audioEncodingPanel_);
+    audioForm_->addRow(audioEncodingPanel_);
     audioEncodingPanel_->hide();
     connect(audioEncodingToggle_, &QCheckBox::toggled, audioEncodingPanel_, &QWidget::setVisible);
     audioCodecSelect_ = new QComboBox(this);
@@ -2058,7 +2063,7 @@ void MainWindow::setupUI() {
     primaryAudioGainSpin_->setSuffix("%");
     primaryAudioGainSpin_->setToolTip("Applies gain to the selected game/app audio before mixing.");
     installSpinWheelGuard(primaryAudioGainSpin_);
-    advancedForm->addRow("Game Audio Gain", primaryAudioGainSpin_);
+    audioForm_->addRow("Game Audio Gain", primaryAudioGainSpin_);
 
     microphoneAudioGainSpin_ = new QSpinBox(this);
     microphoneAudioGainSpin_->setObjectName("microphoneAudioGainSpin");
@@ -2067,13 +2072,13 @@ void MainWindow::setupUI() {
     microphoneAudioGainSpin_->setSuffix("%");
     microphoneAudioGainSpin_->setToolTip("Applies gain to the added microphone/input before mixing.");
     installSpinWheelGuard(microphoneAudioGainSpin_);
-    advancedForm->addRow("Mic Gain", microphoneAudioGainSpin_);
+    audioForm_->addRow("Mic Gain", microphoneAudioGainSpin_);
 
     audioLimiterCheck_ = new QCheckBox("Limit mixed output", this);
     audioLimiterCheck_->setObjectName("audioLimiterCheck");
     audioLimiterCheck_->setChecked(true);
     audioLimiterCheck_->setToolTip("Soft-limits combined game/app and microphone audio before Opus encoding.");
-    advancedForm->addRow("Audio Limiter", audioLimiterCheck_);
+    audioForm_->addRow("Audio Limiter", audioLimiterCheck_);
 
     remoteControlCheck_ = new QCheckBox("Enable director control via data channel", this);
     remoteControlCheck_->setObjectName("remoteControlCheck");
@@ -2112,7 +2117,7 @@ void MainWindow::setupUI() {
     encoderSelect_->addItem("AMD AMF", QVariant("amf"));
     encoderSelect_->addItem("Software", QVariant("software"));
     installComboWheelGuard(encoderSelect_);
-    advancedForm->addRow("Encoder", encoderSelect_);
+    encodingForm_->addRow("Encoder", encoderSelect_);
 
     codecSelect_ = new QComboBox(this);
     codecSelect_->setObjectName("codecSelect");
@@ -2121,13 +2126,13 @@ void MainWindow::setupUI() {
     codecSelect_->addItem("AV1 (Experimental, auto fallback)", QVariant("av1"));
     codecSelect_->addItem("VP9 (OBS Alpha Preview, auto fallback)", QVariant("vp9"));
     installComboWheelGuard(codecSelect_);
-    advancedForm->addRow("Video Codec", codecSelect_);
+    encodingForm_->addRow("Video Codec", codecSelect_);
 
     alphaWorkflowCheck_ = new QCheckBox("Enable alpha workflow (experimental)", this);
     alphaWorkflowCheck_->setObjectName("alphaWorkflowCheck");
     alphaWorkflowCheck_->setChecked(false);
     alphaWorkflowCheck_->setEnabled(false);
-    advancedForm->addRow("Alpha", alphaWorkflowCheck_);
+    encodingForm_->addRow("Alpha", alphaWorkflowCheck_);
 
     alphaPackingSelect_ = new QComboBox(this);
     alphaPackingSelect_->setObjectName("alphaPackingSelect");
@@ -2137,14 +2142,14 @@ void MainWindow::setupUI() {
         QVariant("side-by-side-horizontal"));
     alphaPackingSelect_->setToolTip(alphaPackingTooltipFor(false));
     installComboWheelGuard(alphaPackingSelect_);
-    advancedForm->addRow("Alpha Packing", alphaPackingSelect_);
+    encodingForm_->addRow("Alpha Packing", alphaPackingSelect_);
 
     packedBitrateAutoScaleCheck_ = new QCheckBox("Auto-scale bitrate for packed mode (1.5x)", this);
     packedBitrateAutoScaleCheck_->setObjectName("packedBitrateAutoScaleCheck");
     packedBitrateAutoScaleCheck_->setChecked(false);
     packedBitrateAutoScaleCheck_->setEnabled(false);
     packedBitrateAutoScaleCheck_->setToolTip(packedBitrateAutoScaleTooltip());
-    advancedForm->addRow("Packed Bitrate", packedBitrateAutoScaleCheck_);
+    encodingForm_->addRow("Packed Bitrate", packedBitrateAutoScaleCheck_);
 
 
     alphaBackgroundModeSelect_ = new QComboBox(this);
@@ -2156,7 +2161,7 @@ void MainWindow::setupUI() {
         "Composites transparent BGRA/Spout2 pixels over a solid color before encoding. "
         "Use chroma background with H.264/NVENC when true VP9 alpha is too CPU-heavy.");
     installComboWheelGuard(alphaBackgroundModeSelect_);
-    advancedForm->addRow("Alpha Background", alphaBackgroundModeSelect_);
+    encodingForm_->addRow("Alpha Background", alphaBackgroundModeSelect_);
 
     alphaBackgroundColorButton_ = new QPushButton(this);
     alphaBackgroundColorButton_->setObjectName("alphaBackgroundColorButton");
@@ -2164,20 +2169,20 @@ void MainWindow::setupUI() {
     alphaBackgroundColorButton_->setMinimumHeight(34);
     updateAlphaBackgroundColorButton();
     connect(alphaBackgroundColorButton_, &QPushButton::clicked, this, &MainWindow::chooseAlphaBackgroundColor);
-    advancedForm->addRow("Background Color", alphaBackgroundColorButton_);
+    encodingForm_->addRow("Background Color", alphaBackgroundColorButton_);
 
     ffmpegPathInput_ = new QLineEdit(this);
     ffmpegPathInput_->setObjectName("ffmpegPathInput");
     ffmpegPathInput_->setPlaceholderText("Optional ffmpeg path (auto-discovered if empty)");
     ffmpegPathInput_->setEnabled(false);
-    advancedForm->addRow("FFmpeg Path", ffmpegPathInput_);
+    encodingForm_->addRow("FFmpeg Path", ffmpegPathInput_);
 
     ffmpegStatusLabel_ = new QLabel(this);
     ffmpegStatusLabel_->setObjectName("ffmpegStatusLabel");
     ffmpegStatusLabel_->setTextFormat(Qt::PlainText);
     ffmpegStatusLabel_->setWordWrap(true);
     ffmpegStatusLabel_->setStyleSheet(QString("color: %1; font-size: 11px;").arg(COLOR_TEXT_DIM));
-    advancedForm->addRow("FFmpeg Status", ffmpegStatusLabel_);
+    encodingForm_->addRow("FFmpeg Status", ffmpegStatusLabel_);
 
     ffmpegOptionsInput_ = new QLineEdit(this);
     ffmpegOptionsInput_->setObjectName("ffmpegOptionsInput");
@@ -2186,7 +2191,7 @@ void MainWindow::setupUI() {
         "Advanced FFmpeg output options are preserved where safe. During dual-track transparency, Game Capture "
         "enforces the VP9 codec, zero encoder lag, and an all-keyframe GOP; conflicting options are ignored and logged.");
     ffmpegOptionsInput_->setEnabled(false);
-    advancedForm->addRow("FFmpeg Options", ffmpegOptionsInput_);
+    encodingForm_->addRow("FFmpeg Options", ffmpegOptionsInput_);
 
     connect(encoderSelect_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int) {
         syncCodecUiState();
@@ -3782,12 +3787,7 @@ void MainWindow::onBitratePresetChanged(int) {
     }
 }
 
-void MainWindow::onAdvancedToggleChanged(bool checked) {
-    if (!advancedPanel_) {
-        return;
-    }
-    advancedPanel_->setVisible(checked);
-}
+
 
 output::Config MainWindow::outputConfigFromUi() const {
     output::Config config;
@@ -4458,21 +4458,8 @@ void MainWindow::setConfigControlsEnabled(bool enabled) {
         passwordInput_->setEnabled(enabled);
     }
     setSensitiveRevealEnabled(passwordInput_, passwordRevealButton_, enabled, "password");
-    if (advancedToggle_) {
-        const bool locked = !enabled;
-        advancedToggle_->setEnabled(enabled);
-        advancedToggle_->setCheckable(true);
-        advancedToggle_->setProperty("locked", locked);
-        advancedToggle_->setCursor(enabled ? Qt::PointingHandCursor : Qt::ArrowCursor);
-        advancedToggle_->setToolTip(locked
-            ? QStringLiteral("Cannot change settings while live. Stop stream first.")
-            : QString());
-        advancedToggle_->setAccessibleDescription(locked
-            ? QStringLiteral("Unavailable while streaming. Stop the stream before changing advanced settings.")
-            : QStringLiteral("Show or hide advanced stream, audio, encoder, and network settings."));
-        advancedToggle_->style()->unpolish(advancedToggle_);
-        advancedToggle_->style()->polish(advancedToggle_);
-        advancedToggle_->update();
+    for (CollapsibleSection *section : {roomSection_, audioSection_, encodingSection_, advancedSection_}) {
+        if (section) section->setEnabled(enabled);
     }
 
     if (roomInput_) {
