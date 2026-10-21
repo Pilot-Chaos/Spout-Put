@@ -130,6 +130,15 @@ class MainWindow : public QMainWindow {
     void applyIdentityToUi(const presets::IdentitySettings &identity);
     void applyQualityToUi(const presets::QualitySettings &quality);
     void persistActivePresetSlots();
+    void refreshQualityPresetChips();
+    void applyQualityPreset(int slot);
+    void saveQualityPreset(int slot);
+    void saveQualityPresetAs(int slot, const QString &name);
+    void clearQualityPreset(int slot);
+    void resetQualityToPreset();
+    void ensureQualityDefaults();
+    void updatePresetProvenance();
+    void buildQualityChipRow(QWidget *parent, QFormLayout *form);
     void closeEvent(QCloseEvent *event) override;
 
     versus::app::VersusApp *core_ = nullptr;
@@ -161,6 +170,10 @@ class MainWindow : public QMainWindow {
     QPushButton *connectionPresetSave_ = nullptr;
     int activeConnectionSlot_ = -1;
     int activeQualityOverride_ = -1;
+    QVector<QPushButton *> qualityPresetChips_;
+    QPushButton *qualityPresetSave_ = nullptr;
+    QPushButton *qualityPresetReset_ = nullptr;
+    QLabel *goingLiveAsLabel_ = nullptr;
     QComboBox *resolutionSelect_ = nullptr;
     QComboBox *fpsSelect_ = nullptr;
     QComboBox *bitrateSelect_ = nullptr;

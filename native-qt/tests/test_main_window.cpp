@@ -69,6 +69,18 @@ class MainWindowTestAccess {
         return window.advancedSection_ ? window.advancedSection_->contentWidget() : nullptr;
     }
 
+    static void applyQualityPreset(MainWindow &window, int slot) {
+        window.applyQualityPreset(slot);
+    }
+
+    static void resetQualityToPreset(MainWindow &window) {
+        window.resetQualityToPreset();
+    }
+
+    static QString goingLiveText(MainWindow &window) {
+        return window.goingLiveAsLabel_ ? window.goingLiveAsLabel_->text() : QString();
+    }
+
     static void expandAllSections(MainWindow &window) {
         for (const auto &name : {QStringLiteral("sectionToggleRoom"), QStringLiteral("sectionToggleAudio"),
                                  QStringLiteral("sectionToggleEncoding"),
@@ -359,6 +371,13 @@ private slots:
     void testConnectionPresetBarDisabledWhileLive();
     void testConnectionPresetGrowsWhenAllFilled();
     void testConnectionPresetRemoveEmptyTrailingSlots();
+
+    void testQualityChipsExist();
+    void testQualityApplyIsSticky();
+    void testQualityResetReturnsToPreset();
+    void testGoingLiveLabelShowsPair();
+    void testQualityEncoderFallsBackToAuto();
+    void testLiveDisablesQualityChips();
 
 private:
     QTemporaryDir settingsDir_;
@@ -3336,6 +3355,118 @@ void TestMainWindow::testConnectionPresetRemoveEmptyTrailingSlots()
         ++visible;
     }
     QCOMPARE(visible, 6);
+}
+
+void TestMainWindow::testQualityChipsExist()
+{
+    QWidget *encoding = window_->findChild<QWidget *>(QStringLiteral("sectionContentEncoding"));
+    QVERIFY(encoding != nullptr);
+    for (int i = 0; i < presets::kQualitySlots; ++i) {
+        auto *chip = encoding->findChild<QPushButton *>(
+            QStringLiteral("qualityPresetChip%1").arg(i));
+        QVERIFY2(chip != nullptr, "each quality slot needs a chip in the Encoding section");
+    }
+    QVERIFY(encoding->findChild<QPushButton *>(QStringLiteral("qualityPresetSave")) != nullptr);
+    QVERIFY(encoding->findChild<QPushButton *>(QStringLiteral("qualityPresetReset")) != nullptr);
+}
+
+void TestMainWindow::testQualityApplyIsSticky()
+{
+    auto *resolution = window_->findChild<QComboBox *>(QStringLiteral("resolutionSelect"));
+    auto *fps = window_->findChild<QComboBox *>(QStringLiteral("fpsSelect"));
+    auto *bitrate = window_->findChild<QComboBox *>(QStringLiteral("bitrateSelect"));
+    auto *stream = window_->findChild<QLineEdit *>(QStringLiteral("streamIdInput"));
+    QVERIFY(resolution && fps && bitrate && stream);
+
+    resolution->setEditText(QStringLiteral("1920x1080"));
+    fps->setCurrentIndex(fps->findData(60));
+    bitrate->setCurrentIndex(bitrate->findData(12000));
+    stream->setText(QStringLiteral("abc"));
+    versus::ui::MainWindowTestAccess::saveConnectionPresetAs(*window_, 0, QStringLiteral("Alice"));
+
+    auto *chip = window_->findChild<QPushButton *>(QStringLiteral("qualityPresetChip1"));
+    QVERIFY(chip != nullptr);
+    chip->click();
+
+    QCOMPARE(resolution->currentText(), QStringLiteral("1280x720"));
+    QCOMPARE(fps->currentData().toInt(), 30);
+    QCOMPARE(versus::ui::MainWindowTestAccess::activeConnectionSlot(*window_), 0);
+
+    auto *slot = window_->findChild<QPushButton *>(QStringLiteral("connectionPresetSlot0"));
+    QVERIFY(slot != nullptr);
+    QVERIFY2(!slot->text().endsWith(QLatin1Char('*')),
+             "a deliberate quality override must not dirty the connection chip");
+}
+
+void TestMainWindow::testQualityResetReturnsToPreset()
+{
+    auto *resolution = window_->findChild<QComboBox *>(QStringLiteral("resolutionSelect"));
+    auto *fps = window_->findChild<QComboBox *>(QStringLiteral("fpsSelect"));
+    auto *bitrate = window_->findChild<QComboBox *>(QStringLiteral("bitrateSelect"));
+    auto *stream = window_->findChild<QLineEdit *>(QStringLiteral("streamIdInput"));
+    QVERIFY(resolution && fps && bitrate && stream);
+
+    resolution->setEditText(QStringLiteral("1920x1080"));
+    fps->setCurrentIndex(fps->findData(60));
+    bitrate->setCurrentIndex(bitrate->findData(12000));
+    stream->setText(QStringLiteral("abc"));
+    versus::ui::MainWindowTestAccess::saveConnectionPresetAs(*window_, 0, QStringLiteral("Alice"));
+
+    window_->findChild<QPushButton *>(QStringLiteral("qualityPresetChip1"))->click();
+    versus::ui::MainWindowTestAccess::resetQualityToPreset(*window_);
+
+    QCOMPARE(resolution->currentText(), QStringLiteral("1920x1080"));
+    QCOMPARE(fps->currentData().toInt(), 60);
+    QCOMPARE(bitrate->currentData().toInt(), 12000);
+}
+
+void TestMainWindow::testGoingLiveLabelShowsPair()
+{
+    auto *stream = window_->findChild<QLineEdit *>(QStringLiteral("streamIdInput"));
+    QVERIFY(stream != nullptr);
+    stream->setText(QStringLiteral("abc"));
+    versus::ui::MainWindowTestAccess::saveConnectionPresetAs(*window_, 0, QStringLiteral("Alice"));
+    window_->findChild<QPushButton *>(QStringLiteral("qualityPresetChip1"))->click();
+
+    const QString text = versus::ui::MainWindowTestAccess::goingLiveText(*window_);
+    QVERIFY2(text.startsWith(QStringLiteral("Going live as Alice")), qPrintable(text));
+    QVERIFY2(text.contains(QStringLiteral("Avatar overlay")), qPrintable(text));
+}
+
+void TestMainWindow::testQualityEncoderFallsBackToAuto()
+{
+    presets::QualityPreset legacy;
+    legacy.name = QStringLiteral("Legacy");
+    legacy.quality.encoderMode = QStringLiteral("obsolete");
+    QSettings settings = presets::uiSettings();
+    presets::saveQuality(settings, 2, legacy);
+
+    versus::ui::MainWindowTestAccess::applyQualityPreset(*window_, 2);
+
+    auto *encoder = window_->findChild<QComboBox *>(QStringLiteral("encoderSelect"));
+    QVERIFY(encoder != nullptr);
+    QCOMPARE(encoder->currentData().toString(), QStringLiteral("auto"));
+
+    auto *chip = window_->findChild<QPushButton *>(QStringLiteral("qualityPresetChip2"));
+    QVERIFY(chip != nullptr);
+    QVERIFY2(chip->text().endsWith(QLatin1Char('*')),
+             "an unavailable encoder mode must mark the chip, not pass silently");
+}
+
+void TestMainWindow::testLiveDisablesQualityChips()
+{
+    versus::ui::MainWindowTestAccess::setLive(*window_, true);
+    versus::ui::MainWindowTestAccess::setConfigControlsEnabled(*window_, false);
+
+    for (int i = 0; i < presets::kQualitySlots; ++i) {
+        auto *chip = window_->findChild<QPushButton *>(
+            QStringLiteral("qualityPresetChip%1").arg(i));
+        QVERIFY(chip != nullptr);
+        QVERIFY(!chip->isEnabled());
+    }
+    auto *save = window_->findChild<QPushButton *>(QStringLiteral("qualityPresetSave"));
+    QVERIFY(save != nullptr);
+    QVERIFY(!save->isEnabled());
 }
 
 QTEST_MAIN(TestMainWindow)

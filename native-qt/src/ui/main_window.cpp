@@ -1159,7 +1159,10 @@ void MainWindow::loadPersistedSettings() {
     activeConnectionSlot_ = settings.value("ui/activeConnectionPreset", -1).toInt();
     activeQualityOverride_ = settings.value("ui/activeQualityOverride", -1).toInt();
     syncCodecUiState();
+    ensureQualityDefaults();
     refreshConnectionPresetBar();
+    refreshQualityPresetChips();
+    updatePresetProvenance();
     loadingPersistedSettings_ = false;
     resetOperatorHealthUi();
 }
@@ -1305,6 +1308,7 @@ void MainWindow::onResetToDefaults() {
 void MainWindow::connectPersistedSettingSignals() {
     auto saveNow = [this]() {
         savePersistedSettings();
+        if (!loadingPersistedSettings_) updatePresetProvenance();
         if (!isLive_) resetOperatorHealthUi();
     };
     for (auto *field : {outputUrlInput_, outputSecretInput_, outputStreamIdInput_})
@@ -1803,6 +1807,7 @@ void MainWindow::setupUI() {
                                               QStringLiteral("Encoding"), encodingContent, false,
                                               this);
     layout->addWidget(encodingSection_);
+    buildQualityChipRow(encodingContent, encodingForm_);
 
     auto *advancedContent = new QWidget(this);
     auto *advancedForm = advancedForm_ = new QFormLayout(advancedContent);
@@ -2253,6 +2258,13 @@ void MainWindow::setupUI() {
     pacingQueueLayout->addWidget(sendPacingQueueSpin_);
     pacingQueueLayout->addStretch();
     layout->addLayout(pacingQueueLayout);
+    goingLiveAsLabel_ = new QLabel(this);
+    goingLiveAsLabel_->setObjectName("goingLiveAsLabel");
+    goingLiveAsLabel_->setAlignment(Qt::AlignCenter);
+    goingLiveAsLabel_->setWordWrap(true);
+    goingLiveAsLabel_->setStyleSheet(QString("color: %1;").arg(COLOR_TEXT_DIM));
+    layout->addWidget(goingLiveAsLabel_);
+
     // GO LIVE button
     auto *buttonLayout = new QHBoxLayout();
     buttonLayout->addStretch();
@@ -4536,6 +4548,11 @@ void MainWindow::setConfigControlsEnabled(bool enabled) {
     }
     if (connectionPresetSave_) connectionPresetSave_->setEnabled(enabled);
     if (connectionPresetAddSlots_) connectionPresetAddSlots_->setEnabled(enabled);
+    for (auto *chip : qualityPresetChips_) {
+        if (chip) chip->setEnabled(enabled);
+    }
+    if (qualityPresetSave_) qualityPresetSave_->setEnabled(enabled);
+    if (qualityPresetReset_ && !enabled) qualityPresetReset_->setEnabled(false);
 
     if (enabled) {
         onBitratePresetChanged(bitrateSelect_ ? bitrateSelect_->currentIndex() : 0);
@@ -5116,6 +5133,295 @@ void MainWindow::removeEmptyTrailingSlots()
         persistActivePresetSlots();
     }
     refreshConnectionPresetBar();
+}
+
+void MainWindow::buildQualityChipRow(QWidget *parent, QFormLayout *form)
+{
+    auto *row = new QWidget(parent);
+    row->setObjectName(QStringLiteral("qualityPresetRow"));
+    auto *rowLayout = new QHBoxLayout(row);
+    rowLayout->setContentsMargins(0, 0, 0, 0);
+    rowLayout->setSpacing(4);
+
+    for (int i = 0; i < presets::kQualitySlots; ++i) {
+        auto *chip = new QPushButton(row);
+        chip->setObjectName(QStringLiteral("qualityPresetChip") + QString::number(i));
+        chip->setMinimumHeight(26);
+        chip->setCursor(Qt::PointingHandCursor);
+        chip->setContextMenuPolicy(Qt::CustomContextMenu);
+        connect(chip, &QPushButton::clicked, this, [this, i]() {
+            if (configControlsEnabled_) applyQualityPreset(i);
+        });
+        connect(chip, &QWidget::customContextMenuRequested, this,
+                [this, i, chip](const QPoint &position) {
+            if (!configControlsEnabled_) return;
+            QSettings settings = presets::uiSettings();
+            const auto preset = presets::loadQuality(settings, i);
+            QMenu menu(this);
+            menu.addAction(QStringLiteral("Rename…"), this, [this, i, preset]() {
+                bool ok = false;
+                const QString name = QInputDialog::getText(
+                    this, QStringLiteral("Rename quality preset"), QStringLiteral("Preset name"),
+                    QLineEdit::Normal, preset ? preset->name : QString(), &ok);
+                if (!ok || name.trimmed().isEmpty()) return;
+                QSettings settings = presets::uiSettings();
+                auto updated = presets::loadQuality(settings, i);
+                if (!updated) return;
+                updated->name = name.trimmed();
+                presets::saveQuality(settings, i, *updated);
+                refreshQualityPresetChips();
+            });
+            if (preset) {
+                menu.addAction(QStringLiteral("Overwrite with current quality"), this,
+                               [this, i, preset]() {
+                    QSettings settings = presets::uiSettings();
+                    if (!presets::loadQuality(settings, i)) return;
+                    presets::saveQuality(settings, i,
+                                         presets::QualityPreset{preset->name, currentQuality()});
+                    refreshQualityPresetChips();
+                    updatePresetProvenance();
+                });
+                menu.addAction(QStringLiteral("Clear"), this, [this, i]() {
+                    if (QMessageBox::question(this, QStringLiteral("Clear quality preset"),
+                                              QStringLiteral("Clear this quality preset?")) !=
+                        QMessageBox::Yes) {
+                        return;
+                    }
+                    clearQualityPreset(i);
+                });
+                menu.addAction(QStringLiteral("Reset to preset quality"), this,
+                               [this]() { resetQualityToPreset(); });
+            }
+            menu.exec(chip->mapToGlobal(position));
+        });
+        rowLayout->addWidget(chip);
+        qualityPresetChips_.append(chip);
+    }
+
+    qualityPresetSave_ = new QPushButton(QStringLiteral("Save…"), row);
+    qualityPresetSave_->setObjectName("qualityPresetSave");
+    qualityPresetSave_->setCursor(Qt::PointingHandCursor);
+    connect(qualityPresetSave_, &QPushButton::clicked, this, [this]() {
+        int target = activeQualityOverride_;
+        QSettings settings = presets::uiSettings();
+        if (target < 0) {
+            for (int i = 0; i < presets::kQualitySlots; ++i) {
+                if (!presets::loadQuality(settings, i).has_value()) {
+                    target = i;
+                    break;
+                }
+            }
+        }
+        saveQualityPreset(target >= 0 ? target : 0);
+    });
+    rowLayout->addWidget(qualityPresetSave_);
+
+    qualityPresetReset_ = new QPushButton(QStringLiteral("Use preset quality"), row);
+    qualityPresetReset_->setObjectName("qualityPresetReset");
+    qualityPresetReset_->setCursor(Qt::PointingHandCursor);
+    connect(qualityPresetReset_, &QPushButton::clicked, this,
+            [this]() { resetQualityToPreset(); });
+    rowLayout->addWidget(qualityPresetReset_);
+    rowLayout->addStretch(1);
+    form->addRow(row);
+}
+
+void MainWindow::refreshQualityPresetChips()
+{
+    if (qualityPresetChips_.isEmpty()) return;
+
+    QSettings settings = presets::uiSettings();
+    std::optional<presets::ConnectionPreset> active;
+    if (activeConnectionSlot_ >= 0) {
+        active = presets::loadConnection(settings, activeConnectionSlot_);
+    }
+    std::optional<presets::QualitySettings> overrideValues;
+    QString overrideName;
+    if (activeQualityOverride_ >= 0) {
+        if (const auto overridePreset = presets::loadQuality(settings, activeQualityOverride_)) {
+            overrideValues = overridePreset->quality;
+            overrideName = overridePreset->name;
+        }
+    }
+    const auto state = presets::chipState(active, activeQualityOverride_, currentIdentity(),
+                                          currentQuality(), overrideValues, overrideName);
+
+    for (int i = 0; i < qualityPresetChips_.size(); ++i) {
+        auto *chip = qualityPresetChips_[i];
+        const auto preset = presets::loadQuality(settings, i);
+        if (!preset) {
+            chip->setText(QStringLiteral("Empty"));
+            chip->setToolTip(QStringLiteral("Save a quality preset into this slot"));
+            chip->setProperty("presetActive", false);
+        } else {
+            QString label = preset->name;
+            if (i == activeQualityOverride_ && state.qualityDirty) label += QStringLiteral(" *");
+            if (label.size() > 18) label = label.left(17) + QChar(0x2026);
+            chip->setText(label);
+            presets::ConnectionPreset summary;
+            summary.name = preset->name;
+            summary.quality = preset->quality;
+            chip->setToolTip(QStringLiteral("%1\n%2").arg(preset->name,
+                                                          presets::saveDialogSummary(summary)));
+            chip->setProperty("presetActive", i == activeQualityOverride_);
+        }
+        chip->style()->unpolish(chip);
+        chip->style()->polish(chip);
+        chip->setEnabled(configControlsEnabled_);
+    }
+
+    if (qualityPresetSave_) qualityPresetSave_->setEnabled(configControlsEnabled_);
+    if (qualityPresetReset_) {
+        qualityPresetReset_->setEnabled(configControlsEnabled_ && activeConnectionSlot_ >= 0 &&
+                                        (activeQualityOverride_ >= 0 || state.qualityDirty));
+    }
+}
+
+void MainWindow::applyQualityPreset(int slot)
+{
+    QSettings settings = presets::uiSettings();
+    const auto preset = presets::loadQuality(settings, slot);
+    if (!preset) return;
+
+    applyQualityToUi(preset->quality);
+    // A stored encoder that no longer exists falls back to auto instead of leaving a
+    // stale selection; the chip then reads dirty, which is the visible signal.
+    if (encoderSelect_ && encoderSelect_->currentData().toString() != preset->quality.encoderMode) {
+        const int autoIndex = encoderSelect_->findData(QStringLiteral("auto"));
+        if (autoIndex >= 0) encoderSelect_->setCurrentIndex(autoIndex);
+    }
+
+    activeQualityOverride_ = slot;
+    persistActivePresetSlots();
+    savePersistedSettings();
+    refreshQualityPresetChips();
+    updatePresetProvenance();
+}
+
+void MainWindow::saveQualityPresetAs(int slot, const QString &name)
+{
+    QSettings settings = presets::uiSettings();
+    presets::saveQuality(settings, slot, presets::QualityPreset{name, currentQuality()});
+    activeQualityOverride_ = slot;
+    persistActivePresetSlots();
+    refreshQualityPresetChips();
+    updatePresetProvenance();
+}
+
+void MainWindow::saveQualityPreset(int slot)
+{
+    presets::ConnectionPreset summary;
+    summary.identity = currentIdentity();
+    summary.quality = currentQuality();
+
+    bool ok = false;
+    const QString name = QInputDialog::getText(
+        this, QStringLiteral("Save quality preset"),
+        QStringLiteral("Preset name\n%1").arg(presets::saveDialogSummary(summary)),
+        QLineEdit::Normal, QStringLiteral("Preset %1").arg(slot + 1), &ok);
+    if (!ok || name.trimmed().isEmpty()) return;
+
+    QSettings settings = presets::uiSettings();
+    if (presets::loadQuality(settings, slot).has_value()) {
+        if (QMessageBox::question(this, QStringLiteral("Overwrite quality preset"),
+                                  QStringLiteral("Overwrite the quality preset in this slot?")) !=
+            QMessageBox::Yes) {
+            return;
+        }
+    }
+    saveQualityPresetAs(slot, name.trimmed());
+}
+
+void MainWindow::clearQualityPreset(int slot)
+{
+    QSettings settings = presets::uiSettings();
+    presets::clearSlot(settings, presets::StoreKind::Quality, slot);
+    if (activeQualityOverride_ == slot) {
+        activeQualityOverride_ = -1;
+        persistActivePresetSlots();
+    }
+    refreshQualityPresetChips();
+    updatePresetProvenance();
+}
+
+void MainWindow::resetQualityToPreset()
+{
+    activeQualityOverride_ = -1;
+    QSettings settings = presets::uiSettings();
+    if (activeConnectionSlot_ >= 0) {
+        if (const auto preset = presets::loadConnection(settings, activeConnectionSlot_)) {
+            applyQualityToUi(preset->quality);
+        }
+    }
+    persistActivePresetSlots();
+    savePersistedSettings();
+    refreshQualityPresetChips();
+    updatePresetProvenance();
+}
+
+void MainWindow::ensureQualityDefaults()
+{
+    struct DefaultQuality {
+        const char *name;
+        const char *resolution;
+        int fps;
+        int kbps;
+    };
+    static const DefaultQuality defaults[presets::kQualitySlots] = {
+        {"Full-screen collab", "1920x1080", 60, 12000},
+        {"Avatar overlay", "1280x720", 30, 2500},
+        {"Balanced", "1920x1080", 30, 6000},
+    };
+
+    QSettings settings = presets::uiSettings();
+    for (int i = 0; i < presets::kQualitySlots; ++i) {
+        if (presets::loadQuality(settings, i).has_value()) continue;
+        presets::QualityPreset preset;
+        preset.name = QString::fromLatin1(defaults[i].name);
+        preset.quality.resolution = QString::fromLatin1(defaults[i].resolution);
+        preset.quality.fps = defaults[i].fps;
+        preset.quality.bitratePresetKbps = defaults[i].kbps;
+        presets::saveQuality(settings, i, preset);
+    }
+}
+
+void MainWindow::updatePresetProvenance()
+{
+    QSettings settings = presets::uiSettings();
+    std::optional<presets::ConnectionPreset> active;
+    if (activeConnectionSlot_ >= 0) {
+        active = presets::loadConnection(settings, activeConnectionSlot_);
+    }
+    std::optional<presets::QualitySettings> overrideValues;
+    QString overrideName;
+    if (activeQualityOverride_ >= 0) {
+        if (const auto overridePreset = presets::loadQuality(settings, activeQualityOverride_)) {
+            overrideValues = overridePreset->quality;
+            overrideName = overridePreset->name;
+        }
+    }
+    const auto state = presets::chipState(active, activeQualityOverride_, currentIdentity(),
+                                          currentQuality(), overrideValues, overrideName);
+
+    if (goingLiveAsLabel_) {
+        QString target = roomInput_ ? roomInput_->text().trimmed() : QString();
+        if (target.isEmpty() && streamIdInput_) target = streamIdInput_->text().trimmed();
+        goingLiveAsLabel_->setText(presets::goingLiveText(state, target));
+    }
+
+    if (active && activeConnectionSlot_ >= 0 &&
+        activeConnectionSlot_ < connectionPresetSlots_.size()) {
+        auto *button = connectionPresetSlots_[activeConnectionSlot_];
+        QString label = active->name;
+        if (state.identityDirty) label += QStringLiteral(" *");
+        if (label.size() > 18) label = label.left(17) + QChar(0x2026);
+        button->setText(label);
+        button->setProperty("presetActive", true);
+        button->style()->unpolish(button);
+        button->style()->polish(button);
+    }
+
+    refreshQualityPresetChips();
 }
 
 void MainWindow::closeEvent(QCloseEvent *event) {
