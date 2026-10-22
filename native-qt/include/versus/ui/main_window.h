@@ -211,6 +211,10 @@ class MainWindow : public QMainWindow {
     QComboBox *audioCodecSelect_ = nullptr;
     QCheckBox *audioRedCheck_ = nullptr;
     QLabel *audioEncodingNote_ = nullptr;
+    // Shown under the codec row while H.265 is the effective codec: OBS's
+    // Browser Source only accepts H.265 from OBS 33.0 (CEF 150), so older OBS
+    // rejects the offer and the app falls back to H.264. Measured, not assumed.
+    QLabel *codecNote_ = nullptr;
     void updateAudioEncodingControls();
     output::Config outputConfigFromUi() const;
     void switchOutputProtocol();

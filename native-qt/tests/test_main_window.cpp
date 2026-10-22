@@ -332,6 +332,8 @@ private slots:
     void testCodecOrderIsAv1First();
     void testFreshInstallDefaultsSbsPacking();
     void testSavedCodecIsPreserved();
+    void testHevcCodecWarnsAboutObs33();
+    void testSavedHevcCodecShowsObs33Warning();
     void testShareCopyEnabledBeforeLive();
     void testShareCopyWarnsWhenLinkChanges();
     void testInvalidClipboardShowsNotice();
@@ -3585,6 +3587,57 @@ void TestMainWindow::testSavedCodecIsPreserved()
     auto *codec = window_->findChild<QComboBox *>(QStringLiteral("codecSelect"));
     QVERIFY(codec != nullptr);
     QCOMPARE(codec->currentData().toString(), QStringLiteral("h264"));
+}
+
+void TestMainWindow::testHevcCodecWarnsAboutObs33()
+{
+    auto *codec = window_->findChild<QComboBox *>(QStringLiteral("codecSelect"));
+    QVERIFY(codec != nullptr);
+    auto *note = window_->findChild<QLabel *>(QStringLiteral("codecNote"));
+    QVERIFY2(note != nullptr, "H.265 needs an inline OBS version warning next to the codec selector");
+    QVERIFY2(note->isHidden(),
+             "The OBS 33 warning must be explicitly hidden for a non-HEVC codec so its layout row collapses");
+
+    const int hevcIndex = codec->findData(QStringLiteral("h265"));
+    QVERIFY(hevcIndex >= 0);
+    codec->setCurrentIndex(hevcIndex);
+    QVERIFY2(!note->isHidden(), "Selecting HEVC must show the OBS 33 warning");
+    QVERIFY2(note->text().contains(QStringLiteral("OBS 33.0")),
+             qPrintable(note->text()));
+    QVERIFY2(note->text().contains(QStringLiteral("H.264")),
+             "The warning must say what happens instead (H.264 fallback)");
+
+    codec->setCurrentIndex(codec->findData(QStringLiteral("av1")));
+    QVERIFY(note->isHidden());
+
+    // H.265 is not the effective codec for a non-VDO output protocol, so the
+    // warning must not claim a codec that will not be used.
+    codec->setCurrentIndex(hevcIndex);
+    auto *output = window_->findChild<QComboBox *>(QStringLiteral("outputSelect"));
+    QVERIFY(output != nullptr);
+    const int srtIndex = output->findData(QStringLiteral("srt"));
+    QVERIFY(srtIndex >= 0);
+    output->setCurrentIndex(srtIndex);
+    QVERIFY2(note->isHidden(),
+             "A muxed external output forces H.264, so the H.265 warning must stay hidden");
+}
+
+void TestMainWindow::testSavedHevcCodecShowsObs33Warning()
+{
+    QSettings settings = presets::uiSettings();
+    settings.setValue(QStringLiteral("video/codec"), QStringLiteral("h265"));
+    settings.sync();
+
+    delete window_;
+    window_ = new versus::ui::MainWindow(nullptr);
+
+    auto *codec = window_->findChild<QComboBox *>(QStringLiteral("codecSelect"));
+    auto *note = window_->findChild<QLabel *>(QStringLiteral("codecNote"));
+    QVERIFY(codec != nullptr);
+    QVERIFY(note != nullptr);
+    QCOMPARE(codec->currentData().toString(), QStringLiteral("h265"));
+    QVERIFY2(!note->isHidden(), "A saved HEVC selection must show the OBS 33 warning on load");
+    QVERIFY(note->text().contains(QStringLiteral("OBS 33.0")));
 }
 
 void TestMainWindow::testShareCopyEnabledBeforeLive()

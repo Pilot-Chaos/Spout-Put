@@ -165,8 +165,9 @@ bool codecSupportsAlphaWorkflow(versus::video::VideoCodec codec) {
 
 QString codecTooltipFor(versus::video::VideoCodec codec) {
     if (codec == versus::video::VideoCodec::H265) {
-        return "H.265 is experimental and may not decode in Chromium-based viewers. Game Capture will fall back to "
-               "H.264 if startup or encode stability fails.";
+        return "H.265 encodes with NVENC, AMF, QuickSync or software libkvazaar, but OBS Studio's Browser Source "
+               "only accepts H.265 from OBS 33.0 onwards (CEF 150). Before that the viewer rejects the video and "
+               "Game Capture falls back to H.264 automatically.";
     }
     if (codec == versus::video::VideoCodec::AV1) {
         return "AV1 publish is experimental. Game Capture will try the selected encoder preference and fall back to "
@@ -2140,6 +2141,21 @@ void MainWindow::setupUI() {
     installComboWheelGuard(codecSelect_);
     encodingForm_->addRow("Video Codec", codecSelect_);
 
+    // Measured against OBS 32.2.2 (CEF 127) and 33.0.0-rc3 (CEF 150): older OBS
+    // rejects the H.265 offer outright (m=video 0) and the app then falls back to
+    // H.264; 33.0 receives and decodes it with no flags. Say so where the codec is
+    // chosen instead of leaving the operator to discover it from the log.
+    codecNote_ = new QLabel(
+        "OBS Studio's Browser Source cannot receive H.265 before OBS 33.0. On older OBS the viewer rejects it "
+        "and Game Capture falls back to H.264 automatically.",
+        this);
+    codecNote_->setObjectName("codecNote");
+    codecNote_->setWordWrap(true);
+    codecNote_->setContentsMargins(0, 0, 0, 0);
+    codecNote_->setStyleSheet(QString("color: %1; font-size: 11px;").arg(COLOR_TEXT_DIM));
+    codecNote_->hide();
+    encodingForm_->addRow(codecNote_);
+
     alphaWorkflowCheck_ = new QCheckBox("Enable alpha workflow (experimental)", this);
     alphaWorkflowCheck_->setObjectName("alphaWorkflowCheck");
     alphaWorkflowCheck_->setChecked(false);
@@ -4043,6 +4059,11 @@ void MainWindow::syncCodecUiState() {
 
     if (codecSelect_) {
         codecSelect_->setToolTip(codecTooltipFor(selectedCodec));
+    }
+    if (codecNote_) {
+        // `selectedCodec` is the effective codec, so the warning stays hidden when
+        // an external output protocol forces H.264 regardless of the dropdown.
+        codecNote_->setVisible(selectedCodec == versus::video::VideoCodec::H265);
     }
     refreshFfmpegStatus();
 }
