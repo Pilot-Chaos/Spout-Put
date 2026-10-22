@@ -247,6 +247,7 @@ class MainWindow : public QMainWindow {
     QLabel *shareLabel_ = nullptr;
     QLabel *shareStaleWarning_ = nullptr;
     QWidget *shareSection_ = nullptr;
+    QLabel *shareLiveHint_ = nullptr;
     QWidget *goLiveWidget_ = nullptr;
     QWidget *audioSourcesWidget_ = nullptr;
     QLabel *shareLinkNotice_ = nullptr;

@@ -3724,16 +3724,21 @@ void TestMainWindow::testAudioAboveGoLiveAndLinksBelowIt()
 void TestMainWindow::testShareLinksHiddenWhileLive()
 {
     auto *share = window_->findChild<QWidget *>(QStringLiteral("shareLinkSection"));
-    QVERIFY(share != nullptr);
+    auto *hint = window_->findChild<QLabel *>(QStringLiteral("shareLiveHint"));
+    QVERIFY(share && hint);
     QVERIFY(!share->isHidden());
+    QVERIFY2(hint->isHidden(), "The live hint is only for live sessions");
 
     versus::ui::MainWindowTestAccess::setLive(*window_, true);
     versus::ui::MainWindowTestAccess::refreshShareLinkState(*window_);
     QVERIFY2(share->isHidden(), "Live windows must not display the stream URL");
+    QVERIFY2(!hint->isHidden(), "Live sessions must point at the File menu");
+    QVERIFY(hint->text().contains(QStringLiteral("File menu"), Qt::CaseInsensitive));
 
     versus::ui::MainWindowTestAccess::setLive(*window_, false);
     versus::ui::MainWindowTestAccess::refreshShareLinkState(*window_);
     QVERIFY(!share->isHidden());
+    QVERIFY(hint->isHidden());
 }
 
 void TestMainWindow::testMicPrimarySourceDecision()

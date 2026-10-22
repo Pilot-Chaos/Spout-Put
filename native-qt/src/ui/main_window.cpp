@@ -2477,6 +2477,18 @@ void MainWindow::setupUI() {
     layout->addWidget(audioSourcesWidget_);
     layout->addWidget(goLiveWidget_);
     layout->addWidget(shareSection_);
+
+    shareLiveHint_ = new QLabel(
+        QStringLiteral("Link hidden while live. Copy it from the File menu or tray "
+                       "(confirmation required)."),
+        this);
+    shareLiveHint_->setObjectName("shareLiveHint");
+    shareLiveHint_->setAlignment(Qt::AlignCenter);
+    shareLiveHint_->setWordWrap(true);
+    shareLiveHint_->setStyleSheet(QString("color: %1; font-style: italic;").arg(COLOR_TEXT_DIM));
+    shareLiveHint_->hide();
+    layout->addWidget(shareLiveHint_);
+
     layout->addWidget(statusLabel_);
     layout->addLayout(healthLayout);
 
@@ -5501,6 +5513,7 @@ QString MainWindow::candidateShareLink() const
 void MainWindow::updateShareLinkState()
 {
     if (shareSection_) shareSection_->setVisible(!isLive_);
+    if (shareLiveHint_) shareLiveHint_->setVisible(isLive_);
     const QString candidate = candidateShareLink();
 
     if (shareLabel_) {
