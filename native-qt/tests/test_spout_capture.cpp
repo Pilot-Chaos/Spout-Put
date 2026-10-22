@@ -158,6 +158,7 @@ class TestSpoutCapture : public QObject {
     void testBundledFfmpegHelpSurfaceIsCoveredByProtectedPolicy();
     void testProtectedVp9RuntimeContractUsesLivePackets();
     void testExternalFfmpegStallRestartsOnceAndDropsPreRestartIdentity();
+    void testSoftwareHevcWarmsUpWithTheBundledFfmpeg();
     void testReceivesBgraAlphaFrames();
     void testSlowSenderDoesNotProduceFalseFreshFrames();
     void testMovingAlphaGeometryPreserved();
@@ -808,7 +809,14 @@ void TestSpoutCapture::testExternalFfmpegStallRestartsOnceAndDropsPreRestartIden
     }
 
     constexpr int64_t kPreRestartIdentity = 0x41000000LL;
-    for (int index = 0; index < 16; ++index) {
+    // This helper stands in for a software encoder (VP9, HardwareEncoder::None),
+    // so the software admission bound applies: 64 outstanding identities. The
+    // bound is larger than the hardware one (16) because the software HEVC
+    // encoder needs more than 16 frames of input before its first access unit;
+    // the recovery behaviour asserted here is unchanged, only the count at which
+    // a truly stalled pipeline is recognised.
+    constexpr int kSoftwareOutstandingOutputFrames = 64;
+    for (int index = 0; index < kSoftwareOutstandingOutputFrames; ++index) {
         versus::video::EncodedPacket parkedPacket;
         frame.timestamp += 166667;
         QVERIFY2(!encoder.encodeWithSourceTimestamp(
@@ -825,7 +833,7 @@ void TestSpoutCapture::testExternalFfmpegStallRestartsOnceAndDropsPreRestartIden
     QVERIFY2(!encoder.encodeWithSourceTimestamp(
                  frame,
                  rejectedPacket,
-                 kPreRestartIdentity + 16),
+                 kPreRestartIdentity + kSoftwareOutstandingOutputFrames),
              "The full identity pipeline did not reject the next admission");
     QCOMPARE(encoder.lastEncodeFailureKind(), versus::video::EncodeFailureKind::OutputStalled);
     QCOMPARE(readLaunchCount(statePath), 4);  // one bounded recovery: warm-up + clean
@@ -867,6 +875,85 @@ void TestSpoutCapture::testSlowSenderDoesNotProduceFalseFreshFrames() {
     capture.stopCapture();
     // Old behavior emitted about 126 callbacks for just 21 source updates.
     QVERIFY2(delivered >= 12 && delivered <= 30, qPrintable(QString::number(delivered)));
+}
+
+void TestSpoutCapture::testSoftwareHevcWarmsUpWithTheBundledFfmpeg() {
+    // The software HEVC slot resolves to libkvazaar (the bundled FFmpeg's LGPL
+    // HEVC encoder). Its cold start needs more input frames than a hardware
+    // encoder before it emits a first access unit, and the identity pipeline
+    // used to reject the whole software path at the hardware-sized bound: the
+    // packaged app answered "Requested Software encoder could not start with
+    // H.265" after "accepted input without producing output". This gate drives
+    // the real encoder at the packed geometries the product ships, so the bound
+    // and the warm-up feed discipline are pinned against the encoder itself
+    // rather than against a helper.
+    const auto probe = versus::video::VideoEncoder::probeFfmpeg(std::string());
+    if (!probe.resolved) {
+        QSKIP("The bundled FFmpeg is unavailable for the software HEVC warm-up gate");
+    }
+
+    const std::vector<std::pair<int, int>> geometries = {{2560, 720}, {3840, 1080}};
+    for (const auto &geometry : geometries) {
+        const int width = geometry.first;
+        const int height = geometry.second;
+        versus::video::VideoEncoder encoder;
+        versus::video::EncoderConfig config;
+        config.width = width;
+        config.height = height;
+        config.frameRate = 30;
+        config.bitrate = 4000;
+        config.minBitrate = 2000;
+        config.maxBitrate = 8000;
+        config.codec = versus::video::VideoCodec::H265;
+        // The GUI's Software mode sets both: `None` alone is still Auto, which
+        // walks NVENC/QuickSync/AMF before software (`video_encoder.cpp:5984`),
+        // so without the explicit flag this gate would silently test hevc_nvenc
+        // on a machine that has it.
+        config.preferredHardware = versus::video::HardwareEncoder::None;
+        config.explicitEncoderSelection = true;
+        config.ffmpegPath = probe.path;
+
+        QVERIFY2(encoder.initialize(config),
+                 qPrintable(QString("software HEVC %1x%2 failed to initialize (failure kind %3)")
+                                .arg(width)
+                                .arg(height)
+                                .arg(static_cast<int>(encoder.lastEncodeFailureKind()))));
+        QVERIFY2(encoder.activeEncoderName().find("libkvazaar") != std::string::npos,
+                 qPrintable(QString("software HEVC resolved to '%1' instead of libkvazaar")
+                                .arg(QString::fromStdString(encoder.activeEncoderName()))));
+
+        versus::video::CapturedFrame frame;
+        frame.width = width;
+        frame.height = height;
+        frame.stride = width;
+        frame.format = versus::video::CapturedFrame::Format::NV12;
+        frame.data.assign(static_cast<size_t>(width) * height * 3 / 2, 0x00);
+        frame.timestamp = 10000000;
+
+        constexpr int64_t kIdentityBase = 0x5C000000LL;
+        bool produced = false;
+        for (int index = 0; index < 40 && !produced; ++index) {
+            frame.timestamp += 33333;
+            // Vary the luma so repeated frames cannot be collapsed by the rate
+            // controller into a single access unit.
+            for (size_t pixel = 0; pixel < frame.data.size(); pixel += 4096) {
+                frame.data[pixel] = static_cast<uint8_t>(0x10 + index);
+            }
+            versus::video::EncodedPacket packet;
+            produced = encoder.encodeWithSourceTimestamp(frame, packet, kIdentityBase + index) &&
+                       !packet.data.empty();
+            produced = produced || !encoder.takePendingPackets().empty();
+            if (!produced) {
+                QTest::qWait(20);
+            }
+        }
+        QVERIFY2(produced,
+                 qPrintable(QString("software HEVC %1x%2 produced no live packet (failure kind %3)")
+                                .arg(width)
+                                .arg(height)
+                                .arg(static_cast<int>(encoder.lastEncodeFailureKind()))));
+        encoder.shutdown();
+    }
 }
 
 void TestSpoutCapture::testReceivesBgraAlphaFrames() {

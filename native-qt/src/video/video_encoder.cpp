@@ -3630,6 +3630,19 @@ class VideoEncoder::Impl {
     ExternalEnqueueResult enqueueExternalInputFrame(std::vector<uint8_t> frame, int64_t timestamp) {
         constexpr size_t kMaxQueuedFrames = 3;
         constexpr size_t kMaxQueuedBytes = 64 * 1024 * 1024;
+        // How many submitted source identities may be outstanding before the
+        // encoder is declared stalled. A hardware encoder emits its first access
+        // unit within a handful of frames (measured: hevc_nvenc warms on frames
+        // 4-10 at 2560x720), so a tight bound detects a dead hardware pipeline
+        // sooner. Software encoders do not: libkvazaar's cold start needs well
+        // over sixteen frames of input before it emits anything, and the
+        // hardware-sized bound therefore rejected the whole software HEVC path
+        // during warm-up ("accepted input without producing output"). Measured
+        // through this pipeline, the software path needs more than 16 and fewer
+        // than 64 frames at both shipped packed geometries: 22 at 2560x720 and
+        // 21 at 3840x1080.
+        constexpr size_t kHardwareOutstandingOutputFrames = 16;
+        constexpr size_t kSoftwareOutstandingOutputFrames = 64;
 
         if (frame.empty()) {
             return ExternalEnqueueResult::InvalidInput;
@@ -3660,7 +3673,11 @@ class VideoEncoder::Impl {
             return ExternalEnqueueResult::Backpressure;
         }
 
-        if (!externalPendingOutputPts_.tryPush(timestamp)) {
+        const size_t outstandingBound = externalUsingHardware_
+            ? kHardwareOutstandingOutputFrames
+            : kSoftwareOutstandingOutputFrames;
+        if (externalPendingOutputPts_.size() >= outstandingBound ||
+            !externalPendingOutputPts_.tryPush(timestamp)) {
             if (ingestDiag_) {
                 ingestDiag_->recordIngestStall();
             }
@@ -4240,6 +4257,14 @@ class VideoEncoder::Impl {
         // retain its existing wait to avoid adding a frame of delivery latency.
         if (externalUsingHardware_ && config_.lowLatency && externalOutputFormat_ == ExternalOutputFormat::AnnexB &&
             externalFirstPacketLogged_ && !externalWarmupInProgress_) waitBudgetMs = 0;
+        // During the warm-up probe there is no previous identity to match, so a
+        // wait can only end in the timeout. Waiting it out is not merely wasted
+        // time: it withholds the input the cold encoder needs to emit its first
+        // access unit, which is exactly the self-blocking wait the external path
+        // already documents. A software encoder's start-up needs tens of frames,
+        // so per-frame waits stretched the probe past its own deadline and the
+        // encoder was declared stalled before it could ever produce output.
+        if (externalWarmupInProgress_) waitBudgetMs = 0;
         if (handoverFirstLivePacket_) waitBudgetMs = 0;
         // No previous identity means no Annex-B access unit can be completed by
         // this call, so there is nothing to wait for: the target identity cannot
@@ -5727,7 +5752,10 @@ class VideoEncoder::Impl {
     std::condition_variable externalIoCv_;
     std::deque<std::vector<uint8_t>> externalInputQueue_;
     std::deque<std::vector<uint8_t>> externalReusableInputBuffers_;
-    detail::BoundedSourceTimestampQueue externalPendingOutputPts_{16};
+    // Sized for the larger of the two admission bounds; the effective bound for
+    // hardware encoders (16) is enforced in enqueueExternalInputFrame so the
+    // software start-up allowance below cannot loosen hardware stall detection.
+    detail::BoundedSourceTimestampQueue externalPendingOutputPts_{64};
     // Packets the external path parsed but that do not belong to the frame the
     // current call submitted. Ordered as parsed, which is submission order.
     // Bounded so a caller that stops draining - or an encoder that runs far
