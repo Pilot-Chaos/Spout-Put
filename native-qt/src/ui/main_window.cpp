@@ -2132,7 +2132,11 @@ void MainWindow::setupUI() {
     codecSelect_->addItem("AV1 (experimental, auto fallback)", QVariant("av1"));
     codecSelect_->addItem("H.264 (compatibility)", QVariant("h264"));
     codecSelect_->addItem("VP9 (legacy, keep off)", QVariant("vp9"));
-    codecSelect_->addItem("HEVC (non-functional in this build)", QVariant("h265"));
+    // HEVC encodes here, but a receiver whose WebRTC stack has no H.265 support
+    // rejects the offer and the app falls back to H.264. That is a receiver
+    // property, not a build property, so the label states the requirement rather
+    // than claiming the codec is broken.
+    codecSelect_->addItem("HEVC (experimental; needs an H.265 viewer)", QVariant("h265"));
     installComboWheelGuard(codecSelect_);
     encodingForm_->addRow("Video Codec", codecSelect_);
 

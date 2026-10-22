@@ -3559,7 +3559,11 @@ void TestMainWindow::testCodecOrderIsAv1First()
     QCOMPARE(codec->itemData(3).toString(), QStringLiteral("h265"));
     QCOMPARE(codec->currentData().toString(), QStringLiteral("av1"));
     QVERIFY(codec->itemText(2).contains(QStringLiteral("legacy")));
-    QVERIFY(codec->itemText(3).contains(QStringLiteral("non-functional")));
+    // HEVC's limitation is the receiver, not this build: it encodes, and the app
+    // falls back to H.264 when the viewer's WebRTC stack has no H.265. The label
+    // must state that requirement instead of resetting to "non-functional".
+    QVERIFY(codec->itemText(3).contains(QStringLiteral("H.265")));
+    QVERIFY(!codec->itemText(3).contains(QStringLiteral("non-functional")));
 }
 
 void TestMainWindow::testFreshInstallDefaultsSbsPacking()
