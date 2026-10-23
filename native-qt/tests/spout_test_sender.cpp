@@ -2,6 +2,7 @@
 #include "versus/video/frame_waiter.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cctype>
 #include <cstdint>
@@ -11,6 +12,8 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+#include <windows.h>
 
 namespace {
 
@@ -165,6 +168,12 @@ int main(int argc, char **argv) {
     std::string epochFile;
     std::string frameTracePath;
     bool precisePacing = true;
+    // Deterministic stall modes for the wedge gates. `pause` stops producing
+    // frames while staying readable; `holdAccessMutex` acquires the sender's own
+    // access mutex and never releases it, which is the state the OBS Spout
+    // Output leaves behind when it wedges.
+    int pauseAfterMs = 0;
+    int holdAccessMutexAfterMs = 0;
 
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -192,6 +201,10 @@ int main(int argc, char **argv) {
             frameTracePath = arg.substr(14);
         } else if (arg == "--precise-pacing=0") {
             precisePacing = false;
+        } else if (arg.rfind("--pause-after-ms=", 0) == 0) {
+            pauseAfterMs = parseIntArg(arg.substr(17), pauseAfterMs);
+        } else if (arg.rfind("--hold-access-mutex-after-ms=", 0) == 0) {
+            holdAccessMutexAfterMs = parseIntArg(arg.substr(29), holdAccessMutexAfterMs);
         }
     }
 
@@ -228,6 +241,9 @@ int main(int argc, char **argv) {
     }
 
     sender->SetSenderName(name.c_str());
+    // Expose a frame counter: without it a receiver cannot tell a slow sender
+    // from a stalled one, and the stall gates depend on that distinction.
+    sender->SetFrameCount(true);
     std::vector<uint8_t> pixels(static_cast<size_t>(width) * static_cast<size_t>(height) * 4);
     bool redrawStaticPattern = true;
 
@@ -238,6 +254,43 @@ int main(int argc, char **argv) {
               << " pattern=" << pattern
               << " epoch_file=" << (epochFile.empty() ? "none" : epochFile)
               << std::endl;
+
+    // Deterministic stall modes, driven from their own threads so the frame loop
+    // stays untouched until the moment each one fires.
+    std::atomic<bool> paused{false};
+    if (pauseAfterMs > 0) {
+        std::thread([&paused, pauseAfterMs]() {
+            std::this_thread::sleep_for(std::chrono::milliseconds(pauseAfterMs));
+            paused.store(true, std::memory_order_release);
+            std::cout << "SPOUT_TEST_SENDER_PAUSED" << std::endl;
+        }).detach();
+    }
+    if (holdAccessMutexAfterMs > 0) {
+        const std::string senderName = name;
+        std::thread([senderName, holdAccessMutexAfterMs]() {
+            std::this_thread::sleep_for(std::chrono::milliseconds(holdAccessMutexAfterMs));
+            const std::string mutexName = senderName + "_SpoutAccessMutex";
+            // Create-or-open, then acquire on this thread and never release.
+            // Waiting for a receiver to create the mutex first made this gate
+            // flaky: on a cold registry the capture connected late and the hold
+            // never applied.
+            HANDLE accessMutex = CreateMutexA(nullptr, FALSE, mutexName.c_str());
+            if (!accessMutex) {
+                std::cout << "SPOUT_TEST_SENDER_MUTEX_HOLD_FAILED name=" << mutexName << std::endl;
+                return;
+            }
+            // This thread owns the mutex and must stay alive to keep ownership.
+            // The sender's next SendImage blocks on it, and every receiver's
+            // access wait times out: the wedged state the OBS Spout Output
+            // produces.
+            const DWORD result = WaitForSingleObject(accessMutex, INFINITE);
+            std::cout << "SPOUT_TEST_SENDER_MUTEX_HELD result=" << result
+                      << " name=" << mutexName << std::endl;
+            for (;;) {
+                std::this_thread::sleep_for(std::chrono::seconds(1));
+            }
+        }).detach();
+    }
 
     const auto start = std::chrono::steady_clock::now();
     const auto frameInterval = std::chrono::duration<double>(1.0 / static_cast<double>(std::max(1, fps)));
@@ -311,7 +364,11 @@ int main(int argc, char **argv) {
                 }
             }
         }
-        const bool sent = sender->SendImage(pixels.data(), static_cast<unsigned int>(width), static_cast<unsigned int>(height), GL_BGRA, false);
+        // A paused sender stops publishing while staying alive and readable,
+        // which is the model-load / paused-source case the readable stall
+        // policy must distinguish from a wedged sender.
+        const bool sent = paused.load(std::memory_order_acquire) ||
+            sender->SendImage(pixels.data(), static_cast<unsigned int>(width), static_cast<unsigned int>(height), GL_BGRA, false);
         if (frameTrace.is_open() && frame <= 100000) {
             frameTrace << std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now().time_since_epoch()).count() / 100 << ','

@@ -7,6 +7,7 @@
 #include <condition_variable>
 #include <cstring>
 #include <mutex>
+#include <optional>
 #include <thread>
 
 #include <spdlog/spdlog.h>
@@ -104,7 +105,11 @@ WindowInfo makeSenderInfo(SPOUTLIBRARY *spout, const char *name) {
 bool copySenderTexture(ID3D11DeviceContext *context,
                        ID3D11Texture2D *senderTexture,
                        ID3D11Texture2D *target,
-                       const std::string &senderName) {
+                       const std::string &senderName,
+                       bool *accessBlocked = nullptr) {
+    if (accessBlocked) {
+        *accessBlocked = false;
+    }
     if (!context || !senderTexture || !target) {
         return false;
     }
@@ -113,8 +118,9 @@ bool copySenderTexture(ID3D11DeviceContext *context,
     if (SUCCEEDED(senderTexture->QueryInterface(IID_PPV_ARGS(keyedMutex.GetAddressOf())))) {
         const HRESULT acquired = keyedMutex->AcquireSync(0, kSpoutAccessTimeoutMs);
         if (acquired != S_OK) {
-            spdlog::warn("[SpoutCapture] Sender keyed-mutex acquire failed hr=0x{:08x}",
-                         static_cast<unsigned int>(acquired));
+            if (accessBlocked) {
+                *accessBlocked = true;
+            }
             return false;
         }
         context->CopyResource(target, senderTexture);
@@ -131,9 +137,9 @@ bool copySenderTexture(ID3D11DeviceContext *context,
 
     const DWORD waitResult = WaitForSingleObject(accessMutex, kSpoutAccessTimeoutMs);
     if (waitResult != WAIT_OBJECT_0) {
-        spdlog::warn("[SpoutCapture] Sender access mutex wait failed result={} name='{}'",
-                     waitResult,
-                     mutexName);
+        if (accessBlocked) {
+            *accessBlocked = true;
+        }
         CloseHandle(accessMutex);
         return false;
     }
@@ -147,6 +153,12 @@ bool copySenderTexture(ID3D11DeviceContext *context,
 }  // namespace
 
 struct SpoutCapture::Impl {
+    // Stall policy and the two clocks the application's stop decision needs.
+    // Written before startCapture(), read on the capture thread; the clocks are
+    // atomics because the application polls them from its maintenance thread.
+    SpoutStallPolicy stallPolicy = kDefaultSpoutStallPolicy;
+    std::atomic<int64_t> lastFreshFrameMs{0};
+    std::atomic<int64_t> lastSuccessfulReadMs{0};
 #if defined(_WIN32) && defined(VERSUS_USE_SPOUT)
     std::thread captureThread;
     std::mutex initMutex;
@@ -260,6 +272,12 @@ bool SpoutCapture::startCapture(const std::string &senderName, int, int, int fps
             spdlog::warn("[SpoutCapture] CreateOpenGL failed");
         } else {
             receiver->SetReceiverName(impl_->activeSenderName.c_str());
+            // Frame counting is opt-in on the receiving side too: without it
+            // GetSenderFrame() stays 0, so a slow sender and a stalled one are
+            // indistinguishable (and the sender's access-mutex probe is the only
+            // wedge signal left). Senders that do not count still report 0,
+            // which the loop treats as "cannot tell", never as a stall.
+            receiver->SetFrameCount(true);
             if (impl_->gpuPacker && impl_->gpuPacker->device()) {
                 // Adopting our device makes the SDK's device AND its immediate
                 // context this device's own (spoutDX::OpenDirectX11 stores the
@@ -302,6 +320,49 @@ bool SpoutCapture::startCapture(const std::string &senderName, int, int, int fps
         auto nextCaptureDue = std::chrono::steady_clock::now();
         auto nextSenderInfoPoll = nextCaptureDue;
         auto lastFreshFrame = nextCaptureDue;
+        auto lastReconnectAttempt = nextCaptureDue;
+        std::optional<CapturedFrame> lastGoodFrame;
+        bool stallLogged = false;
+        auto lastStallLog = nextCaptureDue;
+        const auto steadyNowMs = []() {
+            return std::chrono::duration_cast<std::chrono::milliseconds>(
+                       std::chrono::steady_clock::now().time_since_epoch())
+                .count();
+        };
+        impl_->lastFreshFrameMs.store(steadyNowMs(), std::memory_order_relaxed);
+        impl_->lastSuccessfulReadMs.store(steadyNowMs(), std::memory_order_relaxed);
+        // A sender that stops updating and a sender that is wedged look the same
+        // to ReceiveTexture ("no new frame"). The access mutex is what separates
+        // them: a wedged sender's mutex stays held, a paused one is free.
+        auto senderAccessMutexHeld = [&]() {
+            const std::string mutexName = impl_->activeSenderName + "_SpoutAccessMutex";
+            HANDLE accessMutex = OpenMutexA(SYNCHRONIZE, FALSE, mutexName.c_str());
+            if (!accessMutex) {
+                return false;
+            }
+            const DWORD result = WaitForSingleObject(accessMutex, kSpoutAccessTimeoutMs);
+            if (result == WAIT_OBJECT_0) {
+                ReleaseMutex(accessMutex);
+            }
+            CloseHandle(accessMutex);
+            return result != WAIT_OBJECT_0;
+        };
+        auto emitHeldFrame = [&]() {
+            if (!lastGoodFrame) {
+                return;
+            }
+            if (std::chrono::steady_clock::now() - lastFreshFrame <
+                impl_->stallPolicy.holdLastFrameAfter) {
+                return;
+            }
+            CapturedFrame held = *lastGoodFrame;
+            held.timestamp = steadyTimestamp100ns();
+            held.timestampIsSteadyClock = true;
+            held.captureEntryTimestamp = steadyTimestamp100ns();
+            if (frameCallback_) {
+                frameCallback_(std::move(held));
+            }
+        };
         detail::FrameWaiter frameWaiter;
         const std::string requestedSenderName = impl_->activeSenderName;
         struct SenderMetadata {
@@ -379,6 +440,7 @@ bool SpoutCapture::startCapture(const std::string &senderName, int, int, int fps
 
             receiver->ReleaseReceiver();
             receiver->SetReceiverName(metadata.name.c_str());
+            receiver->SetFrameCount(true);
             impl_->activeSenderName = metadata.name;
             impl_->senderWidth = metadata.width;
             impl_->senderHeight = metadata.height;
@@ -475,6 +537,9 @@ bool SpoutCapture::startCapture(const std::string &senderName, int, int, int fps
 
             Microsoft::WRL::ComPtr<ID3D11Texture2D> receivedTexture;
             bool received = false;
+            bool readable = false;
+            bool noNewFrame = false;
+            bool accessBlocked = false;
             {
                 // Every receive submits on the packer's immediate context once
                 // OpenDirectX11 has adopted its device - the GPU route through
@@ -489,69 +554,124 @@ bool SpoutCapture::startCapture(const std::string &senderName, int, int, int fps
                 if (textureRoute) {
                     // IsUpdated() only reports the flag a previous receive set;
                     // it does not receive, so this is the receive.
-                    received = receiver->ReceiveTexture();
-                    ID3D11Texture2D *senderTexture =
-                        received ? receiver->GetSenderTexture() : nullptr;
-                    if (senderTexture) {
-                        // A copy we own: the sender's shared texture is released
-                        // and reopened whenever the sender changes, and this
-                        // frame outlives the copy below.
-                        D3D11_TEXTURE2D_DESC desc{};
-                        senderTexture->GetDesc(&desc);
-                        desc.Usage = D3D11_USAGE_DEFAULT;
-                        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-                        desc.CPUAccessFlags = 0;
-                        desc.MiscFlags = 0;
-                        desc.MipLevels = 1;
-                        desc.ArraySize = 1;
-                        desc.SampleDesc.Count = 1;
-                        desc.SampleDesc.Quality = 0;
-                        ID3D11Device *device = impl_->gpuPacker ? impl_->gpuPacker->device() : nullptr;
-                        ID3D11DeviceContext *context =
-                            impl_->gpuPacker ? impl_->gpuPacker->immediateContext() : nullptr;
-                        Microsoft::WRL::ComPtr<ID3D11Texture2D> target;
-                        if (device &&
-                            SUCCEEDED(device->CreateTexture2D(&desc, nullptr, target.GetAddressOf())) &&
-                            copySenderTexture(context,
-                                              senderTexture,
-                                              target.Get(),
-                                              impl_->activeSenderName)) {
-                            receivedTexture = std::move(target);
+                    const bool updated = receiver->ReceiveTexture();
+                    if (!updated) {
+                        // No new sender frame. The sender is readable; copying
+                        // the previous pixels and stamping them fresh would
+                        // double a slow sender up to the capture rate. A held
+                        // access mutex is the exception: the sender is wedged.
+                        if (senderAccessMutexHeld()) {
+                            readable = false;
                         } else {
-                            received = false;
+                            readable = true;
+                            noNewFrame = true;
                         }
                     } else {
-                        received = false;
-                    }
+                        ID3D11Texture2D *senderTexture = receiver->GetSenderTexture();
+                        if (senderTexture) {
+                            // A copy we own: the sender's shared texture is released
+                            // and reopened whenever the sender changes, and this
+                            // frame outlives the copy below.
+                            D3D11_TEXTURE2D_DESC desc{};
+                            senderTexture->GetDesc(&desc);
+                            desc.Usage = D3D11_USAGE_DEFAULT;
+                            desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+                            desc.CPUAccessFlags = 0;
+                            desc.MiscFlags = 0;
+                            desc.MipLevels = 1;
+                            desc.ArraySize = 1;
+                            desc.SampleDesc.Count = 1;
+                            desc.SampleDesc.Quality = 0;
+                            ID3D11Device *device = impl_->gpuPacker ? impl_->gpuPacker->device() : nullptr;
+                            ID3D11DeviceContext *context =
+                                impl_->gpuPacker ? impl_->gpuPacker->immediateContext() : nullptr;
+                            Microsoft::WRL::ComPtr<ID3D11Texture2D> target;
+                            if (device &&
+                                SUCCEEDED(device->CreateTexture2D(&desc, nullptr, target.GetAddressOf())) &&
+                                copySenderTexture(context,
+                                                  senderTexture,
+                                                  target.Get(),
+                                                  impl_->activeSenderName,
+                                                  &accessBlocked)) {
+                                receivedTexture = std::move(target);
+                                received = true;
+                                readable = true;
+                            }
+                        }
 
-                    if (!received) {
-                        ++textureRouteFailureCount;
-                        if (textureRouteFailureCount >= reconnectThreshold) {
-                            // Stop paying for a receive that cannot deliver. The
-                            // CPU route serves from here on, so the frame counter
-                            // below stays the reconnect signal it always was.
-                            impl_->gpuReceiverReady = false;
-                            spdlog::warn("[SpoutCapture] GPU receive failed {} times in a row; "
-                                         "using the CPU route for the rest of this capture",
-                                         textureRouteFailureCount);
+                        if (!received) {
+                            if (accessBlocked) {
+                                // The sender's access mutex is held: a wedged
+                                // sender. The CPU route reads the same shared
+                                // memory and would hand back a stale or zeroed
+                                // buffer, which is the green/garbage frame this
+                                // path exists to prevent. Hold instead.
+                                readable = false;
+                            } else {
+                                // A texture-route failure that is not the lock:
+                                // fall back to the CPU copy for this frame.
+                                received = receiver->ReceiveImage(impl_->pixelBuffer.data(), GL_BGRA, false);
+                                readable = received;
+                            }
+
+                            if (!received && !accessBlocked) {
+                                ++textureRouteFailureCount;
+                                if (textureRouteFailureCount >= reconnectThreshold) {
+                                    // Stop paying for a receive that cannot deliver. The
+                                    // CPU route serves from here on, so the frame counter
+                                    // below stays the reconnect signal it always was.
+                                    impl_->gpuReceiverReady = false;
+                                    spdlog::warn("[SpoutCapture] GPU receive failed {} times in a row; "
+                                                 "using the CPU route for the rest of this capture",
+                                                 textureRouteFailureCount);
+                                }
+                            } else if (received) {
+                                textureRouteFailureCount = 0;
+                            }
+                        } else {
+                            textureRouteFailureCount = 0;
                         }
-                        received = receiver->ReceiveImage(impl_->pixelBuffer.data(), GL_BGRA, false);
-                    } else {
-                        textureRouteFailureCount = 0;
                     }
                 } else {
-                    received = receiver &&
-                        receiver->ReceiveImage(impl_->pixelBuffer.data(), GL_BGRA, false);
+                    // The CPU route cannot see the sender's mutex through
+                    // ReceiveImage, which reports success on a stale copy; probe
+                    // it directly so a wedged sender is not read as readable.
+                    if (senderAccessMutexHeld()) {
+                        received = false;
+                        readable = false;
+                    } else {
+                        received = receiver &&
+                            receiver->ReceiveImage(impl_->pixelBuffer.data(), GL_BGRA, false);
+                        readable = received;
+                    }
                 }
             }
+            if (readable) {
+                impl_->lastSuccessfulReadMs.store(steadyNowMs(), std::memory_order_relaxed);
+            }
             if (!received) {
-                receiveFailureCount++;
-                if (receiveFailureCount >= reconnectThreshold) {
-                    reconnectToActiveSender("Reconnected", true);
-                    receiveFailureCount = 0;
-                    lastFreshFrame = std::chrono::steady_clock::now();
-                    lastSenderFrame = -1;
+                if (!noNewFrame && !readable) {
+                    receiveFailureCount++;
+                    if (receiveFailureCount >= reconnectThreshold &&
+                        std::chrono::steady_clock::now() - lastReconnectAttempt >=
+                            std::chrono::seconds(1)) {
+                        reconnectToActiveSender("Reconnected", true);
+                        receiveFailureCount = 0;
+                        lastReconnectAttempt = std::chrono::steady_clock::now();
+                    }
+                    // One line at onset, then one per policy interval: a wedged
+                    // sender fails at the receive rate and must not flood the
+                    // log while the app holds its last frame.
+                    const auto now = std::chrono::steady_clock::now();
+                    if (!stallLogged || now - lastStallLog >= impl_->stallPolicy.logInterval) {
+                        spdlog::warn("[SpoutCapture] Sender '{}' is not readable (access mutex held); "
+                                     "holding the last frame",
+                                     impl_->activeSenderName);
+                        stallLogged = true;
+                        lastStallLog = now;
+                    }
                 }
+                emitHeldFrame();
                 std::this_thread::sleep_for(frameInterval);
                 continue;
             }
@@ -559,19 +679,31 @@ bool SpoutCapture::startCapture(const std::string &senderName, int, int, int fps
 
             const long senderFrame = receiver->GetSenderFrame();
             if (senderFrame > 0 && senderFrame == lastSenderFrame) {
-                // ReceiveImage reports connection success even when no new
-                // sender frame was copied. Retry promptly instead of stamping
-                // old pixels as fresh and sleeping another whole frame period.
-                if (std::chrono::steady_clock::now() - lastFreshFrame >= std::chrono::seconds(2)) {
+                // Readable but no new sender frame (slow or paused sender). Do
+                // not stamp the previous pixels as fresh; the hold threshold
+                // decides whether they are re-emitted.
+                noNewFrame = true;
+            }
+            if (noNewFrame) {
+                if (std::chrono::steady_clock::now() -
+                        std::max(lastFreshFrame, lastReconnectAttempt) >=
+                    std::chrono::seconds(2)) {
                     reconnectToActiveSender("Reconnected stale sender", true);
-                    lastFreshFrame = std::chrono::steady_clock::now();
-                    lastSenderFrame = -1;
+                    lastReconnectAttempt = std::chrono::steady_clock::now();
+                    // Keep the previous frame id: a reconnect must not look like
+                    // a fresh frame, or the stall clock would never elapse.
                 }
+                emitHeldFrame();
                 frameWaiter.waitUntil(std::chrono::steady_clock::now() + std::chrono::milliseconds(1));
                 continue;
             }
             lastSenderFrame = senderFrame;
             lastFreshFrame = std::chrono::steady_clock::now();
+            impl_->lastFreshFrameMs.store(steadyNowMs(), std::memory_order_relaxed);
+            if (stallLogged) {
+                spdlog::info("[SpoutCapture] Sender '{}' is readable again", impl_->activeSenderName);
+                stallLogged = false;
+            }
 
             CapturedFrame frame;
             frame.width = static_cast<int>(impl_->senderWidth);
@@ -606,6 +738,10 @@ bool SpoutCapture::startCapture(const std::string &senderName, int, int, int fps
                 frame.data = impl_->pixelBuffer;
             }
 
+            // The held frame is this one: the last frame the sender actually
+            // produced. On a wedge the loop re-emits it instead of the stale or
+            // zeroed buffer a blocked read would hand back.
+            lastGoodFrame = frame;
             if (frameCallback_) {
                 frame.captureEntryTimestamp = steadyTimestamp100ns();
                 frameCallback_(std::move(frame));
@@ -694,6 +830,50 @@ void SpoutCapture::setFrameRate(int fps) {
 
 void SpoutCapture::setFrameCallback(FrameCallback cb) {
     frameCallback_ = std::move(cb);
+}
+
+void SpoutCapture::setStallPolicy(const SpoutStallPolicy &policy) {
+    impl_->stallPolicy = policy;
+}
+
+SpoutStallPolicy SpoutCapture::stallPolicy() const {
+    return impl_->stallPolicy;
+}
+
+std::chrono::milliseconds SpoutCapture::freshFrameAge() const {
+    const int64_t last = impl_->lastFreshFrameMs.load(std::memory_order_relaxed);
+    if (last == 0) {
+        return std::chrono::milliseconds(0);
+    }
+    const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch())
+                            .count();
+    return std::chrono::milliseconds(std::max<int64_t>(0, now - last));
+}
+
+std::chrono::milliseconds SpoutCapture::successfulReadAge() const {
+    const int64_t last = impl_->lastSuccessfulReadMs.load(std::memory_order_relaxed);
+    if (last == 0) {
+        return std::chrono::milliseconds(0);
+    }
+    const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch())
+                            .count();
+    return std::chrono::milliseconds(std::max<int64_t>(0, now - last));
+}
+
+SpoutStallStop spoutStallStopReason(std::chrono::milliseconds freshAge,
+                                    std::chrono::milliseconds readAge,
+                                    const SpoutStallPolicy &policy) {
+    // Unreadable first: a held access mutex also stops fresh frames, so the
+    // shorter unreadable window is the accurate diagnosis when both elapsed.
+    if (readAge >= policy.unreadableStopAfter) {
+        return SpoutStallStop::Unreadable;
+    }
+    if (freshAge >= policy.readableStopAfter) {
+        return SpoutStallStop::Readable;
+    }
+    return SpoutStallStop::None;
 }
 
 void SpoutCapture::setGpuPacker(GpuAlphaPacker *packer, std::function<bool()> textureRouteAllowed) {

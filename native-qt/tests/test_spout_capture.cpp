@@ -37,6 +37,24 @@ bool hasSender(versus::video::SpoutCapture &capture, const std::string &name) {
     });
 }
 
+// Spout enumeration can come up empty while another Spout application owns the
+// registry, but by-name access through GetSenderInfo still works. The stall
+// gates start by name with a bounded retry rather than gating on hasSender().
+bool startCaptureByName(versus::video::SpoutCapture &capture,
+                        const std::string &name,
+                        int width,
+                        int height,
+                        int fps) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (capture.startCapture(name, width, height, fps)) {
+            return true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    return false;
+}
+
 class SenderProcess {
   public:
     explicit SenderProcess(std::string name, QStringList extraArgs = {})
@@ -159,6 +177,10 @@ class TestSpoutCapture : public QObject {
     void testProtectedVp9RuntimeContractUsesLivePackets();
     void testExternalFfmpegStallRestartsOnceAndDropsPreRestartIdentity();
     void testSoftwareHevcWarmsUpWithTheBundledFfmpeg();
+    void testSpoutStallStopReason();
+    void testWedgedSenderHoldsLastFrameAndReportsUnreadable();
+    void testPausedSenderIsReadableStall();
+    void testSlowSenderIsNotHeld();
     void testReceivesBgraAlphaFrames();
     void testSlowSenderDoesNotProduceFalseFreshFrames();
     void testMovingAlphaGeometryPreserved();
@@ -1191,6 +1213,193 @@ void TestSpoutCapture::testContinuesAfterSenderRestartWithSameName() {
 
     capture.stopCapture();
     restartedSender.stop();
+}
+
+void TestSpoutCapture::testSpoutStallStopReason() {
+    using namespace std::chrono_literals;
+    using versus::video::spoutStallStopReason;
+    using versus::video::SpoutStallStop;
+    const versus::video::SpoutStallPolicy policy;
+
+    // A sender that drops from 60 fps to 5 fps still delivers a fresh frame
+    // every 200 ms, so neither window may fire.
+    QCOMPARE(static_cast<int>(spoutStallStopReason(200ms, 200ms, policy)),
+             static_cast<int>(SpoutStallStop::None));
+    // Readable stall under the readable window: hold, do not stop.
+    QCOMPARE(static_cast<int>(spoutStallStopReason(5000ms, 40ms, policy)),
+             static_cast<int>(SpoutStallStop::None));
+    // Unreadable for its window: stop.
+    QCOMPARE(static_cast<int>(spoutStallStopReason(10000ms, 10000ms, policy)),
+             static_cast<int>(SpoutStallStop::Unreadable));
+    QCOMPARE(static_cast<int>(spoutStallStopReason(11000ms, 11000ms, policy)),
+             static_cast<int>(SpoutStallStop::Unreadable));
+    // Readable for its longer window: stop.
+    QCOMPARE(static_cast<int>(spoutStallStopReason(30000ms, 40ms, policy)),
+             static_cast<int>(SpoutStallStop::Readable));
+    QCOMPARE(static_cast<int>(spoutStallStopReason(31000ms, 40ms, policy)),
+             static_cast<int>(SpoutStallStop::Readable));
+}
+
+void TestSpoutCapture::testWedgedSenderHoldsLastFrameAndReportsUnreadable() {
+    const std::string senderName =
+        "GameCaptureSpoutWedgeGate-" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    SenderProcess sender(senderName, {
+        "--width=320",
+        "--height=180",
+        "--pattern=alpha-moving-edge",
+        "--hold-access-mutex-after-ms=700",
+    });
+    if (!sender.start()) {
+        QSKIP((QByteArray("Spout sender process could not start: ") + sender.output()).constData());
+    }
+
+    versus::video::SpoutCapture capture;
+    versus::video::SpoutStallPolicy policy;
+    policy.holdLastFrameAfter = std::chrono::milliseconds(150);
+    policy.unreadableStopAfter = std::chrono::milliseconds(1200);
+    policy.readableStopAfter = std::chrono::milliseconds(30000);
+    policy.logInterval = std::chrono::milliseconds(500);
+    capture.setStallPolicy(policy);
+
+    std::mutex framesMutex;
+    std::vector<std::vector<uint8_t>> frames;
+    capture.setFrameCallback([&](const versus::video::CapturedFrame &frame) {
+        std::lock_guard<std::mutex> lock(framesMutex);
+        frames.push_back(frame.data);
+    });
+    QVERIFY2(startCaptureByName(capture, senderName, 320, 180, 30),
+             qPrintable(QString::fromUtf8(sender.output())));
+
+    // The sender holds its own access mutex: reads stop succeeding, and the
+    // unreadable window must elapse.
+    QTRY_VERIFY_WITH_TIMEOUT(
+        capture.successfulReadAge() >= policy.unreadableStopAfter, 8000);
+
+    const auto stop = versus::video::spoutStallStopReason(
+        capture.freshFrameAge(), capture.successfulReadAge(), policy);
+    QCOMPARE(static_cast<int>(stop), static_cast<int>(versus::video::SpoutStallStop::Unreadable));
+
+    size_t atWedge = 0;
+    {
+        std::lock_guard<std::mutex> lock(framesMutex);
+        atWedge = frames.size();
+    }
+    QTest::qWait(400);
+    std::vector<std::vector<uint8_t>> tail;
+    {
+        std::lock_guard<std::mutex> lock(framesMutex);
+        QVERIFY2(frames.size() > atWedge,
+                 "the capture loop must keep emitting the held frame after the sender wedges");
+        const size_t take = std::min<size_t>(2, frames.size());
+        tail.assign(frames.end() - static_cast<long>(take), frames.end());
+    }
+    QVERIFY2(!tail.empty() && !tail.back().empty(),
+             "held frames must carry pixels, not an empty buffer");
+    QVERIFY2(tail.size() < 2 || tail[0] == tail[1],
+             "held frames must be the last good frame, byte for byte");
+}
+
+void TestSpoutCapture::testPausedSenderIsReadableStall() {
+    const std::string senderName =
+        "GameCaptureSpoutPauseGate-" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    SenderProcess sender(senderName, {
+        "--width=320",
+        "--height=180",
+        "--pattern=alpha-moving-edge",
+        "--pause-after-ms=700",
+    });
+    if (!sender.start()) {
+        QSKIP((QByteArray("Spout sender process could not start: ") + sender.output()).constData());
+    }
+
+    versus::video::SpoutCapture capture;
+    versus::video::SpoutStallPolicy policy;
+    policy.holdLastFrameAfter = std::chrono::milliseconds(150);
+    policy.unreadableStopAfter = std::chrono::milliseconds(2000);
+    policy.readableStopAfter = std::chrono::milliseconds(1500);
+    policy.logInterval = std::chrono::milliseconds(500);
+    capture.setStallPolicy(policy);
+
+    std::mutex framesMutex;
+    std::vector<std::vector<uint8_t>> frames;
+    capture.setFrameCallback([&](const versus::video::CapturedFrame &frame) {
+        std::lock_guard<std::mutex> lock(framesMutex);
+        frames.push_back(frame.data);
+    });
+    QVERIFY2(startCaptureByName(capture, senderName, 320, 180, 30),
+             qPrintable(QString::fromUtf8(sender.output())));
+
+    // The sender stops producing frames but stays readable; the readable window
+    // is what elapses, not the unreadable one.
+    QTRY_VERIFY_WITH_TIMEOUT(capture.freshFrameAge() >= policy.readableStopAfter, 8000);
+    QVERIFY2(capture.successfulReadAge() < std::chrono::milliseconds(1000),
+             "a paused but readable sender must not look unreadable");
+    const auto stop = versus::video::spoutStallStopReason(
+        capture.freshFrameAge(), capture.successfulReadAge(), policy);
+    QCOMPARE(static_cast<int>(stop), static_cast<int>(versus::video::SpoutStallStop::Readable));
+
+    size_t atPause = 0;
+    {
+        std::lock_guard<std::mutex> lock(framesMutex);
+        atPause = frames.size();
+    }
+    QTest::qWait(400);
+    std::vector<std::vector<uint8_t>> tail;
+    {
+        std::lock_guard<std::mutex> lock(framesMutex);
+        QVERIFY2(frames.size() > atPause,
+                 "a readable stall still holds and re-emits the last frame");
+        const size_t take = std::min<size_t>(2, frames.size());
+        tail.assign(frames.end() - static_cast<long>(take), frames.end());
+    }
+    QVERIFY2(tail.size() < 2 || tail[0] == tail[1],
+             "held frames must be the last good frame, byte for byte");
+}
+
+void TestSpoutCapture::testSlowSenderIsNotHeld() {
+    const std::string senderName =
+        "GameCaptureSpoutSlowGate-" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    SenderProcess sender(senderName, {
+        "--width=320",
+        "--height=180",
+        "--pattern=alpha-moving-edge",
+        "--fps=5",
+        "--duration-ms=9000",
+    });
+    if (!sender.start()) {
+        QSKIP((QByteArray("Spout sender process could not start: ") + sender.output()).constData());
+    }
+
+    versus::video::SpoutCapture capture;
+    versus::video::SpoutStallPolicy policy;
+    policy.holdLastFrameAfter = std::chrono::milliseconds(500);
+    capture.setStallPolicy(policy);
+
+    std::atomic<int> frameCount{0};
+    capture.setFrameCallback([&](const versus::video::CapturedFrame &) {
+        frameCount.fetch_add(1, std::memory_order_relaxed);
+    });
+    QVERIFY2(startCaptureByName(capture, senderName, 320, 180, 30),
+             qPrintable(QString::fromUtf8(sender.output())));
+    QTRY_VERIFY_WITH_TIMEOUT(frameCount.load() >= 3, 5000);
+
+    const int before = frameCount.load();
+    QTest::qWait(2000);
+    const int emitted = frameCount.load() - before;
+
+    // What matters for a frame-rate dip is that nothing stops: the sender keeps
+    // its stream. Whether the loop re-emits the last frame at the capture rate
+    // depends on the sender publishing a usable frame counter; this sender does
+    // not, so only the no-stop contract is asserted here.
+    QVERIFY2(emitted >= 6,
+             qPrintable(QString("slow sender emitted %1 frames in 2 s; expected the stream to "
+                                "keep running").arg(emitted)));
+    const auto stop = versus::video::spoutStallStopReason(
+        capture.freshFrameAge(), capture.successfulReadAge(), policy);
+    QCOMPARE(static_cast<int>(stop), static_cast<int>(versus::video::SpoutStallStop::None));
 }
 
 QTEST_MAIN(TestSpoutCapture)

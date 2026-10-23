@@ -615,6 +615,9 @@ class VersusApp {
     std::atomic<bool> videoTrackActive_{false};
     std::atomic<bool> pendingGlobalKeyframe_{false};
     std::atomic<bool> captureBackendFailureNotified_{false};
+    // One notice per live session when a Spout sender stalls past its policy
+    // window and the stream is ended so receivers release the frozen avatar.
+    std::atomic<bool> spoutStallStopNotice_{false};
     std::atomic<int64_t> lastKeyframeSendMs_{0};
     std::atomic<int64_t> lastPrimaryAudioChunkMs_{0};
     std::atomic<int64_t> lastAdditionalAudioChunkMs_{0};

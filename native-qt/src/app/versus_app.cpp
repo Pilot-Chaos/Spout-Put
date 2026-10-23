@@ -8356,6 +8356,7 @@ void VersusApp::startVideoMaintenanceThread() {
     if (videoMaintenanceRunning_.exchange(true)) {
         return;
     }
+    spoutStallStopNotice_.store(false, std::memory_order_relaxed);
 
     const VideoSourceMode sourceMode = lifecycleStateSnapshot().videoSourceMode;
     videoMaintenanceThread_ = std::thread([this, sourceMode]() {
@@ -8407,6 +8408,31 @@ void VersusApp::startVideoMaintenanceThread() {
                 videoTrackActive_.store(false, std::memory_order_relaxed);
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
                 continue;
+            }
+
+            // A Spout sender that stops responding is ended deliberately rather
+            // than left frozen: the capture loop holds the last good frame for
+            // the policy's hold window, and past its stop window the stream is
+            // closed so a receiver's source is removed (OBS fades it out)
+            // instead of holding an orphaned avatar indefinitely. Unreadable
+            // (held access mutex) stops sooner than a readable stall (paused or
+            // loading sender), which is allowed to run longer.
+            if (sourceMode == VideoSourceMode::Spout) {
+                const video::SpoutStallPolicy stallPolicy = spoutCapture_.stallPolicy();
+                const video::SpoutStallStop stallStop = video::spoutStallStopReason(
+                    spoutCapture_.freshFrameAge(), spoutCapture_.successfulReadAge(), stallPolicy);
+                if (stallStop != video::SpoutStallStop::None) {
+                    if (!spoutStallStopNotice_.exchange(true, std::memory_order_relaxed)) {
+                        const char *message = stallStop == video::SpoutStallStop::Unreadable
+                            ? "Spout2 sender stopped responding (locked). Held the last frame, then ended the live stream so receivers release it."
+                            : "Spout2 sender stopped producing frames. Held the last frame, then ended the live stream so receivers release it.";
+                        spdlog::warn("[App] {}", message);
+                        emitRuntimeEvent(message, false);
+                    }
+                    stopLive();
+                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                    continue;
+                }
             }
 
             const int64_t nowMs = steadyNowMs();

@@ -87,6 +87,13 @@ Game Capture can publish a local Spout2 sender from VTube Studio, Warudo, VSeeFa
 
 Spout2 carries video only. Game Capture defaults Spout2 sources to no audio, so choose an output mix or microphone separately when needed. If the sender is missing, enable its Spout output and refresh the list. If it appears but renders black, configure Game Capture and the sender app to use the same GPU in Windows Graphics settings.
 
+If the sender stops responding while live, Game Capture keeps the last frame on screen and stops the stream after a short grace period so receivers release the frozen avatar instead of holding it indefinitely. Two cases are timed differently:
+
+- **Locked sender** (the OBS Spout Output can leave its access mutex held): the stream ends after about 10 seconds. The log says `Sender '<name>' is not readable (access mutex held); holding the last frame`, then `Spout2 sender stopped responding (locked)`. Stop and restart the sender in the source application (or restart that application) before going live again.
+- **Sender still readable but producing no frames** (a paused game, a model load, a hung avatar app that still publishes its last frame): the last frame is held for up to about 30 seconds before the stream ends.
+
+A normal frame-rate drop does not trigger either timer: a sender falling from 60 fps to 5 fps still delivers a fresh frame every 200 ms, which resets the clock.
+
 See the [Game Capture and Spout2 setup guide](https://docs.vdo.ninja/guides/using-game-capture-with-vdo.ninja) for the receiver choices and troubleshooting steps.
 
 ## Local Control
