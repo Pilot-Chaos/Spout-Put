@@ -1,17 +1,40 @@
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <iomanip>
 #include <iostream>
+#include <mutex>
+#include <numeric>
 #include <set>
 #include <string>
 #include <thread>
 #include <vector>
 
+#include "versus/video/encoder_output_config.h"
+#include "versus/video/gpu_alpha_packer.h"
+#include "versus/video/nv12_kernel.h"
+#include "versus/video/sbs_alpha_pack.h"
 #include "versus/video/video_encoder.h"
 #include "versus/video/window_capture.h"
+
+#ifdef _WIN32
+// NOMINMAX: this file uses std::min/std::max throughout, and windows.h's min/max
+// macros would rewrite them.
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <psapi.h>
+#include <tlhelp32.h>
+#pragma comment(lib, "psapi.lib")
+#endif
 
 namespace {
 
@@ -307,6 +330,842 @@ void printResult(const BenchResult &r) {
               << "}" << std::endl;
 }
 
+// ===========================================================================
+// Packed-path baseline.
+//
+// Per frame this runs what VersusApp::packAlphaFrameForHq plus the HQ encode do,
+// with nothing of the app present: pack a base-geometry BGRA frame into the
+// packed 2W x H NV12 frame, declare that frame's geometry with the same
+// predicate the app calls (nv12_kernel.h:declarePackedFrameGeometry), then hand
+// it to VideoEncoder::encode, configured through primaryVideoEncoderConfig with
+// alphaPacking=SideBySideHorizontal so the width is doubled in ONE place
+// (encoder_output_config.h:188) and never by hand here.
+//
+// The goal is RESOURCE USE, not latency: per frame it records where the wall
+// time and the CPU time go (upload / dispatch / readback / pack total / encode),
+// the process CPU time, peak working set, steady-state RSS and RSS growth. The
+// readback is a CPU memcpy, so wall time and process CPU time legitimately
+// differ, and both are reported rather than one standing in for the other.
+//
+// Measurement only. No product behaviour is touched, and nothing here is
+// reachable from the app.
+// ===========================================================================
+
+struct StageSummary {
+    int samples = 0;
+    double meanUs = 0.0;
+    double p50Us = 0.0;
+    double p95Us = 0.0;
+    double maxUs = 0.0;
+};
+
+// The same percentile rule the existing call-latency summary uses:
+// ceil(p * n) - 1, clamped into range.
+std::size_t percentileIndex(std::size_t count, double fraction) {
+    if (count == 0) {
+        return 0;
+    }
+    const double raw = std::ceil(static_cast<double>(count) * fraction);
+    const std::size_t idx = raw < 1.0 ? 0 : static_cast<std::size_t>(raw) - 1;
+    return std::min(count - 1, idx);
+}
+
+StageSummary summarize(const std::vector<double> &rawSamples) {
+    StageSummary summary;
+    if (rawSamples.empty()) {
+        return summary;
+    }
+    std::vector<double> samples = rawSamples;
+    std::sort(samples.begin(), samples.end());
+    const double total = std::accumulate(samples.begin(), samples.end(), 0.0);
+    summary.samples = static_cast<int>(samples.size());
+    summary.meanUs = total / static_cast<double>(samples.size());
+    summary.p50Us = samples[percentileIndex(samples.size(), 0.50)];
+    summary.p95Us = samples[percentileIndex(samples.size(), 0.95)];
+    summary.maxUs = samples.back();
+    return summary;
+}
+
+// The four fields the diagnostic line reads, plus the residual that is what
+// readbackOutput() does NOT report: the two host copies inside packPixels after
+// the readback (stagingBytes_ -> stagingFrame_ -> the caller's vector). Computed
+// rather than measured, so it is reported as a residual and its accuracy depends
+// on dispatchUs being resolved for the same frame (the count of unresolved
+// samples is reported beside it).
+double steadyNowUs() {
+    return std::chrono::duration<double, std::micro>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+#ifdef _WIN32
+double processCpuSeconds() {
+    FILETIME creation{};
+    FILETIME exitTime{};
+    FILETIME kernelTime{};
+    FILETIME userTime{};
+    if (!GetProcessTimes(GetCurrentProcess(), &creation, &exitTime, &kernelTime, &userTime)) {
+        return 0.0;
+    }
+    const auto toTicks = [](const FILETIME &ft) {
+        ULARGE_INTEGER value{};
+        value.LowPart = ft.dwLowDateTime;
+        value.HighPart = ft.dwHighDateTime;
+        return static_cast<double>(value.QuadPart);
+    };
+    // 100 ns units, kernel + user, which is what "process CPU time" means here.
+    return (toTicks(kernelTime) + toTicks(userTime)) * 1e-7;
+}
+
+std::size_t workingSetBytes() {
+    PROCESS_MEMORY_COUNTERS counters{};
+    if (!GetProcessMemoryInfo(GetCurrentProcess(), &counters, sizeof(counters))) {
+        return 0;
+    }
+    return static_cast<std::size_t>(counters.WorkingSetSize);
+}
+
+std::size_t peakWorkingSetBytes() {
+    PROCESS_MEMORY_COUNTERS counters{};
+    if (!GetProcessMemoryInfo(GetCurrentProcess(), &counters, sizeof(counters))) {
+        return 0;
+    }
+    return static_cast<std::size_t>(counters.PeakWorkingSetSize);
+}
+#else
+double processCpuSeconds() { return 0.0; }
+std::size_t workingSetBytes() { return 0; }
+std::size_t peakWorkingSetBytes() { return 0; }
+#endif
+
+// CPU time of this process's own ffmpeg.exe children - the external encoder the
+// AV1 arm runs. Its cost is NOT in our GetProcessTimes, and the answer to "what
+// does the external-ffmpeg ingest path cost per frame" is only honest if the
+// child's own read/copy/encode is measured rather than ignored. Matched on
+// PARENT PID as well as image name, so an unrelated ffmpeg on the machine cannot
+// be counted.
+#ifdef _WIN32
+double ffmpegChildCpuSeconds() {
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snapshot == INVALID_HANDLE_VALUE) {
+        return 0.0;
+    }
+    const DWORD selfPid = GetCurrentProcessId();
+    double total = 0.0;
+    PROCESSENTRY32 entry{};
+    entry.dwSize = sizeof(entry);
+    if (Process32First(snapshot, &entry)) {
+        do {
+            if (entry.th32ParentProcessID != selfPid) {
+                continue;
+            }
+            if (_wcsicmp(entry.szExeFile, L"ffmpeg.exe") != 0) {
+                continue;
+            }
+            HANDLE child = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, entry.th32ProcessID);
+            if (child == nullptr) {
+                continue;
+            }
+            FILETIME creation{};
+            FILETIME exitTime{};
+            FILETIME kernelTime{};
+            FILETIME userTime{};
+            if (GetProcessTimes(child, &creation, &exitTime, &kernelTime, &userTime)) {
+                ULARGE_INTEGER kernel{};
+                ULARGE_INTEGER user{};
+                kernel.LowPart = kernelTime.dwLowDateTime;
+                kernel.HighPart = kernelTime.dwHighDateTime;
+                user.LowPart = userTime.dwLowDateTime;
+                user.HighPart = userTime.dwHighDateTime;
+                total += static_cast<double>(kernel.QuadPart + user.QuadPart) * 1e-7;
+            }
+            CloseHandle(child);
+        } while (Process32Next(snapshot, &entry));
+    }
+    CloseHandle(snapshot);
+    return total;
+}
+#else
+double ffmpegChildCpuSeconds() { return 0.0; }
+#endif
+
+// Samples the process's resident set once a second for the whole run, the rate
+// the later RSS-growth claim is defined at, and - when asked - this process's
+// ffmpeg children's cumulative CPU on the same tick. Sampling from a second
+// thread keeps the frame loop free of any per-second branch and keeps a sample
+// off the measured path.
+class ProcessSampler {
+  public:
+    void start(bool sampleFfmpegChild) {
+        sampleFfmpegChild_ = sampleFfmpegChild;
+        running_.store(true);
+        thread_ = std::thread([this]() {
+            while (running_.load()) {
+                const std::size_t bytes = workingSetBytes();
+                const double childCpu = sampleFfmpegChild_ ? ffmpegChildCpuSeconds() : 0.0;
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    samples_.push_back(bytes);
+                    childCpuSamples_.push_back(childCpu);
+                }
+                for (int i = 0; i < 10 && running_.load(); ++i) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                }
+            }
+        });
+    }
+
+    void stop() {
+        running_.store(false);
+        if (thread_.joinable()) {
+            thread_.join();
+        }
+    }
+
+    std::vector<std::size_t> samples() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return samples_;
+    }
+
+    std::vector<double> childCpuSamples() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return childCpuSamples_;
+    }
+
+  private:
+    bool sampleFfmpegChild_ = false;
+    std::atomic<bool> running_{false};
+    std::thread thread_;
+    mutable std::mutex mutex_;
+    std::vector<std::size_t> samples_;
+    std::vector<double> childCpuSamples_;
+};
+
+// Least-squares slope of RSS over time, converted to bytes per minute. Samples
+// are one second apart, so the abscissa is the sample index.
+//
+// The FIRST sample is dropped: it is taken while the device, shader, encoder and
+// fixtures are still being created, so including it reports start-up allocation
+// as if it were steady growth - measured here as ~160 MB/min on a 10 s run whose
+// working set was flat afterwards. Growth is the slope over the steady window.
+double rssGrowthBytesPerMinute(const std::vector<std::size_t> &allSamples) {
+    if (allSamples.size() < 4) {
+        return 0.0;
+    }
+    const std::vector<std::size_t> samples(allSamples.begin() + 1, allSamples.end());
+    const double n = static_cast<double>(samples.size());
+    double sumX = 0.0;
+    double sumY = 0.0;
+    for (std::size_t i = 0; i < samples.size(); ++i) {
+        sumX += static_cast<double>(i);
+        sumY += static_cast<double>(samples[i]);
+    }
+    const double meanX = sumX / n;
+    const double meanY = sumY / n;
+    double numerator = 0.0;
+    double denominator = 0.0;
+    for (std::size_t i = 0; i < samples.size(); ++i) {
+        const double dx = static_cast<double>(i) - meanX;
+        numerator += dx * (static_cast<double>(samples[i]) - meanY);
+        denominator += dx * dx;
+    }
+    if (denominator <= 0.0) {
+        return 0.0;
+    }
+    return (numerator / denominator) * 60.0;
+}
+
+// Steady state is defined as the median of every sample taken after the first
+// second: the first sample is dominated by start-up allocations (device, shader,
+// encoder, fixture) and is not a steady-state number.
+std::size_t steadyStateRss(const std::vector<std::size_t> &samples) {
+    if (samples.empty()) {
+        return 0;
+    }
+    std::vector<std::size_t> kept(samples.begin() + (samples.size() > 1 ? 1 : 0), samples.end());
+    std::sort(kept.begin(), kept.end());
+    return kept[kept.size() / 2];
+}
+
+enum class PackVariant { GpuBytes, GpuTexture, Cpu };
+
+const char *packVariantName(PackVariant variant) {
+    switch (variant) {
+        case PackVariant::GpuTexture:
+            return "gpu-texture";
+        case PackVariant::Cpu:
+            return "cpu";
+        case PackVariant::GpuBytes:
+        default:
+            return "gpu-bytes";
+    }
+}
+
+// The app's capture delivers a frame whose alpha the packed path divides by or
+// copies, so a fixture with no alpha variation would measure a branch the live
+// path does not take in full: a soft gradient, a hard matte edge, a fully
+// transparent region and an opaque region are all present, and each fixture in
+// the set is displaced so the encoder is handed changing content rather than a
+// still picture it can skip.
+std::vector<std::uint8_t> makePackedFixture(int width, int height, int seed) {
+    std::vector<std::uint8_t> bgra(static_cast<std::size_t>(width) *
+                                   static_cast<std::size_t>(height) * 4u);
+    const int boxSize = std::max(16, std::min(width, height) / 3);
+    const int travel = std::max(1, width - boxSize);
+    const int boxX = (seed * 173) % travel;
+    const int boxY = std::max(0, (height - boxSize) / 2 + (seed % 2 == 0 ? -60 : 60));
+    for (int y = 0; y < height; ++y) {
+        std::uint8_t *row = bgra.data() + static_cast<std::size_t>(y) * static_cast<std::size_t>(width) * 4u;
+        for (int x = 0; x < width; ++x) {
+            const bool insideBox =
+                x >= boxX && x < boxX + boxSize && y >= boxY && y < boxY + boxSize;
+            const int idx = x * 4;
+            const std::uint8_t r = static_cast<std::uint8_t>((x + seed * 37) & 0xFF);
+            const std::uint8_t g = static_cast<std::uint8_t>((y + seed * 53) & 0xFF);
+            const std::uint8_t b = static_cast<std::uint8_t>((x + y + seed * 97) & 0xFF);
+            // Straight alpha: opaque inside the box, a horizontal soft ramp
+            // outside it, and one fully transparent column band.
+            std::uint8_t a = 255;
+            if (!insideBox) {
+                const int ramp = (x * 255) / std::max(1, width - 1);
+                a = static_cast<std::uint8_t>(std::clamp(ramp, 24, 235));
+                if (x > width / 3 && x < width / 3 + 8) {
+                    a = 0;
+                }
+            }
+            row[idx + 0] = b;
+            row[idx + 1] = g;
+            row[idx + 2] = r;
+            row[idx + 3] = a;
+        }
+    }
+    return bgra;
+}
+
+struct PackedArmResult {
+    std::string arm;
+    std::string packVariant;
+    std::string codecName;
+    int baseWidth = 0;
+    int baseHeight = 0;
+    int wireWidth = 0;
+    int wireHeight = 0;
+    int fps = 0;
+    int bitrateKbps = 0;
+    bool packerAvailable = false;
+    bool initOk = false;
+    std::string activeEncoder;
+    std::string activeInputFormat;
+    bool hardwareActive = false;
+    int framesAttempted = 0;
+    int packOkFrames = 0;
+    int encodeOkFrames = 0;
+    int declareFailures = 0;
+    int dispatchResolved = 0;
+    int dispatchSkipped = 0;
+    std::vector<double> uploadUs;
+    std::vector<double> dispatchUs;
+    std::vector<double> readbackUs;
+    std::vector<double> packTotalUs;
+    std::vector<double> packerResidualUs;
+    std::vector<double> encodeUs;
+    std::vector<double> frameWallUs;
+    // Process CPU time is reported per frame as the RUN AVERAGE, not per frame:
+    // GetProcessTimes on Windows updates on the scheduler's ~15.6 ms tick, so a
+    // per-frame delta on a 16.7 ms frame is quantised into one or two ticks and
+    // measures the tick, not the frame. The run total divided by the frames is
+    // the honest number and is what the CPU share of a frame period is computed
+    // from.
+    double cpuUsPerFrame = 0.0;
+    double runCpuSeconds = 0.0;
+    std::size_t packedBytes = 0;
+    std::size_t fixtureBytes = 0;
+    std::size_t textureSourceBytes = 0;
+    double textureUploadUs = 0.0;
+    // Host copies per frame DERIVED from the code path, not measured: which
+    // copies are being counted is stated in the baseline document.
+    std::size_t derivedHostCopyBytesPerFrame = 0;
+    std::size_t derivedHostCopyCountPerFrame = 0;
+    bool outputPointerStable = true;
+    bool paced = true;
+    // A memcpy of one packed frame, measured on this host inside this arm, so the
+    // readback's Map() stall can be separated from the host copy that shares the
+    // same call: readbackUs spans CopyResource + Map + the row-wise memcpy +
+    // Unmap, and only the memcpy share is knowable independently.
+    double memcpyPackedFrameUs = 0.0;
+    double mapStallUsDerived = 0.0;
+    // This process's own ffmpeg.exe children's CPU, in CPU-ms per frame, measured
+    // over the run. Zero for the in-process arms, which have no child.
+    double ffmpegChildCpuMsPerFrame = 0.0;
+    std::size_t peakRssBytes = 0;
+    std::size_t steadyRssBytes = 0;
+    double rssGrowthBytesPerMinute = 0.0;
+    std::vector<std::size_t> rssSamples;
+    std::uint64_t encodedBytes = 0;
+    double elapsedSeconds = 0.0;
+};
+
+void printStage(const char *name, const StageSummary &summary) {
+    std::cout << "\"" << name << "\":{"
+              << "\"samples\":" << summary.samples << ","
+              << "\"meanUs\":" << std::fixed << std::setprecision(1) << summary.meanUs << ","
+              << "\"p50Us\":" << summary.p50Us << ","
+              << "\"p95Us\":" << summary.p95Us << ","
+              << "\"maxUs\":" << summary.maxUs << "}";
+}
+
+void printPackedResult(const PackedArmResult &r) {
+    const StageSummary upload = summarize(r.uploadUs);
+    const StageSummary dispatch = summarize(r.dispatchUs);
+    const StageSummary readback = summarize(r.readbackUs);
+    const StageSummary packTotal = summarize(r.packTotalUs);
+    const StageSummary residual = summarize(r.packerResidualUs);
+    const StageSummary encode = summarize(r.encodeUs);
+    const StageSummary wall = summarize(r.frameWallUs);
+    const double encodedFps = r.elapsedSeconds > 0.0
+        ? static_cast<double>(r.encodeOkFrames) / r.elapsedSeconds
+        : 0.0;
+    const double encodedKbps = (r.elapsedSeconds > 0.0)
+        ? (8.0 * static_cast<double>(r.encodedBytes) / 1000.0) / r.elapsedSeconds
+        : 0.0;
+    const double periodUs = r.fps > 0 ? 1e6 / static_cast<double>(r.fps) : 0.0;
+
+    std::cout << "{"
+              << "\"kind\":\"packed-arm\","
+              << "\"arm\":\"" << r.arm << "\","
+              << "\"packVariant\":\"" << r.packVariant << "\","
+              << "\"codec\":\"" << r.codecName << "\","
+              << "\"baseWidth\":" << r.baseWidth << ","
+              << "\"baseHeight\":" << r.baseHeight << ","
+              << "\"wireWidth\":" << r.wireWidth << ","
+              << "\"wireHeight\":" << r.wireHeight << ","
+              << "\"fps\":" << r.fps << ","
+              << "\"bitrateKbps\":" << r.bitrateKbps << ","
+              << "\"packerAvailable\":" << (r.packerAvailable ? "true" : "false") << ","
+              << "\"initOk\":" << (r.initOk ? "true" : "false") << ","
+              << "\"activeEncoder\":\"" << r.activeEncoder << "\","
+              << "\"activeInputFormat\":\"" << r.activeInputFormat << "\","
+              << "\"hardwareActive\":" << (r.hardwareActive ? "true" : "false") << ","
+              << "\"framesAttempted\":" << r.framesAttempted << ","
+              << "\"packOkFrames\":" << r.packOkFrames << ","
+              << "\"encodeOkFrames\":" << r.encodeOkFrames << ","
+              << "\"declareFailures\":" << r.declareFailures << ","
+              << "\"dispatchResolved\":" << r.dispatchResolved << ","
+              << "\"dispatchSkipped\":" << r.dispatchSkipped << ",";
+    printStage("uploadUs", upload);
+    std::cout << ",";
+    printStage("dispatchUs", dispatch);
+    std::cout << ",";
+    printStage("readbackUs", readback);
+    std::cout << ",";
+    printStage("packTotalUs", packTotal);
+    std::cout << ",";
+    printStage("packerResidualUs", residual);
+    std::cout << ",";
+    printStage("encodeUs", encode);
+    std::cout << ",";
+    printStage("frameWallUs", wall);
+    std::cout << ","
+              << "\"cpuUsPerFrame\":" << std::fixed << std::setprecision(1)
+              << r.cpuUsPerFrame << ","
+              << "\"runCpuSeconds\":" << std::fixed << std::setprecision(2)
+              << r.runCpuSeconds << ","
+              << "\"framePeriodUs\":" << std::fixed << std::setprecision(1) << periodUs << ","
+              << "\"paced\":" << (r.paced ? "true" : "false") << ","
+              << "\"packTotalMsOfPeriod\":"
+              << (periodUs > 0.0 ? packTotal.p50Us / periodUs : 0.0) << ","
+              << "\"encodeMsOfPeriod\":"
+              << (periodUs > 0.0 ? encode.p50Us / periodUs : 0.0) << ","
+              << "\"dispatchMsOfPeriod\":"
+              << (periodUs > 0.0 ? dispatch.p50Us / periodUs : 0.0) << ","
+              << "\"readbackMsOfPeriod\":"
+              << (periodUs > 0.0 ? readback.p50Us / periodUs : 0.0) << ","
+              << "\"frameWallMsOfPeriod\":"
+              << (periodUs > 0.0 ? wall.p50Us / periodUs : 0.0) << ","
+              << "\"cpuFractionOfPeriod\":"
+              << (periodUs > 0.0 ? r.cpuUsPerFrame / periodUs : 0.0) << ","
+              << "\"memcpyPackedFrameUs\":" << std::fixed << std::setprecision(1)
+              << r.memcpyPackedFrameUs << ","
+              << "\"mapStallUsDerived\":" << std::fixed << std::setprecision(1)
+              << r.mapStallUsDerived << ","
+              << "\"mapStallMsOfPeriod\":"
+              << (periodUs > 0.0 ? r.mapStallUsDerived / periodUs : 0.0) << ","
+              << "\"ffmpegChildCpuMsPerFrame\":" << std::fixed << std::setprecision(2)
+              << r.ffmpegChildCpuMsPerFrame << ","
+              << "\"packedBytes\":" << r.packedBytes << ","
+              << "\"fixtureBytes\":" << r.fixtureBytes << ","
+              << "\"textureSourceBytes\":" << r.textureSourceBytes << ","
+              << "\"textureUploadUs\":" << std::fixed << std::setprecision(1)
+              << r.textureUploadUs << ","
+              << "\"derivedHostCopyBytesPerFrame\":" << r.derivedHostCopyBytesPerFrame << ","
+              << "\"derivedHostCopyCountPerFrame\":" << r.derivedHostCopyCountPerFrame << ","
+              << "\"derivedHostCopyGigabytesPerSecond\":"
+              << (periodUs > 0.0
+                      ? static_cast<double>(r.derivedHostCopyBytesPerFrame) /
+                            (periodUs * 1e-6) / 1e9
+                      : 0.0)
+              << ","
+              << "\"outputPointerStable\":" << (r.outputPointerStable ? "true" : "false") << ","
+              << "\"peakWorkingSetBytes\":" << r.peakRssBytes << ","
+              << "\"steadyRssBytes\":" << r.steadyRssBytes << ","
+              << "\"rssGrowthBytesPerMinute\":" << std::fixed << std::setprecision(0)
+              << r.rssGrowthBytesPerMinute << ","
+              << "\"rssSampleCount\":" << r.rssSamples.size() << ","
+              << "\"rssSamples\":[";
+    for (std::size_t i = 0; i < r.rssSamples.size(); ++i) {
+        if (i != 0) {
+            std::cout << ",";
+        }
+        std::cout << r.rssSamples[i];
+    }
+    std::cout << "],"
+              << "\"elapsedSeconds\":" << std::fixed << std::setprecision(2) << r.elapsedSeconds << ","
+              << "\"encodedFps\":" << std::fixed << std::setprecision(2) << encodedFps << ","
+              << "\"encodedKbps\":" << std::fixed << std::setprecision(1) << encodedKbps
+              << "}" << std::endl;
+}
+
+// A memcpy at the two sizes this path moves, so the copy share of a candidate is
+// a measured bandwidth rather than an assumption about one. Reported once per
+// invocation, before any arm runs.
+void printMemcpyBandwidth(std::size_t bytes, int iterations) {
+    if (bytes == 0 || iterations <= 0) {
+        return;
+    }
+    std::vector<std::uint8_t> source(bytes, 0x5A);
+    std::vector<std::uint8_t> destination(bytes, 0);
+    std::vector<double> samples;
+    samples.reserve(static_cast<std::size_t>(iterations));
+    for (int i = 0; i < iterations; ++i) {
+        const double start = steadyNowUs();
+        std::memcpy(destination.data(), source.data(), bytes);
+        samples.push_back(steadyNowUs() - start);
+    }
+    const StageSummary summary = summarize(samples);
+    std::cout << "{\"kind\":\"memcpy-bandwidth\",\"bytes\":" << bytes
+              << ",\"iterations\":" << iterations
+              << ",\"p50Us\":" << std::fixed << std::setprecision(1) << summary.p50Us
+              << ",\"meanUs\":" << summary.meanUs
+              << ",\"gigabytesPerSecond\":"
+              << (summary.p50Us > 0.0
+                      ? (static_cast<double>(bytes) / summary.p50Us) / 1000.0
+                      : 0.0)
+              << "}" << std::endl;
+}
+
+PackedArmResult runPackedArm(PackVariant variant,
+                             versus::video::VideoCodec codec,
+                             int baseWidth,
+                             int baseHeight,
+                             int fps,
+                             int frameCount,
+                             int bitrateKbps,
+                             bool paced) {
+    using versus::video::AlphaAssociation;
+    using versus::video::AlphaPacking;
+    using versus::video::CapturedFrame;
+    using versus::video::GpuAlphaPacker;
+
+    PackedArmResult result;
+    result.packVariant = packVariantName(variant);
+    result.codecName = codecName(codec);
+    result.arm = std::string("pack=") + result.packVariant + ",encoder=" + result.codecName;
+    result.baseWidth = baseWidth;
+    result.baseHeight = baseHeight;
+    result.fps = fps;
+    result.bitrateKbps = bitrateKbps;
+    result.paced = paced;
+
+    // Four fixtures, cycled: enough that the encoder is handed changing content
+    // on every frame, and bounded so this process's own RSS is not dominated by
+    // its fixture set.
+    constexpr int kFixtureCount = 4;
+    std::vector<std::vector<std::uint8_t>> fixtures;
+    fixtures.reserve(kFixtureCount);
+    for (int i = 0; i < kFixtureCount; ++i) {
+        fixtures.push_back(makePackedFixture(baseWidth, baseHeight, i));
+    }
+    result.fixtureBytes = fixtures.front().size() * static_cast<std::size_t>(kFixtureCount);
+
+    CapturedFrame frame;
+    frame.width = baseWidth;
+    frame.height = baseHeight;
+    frame.stride = baseWidth * 4;
+    frame.format = CapturedFrame::Format::BGRA;
+    frame.data = fixtures.front();
+
+    GpuAlphaPacker packer;
+    result.packerAvailable = packer.available();
+    if ((variant == PackVariant::GpuBytes || variant == PackVariant::GpuTexture) &&
+        !packer.available()) {
+        std::cerr << "# no D3D11 device: the " << result.packVariant << " arm cannot run" << std::endl;
+        return result;
+    }
+
+    // The Spout texture route, modelled: the fixture is uploaded ONCE into a
+    // BGRA texture on the packer's own device, and every frame's pack samples it
+    // where it lies, exactly as packScaledToNv12(texture,...) does for the
+    // receiver-owned frame the Spout path hands it.
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> sourceTexture;
+    if (variant == PackVariant::GpuTexture) {
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = static_cast<UINT>(baseWidth);
+        desc.Height = static_cast<UINT>(baseHeight);
+        desc.MipLevels = 1;
+        desc.ArraySize = 1;
+        desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        desc.SampleDesc.Count = 1;
+        desc.Usage = D3D11_USAGE_DEFAULT;
+        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        const D3D11_SUBRESOURCE_DATA initial{fixtures.front().data(),
+                                             static_cast<UINT>(baseWidth * 4),
+                                             0};
+        const double uploadStart = steadyNowUs();
+        if (FAILED(packer.device()->CreateTexture2D(&desc, &initial, sourceTexture.GetAddressOf()))) {
+            std::cerr << "# could not create the source texture: the gpu-texture arm cannot run"
+                      << std::endl;
+            sourceTexture.Reset();
+            return result;
+        }
+        result.textureUploadUs = steadyNowUs() - uploadStart;
+        result.textureSourceBytes = fixtures.front().size();
+    }
+
+    // The app's packed-path config, derived through the one function that applies
+    // packing. The width is BASE here and doubled by primaryVideoEncoderConfig;
+    // doubling it by hand would be the defect that function exists to prevent.
+    versus::video::EncoderConfig base;
+    base.codec = codec;
+    base.preferredHardware = versus::video::HardwareEncoder::NVENC;
+    base.forceFfmpegNvenc = false;
+    base.enableAlpha = false;
+    base.alphaPacking = AlphaPacking::SideBySideHorizontal;
+    base.width = baseWidth;
+    base.height = baseHeight;
+    base.frameRate = fps;
+    base.bitrate = bitrateKbps;
+    base.minBitrate = std::max(250, bitrateKbps / 2);
+    base.maxBitrate = std::max(base.bitrate, bitrateKbps + 4000);
+    base.gopSize = std::max(1, fps);
+    base.bFrames = 0;
+    base.lowLatency = true;
+    const versus::video::EncoderConfig config = versus::video::primaryVideoEncoderConfig(base);
+    result.wireWidth = config.width;
+    result.wireHeight = config.height;
+    result.packedBytes = versus::video::nv12FrameBytes(config.width, config.height);
+
+    versus::video::VideoEncoder encoder;
+    if (!encoder.initialize(config)) {
+        std::cerr << "# encoder did not initialise for " << result.arm << std::endl;
+        return result;
+    }
+    result.initOk = true;
+    result.activeEncoder = encoder.activeEncoderName();
+    result.activeInputFormat = encoder.activeInputFormatName();
+    result.hardwareActive = encoder.isHardwareEncoderActive();
+
+    // The frame the encoder is handed, reused every frame exactly as
+    // packedFrame_ is in the app: a per-frame allocation here would be this
+    // harness's, not the product's.
+    CapturedFrame packedFrame;
+    packedFrame.format = CapturedFrame::Format::NV12;
+    const std::uint8_t *firstOutputPointer = nullptr;
+
+    // Host copies per frame, DERIVED from the code path each variant takes (the
+    // baseline document states which copies these are):
+    //   gpu-bytes   : source upload + readback map copy + stagingFrame_ assign +
+    //                 nv12Out assign + encoder out=input.data + MF sample memcpy
+    //   gpu-texture : the same host copies without the source upload
+    //   cpu         : pack writes the caller's buffer directly, then the two
+    //                 encoder-side copies
+    switch (variant) {
+        case PackVariant::GpuBytes:
+            result.derivedHostCopyCountPerFrame = 6;
+            result.derivedHostCopyBytesPerFrame =
+                static_cast<std::size_t>(baseWidth) * static_cast<std::size_t>(baseHeight) * 4u +
+                result.packedBytes * 5u;
+            break;
+        case PackVariant::GpuTexture:
+            result.derivedHostCopyCountPerFrame = 5;
+            result.derivedHostCopyBytesPerFrame = result.packedBytes * 5u;
+            break;
+        case PackVariant::Cpu:
+        default:
+            result.derivedHostCopyCountPerFrame = 2;
+            result.derivedHostCopyBytesPerFrame = result.packedBytes * 2u;
+            break;
+    }
+
+    // The host copy that shares readbackOutput()'s call with the Map: one
+    // packed-frame memcpy, measured here so the Map stall can be separated from
+    // it rather than assumed to be either zero or dominant.
+    {
+        std::vector<double> copySamples;
+        constexpr int kCopyIterations = 60;
+        std::vector<std::uint8_t> copySource(result.packedBytes, 0x33);
+        std::vector<std::uint8_t> copyDestination(result.packedBytes, 0);
+        copySamples.reserve(kCopyIterations);
+        for (int i = 0; i < kCopyIterations; ++i) {
+            const double start = steadyNowUs();
+            std::memcpy(copyDestination.data(), copySource.data(), result.packedBytes);
+            copySamples.push_back(steadyNowUs() - start);
+        }
+        result.memcpyPackedFrameUs = summarize(copySamples).p50Us;
+    }
+
+    // The external FFmpeg encoder is a child process, so its own CPU is not in
+    // GetProcessTimes for this one. Sampled only when this arm actually runs one.
+    const bool externalChild =
+        result.activeEncoder.find("FFmpeg") != std::string::npos;
+    ProcessSampler sampler;
+    sampler.start(externalChild);
+
+    const auto frameInterval =
+        std::chrono::duration<double>(1.0 / static_cast<double>(std::max(1, fps)));
+    auto nextFrameTime = Clock::now();
+    const auto runStart = Clock::now();
+    const double cpuAtRunStart = processCpuSeconds();
+    result.uploadUs.reserve(static_cast<std::size_t>(frameCount));
+    result.dispatchUs.reserve(static_cast<std::size_t>(frameCount));
+    result.readbackUs.reserve(static_cast<std::size_t>(frameCount));
+    result.packTotalUs.reserve(static_cast<std::size_t>(frameCount));
+    result.packerResidualUs.reserve(static_cast<std::size_t>(frameCount));
+    result.encodeUs.reserve(static_cast<std::size_t>(frameCount));
+    result.frameWallUs.reserve(static_cast<std::size_t>(frameCount));
+
+    for (int i = 0; i < frameCount; ++i) {
+        frame.data = fixtures[static_cast<std::size_t>(i) % fixtures.size()];
+        frame.timestamp = static_cast<std::int64_t>(300000000LL) +
+                          static_cast<std::int64_t>(i) * (10000000LL / std::max(1, fps));
+
+        const double frameWallStart = steadyNowUs();
+
+        const double packStart = steadyNowUs();
+        bool packed = false;
+        switch (variant) {
+            case PackVariant::GpuBytes:
+                packed = packer.packToNv12(frame, AlphaAssociation::Straight, packedFrame.data);
+                break;
+            case PackVariant::GpuTexture:
+                packed = packer.packScaledToNv12(sourceTexture.Get(),
+                                                 baseWidth,
+                                                 baseHeight,
+                                                 baseWidth,
+                                                 baseHeight,
+                                                 AlphaAssociation::Straight,
+                                                 packedFrame.data);
+                break;
+            case PackVariant::Cpu:
+            default:
+                packed = versus::video::fuseToPackedNv12(frame.data.data(),
+                                                         frame.data.size(),
+                                                         frame.width,
+                                                         frame.height,
+                                                         static_cast<std::size_t>(frame.stride),
+                                                         AlphaAssociation::Straight,
+                                                         packedFrame.data);
+                break;
+        }
+        const double packTotal = steadyNowUs() - packStart;
+        result.framesAttempted++;
+        result.packTotalUs.push_back(packTotal);
+        if (!packed) {
+            continue;
+        }
+        result.packOkFrames++;
+
+        if (variant == PackVariant::GpuBytes || variant == PackVariant::GpuTexture) {
+            const double uploadUs = static_cast<double>(packer.lastUploadUs());
+            const double readbackUs = static_cast<double>(packer.lastReadbackUs());
+            const bool dispatchMeasured = packer.lastDispatchWasMeasured();
+            const double dispatchUs = static_cast<double>(packer.lastDispatchUs());
+            result.uploadUs.push_back(uploadUs);
+            result.readbackUs.push_back(readbackUs);
+            if (dispatchMeasured) {
+                result.dispatchResolved++;
+                result.dispatchUs.push_back(dispatchUs);
+            } else {
+                result.dispatchSkipped++;
+            }
+            // What readbackOutput() does not report: the two host copies inside
+            // packPixels after it. See packerResidualUs' comment.
+            result.packerResidualUs.push_back(packTotal - uploadUs - readbackUs -
+                                              (dispatchMeasured ? dispatchUs : 0.0));
+        }
+
+        // The app's own declaration, called at the same point in the sequence.
+        if (!versus::video::declarePackedFrameGeometry(packedFrame, baseWidth, baseHeight)) {
+            result.declareFailures++;
+            continue;
+        }
+        if (firstOutputPointer == nullptr) {
+            firstOutputPointer = packedFrame.data.data();
+        } else if (packedFrame.data.data() != firstOutputPointer) {
+            // A moved buffer is a per-frame reallocation, which is exactly the
+            // heap-churn question this arm is asked to answer.
+            result.outputPointerStable = false;
+        }
+
+        versus::video::EncodedPacket packet;
+        const double encodeStart = steadyNowUs();
+        const bool encoded = encoder.encode(packedFrame, packet);
+        const double encodeUs = steadyNowUs() - encodeStart;
+        result.encodeUs.push_back(encodeUs);
+        if (encoded) {
+            result.encodeOkFrames++;
+            result.encodedBytes += packet.data.size();
+        }
+
+        result.frameWallUs.push_back(steadyNowUs() - frameWallStart);
+
+        nextFrameTime += std::chrono::duration_cast<Clock::duration>(frameInterval);
+        if (paced) {
+            std::this_thread::sleep_until(nextFrameTime);
+        }
+    }
+
+    result.runCpuSeconds = std::max(0.0, processCpuSeconds() - cpuAtRunStart);
+    result.cpuUsPerFrame = result.framesAttempted > 0
+        ? result.runCpuSeconds * 1e6 / static_cast<double>(result.framesAttempted)
+        : 0.0;
+
+    result.elapsedSeconds = std::max(0.001, asSeconds(Clock::now() - runStart));
+    sampler.stop();
+    const std::vector<std::size_t> rssSamples = sampler.samples();
+    result.rssSamples = rssSamples;
+    result.steadyRssBytes = steadyStateRss(result.rssSamples);
+    result.rssGrowthBytesPerMinute = rssGrowthBytesPerMinute(result.rssSamples);
+
+    // The readback call is CopyResource + Map + a row-wise memcpy + Unmap, and
+    // Map is where the encode thread waits for the GPU. readbackUs spans all of
+    // it, so the stall is the part of it that one frame's host memcpy does not
+    // explain - derived, and reported beside both numbers it is derived from.
+    const StageSummary readbackSummary = summarize(result.readbackUs);
+    result.mapStallUsDerived =
+        std::max(0.0, readbackSummary.p50Us - result.memcpyPackedFrameUs);
+
+    if (externalChild) {
+        const std::vector<double> childCpu = sampler.childCpuSamples();
+        if (childCpu.size() >= 2) {
+            // The delta spans whole seconds of run between the first and last
+            // sample, converted to frames by this run's own measured rate.
+            const double childCpuSecondsDelta = childCpu.back() - childCpu.front();
+            const double framesPerSecond =
+                result.elapsedSeconds > 0.0
+                    ? static_cast<double>(result.packOkFrames) / result.elapsedSeconds
+                    : 0.0;
+            const double framesInWindow =
+                static_cast<double>(childCpu.size() - 1) * framesPerSecond;
+            result.ffmpegChildCpuMsPerFrame = framesInWindow > 0.0
+                ? childCpuSecondsDelta * 1000.0 / framesInWindow
+                : 0.0;
+        }
+    }
+    result.peakRssBytes = peakWorkingSetBytes();
+    encoder.shutdown();
+    return result;
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -324,6 +1183,9 @@ int main(int argc, char **argv) {
     bool alphaMask = false;
     versus::video::VideoCodec codec = versus::video::VideoCodec::H264;
     std::set<std::string> modeFilter;
+    bool packedPath = false;
+    std::string packVariantFilter;
+    bool paced = true;
 
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -339,6 +1201,15 @@ int main(int argc, char **argv) {
             bitrateKbps = std::max(250, std::stoi(arg.substr(15)));
         } else if (arg.rfind("--codec=", 0) == 0) {
             codec = parseCodec(arg.substr(8));
+        } else if (arg == "--packed-path") {
+            packedPath = true;
+        } else if (arg == "--unpaced") {
+            // No frame pacing: the pack+encode sequence runs back to back, which
+            // is how a late pipeline behaves and what makes the readback's Map()
+            // wait for the GPU instead of idling.
+            paced = false;
+        } else if (arg.rfind("--pack=", 0) == 0) {
+            packVariantFilter = lowerCopy(arg.substr(7));
         } else if (arg == "--alpha-mask") {
             alphaMask = true;
         } else if (arg == "--with-software") {
@@ -389,6 +1260,54 @@ int main(int argc, char **argv) {
         if (modeFilter.empty() || modeFilter.count(lowerCopy(mode.name)) > 0) {
             modes.push_back(mode);
         }
+    }
+
+    if (packedPath) {
+        // The packed-path baseline: the app's HQ sequence per frame, measured on
+        // an idle host. Only the packs the app can take are offered, and each is
+        // its own arm so a run-to-run spread is per arm.
+        std::cout << "# bench_video_encoder packed-path"
+                  << " base=" << width << "x" << height
+                  << " wire=" << (width * 2) << "x" << height
+                  << " fps=" << fps
+                  << " frames=" << frameCount
+                  << " bitrateKbps=" << bitrateKbps
+                  << " codec=" << codecName(codec)
+                  << " pack=" << (packVariantFilter.empty() ? "gpu-bytes,gpu-texture,cpu"
+                                                            : packVariantFilter)
+                  << " paced=" << (paced ? 1 : 0)
+                  << std::endl;
+
+        // The copy bandwidth the readback chain's cost is judged against, at the
+        // two sizes this path moves: the packed NV12 frame and the base BGRA
+        // source.
+        printMemcpyBandwidth(versus::video::nv12FrameBytes(width * 2, height), 400);
+        printMemcpyBandwidth(static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 4u,
+                             400);
+
+        const std::vector<PackVariant> variants = {
+            PackVariant::GpuBytes,
+            PackVariant::GpuTexture,
+            PackVariant::Cpu,
+        };
+        int armsRun = 0;
+        for (const auto &variant : variants) {
+            const std::string name = packVariantName(variant);
+            if (!packVariantFilter.empty() &&
+                packVariantFilter.find(name) == std::string::npos) {
+                continue;
+            }
+            const PackedArmResult result =
+                runPackedArm(variant, codec, width, height, fps, frameCount, bitrateKbps, paced);
+            printPackedResult(result);
+            armsRun++;
+        }
+
+        if (armsRun == 0) {
+            std::cerr << "No packed arms selected via --pack" << std::endl;
+            return 2;
+        }
+        return 0;
     }
 
     std::cout << "# bench_video_encoder"
