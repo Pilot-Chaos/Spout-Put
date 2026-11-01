@@ -190,6 +190,14 @@ inline EncoderConfig primaryVideoEncoderConfig(EncoderConfig config) {
     config.width = packedWidth(config.width, config.alphaPacking);
     config.alphaPacking = AlphaPacking::None;
 
+    // The codecs whose in-process MF encoder was measured against the FFmpeg
+    // child on the same frames (docs/mf-quality-ab-2026-11-01.md): equal or better
+    // quality at equal delivered bitrate, and bit-exact zero-copy hand-off
+    // (docs/mft-av1-hevc-probe-2026-11-01.md). Auto keeps the child as the
+    // fallback when no such MFT exists, so a driver without one loses nothing.
+    config.preferInProcessMf =
+        config.codec == VideoCodec::AV1 || config.codec == VideoCodec::H265;
+
     if (usesVp9AlphaTrack(config)) {
         // Dual-track alpha sends color and alpha through separate encoders.
         // The primary can be VP9 or H.264; the alpha mask is always VP9.
@@ -224,6 +232,10 @@ inline EncoderConfig alphaVideoEncoderConfig(EncoderConfig config) {
     // The gate caught the leak; both constructors that build a second stream need
     // the line, for the same reason they clear alphaPacking.
     config.prefersNv12Frames = false;
+    // The alpha track is always VP9 software in the child; an in-process
+    // preference inherited from an AV1/H265 base would send this encoder to an MFT
+    // it does not have.
+    config.preferInProcessMf = false;
     return config;
 }
 
@@ -265,6 +277,9 @@ inline EncoderConfig lqVideoEncoderConfig(const EncoderConfig &baseConfig,
     // mistake this flag exists to prevent, on a second stream. The new gate caught
     // the leak; without this line the LQ config inherits `true`.
     config.prefersNv12Frames = false;
+    // LQ is H.264 by construction; the field is cleared so a base config that
+    // carries it cannot make this config claim an in-process route it will not use.
+    config.preferInProcessMf = false;
     return config;
 }
 

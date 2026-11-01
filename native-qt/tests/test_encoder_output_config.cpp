@@ -44,6 +44,12 @@ VideoEncoder::ProbeFrameShape testOnlyWarmupProbeFrameForIngest(int encoderWidth
 enum MfPreferenceForTesting { MfAutoForTesting = 0, MfNv12ForTesting = 1, MfRgb32ForTesting = 2 };
 int testOnlyMfInputPreferenceForIngest(const char *rawValue);
 
+// The route predicate and the non-H.264 keyframe reader are file-static in
+// video_encoder.cpp; these bridges let the gates read the same functions the
+// shipping path calls rather than a copy of their rules.
+bool testOnlyRequiresExternalFfmpeg(const EncoderConfig &config);
+bool testOnlyAccessUnitIsKeyframe(VideoCodec codec, const std::vector<uint8_t> &accessUnit);
+
 }  // namespace versus::video
 
 class TestEncoderOutputConfig : public QObject {
@@ -60,6 +66,9 @@ class TestEncoderOutputConfig : public QObject {
     void testPackedFrameAxesAreAsymmetricUnderPacking();
     void testH264NvencPackedWidthCeiling();
     void testPackingSetsTheNv12FramePreference();
+    void testInProcessMfPreferenceFollowsTheMeasuredCodecs();
+    void testRoutePredicateFollowsTheMeasuredCodecs();
+    void testNonH264KeyframeReader();
     void testMfInputPreferenceFollowsTheFrameFormatNotTheVendor();
     void testMfInputPreferenceKeepsTheVendorRuleForBgraFrames();
     void testMfInputPreferenceCallSiteReadsTheFrameFormat();
@@ -240,6 +249,112 @@ void TestEncoderOutputConfig::testH264NvencPackedWidthCeiling() {
 // `prefersNv12Frames` is the statement that lets the Media Foundation input-type
 // choice know the frame format before any frame exists. It is set by the one
 // function that knows packing was requested and is about to clear the evidence.
+void TestEncoderOutputConfig::testInProcessMfPreferenceFollowsTheMeasuredCodecs() {
+    // AV1 and HEVC were measured against the FFmpeg child on the same frames
+    // (docs/mf-quality-ab-2026-11-01.md). H.264 already uses MF by construction,
+    // and VP9 is software-only in the child, so neither is redirected.
+    EncoderConfig config = baseConfig();
+
+    config.codec = VideoCodec::AV1;
+    QCOMPARE(versus::video::primaryVideoEncoderConfig(config).preferInProcessMf, true);
+
+    config.codec = VideoCodec::H265;
+    QCOMPARE(versus::video::primaryVideoEncoderConfig(config).preferInProcessMf, true);
+
+    config.codec = VideoCodec::H264;
+    QCOMPARE(versus::video::primaryVideoEncoderConfig(config).preferInProcessMf, false);
+
+    config.codec = VideoCodec::VP9;
+    QCOMPARE(versus::video::primaryVideoEncoderConfig(config).preferInProcessMf, false);
+
+    // The CODEC decides: a caller's explicit field does not survive derivation, so
+    // a stale base config cannot send VP9 at a non-existent MFT, and the harness's
+    // child arm is selected by overriding the derived config rather than the base.
+    EncoderConfig forced = baseConfig();
+    forced.codec = VideoCodec::VP9;
+    forced.preferInProcessMf = true;
+    QCOMPARE(versus::video::primaryVideoEncoderConfig(forced).preferInProcessMf, false);
+
+    // The second streams clear it beside prefersNv12Frames: an AV1 base config has
+    // already been through the derivation, and the alpha track is always VP9
+    // software while LQ is H.264 - neither may inherit an in-process route.
+    EncoderConfig av1Base = baseConfig();
+    av1Base.codec = VideoCodec::AV1;
+    av1Base.alphaPacking = AlphaPacking::SideBySideHorizontal;
+    const EncoderConfig derivedPrimary =
+        versus::video::primaryVideoEncoderConfig(av1Base);
+    QCOMPARE(derivedPrimary.preferInProcessMf, true);
+    QCOMPARE(versus::video::alphaVideoEncoderConfig(derivedPrimary).preferInProcessMf, false);
+    QCOMPARE(versus::video::lqVideoEncoderConfig(derivedPrimary, 640, 360, 30, 2000)
+                 .preferInProcessMf,
+             false);
+}
+
+// The route predicate is what initialize() acts on; the derivation gate above only
+// proves the flag is set. VP9 and H.264 must keep their measured routes.
+void TestEncoderOutputConfig::testRoutePredicateFollowsTheMeasuredCodecs() {
+    EncoderConfig config = baseConfig();
+
+    config.codec = VideoCodec::H264;
+    config.preferInProcessMf = false;
+    QCOMPARE(versus::video::testOnlyRequiresExternalFfmpeg(config), false);
+    config.explicitEncoderSelection = true;
+    config.preferredHardware = HardwareEncoder::QuickSync;
+    QCOMPARE(versus::video::testOnlyRequiresExternalFfmpeg(config), true);
+    config.explicitEncoderSelection = false;
+    config.preferredHardware = HardwareEncoder::NVENC;
+    config.forceFfmpegNvenc = true;
+    QCOMPARE(versus::video::testOnlyRequiresExternalFfmpeg(config), true);
+    config.forceFfmpegNvenc = false;
+
+    config.codec = VideoCodec::AV1;
+    config.preferInProcessMf = true;
+    QCOMPARE(versus::video::testOnlyRequiresExternalFfmpeg(config), false);
+    config.preferInProcessMf = false;
+    QCOMPARE(versus::video::testOnlyRequiresExternalFfmpeg(config), true);
+    config.preferInProcessMf = true;
+    config.explicitEncoderSelection = true;
+    config.preferredHardware = HardwareEncoder::AMF;
+    QCOMPARE(versus::video::testOnlyRequiresExternalFfmpeg(config), true);
+
+    config.explicitEncoderSelection = false;
+    config.preferredHardware = HardwareEncoder::NVENC;
+    config.codec = VideoCodec::H265;
+    QCOMPARE(versus::video::testOnlyRequiresExternalFfmpeg(config), false);
+
+    // No in-process encoder exists for these, so the flag cannot move them.
+    config.codec = VideoCodec::VP9;
+    QCOMPARE(versus::video::testOnlyRequiresExternalFfmpeg(config), true);
+    config.codec = VideoCodec::VP8;
+    QCOMPARE(versus::video::testOnlyRequiresExternalFfmpeg(config), true);
+}
+
+// The in-process MF path flags keyframes from MFSampleExtension_CleanPoint and
+// falls back to the elementary stream. Gates the reader the fallback uses.
+void TestEncoderOutputConfig::testNonH264KeyframeReader() {
+    using versus::video::testOnlyAccessUnitIsKeyframe;
+
+    // H.264 Annex-B: IDR (5) is a keyframe; non-IDR slice (1) is not.
+    QCOMPARE(testOnlyAccessUnitIsKeyframe(VideoCodec::H264, {0, 0, 0, 1, 0x65, 0x88}), true);
+    QCOMPARE(testOnlyAccessUnitIsKeyframe(VideoCodec::H264, {0, 0, 0, 1, 0x41, 0x88}), false);
+
+    // HEVC: IRAP NAL type 16 is a keyframe; TRAIL_R type 1 is not.
+    QCOMPARE(testOnlyAccessUnitIsKeyframe(VideoCodec::H265, {0, 0, 0, 1, 0x20, 0x01}), true);
+    QCOMPARE(testOnlyAccessUnitIsKeyframe(VideoCodec::H265, {0, 0, 0, 1, 0x02, 0x01}), false);
+
+    // AV1: temporal delimiter, then OBU_FRAME whose frame header says KEY_FRAME
+    // (frame_type 0) versus INTER_FRAME (frame_type 1).
+    const std::vector<std::uint8_t> keyFrame = {0x12, 0x00, 0x32, 0x03, 0x00, 0xAA, 0xBB};
+    const std::vector<std::uint8_t> interFrame = {0x12, 0x00, 0x32, 0x03, 0x20, 0xAA, 0xBB};
+    QCOMPARE(testOnlyAccessUnitIsKeyframe(VideoCodec::AV1, keyFrame), true);
+    QCOMPARE(testOnlyAccessUnitIsKeyframe(VideoCodec::AV1, interFrame), false);
+
+    // A truncated or malformed unit must answer false, never read past the end.
+    QCOMPARE(testOnlyAccessUnitIsKeyframe(VideoCodec::AV1, {0x32}), false);
+    QCOMPARE(testOnlyAccessUnitIsKeyframe(VideoCodec::AV1, {}), false);
+    QCOMPARE(testOnlyAccessUnitIsKeyframe(VideoCodec::H265, {}), false);
+}
+
 void TestEncoderOutputConfig::testPackingSetsTheNv12FramePreference() {
     EncoderConfig packedSource = baseConfig();
     packedSource.alphaPacking = AlphaPacking::SideBySideHorizontal;

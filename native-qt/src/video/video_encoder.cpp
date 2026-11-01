@@ -303,6 +303,94 @@ bool h264AccessUnitIsKeyframe(const std::vector<uint8_t> &accessUnit,
         : annexBContainsH264RandomAccessNal(accessUnit);
 }
 
+// HEVC and AV1 keyframe detection for the in-process MF path. MF's
+// MFSampleExtension_CleanPoint is the fast signal, but an MFT that omits it would
+// otherwise report every packet as a non-keyframe and starve a peer waiting for
+// one, so the elementary stream is read as the fallback.
+static bool annexBContainsHevcRandomAccessNal(const std::vector<uint8_t> &accessUnit) {
+    for (size_t i = 0; i + 3 < accessUnit.size(); ++i) {
+        if (accessUnit[i] != 0 || accessUnit[i + 1] != 0) {
+            continue;
+        }
+        size_t nalStart = 0;
+        if (accessUnit[i + 2] == 1) {
+            nalStart = i + 3;
+        } else if (i + 4 < accessUnit.size() && accessUnit[i + 2] == 0 &&
+                   accessUnit[i + 3] == 1) {
+            nalStart = i + 4;
+        } else {
+            continue;
+        }
+        if (nalStart + 1 >= accessUnit.size()) {
+            continue;
+        }
+        const uint8_t nalType = static_cast<uint8_t>((accessUnit[nalStart] >> 1) & 0x3F);
+        // IRAP pictures: BLA_W_LP..CRA_NUT (16..21) plus the reserved IRAP range.
+        if (nalType >= 16 && nalType <= 23) {
+            return true;
+        }
+        i = nalStart - 1;
+    }
+    return false;
+}
+
+static bool av1AccessUnitIsKeyframe(const std::vector<uint8_t> &accessUnit) {
+    size_t pos = 0;
+    while (pos < accessUnit.size()) {
+        const uint8_t header = accessUnit[pos++];
+        const uint8_t obuType = static_cast<uint8_t>((header >> 3) & 0x0F);
+        const bool extension = (header & 0x04) != 0;
+        const bool hasSize = (header & 0x02) != 0;
+        if (extension) {
+            if (pos >= accessUnit.size()) {
+                return false;
+            }
+            ++pos;
+        }
+        uint64_t obuSize = accessUnit.size() - pos;
+        if (hasSize) {
+            obuSize = 0;
+            int shift = 0;
+            bool parsed = false;
+            while (pos < accessUnit.size() && shift < 56) {
+                const uint8_t byte = accessUnit[pos++];
+                obuSize |= static_cast<uint64_t>(byte & 0x7F) << shift;
+                if ((byte & 0x80) == 0) {
+                    parsed = true;
+                    break;
+                }
+                shift += 7;
+            }
+            if (!parsed || obuSize > accessUnit.size() - pos) {
+                return false;
+            }
+        }
+        // OBU_FRAME_HEADER (3) and OBU_FRAME (6) start with the frame header: the
+        // first frame header in the unit decides, and its frame_type is KEY_FRAME
+        // for 0 when show_existing_frame is clear.
+        if ((obuType == 3 || obuType == 6) && obuSize > 0) {
+            const uint8_t bits = accessUnit[pos];
+            const bool showExisting = (bits & 0x80) != 0;
+            return !showExisting && ((bits >> 5) & 0x03) == 0;
+        }
+        pos += static_cast<size_t>(obuSize);
+    }
+    return false;
+}
+
+bool accessUnitIsKeyframe(VideoCodec codec, const std::vector<uint8_t> &accessUnit) {
+    switch (codec) {
+        case VideoCodec::H264:
+            return h264AccessUnitIsKeyframe(accessUnit, H264BitstreamFormat::AnnexB);
+        case VideoCodec::H265:
+            return annexBContainsHevcRandomAccessNal(accessUnit);
+        case VideoCodec::AV1:
+            return av1AccessUnitIsKeyframe(accessUnit);
+        default:
+            return false;
+    }
+}
+
 bool prepareFreshMediaFoundationEncoderAfterWarmup(
     const MediaFoundationWarmupLifecycle &lifecycle) {
     if (!lifecycle.releaseWarmedTransform ||
@@ -1825,7 +1913,31 @@ using Microsoft::WRL::ComPtr;
 namespace {
 std::atomic<bool> g_testOnlyHandoffMiss{false};
 std::atomic<bool> g_testOnlyHandoffPrefetchedPacket{false};
+std::atomic<bool> g_testOnlyForceInProcessMfFailure{false};
+std::atomic<bool> g_testOnlyForceExternalVendorFailure{false};
 }  // namespace
+
+// Which codecs need the external FFmpeg child. H.264 keeps its measured route:
+// the in-process MFT unless FFmpeg is forced or an explicit QSV/AMF vendor is
+// requested. AV1/HEVC prefer the in-process MFT once the derivation asks for it,
+// with the same explicit-vendor exception. Everything else (VP8/VP9) has no
+// in-process encoder at all. File-scope so the route can be gated directly.
+static bool requiresExternalFfmpeg(const EncoderConfig &config) {
+    if (config.forceFfmpegNvenc) {
+        return true;
+    }
+    const bool explicitVendor =
+        config.explicitEncoderSelection &&
+        (config.preferredHardware == HardwareEncoder::QuickSync ||
+         config.preferredHardware == HardwareEncoder::AMF);
+    if (config.codec == VideoCodec::H264) {
+        return explicitVendor;
+    }
+    if (config.codec == VideoCodec::AV1 || config.codec == VideoCodec::H265) {
+        return !config.preferInProcessMf || explicitVendor;
+    }
+    return true;  // VP8/VP9 stay on the child
+}
 
 class VideoEncoder::Impl {
   public:
@@ -1892,6 +2004,11 @@ class VideoEncoder::Impl {
         return false;
     }
 
+    // Which codecs need the external FFmpeg child. H.264 keeps its measured
+    // route: the in-process MFT unless FFmpeg is forced or an explicit QSV/AMF
+    // vendor is requested. AV1/HEVC prefer the in-process MFT once the derivation
+    // asks for it, with the same explicit-vendor exception. Everything else
+    // (VP8/VP9) has no in-process encoder at all.
     bool initialize(const EncoderConfig &config, bool prepareHandover = false) {
         config_ = config;
         handoverPrimingFrames_ = prepareHandover ? 8 : 0;
@@ -1907,10 +2024,7 @@ class VideoEncoder::Impl {
         // Use the vendor FFmpeg pipeline for explicit Intel/AMD selection.
         // The generic Windows H.264 MFT is not proof of a vendor encoder;
         // AMD AMF is exposed by FFmpeg even when no AMD MFT is registered.
-        const bool requireExternalFfmpeg =
-            config_.forceFfmpegNvenc || config_.codec != VideoCodec::H264 ||
-            (config_.explicitEncoderSelection &&
-             (config_.preferredHardware == HardwareEncoder::QuickSync || config_.preferredHardware == HardwareEncoder::AMF));
+        const bool requireExternalFfmpeg = requiresExternalFfmpeg(config_);
         if (requireExternalFfmpeg && initializeExternalFfmpegNvenc()) {
             initialized_ = true;
             usingHardware_ = externalUsingHardware_;
@@ -1955,6 +2069,60 @@ class VideoEncoder::Impl {
         }
         mfStarted_ = true;
 
+        // Applying a successfully started child is the same whether it was the
+        // vendor encoder or the Auto loop's software candidate.
+        const auto applyExternalChildSuccess = [&]() {
+            initialized_ = true;
+            usingHardware_ = externalUsingHardware_;
+            setActiveEncoderName(externalEncoderName_);
+            activeCodec_.store(config_.codec, std::memory_order_relaxed);
+            if (!prepareHandover && !runWarmupProbeAndPrepareLivePipeline()) {
+                spdlog::warn("[VideoEncoder] FFmpeg warm-up probe failed");
+                shutdownExternalFfmpegNvenc();
+                initialized_ = false;
+                usingHardware_ = false;
+                setActiveEncoderName("");
+                activeCodec_.store(VideoCodec::H264, std::memory_order_relaxed);
+                return false;
+            }
+            frameCount_ = 0;
+            return true;
+        };
+
+        // Auto's fallback for a codec whose in-process MFT cannot be created: the
+        // FFmpeg child is what shipped before this route existed. The child's
+        // vendor-vs-software ordering is NOT chosen here - VideoEncoder::initialize
+        // owns the Auto candidate loop (NVENC -> QSV -> AMF -> software) and calls
+        // this Impl once per candidate, so invoking software from inside the first
+        // candidate would skip the hardware children. Strict selections never
+        // cross a category - that rule is unchanged.
+        const auto fallbackToExternalChild = [&]() {
+            if (config_.codec == VideoCodec::H264 || config_.forceFfmpegNvenc ||
+                (config_.explicitEncoderSelection &&
+                 (config_.preferredHardware == HardwareEncoder::QuickSync ||
+                  config_.preferredHardware == HardwareEncoder::AMF))) {
+                return false;
+            }
+            spdlog::warn("[VideoEncoder] No in-process {} MFT; using the FFmpeg child",
+                         videoCodecName(config_.codec));
+            if (initializeExternalFfmpegNvenc()) {
+                return applyExternalChildSuccess();
+            }
+            return false;
+        };
+
+        // Test-only: exercise the fallback chain on a host where the MFT exists.
+        if (!requireExternalFfmpeg &&
+            g_testOnlyForceInProcessMfFailure.load(std::memory_order_relaxed)) {
+            spdlog::warn("[VideoEncoder] Test-only: in-process MF failure forced; exercising the fallback");
+            if (fallbackToExternalChild()) {
+                return true;
+            }
+            shutdownMf();
+            releaseCom();
+            return false;
+        }
+
         const auto candidates = orderedEncoderCandidates();
         bool autoAmfAttempted = false;
         const auto tryAutoAmf = [&]() {
@@ -1964,7 +2132,8 @@ class VideoEncoder::Impl {
         };
         if (candidates.empty()) {
             if (tryAutoAmf()) return true;
-            spdlog::error("[VideoEncoder] No H264 encoder found");
+            if (fallbackToExternalChild()) return true;
+            spdlog::error("[VideoEncoder] No {} encoder found", videoCodecName(config_.codec));
             shutdownMf();
             releaseCom();
             return false;
@@ -2078,7 +2247,14 @@ class VideoEncoder::Impl {
                 }
 
                 frameCount_ = 0;
-                activeCodec_.store(VideoCodec::H264, std::memory_order_relaxed);
+                // The MF path is no longer H.264-only: the codec decides the
+                // output type, so the reported codec must follow it.
+                activeCodec_.store(config_.codec, std::memory_order_relaxed);
+                if (config_.codec != VideoCodec::H264 && !d3d11Aware_) {
+                    spdlog::warn(
+                        "[VideoEncoder] '{}' is not D3D11-aware; packed zero-copy is disabled for this stream",
+                        activeEncoderName());
+                }
                 spdlog::info("[VideoEncoder] Using {} encoder: {}",
                              usingHardware_ ? "hardware" : "software", activeEncoderName());
                 return true;
@@ -2090,6 +2266,7 @@ class VideoEncoder::Impl {
         }
 
         if (tryAutoAmf()) return true;
+        if (fallbackToExternalChild()) return true;
         spdlog::error("[VideoEncoder] Failed to initialize any encoder candidate (last hr=0x{:08x})",
                       static_cast<unsigned>(lastHr));
         resetCurrentTransform();
@@ -2163,6 +2340,7 @@ class VideoEncoder::Impl {
         // real it re-latches on the first hand-off and logs once more.
         packedHandoffAwaitingConfirmation_ = false;
         packedTextureRefused_ = false;
+        d3d11Aware_ = false;
         shutdownMf();
         releaseCom();
         initialized_ = false;
@@ -2368,17 +2546,40 @@ class VideoEncoder::Impl {
         packet.pts = outTimestamp;
         packet.dts = outTimestamp;
         packet.sourceTimestamp = takeSubmittedSource(outTimestamp);
-        packet.isKeyframe = detail::h264AccessUnitIsKeyframe(packet.data);
+        if (config_.codec == VideoCodec::H264) {
+            packet.isKeyframe = detail::h264AccessUnitIsKeyframe(packet.data);
+        } else {
+            // CleanPoint is the fast signal; when an MFT omits it, read the
+            // bitstream rather than reporting every packet as a non-keyframe and
+            // starving a peer that is waiting for one. An attribute that is present
+            // and 0 is an ordinary inter frame and must not be warned about.
+            UINT32 cleanPoint = 0;
+            const HRESULT cleanPointHr =
+                resultSample->GetUINT32(MFSampleExtension_CleanPoint, &cleanPoint);
+            const bool flagged = SUCCEEDED(cleanPointHr) && cleanPoint != 0;
+            packet.isKeyframe =
+                flagged || detail::accessUnitIsKeyframe(config_.codec, packet.data);
+            if (FAILED(cleanPointHr)) {
+                static std::atomic<bool> cleanPointWarned{false};
+                if (!cleanPointWarned.exchange(true, std::memory_order_relaxed)) {
+                    spdlog::warn(
+                        "[VideoEncoder] MFT provides no CleanPoint for {}; keyframe flags are read from the bitstream",
+                        videoCodecName(config_.codec));
+                }
+            }
+        }
 
-        static int nalLogCount = 0;
-        for (DWORD i = 0; i + 4 < encodedSize; i++) {
-            if ((encodedData[i] == 0 && encodedData[i+1] == 0 && encodedData[i+2] == 0 && encodedData[i+3] == 1) ||
-                (encodedData[i] == 0 && encodedData[i+1] == 0 && encodedData[i+2] == 1)) {
-                const int offset = (encodedData[i+2] == 1) ? 3 : 4;
-                const uint8_t nalType = encodedData[i + offset] & 0x1F;
-                if (nalLogCount < 40 && (nalType == 5 || nalType == 7 || nalType == 1)) {
-                    spdlog::debug("[MFEncoder] NAL type {} at offset {} (frame {})", nalType, i, frameCount_);
-                    nalLogCount++;
+        if (config_.codec == VideoCodec::H264) {
+            static int nalLogCount = 0;
+            for (DWORD i = 0; i + 4 < encodedSize; i++) {
+                if ((encodedData[i] == 0 && encodedData[i+1] == 0 && encodedData[i+2] == 0 && encodedData[i+3] == 1) ||
+                    (encodedData[i] == 0 && encodedData[i+1] == 0 && encodedData[i+2] == 1)) {
+                    const int offset = (encodedData[i+2] == 1) ? 3 : 4;
+                    const uint8_t nalType = encodedData[i + offset] & 0x1F;
+                    if (nalLogCount < 40 && (nalType == 5 || nalType == 7 || nalType == 1)) {
+                        spdlog::debug("[MFEncoder] NAL type {} at offset {} (frame {})", nalType, i, frameCount_);
+                        nalLogCount++;
+                    }
                 }
             }
         }
@@ -2677,7 +2878,7 @@ class VideoEncoder::Impl {
     //      bound the hazard; they do not remove it.
     bool acceptsPackedTexture(int wireWidth, int wireHeight) const {
         if (usingExternalFfmpeg_ || !initialized_ || !transform_ || !usingHardware_ ||
-            !adoptedDevice_ || !dxgiDeviceManager_ || packedTextureRefused_) {
+            !d3d11Aware_ || !adoptedDevice_ || !dxgiDeviceManager_ || packedTextureRefused_) {
             return false;
         }
         if (wireWidth != std::max(1, config_.width) || wireHeight != std::max(1, config_.height)) {
@@ -3022,6 +3223,11 @@ class VideoEncoder::Impl {
     }
 
     bool initializeExternalFfmpegNvenc() {
+        if (config_.preferredHardware != HardwareEncoder::None &&
+            g_testOnlyForceExternalVendorFailure.load(std::memory_order_relaxed)) {
+            spdlog::warn("[FFmpegEncoder] Test-only: vendor child failure forced");
+            return false;
+        }
         shutdownExternalFfmpegNvenc();
         externalFfmpegPath_ = resolveExternalFfmpegPath();
         if (externalFfmpegPath_.empty()) {
@@ -4718,12 +4924,26 @@ class VideoEncoder::Impl {
         if (subtype == MFVideoFormat_UYVY) return "UYVY";
         if (subtype == MFVideoFormat_RGB32) return "RGB32";
         if (subtype == MFVideoFormat_ARGB32) return "ARGB32";
+        if (subtype == MFVideoFormat_HEVC) return "HEVC";
+        if (subtype == MFVideoFormat_AV1) return "AV1";
         char buffer[64];
         std::snprintf(buffer, sizeof(buffer), "{%08lx-%04x-%04x}",
                       static_cast<unsigned long>(subtype.Data1),
                       subtype.Data2,
                       subtype.Data3);
         return buffer;
+    }
+
+    // The output subtype the MF path asks its encoder for. H.264 was the only one
+    // measured before; docs/mft-av1-hevc-probe-2026-11-01.md measured that this
+    // driver registers hardware AV1 and HEVC MFTs accepting the packed geometry.
+    // VP8/VP9 never reach this path (they require the FFmpeg child).
+    static GUID mfOutputSubtypeForCodec(VideoCodec codec) {
+        switch (codec) {
+            case VideoCodec::H265: return MFVideoFormat_HEVC;
+            case VideoCodec::AV1: return MFVideoFormat_AV1;
+            default: return MFVideoFormat_H264;
+        }
     }
 
     static int inputPriority(const GUID &subtype, bool preferRgb32) {
@@ -4830,12 +5050,14 @@ class VideoEncoder::Impl {
             return;
         }
         type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-        type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
+        type->SetGUID(MF_MT_SUBTYPE, mfOutputSubtypeForCodec(config_.codec));
         setCommonFrameAttributes(type);
         type->SetUINT32(MF_MT_AVG_BITRATE, static_cast<UINT32>(std::max(1, config_.bitrate) * 1000));
-        // Match the Baseline RTP offer on hardware as well as software. Leaving
-        // the hardware media type untouched allowed an MFT to emit Main.
-        type->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Base);
+        if (config_.codec == VideoCodec::H264) {
+            // Match the Baseline RTP offer on hardware as well as software. Leaving
+            // the hardware media type untouched allowed an MFT to emit Main.
+            type->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Base);
+        }
     }
 
     void configureInputType(IMFMediaType *type, const GUID &subtype) {
@@ -4857,6 +5079,7 @@ class VideoEncoder::Impl {
 
     bool chooseOutputType(ComPtr<IMFMediaType> &outType) {
         HRESULT hr = S_OK;
+        const GUID expectedSubtype = mfOutputSubtypeForCodec(config_.codec);
         for (DWORD i = 0; i < 64; ++i) {
             ComPtr<IMFMediaType> available;
             hr = transform_->GetOutputAvailableType(0, i, &available);
@@ -4868,7 +5091,7 @@ class VideoEncoder::Impl {
             }
 
             GUID subtype = {};
-            if (FAILED(available->GetGUID(MF_MT_SUBTYPE, &subtype)) || subtype != MFVideoFormat_H264) {
+            if (FAILED(available->GetGUID(MF_MT_SUBTYPE, &subtype)) || subtype != expectedSubtype) {
                 continue;
             }
 
@@ -4894,7 +5117,8 @@ class VideoEncoder::Impl {
         configureOutputType(fallback.Get());
         hr = transform_->SetOutputType(0, fallback.Get(), MFT_SET_TYPE_TEST_ONLY);
         if (FAILED(hr)) {
-            spdlog::error("[VideoEncoder] No compatible H264 output type (hr=0x{:08x})", static_cast<unsigned>(hr));
+            spdlog::error("[VideoEncoder] No compatible {} output type (hr=0x{:08x})",
+                          videoCodecName(config_.codec), static_cast<unsigned>(hr));
             return false;
         }
         outType = fallback;
@@ -5086,6 +5310,7 @@ class VideoEncoder::Impl {
         }
 
         unlockAsyncMft();
+        resolveD3D11Awareness();
         if (usingHardware_) {
             attachDxgiDeviceManager();
         }
@@ -5366,11 +5591,30 @@ class VideoEncoder::Impl {
         return true;
     }
 
+    // D3D11 awareness is the property the surface hand-off actually needs; the
+    // enumeration's `hardware` flag is not it (OS extension MFTs can be listed as
+    // hardware without it). Read once per transform.
+    void resolveD3D11Awareness() {
+        d3d11Aware_ = false;
+        if (!transform_) {
+            return;
+        }
+        ComPtr<IMFAttributes> attrs;
+        if (FAILED(transform_->GetAttributes(attrs.ReleaseAndGetAddressOf())) || !attrs) {
+            return;
+        }
+        UINT32 aware = 0;
+        d3d11Aware_ = SUCCEEDED(attrs->GetUINT32(MF_SA_D3D11_AWARE, &aware)) && aware != 0;
+    }
+
     void attachDxgiDeviceManager() {
         if (!transform_ || !usingHardware_) {
             return;
         }
         if (!ensureDxgiDeviceManager()) {
+            // The packed path is keyed on a manager the transform accepted; without
+            // one the surface must not be handed over at all.
+            packedTextureRefused_ = true;
             return;
         }
         const HRESULT hr = transform_->ProcessMessage(
@@ -5380,7 +5624,9 @@ class VideoEncoder::Impl {
         if (SUCCEEDED(hr)) {
             spdlog::info("[VideoEncoder] Attached DXGI manager to '{}'", encoderName);
         } else {
-            spdlog::warn("[VideoEncoder] Failed to attach DXGI manager to '{}' hr=0x{:08x}",
+            packedTextureRefused_ = true;
+            spdlog::warn("[VideoEncoder] Failed to attach DXGI manager to '{}' hr=0x{:08x}; "
+                         "packed zero-copy is disabled for this stream",
                          encoderName,
                          static_cast<unsigned>(hr));
         }
@@ -5776,7 +6022,7 @@ class VideoEncoder::Impl {
     }
 
     std::vector<EncoderCandidate> orderedEncoderCandidates() {
-        MFT_REGISTER_TYPE_INFO outputType = {MFMediaType_Video, MFVideoFormat_H264};
+        MFT_REGISTER_TYPE_INFO outputType = {MFMediaType_Video, mfOutputSubtypeForCodec(config_.codec)};
 
         const DWORD hardwareFlags = MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_HARDWARE;
         const DWORD softwareFlags = MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER;
@@ -6152,6 +6398,9 @@ class VideoEncoder::Impl {
     // consumption this transform gives.
     unsigned long long producedPackets_ = 0;
     bool packedTextureRefused_ = false;
+    // Read from MF_SA_D3D11_AWARE on the selected transform; the enumeration's
+    // hardware flag cannot answer whether DXGI surfaces can be handed over.
+    bool d3d11Aware_ = false;
     unsigned long long packedTextureHandoffs_ = 0;
     unsigned long long packedTextureHandoffRefusals_ = 0;
     unsigned long long packedHandoffUnconfirmed_ = 0;
@@ -6168,6 +6417,14 @@ void VideoEncoder::testOnlySimulateHandoffMiss(bool enable) {
 
 void VideoEncoder::testOnlySimulateHandoffPrefetchedPacket(bool enable) {
     g_testOnlyHandoffPrefetchedPacket.store(enable, std::memory_order_relaxed);
+}
+
+void VideoEncoder::testOnlyForceInProcessMfFailure(bool enable) {
+    g_testOnlyForceInProcessMfFailure.store(enable, std::memory_order_relaxed);
+}
+
+void VideoEncoder::testOnlyForceExternalVendorFailure(bool enable) {
+    g_testOnlyForceExternalVendorFailure.store(enable, std::memory_order_relaxed);
 }
 
 #else
@@ -6468,6 +6725,23 @@ bool VideoEncoder::initialize(const EncoderConfig &config, const CapturedFrame *
             ? "No supported hardware VP9 path is available; Auto selected software."
             : "No healthy supported hardware encoder was available; Auto selected software.";
     }
+    // The in-process route is the shipping default for these codecs, so a child
+    // fallback is worth naming even when the child's encoder is hardware: the
+    // operator should see WHY the route degraded, not only which encoder runs.
+    // An explicitly requested child (strict vendor, or FFmpeg forced) is not a
+    // degradation, so the wording must not claim the in-process route was lost.
+    // The generic message above covers the software case less specifically, so
+    // this is written after it.
+    if (initialized_ && config_.preferInProcessMf &&
+        !requestedConfig.explicitEncoderSelection && !requestedConfig.forceFfmpegNvenc &&
+        (config_.codec == VideoCodec::AV1 || config_.codec == VideoCodec::H265) &&
+        impl_->activeEncoderName().rfind("FFmpeg", 0) == 0) {
+        fallbackReason_ =
+            std::string("In-process ") + videoCodecName(config_.codec) +
+            (impl_->isHardwareEncoder()
+                 ? " encoder unavailable; using the FFmpeg hardware child."
+                 : " encoder unavailable; using the FFmpeg software encoder - frame rate may be reduced.");
+    }
     protectedPacketContractHealthy_.store(
         initialized_ && config_.requireEveryFrameKeyframe &&
             impl_->activeCodec() == VideoCodec::VP9 &&
@@ -6688,6 +6962,19 @@ FfmpegProbeInfo VideoEncoder::completedFfmpegProbe(const std::string &configured
     info.error = "FFmpeg probe result not yet available for this configuration";
     return info;
 }
+
+#if !defined(VERSUS_HAS_FFMPEG) && defined(_WIN32)
+// The route predicate and the keyframe reader are both load-bearing for the
+// in-process AV1/HEVC route and neither is reachable through a public API, so the
+// gates read the same functions the shipping path calls.
+bool testOnlyRequiresExternalFfmpeg(const EncoderConfig &config) {
+    return requiresExternalFfmpeg(config);
+}
+
+bool testOnlyAccessUnitIsKeyframe(VideoCodec codec, const std::vector<uint8_t> &accessUnit) {
+    return detail::accessUnitIsKeyframe(codec, accessUnit);
+}
+#endif
 
 }  // namespace versus::video
 

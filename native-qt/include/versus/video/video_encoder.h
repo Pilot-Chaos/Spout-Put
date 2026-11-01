@@ -67,6 +67,12 @@ struct EncoderConfig {
     // preferredHardware is a strict user selection and may not change category.
     bool explicitEncoderSelection = false;
     bool forceFfmpegNvenc = false;
+    // Prefer the in-process Media Foundation encoder for a non-H.264 codec instead
+    // of forcing the external FFmpeg child. `primaryVideoEncoderConfig` sets it for
+    // AV1/H265 in every shipping derivation; initialize() falls back to the child
+    // when no in-process MFT can be created. The bench overrides it after
+    // derivation to select either route.
+    bool preferInProcessMf = false;
     std::string ffmpegPath;
     std::string ffmpegOptions;
     // Dual-track alpha receivers consume the alpha frame already cached for
@@ -312,6 +318,11 @@ class VideoEncoder {
     // case the rule must also cover, and the one a produced-packet test alone misses.
     static void testOnlySimulateHandoffMiss(bool enable);
     static void testOnlySimulateHandoffPrefetchedPacket(bool enable);
+    // Test-only seams for the route fallback chain, so
+    // Native -> FFmpeg(vendor) -> FFmpeg(software) can be exercised on a host
+    // where every stage is available. Unreachable from shipped call sites.
+    static void testOnlyForceInProcessMfFailure(bool enable);
+    static void testOnlyForceExternalVendorFailure(bool enable);
     // The external FFmpeg path parses packets in submission order and labels
     // each one at parse time, but only one identity is answerable per call: on
     // IVF it is the submitted frame's, on Annex-B it is the previously submitted

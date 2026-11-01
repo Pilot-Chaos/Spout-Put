@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <mutex>
@@ -919,7 +920,8 @@ PackedArmResult runPackedArm(PackVariant variant,
                              int frameCount,
                              int bitrateKbps,
                              bool paced,
-                             bool verifyEveryFrame = false) {
+                             bool verifyEveryFrame = false,
+                             bool inProcessMf = false) {
     using versus::video::AlphaAssociation;
     using versus::video::AlphaPacking;
     using versus::video::CapturedFrame;
@@ -928,7 +930,8 @@ PackedArmResult runPackedArm(PackVariant variant,
     PackedArmResult result;
     result.packVariant = packVariantName(variant);
     result.codecName = codecName(codec);
-    result.arm = std::string("pack=") + result.packVariant + ",encoder=" + result.codecName;
+    result.arm = std::string("pack=") + result.packVariant + ",encoder=" + result.codecName +
+                 ",route=" + (inProcessMf ? "mf" : "auto");
     result.baseWidth = baseWidth;
     result.baseHeight = baseHeight;
     result.fps = fps;
@@ -1009,7 +1012,9 @@ PackedArmResult runPackedArm(PackVariant variant,
     base.gopSize = std::max(1, fps);
     base.bFrames = 0;
     base.lowLatency = true;
-    const versus::video::EncoderConfig config = versus::video::primaryVideoEncoderConfig(base);
+    versus::video::EncoderConfig config = versus::video::primaryVideoEncoderConfig(base);
+    // The harness selects the route itself; the derivation states the shipping default.
+    config.preferInProcessMf = inProcessMf;
     result.wireWidth = config.width;
     result.wireHeight = config.height;
     result.packedBytes = versus::video::nv12FrameBytes(config.width, config.height);
@@ -1033,6 +1038,11 @@ PackedArmResult runPackedArm(PackVariant variant,
     result.activeInputFormat = encoder.activeInputFormatName();
     result.hardwareActive = encoder.isHardwareEncoderActive();
     result.acceptsPackedTexture = encoder.acceptsPackedNv12Texture(config.width, config.height);
+    // The route that was actually taken, not the one requested: a child run gets
+    // here with the flag off, and H.264 auto is in-process either way.
+    const bool externalChildForLabel = result.activeEncoder.rfind("FFmpeg", 0) == 0;
+    result.arm = std::string("pack=") + result.packVariant + ",encoder=" + result.codecName +
+                 ",route=" + (externalChildForLabel ? "child" : "mf");
 
     // The frame the encoder is handed, reused every frame exactly as
     // packedFrame_ is in the app: a per-frame allocation here would be this
@@ -1476,6 +1486,246 @@ PackedArmResult runPackedArm(PackVariant variant,
 
 }  // namespace
 
+// Encoder-level quality harness: raw packed NV12 frames in, an elementary stream
+// out - no packer and no transport. G1q uses it to compare the in-process MFT with
+// the FFmpeg child on the same decoded capture frames, including the MFT's own
+// quality/speed lever, which FFmpeg's *_mf wrapper does not expose.
+namespace {
+
+struct Nv12EncodeResult {
+    bool initOk = false;
+    bool dumpOk = false;
+    bool complete = false;
+    int framesEncoded = 0;
+    int dumpFrames = 0;
+    int keyframes = 0;
+    std::size_t bytes = 0;
+    double elapsedSeconds = 0.0;
+    double encodeUsP50 = 0.0;
+    double encodeUsP95 = 0.0;
+    double achievedKbps = 0.0;
+    std::string activeEncoder;
+    std::string fallbackReason;
+    std::string codecName;
+    std::string route;
+};
+
+void writeIvfHeader(std::ostream &out, int width, int height, int fps, int frames) {
+    const char signature[4] = {'D', 'K', 'I', 'F'};
+    out.write(signature, 4);
+    const std::uint16_t version = 0;
+    const std::uint16_t headerSize = 32;
+    out.write(reinterpret_cast<const char *>(&version), 2);
+    out.write(reinterpret_cast<const char *>(&headerSize), 2);
+    const char codec[4] = {'A', 'V', '0', '1'};
+    out.write(codec, 4);
+    const std::uint16_t w = static_cast<std::uint16_t>(width);
+    const std::uint16_t h = static_cast<std::uint16_t>(height);
+    out.write(reinterpret_cast<const char *>(&w), 2);
+    out.write(reinterpret_cast<const char *>(&h), 2);
+    const std::uint32_t rate = static_cast<std::uint32_t>(std::max(1, fps));
+    const std::uint32_t scale = 1;
+    const std::uint32_t count = static_cast<std::uint32_t>(std::max(0, frames));
+    const std::uint32_t unused = 0;
+    out.write(reinterpret_cast<const char *>(&rate), 4);
+    out.write(reinterpret_cast<const char *>(&scale), 4);
+    out.write(reinterpret_cast<const char *>(&count), 4);
+    out.write(reinterpret_cast<const char *>(&unused), 4);
+}
+
+Nv12EncodeResult runNv12Encode(const std::string &rawPath,
+                               const std::string &dumpPath,
+                               versus::video::VideoCodec codec,
+                               int baseWidth,
+                               int baseHeight,
+                               int fps,
+                               int frameCount,
+                               int bitrateKbps,
+                               bool inProcessMf) {
+    using namespace versus::video;
+
+    Nv12EncodeResult result;
+    result.codecName = codecName(codec);
+    // Overridden from the active encoder after initialize(): the flag says what was
+    // requested, not which route was taken (H.264 auto is in-process without it).
+    result.route = inProcessMf ? "mf" : "child";
+    if (codec == VideoCodec::VP9) {
+        // The child VP9 encoder emits IVF, which this harness does not containerise;
+        // a raw concatenation would not be a valid elementary stream.
+        std::cerr << "# --encode-nv12 cannot dump VP9: the child emits IVF, not Annex-B"
+                  << std::endl;
+        return result;
+    }
+
+    EncoderConfig base;
+    base.codec = codec;
+    base.preferredHardware = HardwareEncoder::NVENC;
+    base.forceFfmpegNvenc = false;
+    base.enableAlpha = false;
+    base.alphaPacking = AlphaPacking::SideBySideHorizontal;
+    base.width = baseWidth;
+    base.height = baseHeight;
+    base.frameRate = fps;
+    base.bitrate = bitrateKbps;
+    base.minBitrate = std::max(250, bitrateKbps / 2);
+    base.maxBitrate = std::max(bitrateKbps, bitrateKbps + 4000);
+    base.gopSize = std::max(1, fps);
+    base.bFrames = 0;
+    base.lowLatency = true;
+    EncoderConfig config = primaryVideoEncoderConfig(base);
+    config.preferInProcessMf = inProcessMf;
+
+    const std::size_t frameSize =
+        static_cast<std::size_t>(config.width) * static_cast<std::size_t>(config.height) * 3u / 2u;
+    std::ifstream raw(rawPath, std::ios::binary);
+    if (!raw) {
+        std::cerr << "# cannot open raw fixture " << rawPath << std::endl;
+        return result;
+    }
+    raw.seekg(0, std::ios::end);
+    const std::size_t fileBytes = static_cast<std::size_t>(raw.tellg());
+    raw.seekg(0, std::ios::beg);
+    const int available = static_cast<int>(fileBytes / frameSize);
+    const int frames = std::min(frameCount, available);
+    if (frames <= 0) {
+        std::cerr << "# raw fixture " << rawPath << " holds no complete "
+                  << config.width << "x" << config.height << " NV12 frame" << std::endl;
+        return result;
+    }
+
+    std::ofstream dump(dumpPath, std::ios::binary);
+    result.dumpOk = static_cast<bool>(dump);
+    if (codec == VideoCodec::AV1) {
+        writeIvfHeader(dump, config.width, config.height, fps, frames);
+    }
+
+    VideoEncoder encoder;
+    if (!encoder.initialize(config)) {
+        std::cerr << "# encoder did not initialise (codec=" << result.codecName
+                  << " route=" << result.route << ")" << std::endl;
+        return result;
+    }
+    result.initOk = true;
+    result.activeEncoder = encoder.activeEncoderName();
+    // The route that was actually taken, not the one requested. The child's
+    // activeEncoderName begins with "FFmpeg"; the in-process MFT names the vendor.
+    const bool externalChild = result.activeEncoder.rfind("FFmpeg", 0) == 0;
+    result.route = externalChild ? "child" : "mf";
+    result.fallbackReason = encoder.encoderFallbackReason();
+
+    std::vector<std::uint8_t> bytes(frameSize);
+    std::vector<double> encodeSamples;
+    encodeSamples.reserve(static_cast<std::size_t>(frames));
+    int framesWritten = 0;
+    const auto writePacket = [&](const EncodedPacket &packet, int index) {
+        ++framesWritten;
+        result.bytes += packet.data.size();
+        if (packet.isKeyframe) {
+            ++result.keyframes;
+        }
+        if (codec == VideoCodec::AV1) {
+            const std::uint32_t size = static_cast<std::uint32_t>(packet.data.size());
+            const std::uint64_t pts = static_cast<std::uint64_t>(index);
+            dump.write(reinterpret_cast<const char *>(&size), 4);
+            dump.write(reinterpret_cast<const char *>(&pts), 8);
+        }
+        dump.write(reinterpret_cast<const char *>(packet.data.data()),
+                   static_cast<std::streamsize>(packet.data.size()));
+    };
+
+    const auto start = Clock::now();
+    for (int i = 0; i < frames; ++i) {
+        raw.read(reinterpret_cast<char *>(bytes.data()), static_cast<std::streamsize>(frameSize));
+        if (raw.gcount() != static_cast<std::streamsize>(frameSize)) {
+            break;
+        }
+        CapturedFrame frame;
+        frame.format = CapturedFrame::Format::NV12;
+        frame.width = config.width;
+        frame.height = config.height;
+        frame.stride = config.width;
+        frame.data = bytes;
+        frame.timestamp = static_cast<std::int64_t>(300000000LL) +
+                          static_cast<std::int64_t>(i) * (10000000LL / std::max(1, fps));
+
+        EncodedPacket packet;
+        const double encodeStart = steadyNowUs();
+        const bool ok = encoder.encode(frame, packet);
+        encodeSamples.push_back(steadyNowUs() - encodeStart);
+        if (!ok) {
+            continue;
+        }
+        result.framesEncoded++;
+        writePacket(packet, i);
+    }
+    // The child encoder is asynchronous: its last packets can still be held when
+    // the input loop ends. Drain them so the dump and its declared count are
+    // complete, and fail the run when they cannot be.
+    for (int attempt = 0; attempt < 100 && framesWritten < frames; ++attempt) {
+        for (const auto &held : encoder.takePendingPackets()) {
+            writePacket(held, framesWritten);
+            ++result.framesEncoded;
+        }
+        if (framesWritten < frames) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+    }
+    result.dumpFrames = framesWritten;
+    encoder.shutdown();
+
+    if (codec == VideoCodec::AV1 && dump) {
+        // The header was written before encoding; replace the intended count with
+        // the one actually written, so the dump cannot declare frames it lacks.
+        dump.seekp(24, std::ios::beg);
+        const std::uint32_t declared = static_cast<std::uint32_t>(framesWritten);
+        dump.write(reinterpret_cast<const char *>(&declared), 4);
+    }
+    dump.flush();
+    if (!dump.good()) {
+        // A failed write leaves the pre-encoding count in the header; that must not
+        // be allowed to pass as a complete dump.
+        std::cerr << "# dump write failed (codec=" << result.codecName
+                  << " route=" << result.route << ")" << std::endl;
+        result.dumpOk = false;
+    }
+    if (framesWritten != frames) {
+        std::cerr << "# dump holds " << framesWritten << " of " << frames << " frames (codec="
+                  << result.codecName << " route=" << result.route << ")" << std::endl;
+        result.dumpOk = false;
+    }
+    result.complete = result.initOk && result.dumpOk;
+    result.elapsedSeconds = std::max(0.001, asSeconds(Clock::now() - start));
+    if (!encodeSamples.empty()) {
+        result.encodeUsP50 = summarize(encodeSamples).p50Us;
+        result.encodeUsP95 = summarize(encodeSamples).p95Us;
+    }
+    const double seconds = static_cast<double>(frames) / static_cast<double>(std::max(1, fps));
+    result.achievedKbps = 8.0 * static_cast<double>(result.bytes) / 1000.0 / seconds;
+
+    std::cout << "{\"kind\":\"nv12-encode\","
+              << "\"codec\":\"" << result.codecName << "\","
+              << "\"route\":\"" << result.route << "\","
+              << "\"timing\":\"" << (externalChild ? "submit-only" : "full-encode") << "\","
+              << "\"initOk\":" << (result.initOk ? "true" : "false") << ","
+              << "\"dumpOk\":" << (result.dumpOk ? "true" : "false") << ","
+              << "\"complete\":" << (result.complete ? "true" : "false") << ","
+              << "\"frames\":" << result.framesEncoded << ","
+              << "\"dumpFrames\":" << result.dumpFrames << ","
+              << "\"keyframes\":" << result.keyframes << ","
+              << "\"bytes\":" << result.bytes << ","
+              << "\"achievedKbps\":" << std::fixed << std::setprecision(1)
+              << result.achievedKbps << ","
+              << "\"encodeUsP50\":" << std::setprecision(1) << result.encodeUsP50 << ","
+              << "\"encodeUsP95\":" << std::setprecision(1) << result.encodeUsP95 << ","
+              << "\"elapsedSeconds\":" << std::setprecision(2) << result.elapsedSeconds << ","
+              << "\"activeEncoder\":\"" << result.activeEncoder << "\","
+              << "\"fallbackReason\":\"" << result.fallbackReason << "\""
+              << "}" << std::endl;
+    return result;
+}
+
+}  // namespace
+
 int main(int argc, char **argv) {
     int width = 1920;
     int height = 1080;
@@ -1498,6 +1748,19 @@ int main(int argc, char **argv) {
     bool packGate = false;
     std::string packVariantFilter;
     bool paced = true;
+    // Bench-only: route a non-H.264 codec through the in-process MF encoder instead
+    // of the FFmpeg child, and optionally give the MFT a quality/speed hint. Both
+    // stay off unless asked for; the shipping route is untouched.
+    bool inProcessMf = false;
+    // Test-only route-fallback exercises: force the in-process MFT attempt to
+    // fail, and/or the child's vendor encoder to fail, then observe which stage
+    // of Native -> FFmpeg(vendor) -> FFmpeg(software) actually produced frames.
+    bool forceMfFailure = false;
+    bool forceChildVendorFailure = false;
+    // Encoder-level quality harness (no packer, no transport): raw packed NV12
+    // frames from a file, an elementary stream out.
+    std::string encodeNv12Path;
+    std::string dumpPath;
 
     // The [PipelineDiag] ingest fields are read back out of the encoder's sink at the
     // end of each arm (ingestFrames=, ingestBytes=). They are recorded only when
@@ -1530,6 +1793,16 @@ int main(int argc, char **argv) {
             // is how a late pipeline behaves and what makes the readback's Map()
             // wait for the GPU instead of idling.
             paced = false;
+        } else if (arg == "--in-process-mf") {
+            inProcessMf = true;
+        } else if (arg.rfind("--encode-nv12=", 0) == 0) {
+            encodeNv12Path = arg.substr(std::string("--encode-nv12=").size());
+        } else if (arg.rfind("--dump=", 0) == 0) {
+            dumpPath = arg.substr(7);
+        } else if (arg == "--force-mf-failure") {
+            forceMfFailure = true;
+        } else if (arg == "--force-child-vendor-failure") {
+            forceChildVendorFailure = true;
         } else if (arg.rfind("--pack=", 0) == 0) {
             packVariantFilter = lowerCopy(arg.substr(7));
         } else if (arg == "--alpha-mask") {
@@ -1567,6 +1840,24 @@ int main(int argc, char **argv) {
         }
     }
 
+    if (forceMfFailure) {
+        versus::video::VideoEncoder::testOnlyForceInProcessMfFailure(true);
+    }
+    if (forceChildVendorFailure) {
+        versus::video::VideoEncoder::testOnlyForceExternalVendorFailure(true);
+    }
+
+    if (!encodeNv12Path.empty()) {
+        if (dumpPath.empty()) {
+            dumpPath = (codec == versus::video::VideoCodec::AV1) ? "nv12-encode.ivf"
+                                                                 : "nv12-encode.es";
+        }
+        const Nv12EncodeResult result = runNv12Encode(encodeNv12Path, dumpPath, codec, width,
+                                                      height, fps, frameCount, bitrateKbps,
+                                                      inProcessMf);
+        return result.complete ? 0 : 3;
+    }
+
     std::vector<BenchMode> allModes = {
         {"nvenc-mf", versus::video::HardwareEncoder::NVENC, false},
         {"nvenc-ffmpeg", versus::video::HardwareEncoder::NVENC, true},
@@ -1597,6 +1888,7 @@ int main(int argc, char **argv) {
                   << " codec=" << codecName(codec)
                   << " pack=" << (packVariantFilter.empty() ? "gpu-bytes,gpu-texture,texture-zerocopy,cpu"
                                                             : packVariantFilter)
+                  << " route=" << (inProcessMf ? "mf" : "auto")
                   << " paced=" << (paced ? 1 : 0)
                   << std::endl;
 
@@ -1622,10 +1914,10 @@ int main(int argc, char **argv) {
             // H.264 as the path that fed it the same bytes through memory.
             const PackedArmResult reference =
                 runPackedArm(PackVariant::GpuTexture, codec, width, height, fps, frameCount,
-                             bitrateKbps, paced, false);
+                             bitrateKbps, paced, false, inProcessMf);
             const PackedArmResult surface =
                 runPackedArm(PackVariant::GpuTextureZeroCopy, codec, width, height, fps, frameCount,
-                             bitrateKbps, paced, true);
+                             bitrateKbps, paced, true, inProcessMf);
             int firstMismatch = -1;
             const std::size_t comparable =
                 std::min(reference.packetHashes.size(), surface.packetHashes.size());
@@ -1636,19 +1928,30 @@ int main(int argc, char **argv) {
                     break;
                 }
             }
-            const bool identical = firstMismatch < 0 &&
-                                   reference.packetHashes.size() == surface.packetHashes.size() &&
-                                   reference.encodedBytes == surface.encodedBytes &&
-                                   reference.encodeOkFrames == surface.encodeOkFrames &&
-                                   surface.surfaceCheckedMismatches == 0 &&
-                                   surface.surfaceCheckedFrames == surface.encodeOkFrames;
+            const bool codedBytesIdentical =
+                firstMismatch < 0 &&
+                reference.packetHashes.size() == surface.packetHashes.size() &&
+                reference.encodedBytes == surface.encodedBytes &&
+                reference.encodeOkFrames == surface.encodeOkFrames &&
+                surface.surfaceCheckedMismatches == 0 &&
+                surface.surfaceCheckedFrames == surface.encodeOkFrames;
+            // The gate must prove the surface path was USED: identical output
+            // through host bytes is not a zero-copy pass, and a way to disable the
+            // hand-off (D3D11 awareness) must not pass green.
+            const bool surfacePathUsed =
+                surface.packedTextureHandoffs == surface.encodeOkFrames &&
+                surface.packedTextureHandoffRefusals == 0 &&
+                surface.handoffFallbackFrames == 0;
+            const bool gatePassed = codedBytesIdentical && surfacePathUsed;
             std::cout << "{\"kind\":\"pack-gate\","
                       << "\"frames\":" << frameCount << ","
                       << "\"referenceArm\":\"" << reference.packVariant << "\","
                       << "\"surfaceArm\":\"" << surface.packVariant << "\","
                       << "\"referenceFrames\":" << reference.encodeOkFrames << ","
                       << "\"surfaceFrames\":" << surface.encodeOkFrames << ","
-                      << "\"identicalCodedOutput\":" << (identical ? "true" : "false") << ","
+                      << "\"identicalCodedOutput\":" << (codedBytesIdentical ? "true" : "false") << ","
+                      << "\"surfacePathUsed\":" << (surfacePathUsed ? "true" : "false") << ","
+                      << "\"gatePassed\":" << (gatePassed ? "true" : "false") << ","
                       << "\"comparedPackets\":" << comparable << ","
                       << "\"firstMismatchFrame\":" << firstMismatch << ","
                       << "\"referenceBytes\":" << reference.encodedBytes << ","
@@ -1665,7 +1968,7 @@ int main(int argc, char **argv) {
                       << "\"surfaceHandoffRefusals\":" << surface.packedTextureHandoffRefusals << ","
                       << "\"surfaceFallbackFrames\":" << surface.handoffFallbackFrames
                       << "}" << std::endl;
-            return identical ? 0 : 1;
+            return gatePassed ? 0 : 1;
         }
 
         int armsRun = 0;
@@ -1676,7 +1979,8 @@ int main(int argc, char **argv) {
                 continue;
             }
             const PackedArmResult result =
-                runPackedArm(variant, codec, width, height, fps, frameCount, bitrateKbps, paced);
+                runPackedArm(variant, codec, width, height, fps, frameCount, bitrateKbps, paced,
+                             false, inProcessMf);
             printPackedResult(result);
             armsRun++;
         }
