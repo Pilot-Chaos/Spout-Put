@@ -77,12 +77,25 @@ native-qt/e2e/__pycache__/
 # Local helper tooling
 /.tools/
 
-# Latency probe: local virtualenv and generated probes/clips. The tool itself is
-# tracked; the environment and the capture artifacts are not.
+# Latency tools: local virtualenv, build output and generated probes/clips. The
+# sources are tracked; the environments and the capture/build artifacts are not.
 tools/latency-probe/.venv/
 tools/latency-probe/artifacts/
 tools/latency-probe/**/__pycache__/
 tools/latency-probe/**/tmp*/
+tools/latency-tool/.venv/
+tools/latency-tool/build/
+tools/latency-tool/dist/
+tools/latency-tool/artifacts/
+tools/latency-tool/runs/
+tools/latency-tool/**/__pycache__/
+tools/latency-tool/**/tmp*/
+
+# comtypes writes its cache beside whatever imports it
+comtypes_cache/
+
+# pip leaves its temporary working directories in the repository root
+/pip-*/
 
 # Local reference checkouts (read-only upstream sources kept for protocol work)
 dev-resources/
@@ -95,6 +108,7 @@ dev-resources/
 # by design - this branch is work in test and nothing here is meant to leave the machine.
 /.review/
 /.review-agy/
+/.dsh/
 /.dsh-acl-recovery/
 /.superpowers/
 # Local credentials and signing material (templates may be committed)
