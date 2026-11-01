@@ -4431,6 +4431,10 @@ bool VersusApp::applyRuntimeVideoControl(int bitrateKbps,
         const auto revision = videoEncoder_.configurationRevision();
         const auto nextPrimaryConfig = primaryVideoEncoderConfig(nextConfig);
         replacement = std::make_unique<video::VideoEncoder>();
+        // The replacement takes the packed surface too: the hand-off is a property
+        // of the packer this process owns, and the pipeline being replaced on an
+        // encoder switch must not silently fall back to host bytes.
+        replacement->adoptD3D11Device(gpuPacker_.available() ? gpuPacker_.device() : nullptr);
         spdlog::info("[App] Preparing runtime encoder replacement while streaming: {}x{} @{}fps {}kbps",
                      nextConfig.width, nextConfig.height, nextConfig.frameRate, nextConfig.bitrate);
         lock.unlock();

@@ -6191,6 +6191,10 @@ bool VideoEncoder::initialize(const EncoderConfig &config, const CapturedFrame *
         EncoderConfig candidate = input;
         if (prepareHandover) candidate.forceFfmpegNvenc = true;
         impl_->shutdown();
+        // Re-applied on every (re)initialisation: the DXGI device manager is built
+        // inside initialize(), and the packed-texture hand-off only exists if it is
+        // built on the device the packer's surface lives on.
+        impl_->adoptD3D11Device(adoptedD3dDevice_);
         if (!impl_->initialize(candidate, prepareHandover)) {
             return false;
         }
@@ -6416,6 +6420,10 @@ EncodeFailureKind VideoEncoder::lastEncodeFailureKind() const {
 }
 
 void VideoEncoder::adoptD3D11Device(ID3D11Device *device) {
+    // Kept on this object as well as handed to the pipeline: the pipeline is
+    // rebuilt on every re-initialisation, and a texture hand-off is a property of
+    // the process owning the GPU packer, not of one Impl.
+    adoptedD3dDevice_ = device;
     impl_->adoptD3D11Device(device);
 }
 

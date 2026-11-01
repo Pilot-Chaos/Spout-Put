@@ -411,6 +411,11 @@ class VideoEncoder {
     // or swapped. Held here rather than in Impl because swapPipeline moves Impl
     // to the other object, and the sink belongs to this caller's lifetime.
     versus::diag::PipelineDiag *pipelineDiag_ = nullptr;
+    // The device adopted by adoptD3D11Device(), non-owning, re-applied to Impl on
+    // every initialisation. Held here for the same reason as the sink: an Impl is
+    // rebuilt across a reconfigure, and the packed-texture hand-off has to survive
+    // that.
+    ID3D11Device *adoptedD3dDevice_ = nullptr;
 };
 
 }  // namespace versus::video
