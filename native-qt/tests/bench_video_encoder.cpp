@@ -18,6 +18,7 @@
 #include "versus/video/gpu_alpha_packer.h"
 #include "versus/video/nv12_kernel.h"
 #include "versus/video/sbs_alpha_pack.h"
+#include "versus/video/pipeline_diag.h"
 #include "versus/video/video_encoder.h"
 #include "versus/video/window_capture.h"
 
@@ -709,6 +710,31 @@ struct PackedArmResult {
     // the encoder read was byte-identical to the CPU kernel's output. The second is
     // the gate that proves the hand-off moved the RIGHT surface: an encoded byte
     // count alone cannot tell a texture the encoder read from one it ignored.
+    // The transport gate: one hash and one byte count per encoded packet, so the
+    // two transports can be compared frame by frame without keeping 600 packets of
+    // coded data in the process this arm also measures RSS in. The count is carried
+    // beside the hash so a truncated packet cannot collide with a short one.
+    std::vector<std::uint64_t> packetHashes;
+    std::vector<std::uint32_t> packetSizes;
+    unsigned long long packedTextureHandoffs = 0;
+    unsigned long long packedTextureHandoffRefusals = 0;
+    // The shipped [PipelineDiag] ingest fields, read out of the encoder's own sink at
+    // the end of the arm: the surface path has to record them exactly as the
+    // host-byte path does, or the live line prints ingestFrames=0 while frames encode.
+    long long ingestBytes = -1;
+    long long ingestFrames = -1;
+    long long ingestSizeMismatches = -1;
+    // Every frame's surface, re-mapped AFTER the encode returned and compared with
+    // the CPU kernel: on in gate mode, where timing is not claimed.
+    bool verifySurfaceAfterEncode = false;
+    int surfaceCheckedFrames = 0;
+    int surfaceCheckedMismatches = 0;
+    int surfacePreCheckedFrames = 0;
+    int surfacePreCheckMismatches = 0;
+    int firstSurfaceMismatchFrame = -1;
+    long long firstSurfaceMismatchByte = -1;
+    std::size_t surfaceBytesAtMismatch = 0;
+    std::size_t kernelBytesAtMismatch = 0;
     bool zeroCopy = false;
     bool acceptsPackedTexture = false;
     bool surfaceMatchesKernel = false;
@@ -838,6 +864,11 @@ void printPackedResult(const PackedArmResult &r) {
     }
     std::cout << "],"
               << "\"zeroCopy\":" << (r.zeroCopy ? "true" : "false") << ","
+              << "\"packedTextureHandoffs\":" << r.packedTextureHandoffs << ","
+              << "\"packedTextureHandoffRefusals\":" << r.packedTextureHandoffRefusals << ","
+              << "\"ingestBytes\":" << r.ingestBytes << ","
+              << "\"ingestFrames\":" << r.ingestFrames << ","
+              << "\"ingestSizeMismatches\":" << r.ingestSizeMismatches << ","
               << "\"acceptsPackedTexture\":" << (r.acceptsPackedTexture ? "true" : "false") << ","
               << "\"surfaceMatchesKernel\":" << (r.surfaceMatchesKernel ? "true" : "false") << ","
               << "\"surfaceMismatchBytes\":" << r.surfaceMismatchBytes << ","
@@ -884,7 +915,8 @@ PackedArmResult runPackedArm(PackVariant variant,
                              int fps,
                              int frameCount,
                              int bitrateKbps,
-                             bool paced) {
+                             bool paced,
+                             bool verifyEveryFrame = false) {
     using versus::video::AlphaAssociation;
     using versus::video::AlphaPacking;
     using versus::video::CapturedFrame;
@@ -925,6 +957,7 @@ PackedArmResult runPackedArm(PackVariant variant,
         return result;
     }
     result.zeroCopy = variant == PackVariant::GpuTextureZeroCopy;
+    result.verifySurfaceAfterEncode = verifyEveryFrame && result.zeroCopy;
 
     // The Spout texture route, modelled: the fixture is uploaded ONCE into a
     // BGRA texture on the packer's own device, and every frame's pack samples it
@@ -979,6 +1012,9 @@ PackedArmResult runPackedArm(PackVariant variant,
     result.packedBytes = versus::video::nv12FrameBytes(config.width, config.height);
 
     versus::video::VideoEncoder encoder;
+    versus::diag::PipelineDiag armDiag;
+    armDiag.setReportIntervalUs(0);
+    encoder.setPipelineDiag(&armDiag);
     // The zero-copy arm runs the encoder on the PACKER's device: a DXGI surface
     // buffer is only usable by the device its manager holds, so this is the
     // precondition of the hand-off and nothing else about the encoder changes.
@@ -993,7 +1029,7 @@ PackedArmResult runPackedArm(PackVariant variant,
     result.activeEncoder = encoder.activeEncoderName();
     result.activeInputFormat = encoder.activeInputFormatName();
     result.hardwareActive = encoder.isHardwareEncoderActive();
-    result.acceptsPackedTexture = encoder.acceptsPackedNv12Texture();
+    result.acceptsPackedTexture = encoder.acceptsPackedNv12Texture(config.width, config.height);
 
     // The frame the encoder is handed, reused every frame exactly as
     // packedFrame_ is in the app: a per-frame allocation here would be this
@@ -1149,8 +1185,16 @@ PackedArmResult runPackedArm(PackVariant variant,
             // was handed the right pixels - a compensating pair of errors inside the
             // packer would encode a wrong picture with no error anywhere.
             if (i == 0) {
-                result.packedTextureWidth = config.width;
-                result.packedTextureHeight = config.height;
+                // Read from the SURFACE, not from the config: these two fields are
+                // meant to say what the packer produced, and a value copied from the
+                // configuration would agree with itself no matter what the driver
+                // allocated.
+                D3D11_TEXTURE2D_DESC surfaceDesc{};
+                if (packer.outputTexture() != nullptr) {
+                    packer.outputTexture()->GetDesc(&surfaceDesc);
+                }
+                result.packedTextureWidth = static_cast<int>(surfaceDesc.Width);
+                result.packedTextureHeight = static_cast<int>(surfaceDesc.Height);
                 const std::vector<std::uint8_t> surface = packer.mapResourceForVerification();
                 std::vector<std::uint8_t> fromKernel;
                 const bool kernelOk = versus::video::fuseToPackedNv12(
@@ -1191,6 +1235,87 @@ PackedArmResult runPackedArm(PackVariant variant,
                 result.encodeOkFrames++;
                 result.encodedBytes += packet.data.size();
             }
+            if (verifyEveryFrame) {
+                // AFTER the encode returned, on EVERY frame: the surface the transform
+                // was just handed, mapped again and held to the CPU kernel. If the
+                // transform had read it before the dispatch finished, or had read a
+                // surface the packer then rewrote, this is where it shows.
+                //
+                // The same comparison is ALSO made before the hand-off, and both
+                // counts are reported: a post-encode map runs while the transform may
+                // still hold the surface, and CopyResource against a resource another
+                // context is reading is not ordered. Separation is therefore what
+                // tells a real content defect apart from a racing verification copy.
+                {
+                    const std::vector<std::uint8_t> surfaceBefore = packer.mapResourceForVerification();
+                    std::vector<std::uint8_t> kernelBefore;
+                    // The texture route samples a source texture uploaded ONCE, so the
+                    // packed content is that fixture for every frame - the cycling
+                    // `frame.data` is what the BYTE arms pack, not this one.
+                    const std::vector<std::uint8_t> &packedSource = fixtures.front();
+                    const bool kernelPreOk = versus::video::fuseToPackedNv12(
+                        packedSource.data(), packedSource.size(), baseWidth, baseHeight,
+                        static_cast<std::size_t>(baseWidth) * 4u, AlphaAssociation::Straight,
+                        kernelBefore);
+                    bool preEqual = kernelPreOk && !surfaceBefore.empty() &&
+                                    surfaceBefore.size() == kernelBefore.size();
+                    if (preEqual) {
+                        for (std::size_t b = 0; b < surfaceBefore.size(); ++b) {
+                            if (surfaceBefore[b] != kernelBefore[b]) {
+                                preEqual = false;
+                                break;
+                            }
+                        }
+                    }
+                    result.surfacePreCheckedFrames++;
+                    if (!preEqual) {
+                        result.surfacePreCheckMismatches++;
+                        if (result.firstSurfaceMismatchFrame < 0) {
+                            result.firstSurfaceMismatchFrame = i;
+                            for (std::size_t b = 0; b < surfaceBefore.size(); ++b) {
+                                if (surfaceBefore[b] != kernelBefore[b]) {
+                                    result.firstSurfaceMismatchByte = static_cast<long long>(b);
+                                    break;
+                                }
+                            }
+                            result.surfaceBytesAtMismatch = surfaceBefore.size();
+                            result.kernelBytesAtMismatch = kernelBefore.size();
+                        }
+                    }
+                }
+                const std::vector<std::uint8_t> surfaceAfter = packer.mapResourceForVerification();
+                std::vector<std::uint8_t> kernelAfter;
+                const std::vector<std::uint8_t> &packedSourceAfter = fixtures.front();
+                const bool kernelOk = versus::video::fuseToPackedNv12(
+                    packedSourceAfter.data(), packedSourceAfter.size(), baseWidth, baseHeight,
+                    static_cast<std::size_t>(baseWidth) * 4u, AlphaAssociation::Straight,
+                    kernelAfter);
+                const std::size_t compareBytes =
+                    std::min(surfaceAfter.size(), kernelAfter.size());
+                bool equal = kernelOk && !surfaceAfter.empty() &&
+                             surfaceAfter.size() == kernelAfter.size();
+                if (equal) {
+                    for (std::size_t b = 0; b < compareBytes; ++b) {
+                        if (surfaceAfter[b] != kernelAfter[b]) {
+                            equal = false;
+                            break;
+                        }
+                    }
+                }
+                result.surfaceCheckedFrames++;
+                if (!equal) {
+                    result.surfaceCheckedMismatches++;
+                }
+            }
+            if (encoded) {
+                std::uint64_t hash = 1469598103934665603ull;
+                for (std::uint8_t byte : packet.data) {
+                    hash ^= byte;
+                    hash *= 1099511628211ull;
+                }
+                result.packetHashes.push_back(hash);
+                result.packetSizes.push_back(static_cast<std::uint32_t>(packet.data.size()));
+            }
             result.frameWallUs.push_back(steadyNowUs() - frameWallStart);
             nextFrameTime += std::chrono::duration_cast<Clock::duration>(frameInterval);
             if (paced) {
@@ -1220,6 +1345,13 @@ PackedArmResult runPackedArm(PackVariant variant,
         if (encoded) {
             result.encodeOkFrames++;
             result.encodedBytes += packet.data.size();
+            std::uint64_t hash = 1469598103934665603ull;
+            for (std::uint8_t byte : packet.data) {
+                hash ^= byte;
+                hash *= 1099511628211ull;
+            }
+            result.packetHashes.push_back(hash);
+            result.packetSizes.push_back(static_cast<std::uint32_t>(packet.data.size()));
         }
 
         result.frameWallUs.push_back(steadyNowUs() - frameWallStart);
@@ -1235,6 +1367,26 @@ PackedArmResult runPackedArm(PackVariant variant,
         ? result.runCpuSeconds * 1e6 / static_cast<double>(result.framesAttempted)
         : 0.0;
 
+    // The encoder's ingest telemetry, as the shipped diag line would print it.
+    {
+        const std::string diagLine = armDiag.report();
+        const auto field = [&diagLine](const std::string &key) -> long long {
+            const std::size_t at = diagLine.find(" " + key + "=");
+            if (at == std::string::npos) {
+                return -1;
+            }
+            const std::size_t from = at + key.size() + 2;
+            const std::size_t to = diagLine.find(' ', from);
+            return std::stoll(diagLine.substr(from, to == std::string::npos ? to : to - from));
+        };
+        result.ingestBytes = field("ingestBytes");
+        result.ingestFrames = field("ingestFrames");
+        result.ingestSizeMismatches = field("ingestSizeMismatches");
+    }
+    // Read once the run is over: how often the hand-off was actually taken, and how
+    // often the encoder refused it because the previous sample had not been released.
+    result.packedTextureHandoffs = encoder.packedTextureHandoffs();
+    result.packedTextureHandoffRefusals = encoder.packedTextureHandoffRefusals();
     result.elapsedSeconds = std::max(0.001, asSeconds(Clock::now() - runStart));
     sampler.stop();
     const std::vector<std::size_t> rssSamples = sampler.samples();
@@ -1290,9 +1442,19 @@ int main(int argc, char **argv) {
     versus::video::VideoCodec codec = versus::video::VideoCodec::H264;
     std::set<std::string> modeFilter;
     bool packedPath = false;
+    // The transport gate: encode the same fixtures through the host-byte path and
+    // through the surface path with identical settings and require identical coded
+    // output, frame by frame, while re-mapping the surface after every encode.
+    bool packGate = false;
     std::string packVariantFilter;
     bool paced = true;
 
+#ifdef _WIN32
+    // The [PipelineDiag] line only records when this is set, and this harness reads
+    // that line's own ingest fields back out of the encoder's sink.
+    _putenv_s("GAME_CAPTURE_PIPELINE_DIAG", "1");
+    SetEnvironmentVariableA("GAME_CAPTURE_PIPELINE_DIAG", "1");
+#endif
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg.rfind("--width=", 0) == 0) {
@@ -1309,6 +1471,8 @@ int main(int argc, char **argv) {
             codec = parseCodec(arg.substr(8));
         } else if (arg == "--packed-path") {
             packedPath = true;
+        } else if (arg == "--pack-gate") {
+            packGate = true;
         } else if (arg == "--unpaced") {
             // No frame pacing: the pack+encode sequence runs back to back, which
             // is how a late pipeline behaves and what makes the readback's Map()
@@ -1397,6 +1561,60 @@ int main(int argc, char **argv) {
             PackVariant::GpuTextureZeroCopy,
             PackVariant::Cpu,
         };
+        if (packGate) {
+            // One fixture, one config, two transports. The host-byte arm runs
+            // first and its coded packets are the reference; the surface arm then
+            // encodes the same frames and every packet must match byte for byte. A
+            // transform that read a surface before the pack dispatch finished, or
+            // read one the packer had already rewritten, cannot produce the same
+            // H.264 as the path that fed it the same bytes through memory.
+            const PackedArmResult reference =
+                runPackedArm(PackVariant::GpuTexture, codec, width, height, fps, frameCount,
+                             bitrateKbps, paced, false);
+            const PackedArmResult surface =
+                runPackedArm(PackVariant::GpuTextureZeroCopy, codec, width, height, fps, frameCount,
+                             bitrateKbps, paced, true);
+            int firstMismatch = -1;
+            const std::size_t comparable =
+                std::min(reference.packetHashes.size(), surface.packetHashes.size());
+            for (std::size_t i = 0; i < comparable; ++i) {
+                if (reference.packetHashes[i] != surface.packetHashes[i] ||
+                    reference.packetSizes[i] != surface.packetSizes[i]) {
+                    firstMismatch = static_cast<int>(i);
+                    break;
+                }
+            }
+            const bool identical = firstMismatch < 0 &&
+                                   reference.packetHashes.size() == surface.packetHashes.size() &&
+                                   reference.encodedBytes == surface.encodedBytes &&
+                                   reference.encodeOkFrames == surface.encodeOkFrames &&
+                                   surface.surfaceCheckedMismatches == 0 &&
+                                   surface.surfaceCheckedFrames == surface.encodeOkFrames;
+            std::cout << "{\"kind\":\"pack-gate\","
+                      << "\"frames\":" << frameCount << ","
+                      << "\"referenceArm\":\"" << reference.packVariant << "\","
+                      << "\"surfaceArm\":\"" << surface.packVariant << "\","
+                      << "\"referenceFrames\":" << reference.encodeOkFrames << ","
+                      << "\"surfaceFrames\":" << surface.encodeOkFrames << ","
+                      << "\"identicalCodedOutput\":" << (identical ? "true" : "false") << ","
+                      << "\"comparedPackets\":" << comparable << ","
+                      << "\"firstMismatchFrame\":" << firstMismatch << ","
+                      << "\"referenceBytes\":" << reference.encodedBytes << ","
+                      << "\"surfaceBytes\":" << surface.encodedBytes << ","
+                      << "\"surfaceCheckedFrames\":" << surface.surfaceCheckedFrames << ","
+                      << "\"surfaceMismatches\":" << surface.surfaceCheckedMismatches << ","
+                      << "\"surfacePreCheckedFrames\":" << surface.surfacePreCheckedFrames << ","
+                      << "\"surfacePreCheckMismatches\":" << surface.surfacePreCheckMismatches << ","
+                      << "\"firstSurfaceMismatchFrame\":" << surface.firstSurfaceMismatchFrame << ","
+                      << "\"firstSurfaceMismatchByte\":" << surface.firstSurfaceMismatchByte << ","
+                      << "\"surfaceBytesAtMismatch\":" << surface.surfaceBytesAtMismatch << ","
+                      << "\"kernelBytesAtMismatch\":" << surface.kernelBytesAtMismatch << ","
+                      << "\"surfaceHandoffs\":" << surface.packedTextureHandoffs << ","
+                      << "\"surfaceHandoffRefusals\":" << surface.packedTextureHandoffRefusals
+                      << "}" << std::endl;
+            return identical ? 0 : 1;
+        }
+
         int armsRun = 0;
         for (const auto &variant : variants) {
             const std::string name = packVariantName(variant);
@@ -1471,4 +1689,6 @@ int main(int argc, char **argv) {
 
     return livePtsFailure ? 3 : 0;
 }
+
+
 

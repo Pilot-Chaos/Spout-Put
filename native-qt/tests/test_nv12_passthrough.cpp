@@ -1,11 +1,15 @@
 #include <QtTest/QtTest>
 
+#include "versus/video/encoder_output_config.h"
 #include "versus/video/gpu_alpha_packer.h"
 #include "versus/video/nv12_kernel.h"
 #include "versus/video/sbs_alpha_pack.h"
+#include "versus/video/video_encoder.h"
 #include "versus/video/window_capture.h"
 
 #include <algorithm>
+#include <cstring>
+#include <mutex>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -113,6 +117,69 @@ std::string describeMismatch(const std::vector<uint8_t> &left,
     return "no difference found but the vectors compared unequal";
 }
 
+
+// The hand-off gates need a GPU packer, its device, an in-process hardware MFT and
+// a surface: the same ingredients the shipped packed path uses. A fixture the
+// packer reads and a BGRA texture holding it, built on the packer's own device -
+// which is the only device that can pack it, and the one the encoder adopts.
+std::vector<uint8_t> makeHandoffFixture(int width, int height, int seed) {
+    std::vector<uint8_t> bgra(static_cast<std::size_t>(width) * height * 4u, 0);
+    for (int y = 0; y < height; ++y) {
+        for (int x = 0; x < width; ++x) {
+            const std::size_t i = (static_cast<std::size_t>(y) * width + x) * 4u;
+            const int a = 40 + ((x * 5 + y * 3 + seed * 17) % 216);
+            bgra[i + 0] = static_cast<uint8_t>((x * 7 + y * 29 + seed) % 256);
+            bgra[i + 1] = static_cast<uint8_t>((x * 13 + y * 3 + seed * 3) % 256);
+            bgra[i + 2] = static_cast<uint8_t>((x * 5 + y * 17 + seed * 7) % 256);
+            bgra[i + 3] = static_cast<uint8_t>(a);
+        }
+    }
+    return bgra;
+}
+
+Microsoft::WRL::ComPtr<ID3D11Texture2D> makeHandoffSourceTexture(GpuAlphaPacker &packer,
+                                                               const std::vector<uint8_t> &bgra,
+                                                               int width,
+                                                               int height) {
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = static_cast<UINT>(width);
+    desc.Height = static_cast<UINT>(height);
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    const D3D11_SUBRESOURCE_DATA initial{bgra.data(), static_cast<UINT>(width * 4), 0};
+    if (packer.device() == nullptr ||
+        FAILED(packer.device()->CreateTexture2D(&desc, &initial, texture.GetAddressOf()))) {
+        texture.Reset();
+    }
+    return texture;
+}
+
+// The packed-path encoder config: the app's own derivation, so the wire geometry is
+// doubled in exactly one place.
+versus::video::EncoderConfig handoffEncoderConfig(int baseWidth, int baseHeight) {
+    versus::video::EncoderConfig base;
+    base.codec = versus::video::VideoCodec::H264;
+    base.preferredHardware = versus::video::HardwareEncoder::NVENC;
+    base.forceFfmpegNvenc = false;
+    base.enableAlpha = false;
+    base.alphaPacking = versus::video::AlphaPacking::SideBySideHorizontal;
+    base.width = baseWidth;
+    base.height = baseHeight;
+    base.frameRate = 60;
+    base.bitrate = 4000;
+    base.minBitrate = 2000;
+    base.maxBitrate = 8000;
+    base.gopSize = 60;
+    base.bFrames = 0;
+    base.lowLatency = true;
+    return versus::video::primaryVideoEncoderConfig(base);
+}
+
 }  // namespace
 
 class TestNv12Passthrough : public QObject {
@@ -128,6 +195,8 @@ class TestNv12Passthrough : public QObject {
     void testReconfigurePacksEachGeometryAgainstItsOwnOracle();
     void testIngestBranchAcceptsAMatchingFrameAndCopiesExactly();
     void testIngestBranchRefusesAMismatchedFrameBeforeCopying();
+    void testPackedHandoffOwnershipRuleIsEnforced();
+    void testPackedTextureHandoffMatchesTheHostPathBitExactly();
 };
 
 void TestNv12Passthrough::testPassthroughPredicateAcceptsOnlyNv12PackingAndGeometry() {
@@ -514,5 +583,240 @@ void TestNv12Passthrough::testIngestBranchRefusesAMismatchedFrameBeforeCopying()
     QCOMPARE(ingestBytes, versus::video::nv12FrameBytes(kFrameWidth, kFrameHeight));
 }
 
+// Gate: the hand-off's OWNERSHIP RULE, which is what makes reusing a pooled surface
+// safe. The rule is not "the pool has two surfaces"; it is "nothing is handed over
+// until the transform has produced output since the last hand-off", because a
+// produced output is the only evidence this MFT gives that it has consumed the
+// input. The finding that required this pointed out, correctly, that every measured
+// run encoded every frame - so the miss path never fired and run-to-run green proved
+// nothing. This case drives the miss through the encoder's own test seam and then
+// asserts the whole recovery: hand-off refused, capability reported false for the
+// next frame, host path still encodes, confirmation clears on the produced packet,
+// hand-off resumes.
+//
+// Fails if: a hand-off is accepted while one is unconfirmed (the defect the finding
+// names), or the rule never clears and the stream is stuck on the host path forever.
+void TestNv12Passthrough::testPackedHandoffOwnershipRuleIsEnforced() {
+    if (!qEnvironmentVariableIsEmpty("QT_QPA_PLATFORM") && qgetenv("QT_QPA_PLATFORM") == "offscreen") {
+        // Nothing to do with rendering: the case needs a real D3D11 device.
+    }
+    const int baseWidth = 320;
+    const int baseHeight = 180;
+    const int wireWidth = baseWidth * 2;
+    const int wireHeight = baseHeight;
+    const versus::video::EncoderConfig config = handoffEncoderConfig(baseWidth, baseHeight);
+
+    GpuAlphaPacker packer;
+    if (!packer.available()) {
+        QSKIP("no D3D11 device on this host");
+    }
+    const std::vector<uint8_t> fixture = makeHandoffFixture(baseWidth, baseHeight, 1);
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> source =
+        makeHandoffSourceTexture(packer, fixture, baseWidth, baseHeight);
+    QVERIFY2(source != nullptr, "could not create the source texture on the packer's device");
+
+    versus::video::VideoEncoder encoder;
+    encoder.adoptD3D11Device(packer.device());
+    if (!encoder.initialize(config)) {
+        QSKIP("the in-process encoder did not initialise on this host");
+    }
+    if (!encoder.isHardwareEncoderActive()) {
+        QSKIP("no in-process hardware MFT on this host");
+    }
+    QVERIFY2(encoder.acceptsPackedNv12Texture(wireWidth, wireHeight),
+             "the hand-off was not reported as possible on a hardware in-process encoder");
+
+    const auto packToSurface = [&]() {
+        return packer.packToPackedTexture(source.Get(), baseWidth, baseHeight, baseWidth, baseHeight,
+                                          AlphaAssociation::Straight);
+    };
+    const auto packToBytes = [&]() {
+        std::vector<uint8_t> packed;
+        const bool ok = packer.packScaledToNv12(source.Get(), baseWidth, baseHeight, baseWidth,
+                                                baseHeight, AlphaAssociation::Straight, packed);
+        versus::video::CapturedFrame frame;
+        frame.format = CapturedFrame::Format::NV12;
+        frame.width = wireWidth;
+        frame.height = wireHeight;
+        frame.stride = wireWidth;
+        frame.data = std::move(packed);
+        frame.timestamp = 1000000;
+        return std::make_pair(ok, frame);
+    };
+
+    // 1. A confirmed hand-off: the call produced this frame's packet, so nothing is
+    //    outstanding and the next hand-off is allowed.
+    QVERIFY(packToSurface());
+    {
+        versus::video::EncodedPacket packet;
+        QVERIFY(encoder.encodePackedTextureWithSourceTimestamp(
+            packer.outputTexture(), wireWidth, wireHeight, 1000000, packet, 1000000));
+    }
+    QVERIFY2(!encoder.packedTextureHandoffUnconfirmed(), "a produced packet left the hand-off unconfirmed");
+    QVERIFY2(encoder.acceptsPackedNv12Texture(wireWidth, wireHeight),
+             "the hand-off did not resume after a confirmed encode");
+
+    // 2. A bounded miss: the call produced nothing, so the surface its sample points
+    //    at must not be handed over - nor may the pooled alternate be treated as
+    //    automatically safe.
+    versus::video::VideoEncoder::testOnlySimulateHandoffMiss(true);
+    QVERIFY(packToSurface());
+    {
+        versus::video::EncodedPacket packet;
+        QVERIFY2(!encoder.encodePackedTextureWithSourceTimestamp(
+                     packer.outputTexture(), wireWidth, wireHeight, 1010000, packet, 1010000),
+                 "an unconfirmed hand-off was reported as encoded");
+    }
+    QVERIFY2(encoder.packedTextureHandoffUnconfirmed(),
+             "a bounded miss left the hand-off confirmed, which is the defect the rule exists for");
+    QVERIFY2(!encoder.acceptsPackedNv12Texture(wireWidth, wireHeight),
+             "the encoder still claimed it could take a surface while one was unconfirmed: the "
+             "caller would overwrite a surface the transform may still be reading");
+
+    // 3. The host-byte path is what the caller takes for that frame, and the packet it
+    //    produces is the confirmation that clears the block.
+    {
+        const auto byteFrame = packToBytes();
+        QVERIFY2(byteFrame.first, "the host-byte pack failed while testing the fallback");
+        versus::video::CapturedFrame frame = byteFrame.second;
+        frame.timestamp = 1020000;
+        versus::video::EncodedPacket packet;
+        QVERIFY2(encoder.encodeWithSourceTimestamp(frame, packet, 1020000),
+                 "the host-byte path did not encode while the hand-off was blocked");
+    }
+    QVERIFY2(!encoder.packedTextureHandoffUnconfirmed(),
+             "a produced packet did not clear the pending hand-off confirmation");
+    QVERIFY2(encoder.acceptsPackedNv12Texture(wireWidth, wireHeight),
+             "the hand-off did not resume after the host path confirmed consumption");
+
+    // 4. And it really resumes: a surface frame encodes again.
+    QVERIFY(packToSurface());
+    {
+        versus::video::EncodedPacket packet;
+        QVERIFY2(encoder.encodePackedTextureWithSourceTimestamp(
+                     packer.outputTexture(), wireWidth, wireHeight, 1030000, packet, 1030000),
+                 "the hand-off did not resume after a confirmed frame");
+        QVERIFY(!packet.data.empty());
+    }
+    QVERIFY(encoder.packedTextureHandoffs() >= 3);
+}
+
+// Gate: does the transform read the SAME PICTURE through the surface as through
+// memory? The only direct answer is the coded output: the same fixture and settings
+// encoded through both transports must produce identical H.264, and the surface must
+// still equal the CPU kernel after every encode. The earlier evidence stopped at the
+// surface BEFORE the hand-off, which shows the pack wrote the right bytes and says
+// nothing about what the transform read.
+//
+// Fails if: the transform reads a surface the packer has already rewritten, or reads
+// it before the dispatch finished (a torn frame cannot code to the same bytes), or
+// the two transports diverge for any other reason.
+void TestNv12Passthrough::testPackedTextureHandoffMatchesTheHostPathBitExactly() {
+    const int baseWidth = 320;
+    const int baseHeight = 180;
+    const int wireWidth = baseWidth * 2;
+    const int wireHeight = baseHeight;
+    const int frames = 45;
+    const versus::video::EncoderConfig config = handoffEncoderConfig(baseWidth, baseHeight);
+
+    GpuAlphaPacker packer;
+    if (!packer.available()) {
+        QSKIP("no D3D11 device on this host");
+    }
+    // Four fixtures cycled through the SOURCE TEXTURE - uploaded per frame, because a
+    // static source would let a torn read still match the previous frame's bytes.
+    std::vector<std::vector<uint8_t>> fixtures;
+    for (int i = 0; i < 4; ++i) {
+        fixtures.push_back(makeHandoffFixture(baseWidth, baseHeight, i + 1));
+    }
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> source =
+        makeHandoffSourceTexture(packer, fixtures.front(), baseWidth, baseHeight);
+    QVERIFY2(source != nullptr, "could not create the source texture on the packer's device");
+
+    std::vector<std::vector<uint8_t>> hostPackets;
+    {
+        versus::video::VideoEncoder hostEncoder;
+        if (!hostEncoder.initialize(config)) {
+            QSKIP("the in-process encoder did not initialise on this host");
+        }
+        if (!hostEncoder.isHardwareEncoderActive()) {
+            QSKIP("no in-process hardware MFT on this host");
+        }
+        for (int i = 0; i < frames; ++i) {
+            const std::int64_t ts = 2000000 + static_cast<std::int64_t>(i) * 166667;
+            // The source texture carries THIS frame's fixture: a static source would
+            // let a torn read still match the previous frame, which is the defect the
+            // comparison exists to catch.
+            {
+                const std::vector<uint8_t> &f = fixtures[static_cast<std::size_t>(i) % fixtures.size()];
+                std::lock_guard<std::mutex> lock(packer.contextMutex());
+                packer.immediateContext()->UpdateSubresource(
+                    source.Get(), 0, nullptr, f.data(), static_cast<UINT>(baseWidth * 4), 0);
+            }
+            std::vector<uint8_t> packed;
+            QVERIFY(packer.packScaledToNv12(source.Get(), baseWidth, baseHeight, baseWidth,
+                                            baseHeight, AlphaAssociation::Straight, packed));
+            versus::video::CapturedFrame frame;
+            frame.format = CapturedFrame::Format::NV12;
+            frame.width = wireWidth;
+            frame.height = wireHeight;
+            frame.stride = wireWidth;
+            frame.data = std::move(packed);
+            frame.timestamp = ts;
+            versus::video::EncodedPacket packet;
+            QVERIFY(hostEncoder.encodeWithSourceTimestamp(frame, packet, ts));
+            hostPackets.push_back(packet.data);
+        }
+    }
+
+    versus::video::VideoEncoder surfaceEncoder;
+    surfaceEncoder.adoptD3D11Device(packer.device());
+    if (!surfaceEncoder.initialize(config)) {
+        QSKIP("the in-process encoder did not initialise on the packer's device");
+    }
+    QVERIFY2(surfaceEncoder.acceptsPackedNv12Texture(wireWidth, wireHeight),
+             "the hand-off was not available on the surface encoder");
+
+    int compared = 0;
+    for (int i = 0; i < frames; ++i) {
+        const std::int64_t ts = 2000000 + static_cast<std::int64_t>(i) * 166667;
+        const std::vector<uint8_t> &fixture = fixtures[static_cast<std::size_t>(i) % fixtures.size()];
+        {
+            std::lock_guard<std::mutex> lock(packer.contextMutex());
+            packer.immediateContext()->UpdateSubresource(
+                source.Get(), 0, nullptr, fixture.data(), static_cast<UINT>(baseWidth * 4), 0);
+        }
+        QVERIFY2(surfaceEncoder.acceptsPackedNv12Texture(wireWidth, wireHeight),
+                 "the previous hand-off was not confirmed before the next frame");
+        QVERIFY(packer.packToPackedTexture(source.Get(), baseWidth, baseHeight, baseWidth, baseHeight,
+                                           AlphaAssociation::Straight));
+        versus::video::EncodedPacket packet;
+        QVERIFY2(surfaceEncoder.encodePackedTextureWithSourceTimestamp(
+                     packer.outputTexture(), wireWidth, wireHeight, ts, packet, ts),
+                 "a hand-off frame did not encode");
+
+        // AFTER the encode: the surface still holds the frame the transform was handed.
+        std::vector<uint8_t> kernel;
+        QVERIFY(versus::video::fuseToPackedNv12(fixture.data(), fixture.size(), baseWidth,
+                                                baseHeight, static_cast<std::size_t>(baseWidth) * 4u,
+                                                AlphaAssociation::Straight, kernel));
+        const std::vector<uint8_t> surface = packer.mapResourceForVerification();
+        QVERIFY2(!surface.empty(), "the handed-over surface could not be mapped");
+        QVERIFY2(surface == kernel,
+                 "the surface the transform read is not the CPU kernel's output for that frame");
+
+        QVERIFY2(i < static_cast<int>(hostPackets.size()), "missing reference packet");
+        QVERIFY2(packet.data == hostPackets[static_cast<std::size_t>(i)],
+                 "the surface transport produced different H.264 than the host-byte transport "
+                 "for the same frame: the transform did not read the same picture");
+        ++compared;
+    }
+    QCOMPARE(compared, frames);
+    QVERIFY(!surfaceEncoder.packedTextureHandoffUnconfirmed());
+    QCOMPARE(surfaceEncoder.packedTextureHandoffRefusals(), 0ull);
+    QCOMPARE(surfaceEncoder.packedTextureHandoffs(), static_cast<unsigned long long>(frames));
+}
+
 QTEST_MAIN(TestNv12Passthrough)
 #include "test_nv12_passthrough.moc"
+

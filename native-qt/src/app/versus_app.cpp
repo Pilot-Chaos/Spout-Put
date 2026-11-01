@@ -6759,13 +6759,15 @@ bool VersusApp::packAlphaFrameForHq(const video::CapturedFrame &frame) {
         outputBaseWidth != frame.width || outputBaseHeight != frame.height;
 
     // Whether this frame's packed output can go to the encoder as a TEXTURE rather
-    // than being read back to the host first. Asked of the encoder rather than
-    // assumed: the external FFmpeg child is fed on a pipe, and a software MFT
-    // converts on the CPU, so both genuinely need the bytes and both answer false.
-    // It is a capability, not a promise about this frame - a texture pack that
-    // fails falls back to the byte path below, and the caller reads
-    // `lastPackWroteTextureOnly()` to know which one produced the frame.
-    const bool textureHandoff = gpuPacker_.available() && videoEncoder_.acceptsPackedNv12Texture();
+    // than being read back to the host first. Asked of the encoder, with this
+    // frame's OWN wire geometry, rather than assumed: the external FFmpeg child is
+    // fed on a pipe and a software MFT converts on the CPU, so both answer false;
+    // a geometry the transform will not take answers false too, which keeps the
+    // refusal off the frame path; and while the transform still holds the sample of
+    // the previous hand-off it answers false as well, so the surface the packer
+    // would write is not one that sample still references.
+    const bool textureHandoff = gpuPacker_.available() &&
+        videoEncoder_.acceptsPackedNv12Texture(outputBaseWidth * 2, outputBaseHeight);
 
     // The frame's own NV12 size is the size the encoder will be handed, and the
     // declaration below is where it is written down, from these same two numbers.
@@ -6795,13 +6797,18 @@ bool VersusApp::packAlphaFrameForHq(const video::CapturedFrame &frame) {
                                                              outputBaseHeight,
                                                              association);
             if (!packedToTexture) {
-                spdlog::warn(
-                    "[AlphaPack] The zero-copy pack could not write the {}x{} texture-only frame "
-                    "configured {}x{}; falling back to the readback for this frame",
-                    frame.width,
-                    frame.height,
-                    outputBaseWidth,
-                    outputBaseHeight);
+                // Rate-limited like every other per-frame log in this path: a
+                // sustained refusal would otherwise write 60 warn lines a second.
+                static std::atomic<int> handoffPackFailureLog{0};
+                if (handoffPackFailureLog.fetch_add(1, std::memory_order_relaxed) % 100 == 0) {
+                    spdlog::warn(
+                        "[AlphaPack] The zero-copy pack could not write the {}x{} texture-only frame "
+                        "configured {}x{}; falling back to the readback for this frame",
+                        frame.width,
+                        frame.height,
+                        outputBaseWidth,
+                        outputBaseHeight);
+                }
             }
         }
         if (!packedToTexture) {
@@ -6937,17 +6944,35 @@ bool VersusApp::packAlphaFrameForHq(const video::CapturedFrame &frame) {
     // buffer from these two fields, so every such frame was refused far from here.
     //
     // The zero-copy hand-off has no buffer to declare, so the same invariant is
-    // asked of the packer's own byte count for this frame's output geometry - one
-    // check, whichever transport carried the frame.
+    // asked of the SURFACE the packer produced - its own description's extent, read
+    // from the resource, against the wire geometry this frame owes.
+    //
+    // Deliberately not `lastBytesOut() == packedNv12Bytes(these same two numbers)`:
+    // the packer computes that byte count FROM the geometry, so such a comparison
+    // could never fail and would read as a gate without being one. A resource whose
+    // extent disagrees with the geometry is a real refusal, and the encoder refuses
+    // it again on its own desc check - this one just says so next to the pack.
     if (packedToTexture) {
-        if (gpuPacker_.lastBytesOut() != video::packedNv12Bytes(outputBaseWidth, outputBaseHeight)) {
+        ID3D11Texture2D *surface = gpuPacker_.outputTexture();
+        D3D11_TEXTURE2D_DESC surfaceDesc{};
+        if (surface == nullptr) {
+            spdlog::error("[AlphaPack] The zero-copy pack reported a surface it did not produce; "
+                          "dropping the frame");
+            return false;
+        }
+        surface->GetDesc(&surfaceDesc);
+        const int wireWidth = outputBaseWidth * 2;
+        if (surfaceDesc.Format != DXGI_FORMAT_NV12 ||
+            surfaceDesc.Width != static_cast<UINT>(wireWidth) ||
+            surfaceDesc.Height != static_cast<UINT>(outputBaseHeight)) {
             spdlog::error(
-                "[AlphaPack] The zero-copy pack produced {} bytes for a {}x{} frame, which owes "
-                "{}; dropping the frame rather than handing the encoder a wrongly sized surface",
-                gpuPacker_.lastBytesOut(),
-                outputBaseWidth,
-                outputBaseHeight,
-                video::packedNv12Bytes(outputBaseWidth, outputBaseHeight));
+                "[AlphaPack] The zero-copy pack produced a {}x{} ({}) surface for a {}x{} frame; "
+                "dropping the frame rather than handing the encoder a wrongly sized surface",
+                surfaceDesc.Width,
+                surfaceDesc.Height,
+                static_cast<int>(surfaceDesc.Format),
+                wireWidth,
+                outputBaseHeight);
             return false;
         }
     } else if (!video::declarePackedFrameGeometry(packedFrame_, outputBaseWidth, outputBaseHeight)) {
@@ -7371,7 +7396,7 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
             ? alphaFrameAdmission.sourceTimestamp
             : frameOutputTimestamp;
         detail::FrameTrace::instance().record("submit", &frame, encoderSourceTimestamp);
-        const bool encodeOk = packedHandoff
+        bool encodeOk = packedHandoff
             ? videoEncoder_.encodePackedTextureWithSourceTimestamp(
                   gpuPacker_.outputTexture(),
                   primaryWireWidth,
@@ -7383,6 +7408,33 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
                   *hqInputFrame,
                   hqPacket,
                   encoderSourceTimestamp);
+        if (!encodeOk && packedHandoff) {
+            // The hand-off was refused after the pack (an allocation failure, a
+            // surface this transform will not take). The encoder latches that, so it
+            // answers acceptsPackedNv12Texture() false from now on; re-packing THIS
+            // frame therefore takes the host-byte path, and the frame is encoded
+            // instead of dropped. Failure path only - it costs a second pack once.
+            const video::EncodeFailureKind refusal = videoEncoder_.lastEncodeFailureKind();
+            if (refusal == video::EncodeFailureKind::InvalidInput ||
+                refusal == video::EncodeFailureKind::Unsupported ||
+                refusal == video::EncodeFailureKind::Backpressure) {
+                static std::atomic<int> handoffFallbackLog{0};
+                if (handoffFallbackLog.fetch_add(1, std::memory_order_relaxed) % 100 == 0) {
+                    spdlog::warn(
+                        "[VideoPath] The packed-texture hand-off was refused (kind={}); re-packing "
+                        "this frame to host bytes and encoding it once",
+                        static_cast<int>(refusal));
+                }
+                if (packAlphaFrameForHq(frame)) {
+                    packedHandoff = gpuPacker_.lastPackWroteTextureOnly();
+                    if (!packedHandoff) {
+                        hqInputFrame = &packedFrame_;
+                        encodeOk = videoEncoder_.encodeWithSourceTimestamp(
+                            *hqInputFrame, hqPacket, encoderSourceTimestamp);
+                    }
+                }
+            }
+        }
         // The external FFmpeg path may have parsed packets for earlier frames
         // while looking for this one's. Those are older by construction, so
         // they are dispatched first, in order, and the packet this call
@@ -11588,3 +11640,4 @@ void VersusApp::clearPeerSessions() {
 }
 
 }  // namespace versus::app
+

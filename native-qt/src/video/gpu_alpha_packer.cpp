@@ -402,15 +402,23 @@ bool GpuAlphaPacker::createDevice() {
         return false;
     }
     // This device is also handed to an in-process Media Foundation encoder for the
-    // zero-copy path, and that encoder submits on the same immediate context from
-    // its own worker thread while the capture thread still submits here. The mutex
-    // this class holds serialises only OUR submissions; D3D11's own multithread
-    // protection is what makes a shared immediate context safe for the encoder's.
-    // It is a no-op on the host-byte path, which submits from one thread.
-    Microsoft::WRL::ComPtr<ID3D10Multithread> multithread;
-    if (SUCCEEDED(device_.As(&multithread)) && multithread) {
-        multithread->SetMultithreadProtected(TRUE);
-    }
+    // zero-copy hand-off (VideoEncoder::adoptD3D11Device). What
+    // MFT_MESSAGE_SET_D3D_MANAGER then gives that transform is the DEVICE: it pulls
+    // the immediate context out of the manager under LockDevice, and that is why
+    // the encoder turns D3D11 multithread protection on at adoption - the lock
+    // serialises the MFT's own calls, not this class's or the capture thread's.
+    // That protection is deliberately NOT enabled here: it costs a lock on every
+    // immediate-context call for the whole process, and the host-byte path, which
+    // is every run without a hand-off, must not pay it.
+    //
+    // What the manager does NOT give is ordering between this class's dispatch and
+    // the transform's read of the surface: D3D11 orders commands within one context
+    // and the transform's copy is its own submission. That ordering is closed by
+    // the hand-off gate rather than by a per-frame fence - tests/test_nv12_passthrough.cpp
+    // encodes the same fixtures through the host path and through the surface path
+    // and requires bit-identical H.264 for every frame, so a read that overtook the
+    // dispatch fails the gate instead of shipping a torn frame. A fence would put a
+    // bounded wait on every frame to cover a hazard a gate can see for free.
     return true;
 }
 
@@ -699,14 +707,10 @@ bool GpuAlphaPacker::ensureOutputFor(int sourceWidth,
     }
     activeOutputSlot_ = 0;
 
-    D3D11_TEXTURE2D_DESC stagingDesc = outputDesc;
-    stagingDesc.Usage = D3D11_USAGE_STAGING;
-    stagingDesc.BindFlags = 0;
-    stagingDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-    if (failed(device_->CreateTexture2D(&stagingDesc, nullptr, stagingTexture_.GetAddressOf()),
-               "CreateTexture2D(staging)")) {
-        return false;
-    }
+    // stagingTexture_ is NOT created here: it is 6.2 MB of VRAM that only the two
+    // host-bytes readers need, and a pure zero-copy run never touches it. Both of
+    // them create it on first use (see readbackOutput), exactly as the LQ readback
+    // staging texture already does.
 
     sourceWidth_ = sourceWidth;
     sourceHeight_ = sourceHeight;
@@ -967,7 +971,42 @@ void GpuAlphaPacker::dispatchPacking(AlphaAssociation association, bool sampleSo
     context_->Dispatch(groupsX, groupsY, 1);
 }
 
+// The staging target the two host-bytes readers map. Created on first use and
+// never for a pure hand-off run, which is the whole point of it being here rather
+// than in ensureOutputFor: a zero-copy frame has no bytes to read.
+namespace {
+Microsoft::WRL::ComPtr<ID3D11Texture2D> createReadbackStaging(ID3D11Device *device,
+                                                              int width,
+                                                              int resourceHeight) {
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> staging;
+    if (device == nullptr || width <= 0 || resourceHeight <= 0) {
+        return staging;
+    }
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = static_cast<UINT>(width);
+    desc.Height = static_cast<UINT>(resourceHeight);
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    desc.Format = DXGI_FORMAT_NV12;
+    desc.SampleDesc.Count = 1;
+    desc.Usage = D3D11_USAGE_STAGING;
+    desc.BindFlags = 0;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    if (FAILED(device->CreateTexture2D(&desc, nullptr, staging.GetAddressOf()))) {
+        staging.Reset();
+    }
+    return staging;
+}
+}  // namespace
+
 bool GpuAlphaPacker::readbackOutput() {
+    if (!stagingTexture_) {
+        stagingTexture_ = createReadbackStaging(device_.Get(), outputWidth_, resourceHeight_);
+        if (!stagingTexture_) {
+            spdlog::warn("[GpuAlphaPacker] could not create the readback staging texture");
+            return false;
+        }
+    }
     context_->CopyResource(stagingTexture_.Get(), activeOutputTexture());
 
     D3D11_MAPPED_SUBRESOURCE mapped{};
@@ -1052,8 +1091,15 @@ bool GpuAlphaPacker::readbackOutput() {
 // this way.
 std::vector<uint8_t> GpuAlphaPacker::mapResourceForVerification() {
     std::vector<uint8_t> out;
-    if (!ready_ || !outputTexture_ || !stagingTexture_ || outputWidth_ <= 0) {
+    if (!ready_ || !outputTexture_ || outputWidth_ <= 0) {
         return out;
+    }
+    if (!stagingTexture_) {
+        stagingTexture_ = createReadbackStaging(device_.Get(), outputWidth_, resourceHeight_);
+        if (!stagingTexture_) {
+            spdlog::warn("[GpuAlphaPacker] could not create the verification staging texture");
+            return out;
+        }
     }
     // Same shared context as the pack: a verification copy must not interleave
     // with the capture thread's receive either.

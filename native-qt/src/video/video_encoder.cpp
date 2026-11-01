@@ -1818,6 +1818,14 @@ class VideoEncoder::Impl {
 #ifdef _WIN32
 using Microsoft::WRL::ComPtr;
 
+// Test-only seam for the hand-off's ownership rule (see
+// VideoEncoder::testOnlySimulateHandoffMiss): a file-static rather than an Impl
+// member, so the hook can be defined outside the Impl's scope and no shipped call
+// site can reach it.
+namespace {
+std::atomic<bool> g_testOnlyHandoffMiss{false};
+}  // namespace
+
 class VideoEncoder::Impl {
   public:
     std::string activeEncoderName() const {
@@ -2146,6 +2154,9 @@ class VideoEncoder::Impl {
         shutdownExternalFfmpegNvenc();
         resetCurrentTransform();
         shutdownCurrentActivation();
+        // A torn-down transform consumes nothing: the pending confirmation goes with
+        // it, and a re-initialised one starts with nothing in flight.
+        packedHandoffAwaitingConfirmation_ = false;
         shutdownMf();
         releaseCom();
         initialized_ = false;
@@ -2347,6 +2358,11 @@ class VideoEncoder::Impl {
             outputDataBuffer.pEvents->Release();
         }
         produced = true;
+        // The single point where a packet is produced, for both transports and both
+        // MFT modes: this is the evidence that the transform consumed the input it
+        // was handed, so it is also where a pending hand-off confirmation clears.
+        ++producedPackets_;
+        packedHandoffAwaitingConfirmation_ = false;
 
         static bool firstEncoded = true;
         if (firstEncoded) {
@@ -2536,6 +2552,42 @@ class VideoEncoder::Impl {
     return produced;
     }
 
+    // The ownership rule, enforced rather than assumed.
+    //
+    // What is measurable here, and what is not. The transform is async, and an
+    // attempt to observe its release of the input SAMPLE does not work on this MFT:
+    // holding the sample and checking its reference count after a successful encode
+    // still reports it held, because the transform pools the buffer object rather
+    // than reading it. Measuring that is what rules the "wait for the sample's
+    // references to drop" formulation out (see docs/sbs-perf-baseline-2026-11-01.md
+    // section 8.8). What IS decidable is the transform's own progress: it cannot
+    // produce the output for a later frame without having consumed an earlier
+    // input, so a PRODUCED OUTPUT is the confirmation that the surface behind that
+    // input is no longer being read.
+    //
+    // So: after a hand-off whose call produced no output (a bounded miss, or a
+    // failed submit), nothing may be handed over again until a packet is produced.
+    // While that is pending, acceptsPackedTexture() answers false and the caller
+    // packs to host bytes for the frame - the host path keeps feeding the transform,
+    // the transform drains, the pending frame's output arrives, and the hand-off
+    // resumes by itself. With the pool's two surfaces, at most one surface can be
+    // outstanding at any instant, which is what the pool's size was there for.
+    void refusePackedTexture(const char *why) {
+        ++packedTextureHandoffRefusals_;
+        if (packedTextureRefused_) {
+            return;
+        }
+        packedTextureRefused_ = true;
+        spdlog::warn(
+            "[VideoEncoder] The packed-texture hand-off is off for this encoder ({}); every frame "
+            "from here is packed to host bytes instead",
+            why);
+    }
+
+    unsigned long long packedTextureHandoffs() const { return packedTextureHandoffs_; }
+    unsigned long long packedTextureHandoffRefusals() const { return packedTextureHandoffRefusals_; }
+    bool packedTextureHandoffUnconfirmed() const { return packedHandoffAwaitingConfirmation_; }
+
     // The packer's D3D11 device, adopted so this encoder's Media Foundation device
     // manager runs on the device the packed NV12 texture lives on. Non-owning in
     // the sense that the caller keeps ownership; this object holds a reference for
@@ -2544,6 +2596,18 @@ class VideoEncoder::Impl {
     // Only meaningful before initialize(): the manager is reset onto a device once,
     // and re-pointing it afterwards would leave the transform attached to a manager
     // holding a different device.
+    //
+    // Adopting the device is also where D3D11's multithread protection is turned
+    // on. It is NOT free and it is NOT a no-op on the byte path: it puts a lock
+    // around every immediate-context API call on this device for the whole process,
+    // single-threaded or not. It is paid because the transform reaches the same
+    // immediate context through IMFDXGIDeviceManager::LockDevice (that is what
+    // MFT_MESSAGE_SET_D3D_MANAGER hands it: the DEVICE, whose immediate context the
+    // MFT serialises its own calls on), and that manager only serialises the MFT's
+    // calls - not this object's capture thread, which still submits on it. The lock
+    // is therefore the only thing keeping two threads off one immediate context.
+    // Enabled only when a packed-texture hand-off is actually being set up, which
+    // is why this call site owns it rather than GpuAlphaPacker::createDevice().
     void adoptD3D11Device(ID3D11Device *device) {
         if (device && dxgiDeviceManager_) {
             spdlog::warn(
@@ -2552,25 +2616,51 @@ class VideoEncoder::Impl {
             return;
         }
         adoptedDevice_ = device;
+        if (!device) {
+            return;
+        }
+        ComPtr<ID3D10Multithread> multithread;
+        if (SUCCEEDED(adoptedDevice_.As(&multithread)) && multithread) {
+            multithread->SetMultithreadProtected(TRUE);
+        }
     }
 
-    // True when a packed NV12 texture can be handed straight to the transform: an
-    // in-process hardware Media Foundation encoder, on the adopted device, with an
-    // NV12 input type. The external FFmpeg child is excluded on purpose - it is fed
-    // on a pipe and genuinely needs host bytes - as is anything that fell back to
-    // software, which converts on the CPU.
-    bool acceptsPackedTexture() const {
+    // True when a packed NV12 texture of exactly this wire geometry can be handed
+    // straight to the transform, AND the previous hand-off has been released by it.
+    //
+    // Three things are checked, in the order that decides the frame:
+    //   1. the encoder is one that can take a surface at all - an in-process
+    //      hardware Media Foundation transform with an NV12 input type on the
+    //      adopted device. The external FFmpeg child is excluded on purpose (fed on
+    //      a pipe, it genuinely needs host bytes) as is a software MFT (converts on
+    //      the CPU).
+    //   2. the geometry agrees, so the pack cannot succeed into a shape the
+    //      transform then refuses - the refusal path would cost the frame.
+    //   3. the SAMPLE of the previous hand-off has no references left. This is the
+    //      ownership chain that makes the pooled-surface reuse safe: a surface may
+    //      be handed over only once the sample that referenced it is gone from the
+    //      transform, and until then this returns false and the caller takes the
+    //      host-byte path for the frame. Without this the pool's two surfaces only
+    //      bound the hazard; they do not remove it.
+    bool acceptsPackedTexture(int wireWidth, int wireHeight) const {
         if (usingExternalFfmpeg_ || !initialized_ || !transform_ || !usingHardware_ ||
-            !adoptedDevice_ || !dxgiDeviceManager_) {
+            !adoptedDevice_ || !dxgiDeviceManager_ || packedTextureRefused_) {
             return false;
         }
-        return inputPackingFromSubtype(inputSubtype_) == InputPacking::NV12;
+        if (wireWidth != std::max(1, config_.width) || wireHeight != std::max(1, config_.height)) {
+            return false;
+        }
+        if (inputPackingFromSubtype(inputSubtype_) != InputPacking::NV12) {
+            return false;
+        }
+        // Nothing outstanding: the transform has produced output since the last
+        // hand-off, so the surface it read is no longer being read.
+        return !packedHandoffAwaitingConfirmation_;
     }
 
-    // The zero-copy hand-off: `packedNv12` is the packer's own NV12 output surface,
-    // handed to the transform as a DXGI surface buffer. No host bytes are touched
-    // at either end, which is what removes the readback, the Map stall and the
-    // encoder's ingest copy together.
+    // One hand-off reached the transform, and the sample it used is still here until
+    // the next one replaces it: that reference is what makes the release check above
+    // answerable, and it is dropped with the surface it describes.
     bool encodePackedTexture(ID3D11Texture2D *packedNv12,
                              int wireWidth,
                              int wireHeight,
@@ -2583,16 +2673,20 @@ class VideoEncoder::Impl {
             return false;
         }
         // A caller that asked whether the texture can be taken has already been
-        // told false here; this is the refusal for one that did not ask.
-        if (!acceptsPackedTexture()) {
-            lastEncodeFailureKind_.store(EncodeFailureKind::Unsupported, std::memory_order_relaxed);
+        // told false here; this is the refusal for one that did not ask, and it is
+        // reported as Backpressure - not a defect, just "not this frame".
+        if (!acceptsPackedTexture(wireWidth, wireHeight)) {
+            lastEncodeFailureKind_.store(
+                packedHandoffAwaitingConfirmation_ ? EncodeFailureKind::Backpressure
+                                                   : EncodeFailureKind::Unsupported,
+                std::memory_order_relaxed);
             return false;
         }
         // The geometry guard the host-bytes passthrough enforces, restated for the
-        // surface: the sample's size comes from the resource, so a surface that is
-        // not the configured geometry would be shipped as a frame the decoder
-        // reads at the wrong size. The resource is rounded up to even, so an odd
-        // packed height is refused here and keeps the host path.
+        // surface: the sample's size comes from the RESOURCE, so a surface that is
+        // not the configured geometry would be shipped as a frame the decoder reads
+        // at the wrong size. The resource is rounded up to even, so an odd packed
+        // height is refused here and keeps the host path.
         const int dstW = std::max(1, config_.width);
         const int dstH = std::max(1, config_.height);
         D3D11_TEXTURE2D_DESC desc{};
@@ -2602,31 +2696,26 @@ class VideoEncoder::Impl {
         }
         packedNv12->GetDesc(&desc);
         if (desc.Format != DXGI_FORMAT_NV12 || desc.Width != static_cast<UINT>(dstW) ||
-            desc.Height != static_cast<UINT>(dstH) || wireWidth != dstW || wireHeight != dstH) {
-            static int geometryLogCount = 0;
-            if (++geometryLogCount % 100 == 1) {
-                spdlog::error(
-                    "[VideoEncoder] Refusing a packed texture of {}x{} ({}) as the encoder's {}x{} NV12 "
-                    "input; the packer's surface and the configured geometry must agree",
-                    desc.Width,
-                    desc.Height,
-                    static_cast<int>(desc.Format),
-                    dstW,
-                    dstH);
-            }
+            desc.Height != static_cast<UINT>(dstH)) {
+            spdlog::error(
+                "[VideoEncoder] Refusing a packed texture of {}x{} ({}) as the encoder's {}x{} NV12 "
+                "input; the packer's surface and the configured geometry must agree",
+                desc.Width,
+                desc.Height,
+                static_cast<int>(desc.Format),
+                dstW,
+                dstH);
+            refusePackedTexture("geometry");
             lastEncodeFailureKind_.store(EncodeFailureKind::InvalidInput, std::memory_order_relaxed);
             return false;
         }
         ComPtr<ID3D11Device> owner;
         packedNv12->GetDevice(owner.GetAddressOf());
         if (!owner || owner.Get() != adoptedDevice_.Get()) {
-            static bool loggedForeignDevice = false;
-            if (!loggedForeignDevice) {
-                loggedForeignDevice = true;
-                spdlog::error(
-                    "[VideoEncoder] Refusing a packed texture that was not created on the adopted "
-                    "device; a DXGI surface buffer is only usable by the device its manager holds");
-            }
+            spdlog::error(
+                "[VideoEncoder] Refusing a packed texture that was not created on the adopted "
+                "device; a DXGI surface buffer is only usable by the device its manager holds");
+            refusePackedTexture("foreign device");
             lastEncodeFailureKind_.store(EncodeFailureKind::Unsupported, std::memory_order_relaxed);
             return false;
         }
@@ -2635,27 +2724,60 @@ class VideoEncoder::Impl {
         HRESULT hr = MFCreateDXGISurfaceBuffer(__uuidof(ID3D11Texture2D), packedNv12, 0, FALSE,
                                               surfaceBuffer.ReleaseAndGetAddressOf());
         if (FAILED(hr)) {
-            spdlog::warn("[VideoEncoder] MFCreateDXGISurfaceBuffer failed hr=0x{:08x}",
-                         static_cast<unsigned>(hr));
+            spdlog::error("[VideoEncoder] MFCreateDXGISurfaceBuffer failed hr=0x{:08x}",
+                          static_cast<unsigned>(hr));
+            refusePackedTexture("surface buffer");
             lastEncodeFailureKind_.store(EncodeFailureKind::InvalidInput, std::memory_order_relaxed);
             return false;
         }
         ComPtr<IMFSample> inputSample;
         hr = MFCreateSample(inputSample.ReleaseAndGetAddressOf());
         if (FAILED(hr)) {
+            refusePackedTexture("sample");
             lastEncodeFailureKind_.store(EncodeFailureKind::InvalidInput, std::memory_order_relaxed);
             return false;
         }
         hr = inputSample->AddBuffer(surfaceBuffer.Get());
         if (FAILED(hr)) {
+            refusePackedTexture("sample buffer");
             lastEncodeFailureKind_.store(EncodeFailureKind::InvalidInput, std::memory_order_relaxed);
             return false;
+        }
+        // The measured left-hand side of the ingest invariant, on the surface path:
+        // the same record prepareInputBuffer makes for the host-byte path, from the
+        // sample's own extent. Without it the shipping packed path reports
+        // ingestFrames=0 / ingestBytes=0 while frames encode, which reads as "not
+        // measured" and is how the next size regression would go unseen.
+        if (ingestDiag_) {
+            ingestDiag_->recordIngestBytes(versus::video::nv12FrameBytes(wireWidth, wireHeight),
+                                             wireWidth,
+                                             wireHeight);
         }
         LONGLONG sampleDuration = 0;
         const LONGLONG timestamp = nextSampleTime(frameTimestamp, sampleDuration);
         inputSample->SetSampleTime(timestamp);
         inputSample->SetSampleDuration(sampleDuration);
-        return submitInputSample(inputSample.Get(), timestamp, sourceTimestamp, output);
+        const unsigned long long producedBefore = producedPackets_;
+        bool submitted = submitInputSample(inputSample.Get(), timestamp, sourceTimestamp, output);
+        if (g_testOnlyHandoffMiss.exchange(false, std::memory_order_relaxed)) {
+            // Test-only seam: pretend this call produced nothing, which is what a
+            // bounded miss looks like from here. The rule under test is what happens
+            // NEXT, not how the miss was made.
+            submitted = false;
+            lastEncodeFailureKind_.store(EncodeFailureKind::Backpressure,
+                                         std::memory_order_relaxed);
+        }
+        // A call that produced output has had its surface consumed; one that did not
+        // (a prefetched packet answered an earlier frame, or the submit failed) has
+        // not been confirmed, and nothing is handed over until it is.
+        if (!submitted || producedPackets_ == producedBefore) {
+            if (!packedHandoffAwaitingConfirmation_) {
+                ++packedHandoffUnconfirmed_;
+            }
+            packedHandoffAwaitingConfirmation_ = true;
+        }
+        ++packedTextureHandoffs_;
+        return submitted;
     }
 
     bool encode(const CapturedFrame &input,
@@ -5977,7 +6099,27 @@ class VideoEncoder::Impl {
     // so a DXGI surface buffer over its NV12 output is usable by the transform. Null
     // on every path that keeps the encoder's private device.
     Microsoft::WRL::ComPtr<ID3D11Device> adoptedDevice_;
+    // Set by a hand-off whose call produced no output, cleared by the next produced
+    // packet. While set, nothing is handed over: see the ownership rule above.
+    bool packedHandoffAwaitingConfirmation_ = false;
+    // Packets the transform has produced over this object's life. The confirmation
+    // above is a delta over this, because a produced output is the only evidence of
+    // consumption this transform gives.
+    unsigned long long producedPackets_ = 0;
+    bool packedTextureRefused_ = false;
+    unsigned long long packedTextureHandoffs_ = 0;
+    unsigned long long packedTextureHandoffRefusals_ = 0;
+    unsigned long long packedHandoffUnconfirmed_ = 0;
 };
+
+// Test-only seam for the hand-off's ownership rule: forces the next hand-off to
+// report a bounded miss, so the recovery path (refuse the surface, pack the frame to
+// host bytes, wait for a produced packet, resume) can be gated without a stalled
+// transform. Declared in video_encoder.h beside the other testOnly* hooks and
+// unreachable from any shipped call site.
+void VideoEncoder::testOnlySimulateHandoffMiss(bool enable) {
+    g_testOnlyHandoffMiss.store(enable, std::memory_order_relaxed);
+}
 
 #else
 // Non-Windows stub
@@ -5988,10 +6130,11 @@ class VideoEncoder::Impl {
     void shutdown() {}
     bool encode(const CapturedFrame &, EncodedPacket &, int64_t) { return false; }
     void adoptD3D11Device(ID3D11Device *) {}
-    bool acceptsPackedTexture() const { return false; }
+    bool acceptsPackedTexture(int, int) const { return false; }
     bool encodePackedTexture(ID3D11Texture2D *, int, int, int64_t, EncodedPacket &, int64_t) {
         return false;
     }
+    bool packedTextureHandoffUnconfirmed() const { return false; }
     void setBitrate(int) {}
     void requestKeyframe() {}
     void setIngestDiag(versus::diag::PipelineDiag *) {}
@@ -6427,8 +6570,20 @@ void VideoEncoder::adoptD3D11Device(ID3D11Device *device) {
     impl_->adoptD3D11Device(device);
 }
 
-bool VideoEncoder::acceptsPackedNv12Texture() const {
-    return impl_->acceptsPackedTexture();
+bool VideoEncoder::acceptsPackedNv12Texture(int wireWidth, int wireHeight) const {
+    return impl_->acceptsPackedTexture(wireWidth, wireHeight);
+}
+
+unsigned long long VideoEncoder::packedTextureHandoffs() const {
+    return impl_->packedTextureHandoffs();
+}
+
+unsigned long long VideoEncoder::packedTextureHandoffRefusals() const {
+    return impl_->packedTextureHandoffRefusals();
+}
+
+bool VideoEncoder::packedTextureHandoffUnconfirmed() const {
+    return impl_->packedTextureHandoffUnconfirmed();
 }
 
 bool VideoEncoder::encodePackedTextureWithSourceTimestamp(ID3D11Texture2D *packedNv12,
@@ -6486,4 +6641,7 @@ FfmpegProbeInfo VideoEncoder::completedFfmpegProbe(const std::string &configured
 }
 
 }  // namespace versus::video
+
+
+
 

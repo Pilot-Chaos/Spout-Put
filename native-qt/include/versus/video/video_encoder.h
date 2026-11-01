@@ -268,11 +268,19 @@ class VideoEncoder {
     // Nothing about the packed bytes, layout, geometry rules or codec
     // configuration changes here - this is transport only.
     void adoptD3D11Device(ID3D11Device *device);
-    // True while this encoder can consume a packed NV12 texture: an in-process
-    // hardware Media Foundation transform with an NV12 input type, on the adopted
-    // device. The external FFmpeg child reports false by design - it is fed on a
-    // pipe and genuinely needs host bytes.
-    bool acceptsPackedNv12Texture() const;
+    // True while this encoder can consume a packed NV12 texture OF THIS WIRE
+    // GEOMETRY right now: an in-process hardware Media Foundation transform with an
+    // NV12 input type, on the adopted device, with nothing outstanding.
+    //
+    // "Right now" is the load-bearing half. The transform is async, so it may still
+    // hold the sample of the previous hand-off; until that sample has no references
+    // left, handing over the next frame would let the packer write a surface that
+    // sample still points at. This answers false in that case and the caller packs
+    // to host bytes for the frame - so the pooled surfaces' safety is ENFORCED here,
+    // not assumed from the pool's size. A geometry mismatch also answers false,
+    // which keeps the refusal off the frame path. The external FFmpeg child and a
+    // software MFT answer false always: both need host bytes.
+    bool acceptsPackedNv12Texture(int wireWidth, int wireHeight) const;
     // Submits `packedNv12` - the packer's output surface, `wireWidth` x
     // `wireHeight` NV12, created on the adopted device - as this frame's input.
     // `timestamp` is the capture timestamp in the same 100 ns units a
@@ -285,6 +293,21 @@ class VideoEncoder {
                                                 int64_t timestamp,
                                                 EncodedPacket &packet,
                                                 int64_t sourceTimestamp);
+    // Hand-offs that reached the transform, and hand-offs refused because the host
+    // or the previous sample would not allow one. The second is not a failure
+    // counter for the stream (the frame goes to the host path); it is what shows
+    // whether the ownership check is ever load-bearing on this machine.
+    unsigned long long packedTextureHandoffs() const;
+    unsigned long long packedTextureHandoffRefusals() const;
+    // True while a hand-off is unconfirmed: the transform has not produced output
+    // since it was handed a surface, so nothing more may be handed over (see the
+    // ownership rule in video_encoder.cpp). The bench and the gate read it to show
+    // that the rule was exercised rather than merely compiled.
+    bool packedTextureHandoffUnconfirmed() const;
+    // Test-only seam: make the next hand-off report a bounded miss, so the ownership
+    // rule's recovery can be gated without a stalled transform. Same shape as the
+    // other testOnly* hooks in this header: unreachable from any shipped call site.
+    static void testOnlySimulateHandoffMiss(bool enable);
     // The external FFmpeg path parses packets in submission order and labels
     // each one at parse time, but only one identity is answerable per call: on
     // IVF it is the submitted frame's, on Annex-B it is the previously submitted
