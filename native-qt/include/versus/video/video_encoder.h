@@ -287,6 +287,12 @@ class VideoEncoder {
     // which keeps the refusal off the frame path. The external FFmpeg child and a
     // software MFT answer false always: both need host bytes.
     bool acceptsPackedNv12Texture(int wireWidth, int wireHeight) const;
+    // True while this encoder's packed frames can use the surface hand-off at all:
+    // packed input was requested, the route is in-process, and the transform is
+    // capable (hardware, D3D11-aware, on the adopted device, NV12). Capability, not
+    // the transient ownership answer of acceptsPackedNv12Texture, so status/health
+    // readers do not flicker while a hand-off is unconfirmed.
+    bool zeroCopyActive() const;
     // Submits `packedNv12` - the packer's output surface, `wireWidth` x
     // `wireHeight` NV12, created on the adopted device - as this frame's input.
     // `timestamp` is the capture timestamp in the same 100 ns units a
@@ -323,6 +329,19 @@ class VideoEncoder {
     // where every stage is available. Unreachable from shipped call sites.
     static void testOnlyForceInProcessMfFailure(bool enable);
     static void testOnlyForceExternalVendorFailure(bool enable);
+    // Test-only: make the transform pretend MF_SA_D3D11_AWARE is absent, so the
+    // host-bytes diagnosis can be exercised on a host whose MFT advertises it.
+    static void testOnlyForceD3d11Unaware(bool enable);
+    // Test-only bridge to the pure diagnosis used for the zero-copy fallback
+    // reason. The boolean order mirrors accept's checks, first failure wins.
+    static std::string testOnlyPackedZeroCopyReason(bool externalChild,
+                                                    bool inProcessReady,
+                                                    bool hardware,
+                                                    bool aware,
+                                                    bool adoptedDevice,
+                                                    bool deviceManager,
+                                                    bool attachFailed,
+                                                    bool nv12Input);
     // The external FFmpeg path parses packets in submission order and labels
     // each one at parse time, but only one identity is answerable per call: on
     // IVF it is the submitted frame's, on Annex-B it is the previously submitted

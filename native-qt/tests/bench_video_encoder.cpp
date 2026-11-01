@@ -664,6 +664,8 @@ struct PackedArmResult {
     bool packerAvailable = false;
     bool initOk = false;
     std::string activeEncoder;
+    std::string fallbackReason;
+    bool zeroCopyActive = false;
     std::string activeInputFormat;
     bool hardwareActive = false;
     int framesAttempted = 0;
@@ -1038,6 +1040,8 @@ PackedArmResult runPackedArm(PackVariant variant,
     result.activeInputFormat = encoder.activeInputFormatName();
     result.hardwareActive = encoder.isHardwareEncoderActive();
     result.acceptsPackedTexture = encoder.acceptsPackedNv12Texture(config.width, config.height);
+    result.fallbackReason = encoder.encoderFallbackReason();
+    result.zeroCopyActive = encoder.zeroCopyActive();
     // The route that was actually taken, not the one requested: a child run gets
     // here with the flag off, and H.264 auto is in-process either way.
     const bool externalChildForLabel = result.activeEncoder.rfind("FFmpeg", 0) == 0;
@@ -1757,6 +1761,7 @@ int main(int argc, char **argv) {
     // of Native -> FFmpeg(vendor) -> FFmpeg(software) actually produced frames.
     bool forceMfFailure = false;
     bool forceChildVendorFailure = false;
+    bool forceUnaware = false;
     // Encoder-level quality harness (no packer, no transport): raw packed NV12
     // frames from a file, an elementary stream out.
     std::string encodeNv12Path;
@@ -1803,6 +1808,8 @@ int main(int argc, char **argv) {
             forceMfFailure = true;
         } else if (arg == "--force-child-vendor-failure") {
             forceChildVendorFailure = true;
+        } else if (arg == "--force-unaware") {
+            forceUnaware = true;
         } else if (arg.rfind("--pack=", 0) == 0) {
             packVariantFilter = lowerCopy(arg.substr(7));
         } else if (arg == "--alpha-mask") {
@@ -1845,6 +1852,9 @@ int main(int argc, char **argv) {
     }
     if (forceChildVendorFailure) {
         versus::video::VideoEncoder::testOnlyForceExternalVendorFailure(true);
+    }
+    if (forceUnaware) {
+        versus::video::VideoEncoder::testOnlyForceD3d11Unaware(true);
     }
 
     if (!encodeNv12Path.empty()) {
@@ -1966,7 +1976,9 @@ int main(int argc, char **argv) {
                       << "\"kernelBytesAtMismatch\":" << surface.kernelBytesAtMismatch << ","
                       << "\"surfaceHandoffs\":" << surface.packedTextureHandoffs << ","
                       << "\"surfaceHandoffRefusals\":" << surface.packedTextureHandoffRefusals << ","
-                      << "\"surfaceFallbackFrames\":" << surface.handoffFallbackFrames
+                      << "\"surfaceFallbackFrames\":" << surface.handoffFallbackFrames << ","
+                      << "\"fallbackReason\":\"" << surface.fallbackReason << "\","
+                      << "\"zeroCopyActive\":" << (surface.zeroCopyActive ? "true" : "false")
                       << "}" << std::endl;
             return gatePassed ? 0 : 1;
         }

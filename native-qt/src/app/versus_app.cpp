@@ -2216,6 +2216,7 @@ ConnectionHealth VersusApp::getConnectionHealth() const {
     health.requestedEncoder = videoState.requestedEncoderMode;
     health.encoderCategory = videoState.encoderCategory;
     health.encoderFallbackReason = videoState.encoderFallbackReason;
+    health.zeroCopyActive = videoState.zeroCopyActive;
     health.peerCount = metrics.peerCount;
     health.hqPeerCount = metrics.hqPeerCount;
     health.lqPeerCount = metrics.lqPeerCount;
@@ -2529,6 +2530,7 @@ std::string VersusApp::buildDiagnosticsJson() const {
         {"active_encoder", videoState.encoderName},
         {"active_encoder_category", videoState.encoderCategory},
         {"encoder_fallback_reason", videoState.encoderFallbackReason},
+        {"zero_copy_active", videoState.zeroCopyActive},
         {"encoder", videoState.encoderName},
         {"encoder_input_format", videoState.encoderInputFormat},
         {"hardware_encoder", videoState.hardwareEncoder},
@@ -9347,6 +9349,7 @@ VersusApp::VideoStateSnapshot VersusApp::buildVideoStateSnapshotLocked() const {
     snapshot.requestedEncoderMode = videoEncoder_.requestedEncoderMode();
     snapshot.encoderCategory = videoEncoder_.activeEncoderCategory();
     snapshot.encoderFallbackReason = videoEncoder_.encoderFallbackReason();
+    snapshot.zeroCopyActive = videoEncoder_.zeroCopyActive();
     snapshot.codecName = videoEncoder_.activeCodecName();
     snapshot.encoderInputFormat = videoEncoder_.activeInputFormatName();
     snapshot.hardwareEncoder = videoEncoder_.isHardwareEncoderActive();

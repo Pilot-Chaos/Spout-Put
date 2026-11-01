@@ -147,6 +147,7 @@ struct ConnectionHealth {
     std::string requestedEncoder;
     std::string encoderCategory;
     std::string encoderFallbackReason;
+    bool zeroCopyActive = false;
     double videoBitrateKbps = 0.0;
     double audioBitrateKbps = 0.0;
     double frameRate = 0.0;
@@ -383,6 +384,7 @@ class VersusApp {
         std::string requestedEncoderMode;
         std::string encoderCategory;
         std::string encoderFallbackReason;
+        bool zeroCopyActive = false;
         std::string codecName;
         std::string encoderInputFormat;
         bool hardwareEncoder = false;

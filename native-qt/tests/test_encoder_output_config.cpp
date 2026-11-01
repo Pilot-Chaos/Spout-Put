@@ -69,6 +69,7 @@ class TestEncoderOutputConfig : public QObject {
     void testInProcessMfPreferenceFollowsTheMeasuredCodecs();
     void testRoutePredicateFollowsTheMeasuredCodecs();
     void testNonH264KeyframeReader();
+    void testPackedZeroCopyReasonNamesTheFirstFailingCondition();
     void testMfInputPreferenceFollowsTheFrameFormatNotTheVendor();
     void testMfInputPreferenceKeepsTheVendorRuleForBgraFrames();
     void testMfInputPreferenceCallSiteReadsTheFrameFormat();
@@ -579,6 +580,42 @@ void TestEncoderOutputConfig::testWarmupProbeFrameIsGrayForTheAlphaTrack() {
                                                          /*externalInputIsGray=*/true);
     QCOMPARE(grayDespitePacking.format,
              static_cast<int>(versus::video::CapturedFrame::Format::Gray));
+}
+
+// The zero-copy fallback reason is a pure mapping; the encoder's own state only
+// feeds it. Each case is one of accept's checks, and the final two prove the FIRST
+// failing condition wins: a host that is both unaware and non-NV12 is diagnosed as
+// unaware (the actionable cause), not as an NV12 mismatch.
+void TestEncoderOutputConfig::testPackedZeroCopyReasonNamesTheFirstFailingCondition() {
+    using V = versus::video::VideoEncoder;
+    const auto reason = [](bool externalChild, bool inProcessReady, bool hardware, bool aware,
+                           bool adoptedDevice, bool deviceManager, bool attachFailed,
+                           bool nv12Input) {
+        return V::testOnlyPackedZeroCopyReason(externalChild, inProcessReady, hardware, aware,
+                                               adoptedDevice, deviceManager, attachFailed,
+                                               nv12Input);
+    };
+    QCOMPARE(reason(false, true, true, true, true, true, false, true), std::string());
+    QVERIFY(reason(true, true, true, true, true, true, false, true).find("FFmpeg child") !=
+            std::string::npos);
+    QVERIFY(reason(false, false, true, true, true, true, false, true).find("not initialised") !=
+            std::string::npos);
+    QVERIFY(reason(false, true, false, true, true, true, false, true).find("not a hardware") !=
+            std::string::npos);
+    QVERIFY(reason(false, true, true, false, true, true, false, true).find("D3D11 awareness") !=
+            std::string::npos);
+    QVERIFY(reason(false, true, true, true, false, true, false, true).find("no DXGI device") !=
+            std::string::npos);
+    QVERIFY(reason(false, true, true, true, true, false, false, true).find("device manager") !=
+            std::string::npos);
+    QVERIFY(reason(false, true, true, true, true, true, true, true).find("device manager") !=
+            std::string::npos);
+    QVERIFY(reason(false, true, true, true, true, true, false, false).find("not NV12") !=
+            std::string::npos);
+    QVERIFY(reason(false, true, true, false, false, false, true, false).find("D3D11 awareness") !=
+            std::string::npos);
+    QVERIFY(reason(true, false, false, false, false, false, true, false).find("FFmpeg child") !=
+            std::string::npos);
 }
 
 QTEST_MAIN(TestEncoderOutputConfig)

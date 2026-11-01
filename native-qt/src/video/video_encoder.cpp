@@ -1915,6 +1915,42 @@ std::atomic<bool> g_testOnlyHandoffMiss{false};
 std::atomic<bool> g_testOnlyHandoffPrefetchedPacket{false};
 std::atomic<bool> g_testOnlyForceInProcessMfFailure{false};
 std::atomic<bool> g_testOnlyForceExternalVendorFailure{false};
+std::atomic<bool> g_testOnlyForceD3d11Unaware{false};
+
+// Why a packed hand-off is impossible, in the same order accept checks, so the
+// reason names the FIRST failing condition rather than a later one. Empty means
+// possible. Pure so the mapping can be unit-tested without an encoder.
+std::string packedZeroCopyUnavailableReasonFor(bool externalChild,
+                                               bool inProcessReady,
+                                               bool hardware,
+                                               bool aware,
+                                               bool adoptedDevice,
+                                               bool deviceManager,
+                                               bool attachFailed,
+                                               bool nv12Input) {
+    if (externalChild) {
+        return "the FFmpeg child cannot take a DXGI surface";
+    }
+    if (!inProcessReady) {
+        return "the in-process transform is not initialised";
+    }
+    if (!hardware) {
+        return "encoder is not a hardware Media Foundation transform";
+    }
+    if (!aware) {
+        return "encoder did not advertise D3D11 awareness (MF_SA_D3D11_AWARE)";
+    }
+    if (!adoptedDevice) {
+        return "no DXGI device was adopted";
+    }
+    if (attachFailed || !deviceManager) {
+        return "DXGI device manager could not be attached";
+    }
+    if (!nv12Input) {
+        return "input type is not NV12";
+    }
+    return {};
+}
 }  // namespace
 
 // Which codecs need the external FFmpeg child. H.264 keeps its measured route:
@@ -2250,7 +2286,11 @@ class VideoEncoder::Impl {
                 // The MF path is no longer H.264-only: the codec decides the
                 // output type, so the reported codec must follow it.
                 activeCodec_.store(config_.codec, std::memory_order_relaxed);
-                if (config_.codec != VideoCodec::H264 && !d3d11Aware_) {
+                // Every codec can lose the measured zero-copy route, H.264
+                // included; this used to be logged only for non-H.264, which made
+                // the H.264 case silent. The public initialize() names the detailed
+                // reason in the status panel when packing is active.
+                if (!d3d11Aware_) {
                     spdlog::warn(
                         "[VideoEncoder] '{}' is not D3D11-aware; packed zero-copy is disabled for this stream",
                         activeEncoderName());
@@ -2895,6 +2935,13 @@ class VideoEncoder::Impl {
     // One hand-off reached the transform, and the sample it used is still here until
     // the next one replaces it: that reference is what makes the release check above
     // answerable, and it is dropped with the surface it describes.
+    std::string packedZeroCopyUnavailableReason() const {
+        return packedZeroCopyUnavailableReasonFor(
+            usingExternalFfmpeg_, initialized_ && transform_ != nullptr, usingHardware_,
+            d3d11Aware_, adoptedDevice_ != nullptr, dxgiDeviceManager_ != nullptr,
+            packedTextureRefused_,
+            inputPackingFromSubtype(inputSubtype_) == InputPacking::NV12);
+    }
     bool encodePackedTexture(ID3D11Texture2D *packedNv12,
                              int wireWidth,
                              int wireHeight,
@@ -5604,7 +5651,8 @@ class VideoEncoder::Impl {
             return;
         }
         UINT32 aware = 0;
-        d3d11Aware_ = SUCCEEDED(attrs->GetUINT32(MF_SA_D3D11_AWARE, &aware)) && aware != 0;
+        d3d11Aware_ = !g_testOnlyForceD3d11Unaware.load(std::memory_order_relaxed) &&
+                      SUCCEEDED(attrs->GetUINT32(MF_SA_D3D11_AWARE, &aware)) && aware != 0;
     }
 
     void attachDxgiDeviceManager() {
@@ -6427,6 +6475,23 @@ void VideoEncoder::testOnlyForceExternalVendorFailure(bool enable) {
     g_testOnlyForceExternalVendorFailure.store(enable, std::memory_order_relaxed);
 }
 
+void VideoEncoder::testOnlyForceD3d11Unaware(bool enable) {
+    g_testOnlyForceD3d11Unaware.store(enable, std::memory_order_relaxed);
+}
+
+std::string VideoEncoder::testOnlyPackedZeroCopyReason(bool externalChild,
+                                                       bool inProcessReady,
+                                                       bool hardware,
+                                                       bool aware,
+                                                       bool adoptedDevice,
+                                                       bool deviceManager,
+                                                       bool attachFailed,
+                                                       bool nv12Input) {
+    return packedZeroCopyUnavailableReasonFor(externalChild, inProcessReady, hardware, aware,
+                                              adoptedDevice, deviceManager, attachFailed,
+                                              nv12Input);
+}
+
 #else
 // Non-Windows stub
 class VideoEncoder::Impl {
@@ -6437,6 +6502,9 @@ class VideoEncoder::Impl {
     bool encode(const CapturedFrame &, EncodedPacket &, int64_t) { return false; }
     void adoptD3D11Device(ID3D11Device *) {}
     bool acceptsPackedTexture(int, int) const { return false; }
+    std::string packedZeroCopyUnavailableReason() const {
+        return "the in-process transform is not initialised";
+    }
     bool encodePackedTexture(ID3D11Texture2D *, int, int, int64_t, EncodedPacket &, int64_t) {
         return false;
     }
@@ -6742,6 +6810,18 @@ bool VideoEncoder::initialize(const EncoderConfig &config, const CapturedFrame *
                  ? " encoder unavailable; using the FFmpeg hardware child."
                  : " encoder unavailable; using the FFmpeg software encoder - frame rate may be reduced.");
     }
+    // The surface hand-off is capability, not route: an in-process MFT that cannot
+    // take a DXGI surface still encodes (from host bytes), so this is a warning the
+    // operator must see rather than a route change. The reason names the first
+    // failing condition; the pack-gate stays the enforcement.
+    if (initialized_ && config_.prefersNv12Frames &&
+        impl_->activeEncoderName().rfind("FFmpeg", 0) != 0) {
+        const std::string unavailable = impl_->packedZeroCopyUnavailableReason();
+        if (!unavailable.empty()) {
+            fallbackReason_ = "Zero-copy packed hand-off unavailable (" + unavailable +
+                              "); packed frames use host copies.";
+        }
+    }
     protectedPacketContractHealthy_.store(
         initialized_ && config_.requireEveryFrameKeyframe &&
             impl_->activeCodec() == VideoCodec::VP9 &&
@@ -6895,6 +6975,12 @@ void VideoEncoder::adoptD3D11Device(ID3D11Device *device) {
 
 bool VideoEncoder::acceptsPackedNv12Texture(int wireWidth, int wireHeight) const {
     return impl_->acceptsPackedTexture(wireWidth, wireHeight);
+}
+
+bool VideoEncoder::zeroCopyActive() const {
+    return initialized_ && config_.prefersNv12Frames &&
+           impl_->activeEncoderName().rfind("FFmpeg", 0) != 0 &&
+           impl_->packedZeroCopyUnavailableReason().empty();
 }
 
 unsigned long long VideoEncoder::packedTextureHandoffs() const {
