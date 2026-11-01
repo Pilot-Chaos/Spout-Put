@@ -587,18 +587,25 @@ std::size_t steadyStateRss(const std::vector<std::size_t> &samples) {
     return kept[kept.size() / 2];
 }
 
-enum class PackVariant { GpuBytes, GpuTexture, Cpu };
+enum class PackVariant { GpuBytes, GpuTexture, GpuTextureZeroCopy, Cpu };
 
 const char *packVariantName(PackVariant variant) {
     switch (variant) {
         case PackVariant::GpuTexture:
             return "gpu-texture";
+        case PackVariant::GpuTextureZeroCopy:
+            return "texture-zerocopy";
         case PackVariant::Cpu:
             return "cpu";
         case PackVariant::GpuBytes:
         default:
             return "gpu-bytes";
     }
+}
+
+bool isGpuPackVariant(PackVariant variant) {
+    return variant == PackVariant::GpuBytes || variant == PackVariant::GpuTexture ||
+           variant == PackVariant::GpuTextureZeroCopy;
 }
 
 // The app's capture delivers a frame whose alpha the packed path divides by or
@@ -697,6 +704,17 @@ struct PackedArmResult {
     // This process's own ffmpeg.exe children's CPU, in CPU-ms per frame, measured
     // over the run. Zero for the in-process arms, which have no child.
     double ffmpegChildCpuMsPerFrame = 0.0;
+    // The zero-copy arm: whether the encoder took the packed texture (rather than
+    // refusing it and leaving the arm's frames unencoded) and whether the surface
+    // the encoder read was byte-identical to the CPU kernel's output. The second is
+    // the gate that proves the hand-off moved the RIGHT surface: an encoded byte
+    // count alone cannot tell a texture the encoder read from one it ignored.
+    bool zeroCopy = false;
+    bool acceptsPackedTexture = false;
+    bool surfaceMatchesKernel = false;
+    int surfaceMismatchBytes = -1;
+    int packedTextureWidth = 0;
+    int packedTextureHeight = 0;
     std::size_t peakRssBytes = 0;
     std::size_t steadyRssBytes = 0;
     double rssGrowthBytesPerMinute = 0.0;
@@ -819,6 +837,12 @@ void printPackedResult(const PackedArmResult &r) {
         std::cout << r.rssSamples[i];
     }
     std::cout << "],"
+              << "\"zeroCopy\":" << (r.zeroCopy ? "true" : "false") << ","
+              << "\"acceptsPackedTexture\":" << (r.acceptsPackedTexture ? "true" : "false") << ","
+              << "\"surfaceMatchesKernel\":" << (r.surfaceMatchesKernel ? "true" : "false") << ","
+              << "\"surfaceMismatchBytes\":" << r.surfaceMismatchBytes << ","
+              << "\"packedTextureWidth\":" << r.packedTextureWidth << ","
+              << "\"packedTextureHeight\":" << r.packedTextureHeight << ","
               << "\"elapsedSeconds\":" << std::fixed << std::setprecision(2) << r.elapsedSeconds << ","
               << "\"encodedFps\":" << std::fixed << std::setprecision(2) << encodedFps << ","
               << "\"encodedKbps\":" << std::fixed << std::setprecision(1) << encodedKbps
@@ -896,18 +920,18 @@ PackedArmResult runPackedArm(PackVariant variant,
 
     GpuAlphaPacker packer;
     result.packerAvailable = packer.available();
-    if ((variant == PackVariant::GpuBytes || variant == PackVariant::GpuTexture) &&
-        !packer.available()) {
+    if (isGpuPackVariant(variant) && !packer.available()) {
         std::cerr << "# no D3D11 device: the " << result.packVariant << " arm cannot run" << std::endl;
         return result;
     }
+    result.zeroCopy = variant == PackVariant::GpuTextureZeroCopy;
 
     // The Spout texture route, modelled: the fixture is uploaded ONCE into a
     // BGRA texture on the packer's own device, and every frame's pack samples it
     // where it lies, exactly as packScaledToNv12(texture,...) does for the
     // receiver-owned frame the Spout path hands it.
     Microsoft::WRL::ComPtr<ID3D11Texture2D> sourceTexture;
-    if (variant == PackVariant::GpuTexture) {
+    if (variant == PackVariant::GpuTexture || variant == PackVariant::GpuTextureZeroCopy) {
         D3D11_TEXTURE2D_DESC desc{};
         desc.Width = static_cast<UINT>(baseWidth);
         desc.Height = static_cast<UINT>(baseHeight);
@@ -955,6 +979,12 @@ PackedArmResult runPackedArm(PackVariant variant,
     result.packedBytes = versus::video::nv12FrameBytes(config.width, config.height);
 
     versus::video::VideoEncoder encoder;
+    // The zero-copy arm runs the encoder on the PACKER's device: a DXGI surface
+    // buffer is only usable by the device its manager holds, so this is the
+    // precondition of the hand-off and nothing else about the encoder changes.
+    if (result.zeroCopy) {
+        encoder.adoptD3D11Device(packer.device());
+    }
     if (!encoder.initialize(config)) {
         std::cerr << "# encoder did not initialise for " << result.arm << std::endl;
         return result;
@@ -963,6 +993,7 @@ PackedArmResult runPackedArm(PackVariant variant,
     result.activeEncoder = encoder.activeEncoderName();
     result.activeInputFormat = encoder.activeInputFormatName();
     result.hardwareActive = encoder.isHardwareEncoderActive();
+    result.acceptsPackedTexture = encoder.acceptsPackedNv12Texture();
 
     // The frame the encoder is handed, reused every frame exactly as
     // packedFrame_ is in the app: a per-frame allocation here would be this
@@ -988,6 +1019,14 @@ PackedArmResult runPackedArm(PackVariant variant,
         case PackVariant::GpuTexture:
             result.derivedHostCopyCountPerFrame = 5;
             result.derivedHostCopyBytesPerFrame = result.packedBytes * 5u;
+            break;
+        case PackVariant::GpuTextureZeroCopy:
+            // The whole point: the readback's map copy, the two packer-side
+            // assignments and the encoder's ingest copy are all gone, because the
+            // surface never leaves the GPU. The external-FFmpeg ingest is the one
+            // host copy this design still has and this arm does not run it.
+            result.derivedHostCopyCountPerFrame = 0;
+            result.derivedHostCopyBytesPerFrame = 0;
             break;
         case PackVariant::Cpu:
         default:
@@ -1055,6 +1094,16 @@ PackedArmResult runPackedArm(PackVariant variant,
                                                  AlphaAssociation::Straight,
                                                  packedFrame.data);
                 break;
+            case PackVariant::GpuTextureZeroCopy:
+                // The same pack, stopping at the surface: no readback, no host
+                // bytes, and the encoder is handed the texture below.
+                packed = packer.packToPackedTexture(sourceTexture.Get(),
+                                                    baseWidth,
+                                                    baseHeight,
+                                                    baseWidth,
+                                                    baseHeight,
+                                                    AlphaAssociation::Straight);
+                break;
             case PackVariant::Cpu:
             default:
                 packed = versus::video::fuseToPackedNv12(frame.data.data(),
@@ -1074,7 +1123,7 @@ PackedArmResult runPackedArm(PackVariant variant,
         }
         result.packOkFrames++;
 
-        if (variant == PackVariant::GpuBytes || variant == PackVariant::GpuTexture) {
+        if (isGpuPackVariant(variant)) {
             const double uploadUs = static_cast<double>(packer.lastUploadUs());
             const double readbackUs = static_cast<double>(packer.lastReadbackUs());
             const bool dispatchMeasured = packer.lastDispatchWasMeasured();
@@ -1091,6 +1140,63 @@ PackedArmResult runPackedArm(PackVariant variant,
             // packPixels after it. See packerResidualUs' comment.
             result.packerResidualUs.push_back(packTotal - uploadUs - readbackUs -
                                               (dispatchMeasured ? dispatchUs : 0.0));
+        }
+
+        if (variant == PackVariant::GpuTextureZeroCopy) {
+            // The surface the encoder is about to take, mapped and compared against
+            // the CPU kernel's own output for THIS frame's fixture, once per run.
+            // Encoding proves the transform accepted a sample; only this proves it
+            // was handed the right pixels - a compensating pair of errors inside the
+            // packer would encode a wrong picture with no error anywhere.
+            if (i == 0) {
+                result.packedTextureWidth = config.width;
+                result.packedTextureHeight = config.height;
+                const std::vector<std::uint8_t> surface = packer.mapResourceForVerification();
+                std::vector<std::uint8_t> fromKernel;
+                const bool kernelOk = versus::video::fuseToPackedNv12(
+                    frame.data.data(), frame.data.size(), frame.width, frame.height,
+                    static_cast<std::size_t>(frame.stride), AlphaAssociation::Straight, fromKernel);
+                int mismatches = (-1);
+                if (kernelOk && surface.size() == fromKernel.size()) {
+                    mismatches = 0;
+                    for (std::size_t b = 0; b < surface.size(); ++b) {
+                        if (surface[b] != fromKernel[b]) {
+                            mismatches = static_cast<int>(b);
+                            break;
+                        }
+                    }
+                }
+                result.surfaceMismatchBytes = mismatches;
+                result.surfaceMatchesKernel = kernelOk && mismatches == 0;
+                // The packer's own byte accounting must still describe the frame
+                // the encoder's wire geometry owes it.
+                if (packer.lastBytesOut() != result.packedBytes) {
+                    std::cerr << "# packed texture byte count " << packer.lastBytesOut()
+                              << " disagrees with the wire geometry's " << result.packedBytes
+                              << std::endl;
+                }
+            }
+            versus::video::EncodedPacket packet;
+            const double encodeStart = steadyNowUs();
+            const bool encoded = encoder.encodePackedTextureWithSourceTimestamp(
+                packer.outputTexture(),
+                config.width,
+                config.height,
+                frame.timestamp,
+                packet,
+                frame.timestamp);
+            const double encodeUs = steadyNowUs() - encodeStart;
+            result.encodeUs.push_back(encodeUs);
+            if (encoded) {
+                result.encodeOkFrames++;
+                result.encodedBytes += packet.data.size();
+            }
+            result.frameWallUs.push_back(steadyNowUs() - frameWallStart);
+            nextFrameTime += std::chrono::duration_cast<Clock::duration>(frameInterval);
+            if (paced) {
+                std::this_thread::sleep_until(nextFrameTime);
+            }
+            continue;
         }
 
         // The app's own declaration, called at the same point in the sequence.
@@ -1273,7 +1379,7 @@ int main(int argc, char **argv) {
                   << " frames=" << frameCount
                   << " bitrateKbps=" << bitrateKbps
                   << " codec=" << codecName(codec)
-                  << " pack=" << (packVariantFilter.empty() ? "gpu-bytes,gpu-texture,cpu"
+                  << " pack=" << (packVariantFilter.empty() ? "gpu-bytes,gpu-texture,texture-zerocopy,cpu"
                                                             : packVariantFilter)
                   << " paced=" << (paced ? 1 : 0)
                   << std::endl;
@@ -1288,6 +1394,7 @@ int main(int argc, char **argv) {
         const std::vector<PackVariant> variants = {
             PackVariant::GpuBytes,
             PackVariant::GpuTexture,
+            PackVariant::GpuTextureZeroCopy,
             PackVariant::Cpu,
         };
         int armsRun = 0;
@@ -1364,3 +1471,4 @@ int main(int argc, char **argv) {
 
     return livePtsFailure ? 3 : 0;
 }
+

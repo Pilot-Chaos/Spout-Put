@@ -13,6 +13,13 @@
 
 #include "versus/video/sbs_alpha_pack.h"
 
+// The D3D11 types the packed-texture hand-off names. Declared rather than
+// included: this header is on the include path of every test binary and has no
+// business pulling d3d11.h in, and the zero-copy entry points only ever take
+// pointers.
+struct ID3D11Device;
+struct ID3D11Texture2D;
+
 namespace versus::diag {
 class PipelineDiag;
 }
@@ -242,6 +249,42 @@ class VideoEncoder {
     bool encodeWithSourceTimestamp(const CapturedFrame &frame,
                                    EncodedPacket &packet,
                                    int64_t sourceTimestamp);
+
+    // ---- Zero-copy packed-texture hand-off ----
+    //
+    // The packed 2W x H NV12 frame normally reaches the encoder as host bytes: the
+    // packer maps the surface back to the CPU and this class copies those bytes
+    // into an MF memory buffer, two host copies of 6.2 MB per 1080p frame with a
+    // ~1.9 ms blocking Map in front of them. An in-process hardware Media
+    // Foundation encoder can instead take the packer's surface directly as a DXGI
+    // surface buffer, and these three calls are that path: adopt the device the
+    // surface lives on, ask whether it can be taken, hand it over.
+    //
+    // `device` is the GPU packer's device (GpuAlphaPacker::device()) and must be
+    // given before initialize(): the DXGI device manager is reset onto a device
+    // once, at initialisation. It is not owned; the caller keeps it alive for the
+    // encoder's lifetime.
+    //
+    // Nothing about the packed bytes, layout, geometry rules or codec
+    // configuration changes here - this is transport only.
+    void adoptD3D11Device(ID3D11Device *device);
+    // True while this encoder can consume a packed NV12 texture: an in-process
+    // hardware Media Foundation transform with an NV12 input type, on the adopted
+    // device. The external FFmpeg child reports false by design - it is fed on a
+    // pipe and genuinely needs host bytes.
+    bool acceptsPackedNv12Texture() const;
+    // Submits `packedNv12` - the packer's output surface, `wireWidth` x
+    // `wireHeight` NV12, created on the adopted device - as this frame's input.
+    // `timestamp` is the capture timestamp in the same 100 ns units a
+    // CapturedFrame carries (zero means "none"). Returns false without submitting
+    // when the texture cannot be taken, in which case the caller must fall back to
+    // encodeWithSourceTimestamp with host bytes.
+    bool encodePackedTextureWithSourceTimestamp(ID3D11Texture2D *packedNv12,
+                                                int wireWidth,
+                                                int wireHeight,
+                                                int64_t timestamp,
+                                                EncodedPacket &packet,
+                                                int64_t sourceTimestamp);
     // The external FFmpeg path parses packets in submission order and labels
     // each one at parse time, but only one identity is answerable per call: on
     // IVF it is the submitted frame's, on Annex-B it is the previously submitted

@@ -197,6 +197,7 @@ class TestGpuAlphaPacker : public QObject {
     void testRefusesUnreadableFrameWithoutTouchingOutput();
     void testGpuTimingsAreMeasured();
     void testAcceptsOnlyBgraSourceTextures();
+    void testPackedTextureHandoffMatchesKernelAndAlternates();
 };
 
 void TestGpuAlphaPacker::testUnavailablePackerReturnsFalse() {
@@ -1236,6 +1237,117 @@ void TestGpuAlphaPacker::testAcceptsOnlyBgraSourceTextures() {
     QVERIFY(!GpuAlphaPacker::acceptsSourceTextureFormat(DXGI_FORMAT_R8G8B8A8_UNORM));
     QVERIFY(!GpuAlphaPacker::acceptsSourceTextureFormat(DXGI_FORMAT_R10G10B10A2_UNORM));
     QVERIFY(!GpuAlphaPacker::acceptsSourceTextureFormat(DXGI_FORMAT_UNKNOWN));
+}
+
+// The zero-copy hand-off's own gate: packToPackedTexture stops at the output
+// texture, so there are no host bytes to compare. What is compared instead is the
+// SURFACE, mapped through the packer's independent verification addressing and
+// held to the same CPU kernel every other gate uses - which is the only thing that
+// can show the encoder was handed the right picture rather than merely a picture.
+//
+// The pooled pair is checked too, and not for tidiness: two outputs exist because
+// the encoder may still be reading the surface it was handed, so consecutive
+// hand-offs MUST be different resources. A single reused resource passes the
+// byte comparison on a quiet host and tears the picture under load.
+//
+// Fails if: the texture-only pack skips a stage the host-byte pack runs (the clear
+// fill, the axis maps, the dispatch); the shallow-copy of the surface is stale;
+// the pooled slot does not alternate; or lastBytesOut() stops describing the
+// frame's own extent.
+void TestGpuAlphaPacker::testPackedTextureHandoffMatchesKernelAndAlternates() {
+    GpuAlphaPacker p;
+    if (!p.available()) {
+        QSKIP("no D3D11 device on this host");
+    }
+
+    struct Case {
+        int width;
+        int height;
+        int dstBaseWidth;
+        int dstBaseHeight;
+        AlphaAssociation association;
+    };
+    // The identity geometry - which is what the shipped packed path runs, the
+    // capture geometry being the encoder's - at an even and then an ODD height. The
+    // odd case is the one where the resource is taller than the frame, so the
+    // hand-off's byte count has to still be the FRAME's. The scale path is the same
+    // dispatch with a different axis map and is already held byte for byte through
+    // the host-bytes overloads; it is not re-derived here.
+    const Case cases[] = {
+        {64, 36, 0, 0, AlphaAssociation::Straight},
+        {65, 37, 0, 0, AlphaAssociation::Straight},
+    };
+
+    const ID3D11Texture2D *previousSurface = nullptr;
+    int handoffs = 0;
+    for (const Case &c : cases) {
+        const std::vector<uint8_t> bgra = makeAlphaTestPattern(c.width, c.height);
+        QVERIFY(p.packToPackedTexture(frameOf(bgra, c.width, c.height, c.width * 4),
+                                      c.dstBaseWidth,
+                                      c.dstBaseHeight,
+                                      c.association));
+
+        std::vector<uint8_t> fromKernel;
+        QVERIFY(versus::video::fuseToPackedNv12(bgra.data(), bgra.size(), c.width, c.height,
+                                               static_cast<std::size_t>(c.width) * 4u,
+                                               c.association, fromKernel));
+
+        QVERIFY2(p.lastPackWroteTextureOnly(),
+                 "a texture-only pack must say so: the caller decides whether to hand a surface "
+                 "or bytes over on that answer");
+        QVERIFY2(p.outputTexture() != nullptr, "the hand-off produced no surface");
+        Microsoft::WRL::ComPtr<ID3D11Device> owner;
+        p.outputTexture()->GetDevice(owner.GetAddressOf());
+        QVERIFY2(owner.Get() == p.device(),
+                 "the surface handed over belongs to a different device than the one this packer "
+                 "exposes, so an encoder could not take it");
+
+        const std::vector<uint8_t> surface = p.mapResourceForVerification();
+        QVERIFY2(!surface.empty(), "the hand-off's surface could not be mapped for verification");
+        // The packed frame is the OUTPUT base geometry DOUBLED in width, so its byte
+        // count is the wire geometry's, not the base's. The MAPPED extent and the
+        // reported byte count are two different numbers for an odd packed height:
+        // the resource carries one extra luma row and one extra chroma row, the map
+        // drops them, and `lastBytesOut()` stays the frame's own packedNv12Bytes -
+        // which is the number the ingest path is held to.
+        const int baseW = c.dstBaseWidth > 0 ? c.dstBaseWidth : c.width;
+        const int baseH = c.dstBaseHeight > 0 ? c.dstBaseHeight : c.height;
+        const std::size_t wireWidth = static_cast<std::size_t>(baseW) * 2u;
+        const std::size_t mappedBytes =
+            (static_cast<std::size_t>(baseH) + static_cast<std::size_t>(baseH / 2)) * wireWidth;
+        QVERIFY2(surface.size() == mappedBytes,
+                 "the mapped surface is not the packed frame's extent");
+        QVERIFY2(p.lastBytesOut() == versus::video::packedNv12Bytes(baseW, baseH),
+                 "the hand-off's byte count is not packedNv12Bytes for this base geometry");
+        // The kernel's own output carries the odd-height tail that the resource's
+        // rounded-up height leaves outside the frame, so the comparison is over the
+        // mapped extent - the same extent the existing resource gate walks.
+        const std::vector<uint8_t> kernelExtent(fromKernel.begin(),
+                                               fromKernel.begin() +
+                                                   static_cast<std::ptrdiff_t>(mappedBytes));
+        QVERIFY2(surface == kernelExtent,
+                 describeMismatch(surface, kernelExtent, baseW, baseH, c.association).c_str());
+
+        // Alternation: every hand-off after the first must be a different resource
+        // from the one before it.
+        if (previousSurface != nullptr) {
+            QVERIFY2(p.outputTexture() != previousSurface,
+                     "two consecutive hand-offs named the same pooled surface, which is the "
+                     "encoder-still-reading-it hazard the pool exists to remove");
+        }
+        previousSurface = p.outputTexture();
+        ++handoffs;
+    }
+    QCOMPARE(handoffs, 2);
+
+    // And the host-bytes pack still reports itself as one, on the same packer: the
+    // flag is a statement about the last pack, not about the mode the packer is in.
+    const std::vector<uint8_t> bgra = makeAlphaTestPattern(64, 36);
+    std::vector<uint8_t> bytes;
+    QVERIFY(p.packToNv12(frameOf(bgra, 64, 36, 64 * 4), AlphaAssociation::Straight, bytes));
+    QVERIFY2(!p.lastPackWroteTextureOnly(),
+             "a host-bytes pack reported itself as a texture-only hand-off");
+    QVERIFY2(!bytes.empty(), "the host-bytes pack produced no bytes");
 }
 
 QTEST_MAIN(TestGpuAlphaPacker)

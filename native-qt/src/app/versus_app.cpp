@@ -1098,6 +1098,12 @@ bool VersusApp::startCapture(VideoSourceMode mode, const std::string &sourceId) 
         // line, so the measured bytes the encoder is handed appear beside the
         // wire geometry's prediction in the same 5s window.
         videoEncoder_.setPipelineDiag(&pipelineDiag_);
+        // The packed texture hand-off runs the in-process encoder on the GPU
+        // packer's device, because a DXGI surface buffer is only usable by the
+        // device its manager holds. Given once here and kept by the encoder across
+        // every re-initialisation it performs itself; anything that ends up on the
+        // external FFmpeg child or in software ignores it and takes host bytes.
+        videoEncoder_.adoptD3D11Device(gpuPacker_.available() ? gpuPacker_.device() : nullptr);
         if (!videoEncoder_.initialize(primaryConfig)) {
             const std::string requestedEncoder = videoEncoder_.requestedEncoderMode();
             const std::string encoderError =
@@ -6748,6 +6754,15 @@ bool VersusApp::packAlphaFrameForHq(const video::CapturedFrame &frame) {
     const bool needsScale =
         outputBaseWidth != frame.width || outputBaseHeight != frame.height;
 
+    // Whether this frame's packed output can go to the encoder as a TEXTURE rather
+    // than being read back to the host first. Asked of the encoder rather than
+    // assumed: the external FFmpeg child is fed on a pipe, and a software MFT
+    // converts on the CPU, so both genuinely need the bytes and both answer false.
+    // It is a capability, not a promise about this frame - a texture pack that
+    // fails falls back to the byte path below, and the caller reads
+    // `lastPackWroteTextureOnly()` to know which one produced the frame.
+    const bool textureHandoff = gpuPacker_.available() && videoEncoder_.acceptsPackedNv12Texture();
+
     // The frame's own NV12 size is the size the encoder will be handed, and the
     // declaration below is where it is written down, from these same two numbers.
 
@@ -6755,6 +6770,9 @@ bool VersusApp::packAlphaFrameForHq(const video::CapturedFrame &frame) {
     // only after every stage succeeded, so a failed GPU pack leaves the buffer
     // untouched and the fallback below fills it from scratch.
     bool packed = false;
+    // True when this frame was packed into the packer's texture and the encoder is
+    // to be handed that surface, with no host bytes at either end.
+    bool packedToTexture = false;
     if (frame.texture && frame.data.empty()) {
         // The texture route: the sender's pixels are already on this device, so
         // the fused scale pack reads them through a view and there is no upload
@@ -6765,15 +6783,34 @@ bool VersusApp::packAlphaFrameForHq(const video::CapturedFrame &frame) {
         //
         // No CPU fallback here, on purpose: there are no bytes to fall back to,
         // and a buffer the pack did not write must not reach the encoder.
-        packed = gpuPacker_.available() &&
-            gpuPacker_.packScaledToNv12(frame.texture.get(),
-                                        frame.width,
-                                        frame.height,
-                                        outputBaseWidth,
-                                        outputBaseHeight,
-                                        association,
-                                        packedFrame_.data);
-        if (!packed) {
+        if (textureHandoff) {
+            packedToTexture = gpuPacker_.packToPackedTexture(frame.texture.get(),
+                                                             frame.width,
+                                                             frame.height,
+                                                             outputBaseWidth,
+                                                             outputBaseHeight,
+                                                             association);
+            if (!packedToTexture) {
+                spdlog::warn(
+                    "[AlphaPack] The zero-copy pack could not write the {}x{} texture-only frame "
+                    "configured {}x{}; falling back to the readback for this frame",
+                    frame.width,
+                    frame.height,
+                    outputBaseWidth,
+                    outputBaseHeight);
+            }
+        }
+        if (!packedToTexture) {
+            packed = gpuPacker_.available() &&
+                gpuPacker_.packScaledToNv12(frame.texture.get(),
+                                            frame.width,
+                                            frame.height,
+                                            outputBaseWidth,
+                                            outputBaseHeight,
+                                            association,
+                                            packedFrame_.data);
+        }
+        if (!packed && !packedToTexture) {
             spdlog::error(
                 "[AlphaPack] The fused GPU pack could not read the {}x{} texture-only frame "
                 "configured {}x{}; dropping it",
@@ -6784,12 +6821,21 @@ bool VersusApp::packAlphaFrameForHq(const video::CapturedFrame &frame) {
             return false;
         }
     } else if (gpuPacker_.available()) {
-        packed = needsScale
-            ? gpuPacker_.packScaledToNv12(frame, outputBaseWidth, outputBaseHeight,
-                                          association, packedFrame_.data)
-            : gpuPacker_.packToNv12(frame, association, packedFrame_.data);
+        if (textureHandoff) {
+            packedToTexture = gpuPacker_.packToPackedTexture(
+                frame,
+                needsScale ? outputBaseWidth : 0,
+                needsScale ? outputBaseHeight : 0,
+                association);
+        }
+        if (!packedToTexture) {
+            packed = needsScale
+                ? gpuPacker_.packScaledToNv12(frame, outputBaseWidth, outputBaseHeight,
+                                              association, packedFrame_.data)
+                : gpuPacker_.packToNv12(frame, association, packedFrame_.data);
+        }
     }
-    if (!packed && needsScale) {
+    if (!packed && !packedToTexture && needsScale) {
         // The fallback chain's CPU-scale step, reached through the accessor for
         // the ONE scale in the tree rather than through a second implementation
         // of the same arithmetic - two copies of one algorithm can drift
@@ -6855,7 +6901,7 @@ bool VersusApp::packAlphaFrameForHq(const video::CapturedFrame &frame) {
             return false;
         }
     }
-    if (!packed) {
+    if (!packed && !packedToTexture) {
         packed = video::fuseToPackedNv12(
             frame.data.data(),
             frame.data.size(),
@@ -6865,7 +6911,7 @@ bool VersusApp::packAlphaFrameForHq(const video::CapturedFrame &frame) {
             association,
             packedFrame_.data);
     }
-    if (!packed) {
+    if (!packed && !packedToTexture) {
         spdlog::error(
             "[AlphaPack] Fused pack-and-convert failed for {}x{} (stride={}, bytes={}); dropping the frame",
             frame.width,
@@ -6885,7 +6931,22 @@ bool VersusApp::packAlphaFrameForHq(const video::CapturedFrame &frame) {
     // until F146 - describes a buffer the frame does not carry whenever the pack
     // scales (1920x1080 into a 1280x720 base), and both ingest paths size the
     // buffer from these two fields, so every such frame was refused far from here.
-    if (!video::declarePackedFrameGeometry(packedFrame_, outputBaseWidth, outputBaseHeight)) {
+    //
+    // The zero-copy hand-off has no buffer to declare, so the same invariant is
+    // asked of the packer's own byte count for this frame's output geometry - one
+    // check, whichever transport carried the frame.
+    if (packedToTexture) {
+        if (gpuPacker_.lastBytesOut() != video::packedNv12Bytes(outputBaseWidth, outputBaseHeight)) {
+            spdlog::error(
+                "[AlphaPack] The zero-copy pack produced {} bytes for a {}x{} frame, which owes "
+                "{}; dropping the frame rather than handing the encoder a wrongly sized surface",
+                gpuPacker_.lastBytesOut(),
+                outputBaseWidth,
+                outputBaseHeight,
+                video::packedNv12Bytes(outputBaseWidth, outputBaseHeight));
+            return false;
+        }
+    } else if (!video::declarePackedFrameGeometry(packedFrame_, outputBaseWidth, outputBaseHeight)) {
         spdlog::error(
             "[AlphaPack] Fused pack produced {} bytes for a {}x{} frame, which owes {}; "
             "dropping the frame rather than handing the encoder a wrongly sized buffer",
@@ -7246,6 +7307,9 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
         // conversion left to do. That is why `encodeUs` no longer contains the
         // conversion it used to.
         const video::CapturedFrame *hqInputFrame = &frame;
+        // Set when the pack handed its surface over instead of host bytes, so the
+        // encode below takes the zero-copy entry point rather than a buffer.
+        bool packedHandoff = false;
         // Recorded for every HQ frame, so the pack cost is known even when
         // packing is off.
         const auto fuseStart = std::chrono::steady_clock::now();
@@ -7270,7 +7334,14 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
                 // picture rather than failing.
                 return false;
             }
-            hqInputFrame = &packedFrame_;
+            // Which transport produced this frame is the PACKER's answer, not a
+            // re-decision here: a texture-only pack leaves the bytes stale (and
+            // the encoder takes the surface instead), and handing the stale buffer
+            // to the byte path would ship the previous frame.
+            packedHandoff = gpuPacker_.lastPackWroteTextureOnly();
+            if (!packedHandoff) {
+                hqInputFrame = &packedFrame_;
+            }
         }
 
         // Packing doubles the width the primary encoder is handed, so the geometry
@@ -7296,10 +7367,18 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
             ? alphaFrameAdmission.sourceTimestamp
             : frameOutputTimestamp;
         detail::FrameTrace::instance().record("submit", &frame, encoderSourceTimestamp);
-        const bool encodeOk = videoEncoder_.encodeWithSourceTimestamp(
-            *hqInputFrame,
-            hqPacket,
-            encoderSourceTimestamp);
+        const bool encodeOk = packedHandoff
+            ? videoEncoder_.encodePackedTextureWithSourceTimestamp(
+                  gpuPacker_.outputTexture(),
+                  primaryWireWidth,
+                  primaryWireHeight,
+                  packedFrame_.timestamp,
+                  hqPacket,
+                  encoderSourceTimestamp)
+            : videoEncoder_.encodeWithSourceTimestamp(
+                  *hqInputFrame,
+                  hqPacket,
+                  encoderSourceTimestamp);
         // The external FFmpeg path may have parsed packets for earlier frames
         // while looking for this one's. Those are older by construction, so
         // they are dispatched first, in order, and the packet this call

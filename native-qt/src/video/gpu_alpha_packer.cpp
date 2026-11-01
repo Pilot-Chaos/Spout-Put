@@ -4,6 +4,7 @@
 
 #include <spdlog/spdlog.h>
 
+#include <d3d10.h>
 #include <d3dcompiler.h>
 
 #include <chrono>
@@ -400,6 +401,16 @@ bool GpuAlphaPacker::createDevice() {
         context_.Reset();
         return false;
     }
+    // This device is also handed to an in-process Media Foundation encoder for the
+    // zero-copy path, and that encoder submits on the same immediate context from
+    // its own worker thread while the capture thread still submits here. The mutex
+    // this class holds serialises only OUR submissions; D3D11's own multithread
+    // protection is what makes a shared immediate context safe for the encoder's.
+    // It is a no-op on the host-byte path, which submits from one thread.
+    Microsoft::WRL::ComPtr<ID3D10Multithread> multithread;
+    if (SUCCEEDED(device_.As(&multithread)) && multithread) {
+        multithread->SetMultithreadProtected(TRUE);
+    }
     return true;
 }
 
@@ -583,8 +594,11 @@ bool GpuAlphaPacker::ensureOutputFor(int sourceWidth,
     xAxisView_.Reset();
     yAxisView_.Reset();
     outputTexture_.Reset();
+    outputTextureAlt_.Reset();
     lumaView_.Reset();
     chromaView_.Reset();
+    lumaViewAlt_.Reset();
+    chromaViewAlt_.Reset();
     stagingTexture_.Reset();
     readbackStagingTexture_.Reset();
     readbackStagingDesc_ = {};
@@ -669,6 +683,21 @@ bool GpuAlphaPacker::ensureOutputFor(int sourceWidth,
                "CreateUnorderedAccessView(chroma)")) {
         return false;
     }
+    // The second pooled output and its pair of plane views, identical in every
+    // respect. It exists so a texture-only pack can alternate: the encoder that
+    // was handed one surface may still be reading it while the next dispatch runs,
+    // and a single surface would then be overwritten underneath it.
+    if (failed(device_->CreateTexture2D(&outputDesc, nullptr, outputTextureAlt_.GetAddressOf()),
+               "CreateTexture2D(output NV12 alt)") ||
+        failed(device_->CreateUnorderedAccessView(outputTextureAlt_.Get(), &lumaDesc,
+                                                 lumaViewAlt_.GetAddressOf()),
+               "CreateUnorderedAccessView(luma alt)") ||
+        failed(device_->CreateUnorderedAccessView(outputTextureAlt_.Get(), &chromaDesc,
+                                                 chromaViewAlt_.GetAddressOf()),
+               "CreateUnorderedAccessView(chroma alt)")) {
+        return false;
+    }
+    activeOutputSlot_ = 0;
 
     D3D11_TEXTURE2D_DESC stagingDesc = outputDesc;
     stagingDesc.Usage = D3D11_USAGE_STAGING;
@@ -901,8 +930,9 @@ void GpuAlphaPacker::dispatchPacking(AlphaAssociation association, bool sampleSo
         sampleSourceTexture ? residentView_.Get() : sourceView_.Get(), xAxisView_.Get(),
         yAxisView_.Get()};
     // Slot 0 is the luminance plane and slot 1 the chrominance plane, matching
-    // the shader's u0/u1. Both views address the SAME NV12 resource.
-    ID3D11UnorderedAccessView *uavs[] = {lumaView_.Get(), chromaView_.Get()};
+    // the shader's u0/u1. Both views address the SAME NV12 resource, and which
+    // resource is the active pooled output (see packToPackedTexture).
+    ID3D11UnorderedAccessView *uavs[] = {activeLumaView(), activeChromaView()};
     ID3D11Buffer *buffers[] = {constants_.Get()};
     context_->CSSetShader(sampleSourceTexture ? textureShader_.Get() : shader_.Get(), nullptr, 0);
     context_->CSSetShaderResources(0, 3, views);
@@ -927,8 +957,8 @@ void GpuAlphaPacker::dispatchPacking(AlphaAssociation association, bool sampleSo
     // The luma view is R8, so one word fills four texels; the chroma view is
     // R8G8, so its two channels are the first two bytes of the word. Every byte
     // either view exposes gets 0x80, which is the fill the kernel uses.
-    context_->ClearUnorderedAccessViewUint(lumaView_.Get(), clear.words);
-    context_->ClearUnorderedAccessViewUint(chromaView_.Get(), clear.words);
+    context_->ClearUnorderedAccessViewUint(uavs[0], clear.words);
+    context_->ClearUnorderedAccessViewUint(uavs[1], clear.words);
 
     const UINT groupsX =
         (static_cast<UINT>(outputWidth_) + kGpuPackerGroupX - 1u) / kGpuPackerGroupX;
@@ -938,7 +968,7 @@ void GpuAlphaPacker::dispatchPacking(AlphaAssociation association, bool sampleSo
 }
 
 bool GpuAlphaPacker::readbackOutput() {
-    context_->CopyResource(stagingTexture_.Get(), outputTexture_.Get());
+    context_->CopyResource(stagingTexture_.Get(), activeOutputTexture());
 
     D3D11_MAPPED_SUBRESOURCE mapped{};
     if (failed(context_->Map(stagingTexture_.Get(), 0, D3D11_MAP_READ, 0, &mapped),
@@ -1028,7 +1058,7 @@ std::vector<uint8_t> GpuAlphaPacker::mapResourceForVerification() {
     // Same shared context as the pack: a verification copy must not interleave
     // with the capture thread's receive either.
     std::lock_guard<std::mutex> contextLock(contextMutex_);
-    context_->CopyResource(stagingTexture_.Get(), outputTexture_.Get());
+    context_->CopyResource(stagingTexture_.Get(), activeOutputTexture());
     D3D11_MAPPED_SUBRESOURCE mapped{};
     if (FAILED(context_->Map(stagingTexture_.Get(), 0, D3D11_MAP_READ, 0, &mapped))) {
         spdlog::warn("[GpuAlphaPacker] verification mapping of the output resource failed");
@@ -1141,7 +1171,7 @@ bool GpuAlphaPacker::packPixels(const uint8_t *bgra,
                                 std::size_t srcStride,
                                 ID3D11Texture2D *sourceTexture,
                                 AlphaAssociation association,
-                                std::vector<uint8_t> &nv12Out,
+                                std::vector<uint8_t> *nv12Out,
                                 int scaleToBaseWidth,
                                 int scaleToBaseHeight,
                                 bool sampleSourceTexture) {
@@ -1149,6 +1179,7 @@ bool GpuAlphaPacker::packPixels(const uint8_t *bgra,
     lastDispatchUs_ = 0;
     lastReadbackUs_ = 0;
     lastBytesOut_ = 0;
+    lastPackTextureOnly_ = false;
     // Cleared with the value it describes, so a pack that returns before the
     // timing block cannot leave `lastDispatchWasMeasured()` true over a
     // lastDispatchUs_ of 0 - a zero reported as measured is the one reading this
@@ -1197,6 +1228,16 @@ bool GpuAlphaPacker::packPixels(const uint8_t *bgra,
     if (!ensureOutputFor(width, height, bufferStride, outputBaseWidth, outputBaseHeight)) {
         return false;
     }
+    // A texture-only pack is a hand-off: the surface it wrote is about to be read
+    // by an encoder that may still be reading the PREVIOUS one, so consecutive
+    // hand-offs alternate between the two pooled outputs. Done before the dispatch
+    // because the dispatch binds the active slot's views.
+    // shortcut: two pooled outputs assume at most one handed-off surface is in
+    // flight, {upgrade to a busy-tracked pool of N if the encoder ever accepts
+    // more than one input sample before producing output}.
+    if (nv12Out == nullptr) {
+        activeOutputSlot_ ^= 1;
+    }
     const bool timing = timingQueriesReady_;
     // The upload is a CPU-side copy into the source buffer, timed on the host. On
     // the resident path there is no upload at all: the dispatch reads the source
@@ -1241,6 +1282,16 @@ bool GpuAlphaPacker::packPixels(const uint8_t *bgra,
     // costs and neither is a GPU interval. Its blocking Map is also what
     // guarantees the interval just closed has executed by the time the next frame
     // resolves it.
+    //
+    // A texture-only pack has no readback at all: the dispatch's output stays in
+    // the pooled texture and goes straight to the encoder as a surface. The byte
+    // count is still reported, from the geometry, so the caller's size invariant
+    // keeps meaning what it meant.
+    if (nv12Out == nullptr) {
+        lastBytesOut_ = packedBytes_;
+        lastPackTextureOnly_ = true;
+        return true;
+    }
     const int64_t readbackStart = steadyNowUs();
     if (!readbackOutput()) {
         return false;
@@ -1250,7 +1301,7 @@ bool GpuAlphaPacker::packPixels(const uint8_t *bgra,
     // The only place the caller's buffer is touched, and only after every stage
     // has succeeded. A failure above leaves it exactly as the caller left it, so
     // a fallback to the CPU pass cannot ship a half-filled frame.
-    nv12Out = stagingFrame_;
+    *nv12Out = stagingFrame_;
     return true;
 }
 
@@ -1264,7 +1315,7 @@ bool GpuAlphaPacker::packToNv12(const CapturedFrame &frame,
                       static_cast<std::size_t>(frame.stride),
                       nullptr,
                       association,
-                      nv12Out,
+                      &nv12Out,
                       0,
                       0);
 }
@@ -1284,7 +1335,7 @@ bool GpuAlphaPacker::packScaledToNv12(const CapturedFrame &frame,
                       static_cast<std::size_t>(frame.stride),
                       nullptr,
                       association,
-                      nv12Out,
+                      &nv12Out,
                       dstBaseWidth,
                       dstBaseHeight);
 }
@@ -1297,7 +1348,7 @@ bool GpuAlphaPacker::packToNv12(ID3D11Texture2D *source,
     if (source == nullptr) {
         return false;
     }
-    return packPixels(nullptr, 0, width, height, 0, source, association, nv12Out, 0, 0);
+    return packPixels(nullptr, 0, width, height, 0, source, association, &nv12Out, 0, 0);
 }
 
 bool GpuAlphaPacker::packScaledToNv12(ID3D11Texture2D *source,
@@ -1311,9 +1362,44 @@ bool GpuAlphaPacker::packScaledToNv12(ID3D11Texture2D *source,
         dstBaseHeight <= 0) {
         return false;
     }
-    return packPixels(nullptr, 0, sourceWidth, sourceHeight, 0, source, association, nv12Out,
+    return packPixels(nullptr, 0, sourceWidth, sourceHeight, 0, source, association, &nv12Out,
                       dstBaseWidth, dstBaseHeight, /*sampleSourceTexture=*/true);
 }
+
+// The zero-copy hand-off: the same dispatch, the same arithmetic, the same axis
+// maps - and then nothing. No staging copy, no Map, no host bytes. The surface
+// the dispatch wrote IS the frame, which is what an in-process Media Foundation
+// encoder consumes directly as a DXGI surface buffer.
+bool GpuAlphaPacker::packToPackedTexture(const CapturedFrame &frame,
+                                        int dstBaseWidth,
+                                        int dstBaseHeight,
+                                        AlphaAssociation association) {
+    return packPixels(frame.data.empty() ? nullptr : frame.data.data(),
+                      frame.data.size(),
+                      frame.width,
+                      frame.height,
+                      static_cast<std::size_t>(frame.stride),
+                      nullptr,
+                      association,
+                      nullptr,
+                      dstBaseWidth,
+                      dstBaseHeight);
+}
+
+bool GpuAlphaPacker::packToPackedTexture(ID3D11Texture2D *source,
+                                         int sourceWidth,
+                                         int sourceHeight,
+                                         int dstBaseWidth,
+                                         int dstBaseHeight,
+                                         AlphaAssociation association) {
+    if (source == nullptr || sourceWidth <= 0 || sourceHeight <= 0) {
+        return false;
+    }
+    return packPixels(nullptr, 0, sourceWidth, sourceHeight, 0, source, association, nullptr,
+                      dstBaseWidth, dstBaseHeight, /*sampleSourceTexture=*/true);
+}
+
+ID3D11Texture2D *GpuAlphaPacker::outputTexture() const { return activeOutputTexture(); }
 
 bool GpuAlphaPacker::readbackBgra(ID3D11Texture2D *source,
                                   int width,

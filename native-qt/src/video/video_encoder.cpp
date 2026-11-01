@@ -2158,6 +2158,506 @@ class VideoEncoder::Impl {
         inputSubtype_ = MFVideoFormat_NV12;
     }
 
+
+    // The sample clock for both input paths. `frameTimestamp` is the captured
+    // frame's own stamp in 100 ns units, or zero when there is none, and returns
+    // the Media Foundation sample time with a strictly increasing guarantee;
+    // `sampleDuration` receives the interval the sample describes.
+    LONGLONG nextSampleTime(int64_t frameTimestamp, LONGLONG &sampleDuration) {
+        const LONGLONG frameStep = std::max<LONGLONG>(1, 10000000LL / std::max(1, config_.frameRate));
+        LONGLONG timestamp = (frameTimestamp > 0) ? static_cast<LONGLONG>(frameTimestamp)
+                                                  : (frameCount_ * frameStep);
+        if (lastInputTimestamp_ > 0 && timestamp <= lastInputTimestamp_) {
+            timestamp = lastInputTimestamp_ + frameStep;
+        }
+        sampleDuration = frameStep;
+        if (lastInputTimestamp_ > 0) {
+            const LONGLONG delta = timestamp - lastInputTimestamp_;
+            if (delta > 0 && delta < 10000000LL) {
+                sampleDuration = delta;
+            }
+        }
+        lastInputTimestamp_ = timestamp;
+        return timestamp;
+    }
+
+    // One prepared input sample handed to the transform, and the packet that
+    // belongs to it pulled back. Extracted from encode() unchanged so the
+    // in-process packed-texture hand-off runs the SAME submit, drain, prefetch and
+    // failure accounting: it differs only in whether the sample's buffer is a
+    // Media Foundation memory buffer or a DXGI surface over the packer's NV12
+    // texture.
+    //
+    // `inputSample` is borrowed for the duration of the call. `timestamp` is the
+    // sample time already set on it, and `sourceTimestamp` the capture identity to
+    // attach to whichever packet answers this frame (see takeSubmittedSource).
+    bool submitInputSample(IMFSample *inputSample, LONGLONG timestamp, int64_t sourceTimestamp,
+                           EncodedPacket &output) {
+    // The submission's own HRESULT: encode() used to share one variable with the
+    // sample-construction block that now lives in the caller.
+    HRESULT hr = S_OK;
+
+    // Preserve the capture identity exactly, including zero. The sample
+    // time above may be sanitized for Media Foundation's transport clock,
+    // but it must never replace the source identity used for alpha pairing.
+    const int64_t submittedSourceTimestamp = sourceTimestamp;
+    auto recordSubmittedSource = [&]() {
+        mfPendingSourceTimestamps_.emplace_back(timestamp, submittedSourceTimestamp);
+        while (mfPendingSourceTimestamps_.size() > 128) {
+            mfPendingSourceTimestamps_.pop_front();
+        }
+    };
+    auto takeSubmittedSource = [&](LONGLONG outputTimestamp) {
+        const auto match = std::find_if(
+            mfPendingSourceTimestamps_.begin(),
+            mfPendingSourceTimestamps_.end(),
+            [outputTimestamp](const auto &entry) {
+                return entry.first == outputTimestamp;
+            });
+        if (match == mfPendingSourceTimestamps_.end()) {
+            return std::numeric_limits<int64_t>::min();
+        }
+        const int64_t sourceTimestamp = match->second;
+        mfPendingSourceTimestamps_.erase(match);
+        return sourceTimestamp;
+    };
+
+    auto pullOutput = [&](EncodedPacket &packet, bool &produced) -> HRESULT {
+        produced = false;
+        MFT_OUTPUT_DATA_BUFFER outputDataBuffer = {};
+        DWORD status = 0;
+
+        MFT_OUTPUT_STREAM_INFO streamInfo = {};
+        HRESULT localHr = transform_->GetOutputStreamInfo(0, &streamInfo);
+
+        static bool loggedStreamInfo = false;
+        if (!loggedStreamInfo && SUCCEEDED(localHr)) {
+            spdlog::info("[MFEncoder] Output stream info: flags=0x{:x}, cbSize={}",
+                         streamInfo.dwFlags, streamInfo.cbSize);
+            loggedStreamInfo = true;
+        }
+
+        ComPtr<IMFSample> outputSample;
+        ComPtr<IMFMediaBuffer> outputBuffer;
+
+        if (SUCCEEDED(localHr) && !(streamInfo.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES)) {
+            const DWORD bufferSize = (streamInfo.cbSize > 0) ? streamInfo.cbSize : (4 * 1024 * 1024);
+            localHr = MFCreateMemoryBuffer(bufferSize, &outputBuffer);
+            if (FAILED(localHr)) {
+                return localHr;
+            }
+            localHr = MFCreateSample(&outputSample);
+            if (FAILED(localHr)) {
+                return localHr;
+            }
+            outputSample->AddBuffer(outputBuffer.Get());
+            outputDataBuffer.pSample = outputSample.Get();
+        }
+
+        localHr = transform_->ProcessOutput(0, 1, &outputDataBuffer, &status);
+        if (localHr == MF_E_TRANSFORM_NEED_MORE_INPUT) {
+            return localHr;
+        }
+        if (localHr == MF_E_TRANSFORM_STREAM_CHANGE) {
+            spdlog::info("[MFEncoder] Stream format change, retrieving new output type");
+            ComPtr<IMFMediaType> newOutputType;
+            HRESULT hr2 = transform_->GetOutputAvailableType(0, 0, &newOutputType);
+            if (SUCCEEDED(hr2)) {
+                hr2 = transform_->SetOutputType(0, newOutputType.Get(), 0);
+                if (SUCCEEDED(hr2)) {
+                    spdlog::info("[MFEncoder] Successfully set new output type");
+                }
+            }
+            if (outputDataBuffer.pEvents) {
+                outputDataBuffer.pEvents->Release();
+            }
+            return localHr;
+        }
+        if (FAILED(localHr)) {
+            if (outputDataBuffer.pEvents) {
+                outputDataBuffer.pEvents->Release();
+            }
+            return localHr;
+        }
+
+        ComPtr<IMFSample> resultSample = outputSample;
+        if (outputDataBuffer.pSample && outputDataBuffer.pSample != outputSample.Get()) {
+            resultSample.Attach(outputDataBuffer.pSample);
+        }
+        if (!resultSample) {
+            if (outputDataBuffer.pEvents) {
+                outputDataBuffer.pEvents->Release();
+            }
+            return E_FAIL;
+        }
+
+        ComPtr<IMFMediaBuffer> encodedBuffer;
+        localHr = resultSample->GetBufferByIndex(0, &encodedBuffer);
+        if (FAILED(localHr) || !encodedBuffer) {
+            if (outputDataBuffer.pEvents) {
+                outputDataBuffer.pEvents->Release();
+            }
+            return E_FAIL;
+        }
+
+        BYTE *encodedData = nullptr;
+        DWORD encodedSize = 0;
+        localHr = encodedBuffer->Lock(&encodedData, nullptr, &encodedSize);
+        if (FAILED(localHr)) {
+            if (outputDataBuffer.pEvents) {
+                outputDataBuffer.pEvents->Release();
+            }
+            return localHr;
+        }
+
+        packet.data.assign(encodedData, encodedData + encodedSize);
+        const auto colorPacking = inputPackingFromSubtype(inputSubtype_);
+        if (config_.codec == VideoCodec::H264 && !usingHardware_ &&
+            (colorPacking == InputPacking::NV12 || colorPacking == InputPacking::I420 ||
+             colorPacking == InputPacking::YV12)) {
+            detail::tagSoftwareH264Color(packet.data);
+        }
+        LONGLONG outTimestamp = timestamp;
+        if (FAILED(resultSample->GetSampleTime(&outTimestamp))) {
+            outTimestamp = mfPendingSourceTimestamps_.empty()
+                ? timestamp
+                : mfPendingSourceTimestamps_.front().first;
+        }
+        packet.pts = outTimestamp;
+        packet.dts = outTimestamp;
+        packet.sourceTimestamp = takeSubmittedSource(outTimestamp);
+        packet.isKeyframe = detail::h264AccessUnitIsKeyframe(packet.data);
+
+        static int nalLogCount = 0;
+        for (DWORD i = 0; i + 4 < encodedSize; i++) {
+            if ((encodedData[i] == 0 && encodedData[i+1] == 0 && encodedData[i+2] == 0 && encodedData[i+3] == 1) ||
+                (encodedData[i] == 0 && encodedData[i+1] == 0 && encodedData[i+2] == 1)) {
+                const int offset = (encodedData[i+2] == 1) ? 3 : 4;
+                const uint8_t nalType = encodedData[i + offset] & 0x1F;
+                if (nalLogCount < 40 && (nalType == 5 || nalType == 7 || nalType == 1)) {
+                    spdlog::debug("[MFEncoder] NAL type {} at offset {} (frame {})", nalType, i, frameCount_);
+                    nalLogCount++;
+                }
+            }
+        }
+        packet.codec = activeCodec();
+
+        encodedBuffer->Unlock();
+        if (outputDataBuffer.pEvents) {
+            outputDataBuffer.pEvents->Release();
+        }
+        produced = true;
+
+        static bool firstEncoded = true;
+        if (firstEncoded) {
+            std::string hexDump;
+            for (DWORD i = 0; i < std::min(encodedSize, DWORD(32)); i++) {
+                char buf[4];
+                snprintf(buf, sizeof(buf), "%02x ", encodedData[i]);
+                hexDump += buf;
+            }
+            spdlog::info("[MFEncoder] First frame encoded successfully, size={}", encodedSize);
+            spdlog::info("[MFEncoder] First bytes: {}", hexDump);
+            firstEncoded = false;
+        }
+        return S_OK;
+    };
+
+    if (asyncMft_) {
+        pumpAsyncEvents();
+
+        bool produced = false;
+        bool havePrefetchedOutput = false;
+        EncodedPacket prefetchedOutput;
+        if (pendingHaveOutputEvents_ > 0) {
+            EncodedPacket preInputPacket;
+            hr = pullOutput(preInputPacket, produced);
+            if (SUCCEEDED(hr) && produced) {
+                pendingHaveOutputEvents_ = std::max(0, pendingHaveOutputEvents_ - 1);
+                prefetchedOutput = std::move(preInputPacket);
+                havePrefetchedOutput = true;
+            } else {
+                if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT) {
+                    pendingHaveOutputEvents_ = 0;
+                } else {
+                    pendingHaveOutputEvents_ = std::max(0, pendingHaveOutputEvents_ - 1);
+                }
+                if (FAILED(hr) && hr != MF_E_TRANSFORM_STREAM_CHANGE) {
+                    static int asyncOutputFailCount = 0;
+                    if (++asyncOutputFailCount % 100 == 1) {
+                        spdlog::warn("[MFEncoder] Async ProcessOutput failed hr=0x{:08x} (count={})",
+                                     static_cast<unsigned>(hr), asyncOutputFailCount);
+                    }
+                }
+            }
+        }
+
+        if (pendingNeedInputEvents_ <= 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            pumpAsyncEvents();
+            if (pendingNeedInputEvents_ <= 0) {
+                if (havePrefetchedOutput) {
+                    output = std::move(prefetchedOutput);
+                    return true;
+                }
+                return false;
+            }
+        }
+
+        hr = transform_->ProcessInput(0, inputSample, 0);
+        if (hr == MF_E_NOTACCEPTING) {
+            pendingNeedInputEvents_ = 0;
+            pumpAsyncEvents();
+            if (!havePrefetchedOutput && pendingHaveOutputEvents_ > 0) {
+                hr = pullOutput(output, produced);
+                if (SUCCEEDED(hr) && produced) {
+                    pendingHaveOutputEvents_ = std::max(0, pendingHaveOutputEvents_ - 1);
+                    return true;
+                }
+            }
+            if (havePrefetchedOutput) {
+                output = std::move(prefetchedOutput);
+                return true;
+            }
+            return false;
+        }
+        if (FAILED(hr)) {
+            static int asyncInputFailCount = 0;
+            if (++asyncInputFailCount % 100 == 1) {
+                spdlog::warn("[MFEncoder] Async ProcessInput failed hr=0x{:08x} (count={})",
+                             static_cast<unsigned>(hr), asyncInputFailCount);
+            }
+            if (havePrefetchedOutput) {
+                output = std::move(prefetchedOutput);
+                return true;
+            }
+            return false;
+        }
+        pendingNeedInputEvents_ = std::max(0, pendingNeedInputEvents_ - 1);
+        recordSubmittedSource();
+        frameCount_++;
+
+        // The frame was just accepted, so wait for the packet that belongs to it:
+        // this MFT answers inside its own frame interval (see
+        // docs/research/mft-latency-depth-2026-10-11.md), and the single no-wait
+        // pump that used to sit here answered with the previous frame's prefetch,
+        // charging one whole frame interval of latency. One frame interval plus
+        // 4 ms of slack, so a slow answer still fits inside the pacer's
+        // one-late-slot allowance (versus/app/encoder_recovery_policy.h:
+        // outputFrameSlotExpired discards a slot only after two intervals). A
+        // bounded miss falls through to
+        // the prefetch and, failing that, to a reported failure.
+        const DWORD outputWaitMs = static_cast<DWORD>(
+            std::max(1, (1000 / std::max(1, config_.frameRate))) + 4);
+        pumpAsyncEvents(outputWaitMs);
+        if (pendingHaveOutputEvents_ > 0) {
+            hr = pullOutput(output, produced);
+            if (SUCCEEDED(hr) && produced) {
+                pendingHaveOutputEvents_ = std::max(0, pendingHaveOutputEvents_ - 1);
+                // A prefetched packet can only be held here when an earlier call
+                // reported its bounded miss as a failure, and the caller already
+                // discarded that call's frame, so this fresh answer replaces it
+                // rather than being handed out an interval late.
+                //
+                // "Replaces it" means the held packet is never handed out, and it
+                // can belong to a call that returned true, so no failure was
+                // counted for its frame. Losing a picture the encoder already
+                // coded breaks reference continuity for every P-frame after it,
+                // which a viewer sees as corruption until the natural keyframe
+                // (up to 2.5 s). Ask for an IDR rather than leave that silently.
+                if (havePrefetchedOutput) {
+                    requestKeyframe();
+                }
+                return true;
+            }
+            if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT) {
+                pendingHaveOutputEvents_ = 0;
+            } else {
+                pendingHaveOutputEvents_ = std::max(0, pendingHaveOutputEvents_ - 1);
+            }
+        }
+        // Bounded miss. A packet already pulled for an earlier frame keeps the call
+        // productive; with none, the miss is reported as a failure, not as success.
+        if (havePrefetchedOutput) {
+            output = std::move(prefetchedOutput);
+            return true;
+        }
+        lastEncodeFailureKind_.store(EncodeFailureKind::Timeout, std::memory_order_relaxed);
+        return false;
+    }
+
+    hr = transform_->ProcessInput(0, inputSample, 0);
+    if (hr == MF_E_NOTACCEPTING) {
+        bool drained = false;
+        const HRESULT drainHr = pullOutput(output, drained);
+        if (SUCCEEDED(drainHr) && drained) {
+            frameCount_++;
+            return true;
+        }
+        hr = transform_->ProcessInput(0, inputSample, 0);
+    }
+    if (FAILED(hr)) {
+        static int inputFailCount = 0;
+        if (++inputFailCount % 100 == 1) {
+            spdlog::warn("[MFEncoder] ProcessInput failed hr=0x{:08x} (count={})",
+                         static_cast<unsigned>(hr), inputFailCount);
+        }
+        return false;
+    }
+
+    recordSubmittedSource();
+
+    bool produced = false;
+    hr = pullOutput(output, produced);
+    if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT) {
+        frameCount_++;
+        static int needMoreCount = 0;
+        if (++needMoreCount % 100 == 1) {
+            spdlog::info("[MFEncoder] Need more input (count={})", needMoreCount);
+        }
+        return false;
+    }
+    if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {
+        frameCount_++;
+        return false;
+    }
+    if (FAILED(hr)) {
+        static int outputFailCount = 0;
+        if (++outputFailCount % 100 == 1) {
+            spdlog::warn("[MFEncoder] ProcessOutput failed hr=0x{:08x} (count={})",
+                         static_cast<unsigned>(hr), outputFailCount);
+        }
+        return false;
+    }
+
+    if (produced) {
+        frameCount_++;
+    }
+    return produced;
+    }
+
+    // The packer's D3D11 device, adopted so this encoder's Media Foundation device
+    // manager runs on the device the packed NV12 texture lives on. Non-owning in
+    // the sense that the caller keeps ownership; this object holds a reference for
+    // as long as it has one.
+    //
+    // Only meaningful before initialize(): the manager is reset onto a device once,
+    // and re-pointing it afterwards would leave the transform attached to a manager
+    // holding a different device.
+    void adoptD3D11Device(ID3D11Device *device) {
+        if (device && dxgiDeviceManager_) {
+            spdlog::warn(
+                "[VideoEncoder] D3D11 device adopted after the DXGI device manager already existed; "
+                "the packed-texture hand-off stays off for this encoder");
+            return;
+        }
+        adoptedDevice_ = device;
+    }
+
+    // True when a packed NV12 texture can be handed straight to the transform: an
+    // in-process hardware Media Foundation encoder, on the adopted device, with an
+    // NV12 input type. The external FFmpeg child is excluded on purpose - it is fed
+    // on a pipe and genuinely needs host bytes - as is anything that fell back to
+    // software, which converts on the CPU.
+    bool acceptsPackedTexture() const {
+        if (usingExternalFfmpeg_ || !initialized_ || !transform_ || !usingHardware_ ||
+            !adoptedDevice_ || !dxgiDeviceManager_) {
+            return false;
+        }
+        return inputPackingFromSubtype(inputSubtype_) == InputPacking::NV12;
+    }
+
+    // The zero-copy hand-off: `packedNv12` is the packer's own NV12 output surface,
+    // handed to the transform as a DXGI surface buffer. No host bytes are touched
+    // at either end, which is what removes the readback, the Map stall and the
+    // encoder's ingest copy together.
+    bool encodePackedTexture(ID3D11Texture2D *packedNv12,
+                             int wireWidth,
+                             int wireHeight,
+                             int64_t frameTimestamp,
+                             EncodedPacket &output,
+                             int64_t sourceTimestamp) {
+        lastEncodeFailureKind_.store(EncodeFailureKind::None, std::memory_order_relaxed);
+        if (!initialized_ || !transform_) {
+            lastEncodeFailureKind_.store(EncodeFailureKind::InvalidInput, std::memory_order_relaxed);
+            return false;
+        }
+        // A caller that asked whether the texture can be taken has already been
+        // told false here; this is the refusal for one that did not ask.
+        if (!acceptsPackedTexture()) {
+            lastEncodeFailureKind_.store(EncodeFailureKind::Unsupported, std::memory_order_relaxed);
+            return false;
+        }
+        // The geometry guard the host-bytes passthrough enforces, restated for the
+        // surface: the sample's size comes from the resource, so a surface that is
+        // not the configured geometry would be shipped as a frame the decoder
+        // reads at the wrong size. The resource is rounded up to even, so an odd
+        // packed height is refused here and keeps the host path.
+        const int dstW = std::max(1, config_.width);
+        const int dstH = std::max(1, config_.height);
+        D3D11_TEXTURE2D_DESC desc{};
+        if (packedNv12 == nullptr) {
+            lastEncodeFailureKind_.store(EncodeFailureKind::InvalidInput, std::memory_order_relaxed);
+            return false;
+        }
+        packedNv12->GetDesc(&desc);
+        if (desc.Format != DXGI_FORMAT_NV12 || desc.Width != static_cast<UINT>(dstW) ||
+            desc.Height != static_cast<UINT>(dstH) || wireWidth != dstW || wireHeight != dstH) {
+            static int geometryLogCount = 0;
+            if (++geometryLogCount % 100 == 1) {
+                spdlog::error(
+                    "[VideoEncoder] Refusing a packed texture of {}x{} ({}) as the encoder's {}x{} NV12 "
+                    "input; the packer's surface and the configured geometry must agree",
+                    desc.Width,
+                    desc.Height,
+                    static_cast<int>(desc.Format),
+                    dstW,
+                    dstH);
+            }
+            lastEncodeFailureKind_.store(EncodeFailureKind::InvalidInput, std::memory_order_relaxed);
+            return false;
+        }
+        ComPtr<ID3D11Device> owner;
+        packedNv12->GetDevice(owner.GetAddressOf());
+        if (!owner || owner.Get() != adoptedDevice_.Get()) {
+            static bool loggedForeignDevice = false;
+            if (!loggedForeignDevice) {
+                loggedForeignDevice = true;
+                spdlog::error(
+                    "[VideoEncoder] Refusing a packed texture that was not created on the adopted "
+                    "device; a DXGI surface buffer is only usable by the device its manager holds");
+            }
+            lastEncodeFailureKind_.store(EncodeFailureKind::Unsupported, std::memory_order_relaxed);
+            return false;
+        }
+
+        ComPtr<IMFMediaBuffer> surfaceBuffer;
+        HRESULT hr = MFCreateDXGISurfaceBuffer(__uuidof(ID3D11Texture2D), packedNv12, 0, FALSE,
+                                              surfaceBuffer.ReleaseAndGetAddressOf());
+        if (FAILED(hr)) {
+            spdlog::warn("[VideoEncoder] MFCreateDXGISurfaceBuffer failed hr=0x{:08x}",
+                         static_cast<unsigned>(hr));
+            lastEncodeFailureKind_.store(EncodeFailureKind::InvalidInput, std::memory_order_relaxed);
+            return false;
+        }
+        ComPtr<IMFSample> inputSample;
+        hr = MFCreateSample(inputSample.ReleaseAndGetAddressOf());
+        if (FAILED(hr)) {
+            lastEncodeFailureKind_.store(EncodeFailureKind::InvalidInput, std::memory_order_relaxed);
+            return false;
+        }
+        hr = inputSample->AddBuffer(surfaceBuffer.Get());
+        if (FAILED(hr)) {
+            lastEncodeFailureKind_.store(EncodeFailureKind::InvalidInput, std::memory_order_relaxed);
+            return false;
+        }
+        LONGLONG sampleDuration = 0;
+        const LONGLONG timestamp = nextSampleTime(frameTimestamp, sampleDuration);
+        inputSample->SetSampleTime(timestamp);
+        inputSample->SetSampleDuration(sampleDuration);
+        return submitInputSample(inputSample.Get(), timestamp, sourceTimestamp, output);
+    }
+
     bool encode(const CapturedFrame &input,
                 EncodedPacket &output,
                 int64_t sourceTimestamp) {
@@ -2196,362 +2696,16 @@ class VideoEncoder::Impl {
 
         inputSample->AddBuffer(inputBuffer.Get());
 
-        const LONGLONG frameStep = std::max<LONGLONG>(1, 10000000LL / std::max(1, config_.frameRate));
-        LONGLONG timestamp =
-            (input.timestamp > 0) ? static_cast<LONGLONG>(input.timestamp)
-                                  : (frameCount_ * frameStep);
-        if (lastInputTimestamp_ > 0 && timestamp <= lastInputTimestamp_) {
-            timestamp = lastInputTimestamp_ + frameStep;
-        }
-
-        LONGLONG sampleDuration = frameStep;
-        if (lastInputTimestamp_ > 0) {
-            const LONGLONG delta = timestamp - lastInputTimestamp_;
-            if (delta > 0 && delta < 10000000LL) {
-                sampleDuration = delta;
-            }
-        }
-
+        LONGLONG sampleDuration = 0;
+        const LONGLONG timestamp = nextSampleTime(input.timestamp, sampleDuration);
         inputSample->SetSampleTime(timestamp);
         inputSample->SetSampleDuration(sampleDuration);
-        lastInputTimestamp_ = timestamp;
 
-        // Preserve the capture identity exactly, including zero. The sample
-        // time above may be sanitized for Media Foundation's transport clock,
-        // but it must never replace the source identity used for alpha pairing.
-        const int64_t submittedSourceTimestamp = sourceTimestamp;
-        auto recordSubmittedSource = [&]() {
-            mfPendingSourceTimestamps_.emplace_back(timestamp, submittedSourceTimestamp);
-            while (mfPendingSourceTimestamps_.size() > 128) {
-                mfPendingSourceTimestamps_.pop_front();
-            }
-        };
-        auto takeSubmittedSource = [&](LONGLONG outputTimestamp) {
-            const auto match = std::find_if(
-                mfPendingSourceTimestamps_.begin(),
-                mfPendingSourceTimestamps_.end(),
-                [outputTimestamp](const auto &entry) {
-                    return entry.first == outputTimestamp;
-                });
-            if (match == mfPendingSourceTimestamps_.end()) {
-                return std::numeric_limits<int64_t>::min();
-            }
-            const int64_t sourceTimestamp = match->second;
-            mfPendingSourceTimestamps_.erase(match);
-            return sourceTimestamp;
-        };
-
-        auto pullOutput = [&](EncodedPacket &packet, bool &produced) -> HRESULT {
-            produced = false;
-            MFT_OUTPUT_DATA_BUFFER outputDataBuffer = {};
-            DWORD status = 0;
-
-            MFT_OUTPUT_STREAM_INFO streamInfo = {};
-            HRESULT localHr = transform_->GetOutputStreamInfo(0, &streamInfo);
-
-            static bool loggedStreamInfo = false;
-            if (!loggedStreamInfo && SUCCEEDED(localHr)) {
-                spdlog::info("[MFEncoder] Output stream info: flags=0x{:x}, cbSize={}",
-                             streamInfo.dwFlags, streamInfo.cbSize);
-                loggedStreamInfo = true;
-            }
-
-            ComPtr<IMFSample> outputSample;
-            ComPtr<IMFMediaBuffer> outputBuffer;
-
-            if (SUCCEEDED(localHr) && !(streamInfo.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES)) {
-                const DWORD bufferSize = (streamInfo.cbSize > 0) ? streamInfo.cbSize : (4 * 1024 * 1024);
-                localHr = MFCreateMemoryBuffer(bufferSize, &outputBuffer);
-                if (FAILED(localHr)) {
-                    return localHr;
-                }
-                localHr = MFCreateSample(&outputSample);
-                if (FAILED(localHr)) {
-                    return localHr;
-                }
-                outputSample->AddBuffer(outputBuffer.Get());
-                outputDataBuffer.pSample = outputSample.Get();
-            }
-
-            localHr = transform_->ProcessOutput(0, 1, &outputDataBuffer, &status);
-            if (localHr == MF_E_TRANSFORM_NEED_MORE_INPUT) {
-                return localHr;
-            }
-            if (localHr == MF_E_TRANSFORM_STREAM_CHANGE) {
-                spdlog::info("[MFEncoder] Stream format change, retrieving new output type");
-                ComPtr<IMFMediaType> newOutputType;
-                HRESULT hr2 = transform_->GetOutputAvailableType(0, 0, &newOutputType);
-                if (SUCCEEDED(hr2)) {
-                    hr2 = transform_->SetOutputType(0, newOutputType.Get(), 0);
-                    if (SUCCEEDED(hr2)) {
-                        spdlog::info("[MFEncoder] Successfully set new output type");
-                    }
-                }
-                if (outputDataBuffer.pEvents) {
-                    outputDataBuffer.pEvents->Release();
-                }
-                return localHr;
-            }
-            if (FAILED(localHr)) {
-                if (outputDataBuffer.pEvents) {
-                    outputDataBuffer.pEvents->Release();
-                }
-                return localHr;
-            }
-
-            ComPtr<IMFSample> resultSample = outputSample;
-            if (outputDataBuffer.pSample && outputDataBuffer.pSample != outputSample.Get()) {
-                resultSample.Attach(outputDataBuffer.pSample);
-            }
-            if (!resultSample) {
-                if (outputDataBuffer.pEvents) {
-                    outputDataBuffer.pEvents->Release();
-                }
-                return E_FAIL;
-            }
-
-            ComPtr<IMFMediaBuffer> encodedBuffer;
-            localHr = resultSample->GetBufferByIndex(0, &encodedBuffer);
-            if (FAILED(localHr) || !encodedBuffer) {
-                if (outputDataBuffer.pEvents) {
-                    outputDataBuffer.pEvents->Release();
-                }
-                return E_FAIL;
-            }
-
-            BYTE *encodedData = nullptr;
-            DWORD encodedSize = 0;
-            localHr = encodedBuffer->Lock(&encodedData, nullptr, &encodedSize);
-            if (FAILED(localHr)) {
-                if (outputDataBuffer.pEvents) {
-                    outputDataBuffer.pEvents->Release();
-                }
-                return localHr;
-            }
-
-            packet.data.assign(encodedData, encodedData + encodedSize);
-            const auto colorPacking = inputPackingFromSubtype(inputSubtype_);
-            if (config_.codec == VideoCodec::H264 && !usingHardware_ &&
-                (colorPacking == InputPacking::NV12 || colorPacking == InputPacking::I420 ||
-                 colorPacking == InputPacking::YV12)) {
-                detail::tagSoftwareH264Color(packet.data);
-            }
-            LONGLONG outTimestamp = timestamp;
-            if (FAILED(resultSample->GetSampleTime(&outTimestamp))) {
-                outTimestamp = mfPendingSourceTimestamps_.empty()
-                    ? timestamp
-                    : mfPendingSourceTimestamps_.front().first;
-            }
-            packet.pts = outTimestamp;
-            packet.dts = outTimestamp;
-            packet.sourceTimestamp = takeSubmittedSource(outTimestamp);
-            packet.isKeyframe = detail::h264AccessUnitIsKeyframe(packet.data);
-
-            static int nalLogCount = 0;
-            for (DWORD i = 0; i + 4 < encodedSize; i++) {
-                if ((encodedData[i] == 0 && encodedData[i+1] == 0 && encodedData[i+2] == 0 && encodedData[i+3] == 1) ||
-                    (encodedData[i] == 0 && encodedData[i+1] == 0 && encodedData[i+2] == 1)) {
-                    const int offset = (encodedData[i+2] == 1) ? 3 : 4;
-                    const uint8_t nalType = encodedData[i + offset] & 0x1F;
-                    if (nalLogCount < 40 && (nalType == 5 || nalType == 7 || nalType == 1)) {
-                        spdlog::debug("[MFEncoder] NAL type {} at offset {} (frame {})", nalType, i, frameCount_);
-                        nalLogCount++;
-                    }
-                }
-            }
-            packet.codec = activeCodec();
-
-            encodedBuffer->Unlock();
-            if (outputDataBuffer.pEvents) {
-                outputDataBuffer.pEvents->Release();
-            }
-            produced = true;
-
-            static bool firstEncoded = true;
-            if (firstEncoded) {
-                std::string hexDump;
-                for (DWORD i = 0; i < std::min(encodedSize, DWORD(32)); i++) {
-                    char buf[4];
-                    snprintf(buf, sizeof(buf), "%02x ", encodedData[i]);
-                    hexDump += buf;
-                }
-                spdlog::info("[MFEncoder] First frame encoded successfully, size={}", encodedSize);
-                spdlog::info("[MFEncoder] First bytes: {}", hexDump);
-                firstEncoded = false;
-            }
-            return S_OK;
-        };
-
-        if (asyncMft_) {
-            pumpAsyncEvents();
-
-            bool produced = false;
-            bool havePrefetchedOutput = false;
-            EncodedPacket prefetchedOutput;
-            if (pendingHaveOutputEvents_ > 0) {
-                EncodedPacket preInputPacket;
-                hr = pullOutput(preInputPacket, produced);
-                if (SUCCEEDED(hr) && produced) {
-                    pendingHaveOutputEvents_ = std::max(0, pendingHaveOutputEvents_ - 1);
-                    prefetchedOutput = std::move(preInputPacket);
-                    havePrefetchedOutput = true;
-                } else {
-                    if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT) {
-                        pendingHaveOutputEvents_ = 0;
-                    } else {
-                        pendingHaveOutputEvents_ = std::max(0, pendingHaveOutputEvents_ - 1);
-                    }
-                    if (FAILED(hr) && hr != MF_E_TRANSFORM_STREAM_CHANGE) {
-                        static int asyncOutputFailCount = 0;
-                        if (++asyncOutputFailCount % 100 == 1) {
-                            spdlog::warn("[MFEncoder] Async ProcessOutput failed hr=0x{:08x} (count={})",
-                                         static_cast<unsigned>(hr), asyncOutputFailCount);
-                        }
-                    }
-                }
-            }
-
-            if (pendingNeedInputEvents_ <= 0) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
-                pumpAsyncEvents();
-                if (pendingNeedInputEvents_ <= 0) {
-                    if (havePrefetchedOutput) {
-                        output = std::move(prefetchedOutput);
-                        return true;
-                    }
-                    return false;
-                }
-            }
-
-            hr = transform_->ProcessInput(0, inputSample.Get(), 0);
-            if (hr == MF_E_NOTACCEPTING) {
-                pendingNeedInputEvents_ = 0;
-                pumpAsyncEvents();
-                if (!havePrefetchedOutput && pendingHaveOutputEvents_ > 0) {
-                    hr = pullOutput(output, produced);
-                    if (SUCCEEDED(hr) && produced) {
-                        pendingHaveOutputEvents_ = std::max(0, pendingHaveOutputEvents_ - 1);
-                        return true;
-                    }
-                }
-                if (havePrefetchedOutput) {
-                    output = std::move(prefetchedOutput);
-                    return true;
-                }
-                return false;
-            }
-            if (FAILED(hr)) {
-                static int asyncInputFailCount = 0;
-                if (++asyncInputFailCount % 100 == 1) {
-                    spdlog::warn("[MFEncoder] Async ProcessInput failed hr=0x{:08x} (count={})",
-                                 static_cast<unsigned>(hr), asyncInputFailCount);
-                }
-                if (havePrefetchedOutput) {
-                    output = std::move(prefetchedOutput);
-                    return true;
-                }
-                return false;
-            }
-            pendingNeedInputEvents_ = std::max(0, pendingNeedInputEvents_ - 1);
-            recordSubmittedSource();
-            frameCount_++;
-
-            // The frame was just accepted, so wait for the packet that belongs to it:
-            // this MFT answers inside its own frame interval (see
-            // docs/research/mft-latency-depth-2026-10-11.md), and the single no-wait
-            // pump that used to sit here answered with the previous frame's prefetch,
-            // charging one whole frame interval of latency. One frame interval plus
-            // 4 ms of slack, so a slow answer still fits inside the pacer's
-            // one-late-slot allowance (versus/app/encoder_recovery_policy.h:
-            // outputFrameSlotExpired discards a slot only after two intervals). A
-            // bounded miss falls through to
-            // the prefetch and, failing that, to a reported failure.
-            const DWORD outputWaitMs = static_cast<DWORD>(
-                std::max(1, (1000 / std::max(1, config_.frameRate))) + 4);
-            pumpAsyncEvents(outputWaitMs);
-            if (pendingHaveOutputEvents_ > 0) {
-                hr = pullOutput(output, produced);
-                if (SUCCEEDED(hr) && produced) {
-                    pendingHaveOutputEvents_ = std::max(0, pendingHaveOutputEvents_ - 1);
-                    // A prefetched packet can only be held here when an earlier call
-                    // reported its bounded miss as a failure, and the caller already
-                    // discarded that call's frame, so this fresh answer replaces it
-                    // rather than being handed out an interval late.
-                    //
-                    // "Replaces it" means the held packet is never handed out, and it
-                    // can belong to a call that returned true, so no failure was
-                    // counted for its frame. Losing a picture the encoder already
-                    // coded breaks reference continuity for every P-frame after it,
-                    // which a viewer sees as corruption until the natural keyframe
-                    // (up to 2.5 s). Ask for an IDR rather than leave that silently.
-                    if (havePrefetchedOutput) {
-                        requestKeyframe();
-                    }
-                    return true;
-                }
-                if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT) {
-                    pendingHaveOutputEvents_ = 0;
-                } else {
-                    pendingHaveOutputEvents_ = std::max(0, pendingHaveOutputEvents_ - 1);
-                }
-            }
-            // Bounded miss. A packet already pulled for an earlier frame keeps the call
-            // productive; with none, the miss is reported as a failure, not as success.
-            if (havePrefetchedOutput) {
-                output = std::move(prefetchedOutput);
-                return true;
-            }
-            lastEncodeFailureKind_.store(EncodeFailureKind::Timeout, std::memory_order_relaxed);
-            return false;
-        }
-
-        hr = transform_->ProcessInput(0, inputSample.Get(), 0);
-        if (hr == MF_E_NOTACCEPTING) {
-            bool drained = false;
-            const HRESULT drainHr = pullOutput(output, drained);
-            if (SUCCEEDED(drainHr) && drained) {
-                frameCount_++;
-                return true;
-            }
-            hr = transform_->ProcessInput(0, inputSample.Get(), 0);
-        }
-        if (FAILED(hr)) {
-            static int inputFailCount = 0;
-            if (++inputFailCount % 100 == 1) {
-                spdlog::warn("[MFEncoder] ProcessInput failed hr=0x{:08x} (count={})",
-                             static_cast<unsigned>(hr), inputFailCount);
-            }
-            return false;
-        }
-
-        recordSubmittedSource();
-
-        bool produced = false;
-        hr = pullOutput(output, produced);
-        if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT) {
-            frameCount_++;
-            static int needMoreCount = 0;
-            if (++needMoreCount % 100 == 1) {
-                spdlog::info("[MFEncoder] Need more input (count={})", needMoreCount);
-            }
-            return false;
-        }
-        if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {
-            frameCount_++;
-            return false;
-        }
-        if (FAILED(hr)) {
-            static int outputFailCount = 0;
-            if (++outputFailCount % 100 == 1) {
-                spdlog::warn("[MFEncoder] ProcessOutput failed hr=0x{:08x} (count={})",
-                             static_cast<unsigned>(hr), outputFailCount);
-            }
-            return false;
-        }
-        if (produced) {
-            frameCount_++;
-        }
-        return produced;
+        // The submission itself is shared with the packed-texture entry point:
+        // both differ only in how the sample's buffer was made, and a second copy
+        // of this sequence would be a second place for the prefetch, the drain and
+        // the failure accounting to drift.
+        return submitInputSample(inputSample.Get(), timestamp, sourceTimestamp, output);
     }
 
     void setBitrate(int kbps) {
@@ -4955,6 +5109,32 @@ class VideoEncoder::Impl {
             return true;
         }
 
+        // An adopted device is the one the zero-copy hand-off's textures live on:
+        // a DXGI surface buffer is only usable by the device manager that holds
+        // its device, so the encoder has to run on the packer's device rather than
+        // on one of its own. Nothing else changes - same manager, same reset, same
+        // attach - and the device is AddRef'd, never owned.
+        if (adoptedDevice_) {
+            HRESULT adoptedHr =
+                MFCreateDXGIDeviceManager(&dxgiResetToken_, dxgiDeviceManager_.ReleaseAndGetAddressOf());
+            if (FAILED(adoptedHr)) {
+                spdlog::warn("[VideoEncoder] MFCreateDXGIDeviceManager failed hr=0x{:08x}",
+                             static_cast<unsigned>(adoptedHr));
+                dxgiResetToken_ = 0;
+                return false;
+            }
+            adoptedHr = dxgiDeviceManager_->ResetDevice(adoptedDevice_.Get(), dxgiResetToken_);
+            if (FAILED(adoptedHr)) {
+                spdlog::warn("[VideoEncoder] ResetDevice(adopted) failed hr=0x{:08x}",
+                             static_cast<unsigned>(adoptedHr));
+                dxgiDeviceManager_.Reset();
+                dxgiResetToken_ = 0;
+                return false;
+            }
+            spdlog::info("[VideoEncoder] DXGI device manager ready on the packer's device");
+            return true;
+        }
+
         D3D_FEATURE_LEVEL featureLevels[] = {
             D3D_FEATURE_LEVEL_11_1,
             D3D_FEATURE_LEVEL_11_0,
@@ -5793,6 +5973,10 @@ class VideoEncoder::Impl {
     // The app's ingest sink (see VideoEncoder::setPipelineDiag). Null until the
     // app hands one in, and every recording site checks.
     versus::diag::PipelineDiag *ingestDiag_ = nullptr;
+    // The device the packed-texture hand-off runs on: the GPU packer's own, adopted
+    // so a DXGI surface buffer over its NV12 output is usable by the transform. Null
+    // on every path that keeps the encoder's private device.
+    Microsoft::WRL::ComPtr<ID3D11Device> adoptedDevice_;
 };
 
 #else
@@ -5803,6 +5987,11 @@ class VideoEncoder::Impl {
     bool primeHandover(const CapturedFrame &) { return false; }
     void shutdown() {}
     bool encode(const CapturedFrame &, EncodedPacket &, int64_t) { return false; }
+    void adoptD3D11Device(ID3D11Device *) {}
+    bool acceptsPackedTexture() const { return false; }
+    bool encodePackedTexture(ID3D11Texture2D *, int, int, int64_t, EncodedPacket &, int64_t) {
+        return false;
+    }
     void setBitrate(int) {}
     void requestKeyframe() {}
     void setIngestDiag(versus::diag::PipelineDiag *) {}
@@ -6226,6 +6415,42 @@ EncodeFailureKind VideoEncoder::lastEncodeFailureKind() const {
     return impl_->lastEncodeFailureKind();
 }
 
+void VideoEncoder::adoptD3D11Device(ID3D11Device *device) {
+    impl_->adoptD3D11Device(device);
+}
+
+bool VideoEncoder::acceptsPackedNv12Texture() const {
+    return impl_->acceptsPackedTexture();
+}
+
+bool VideoEncoder::encodePackedTextureWithSourceTimestamp(ID3D11Texture2D *packedNv12,
+                                                         int wireWidth,
+                                                         int wireHeight,
+                                                         int64_t timestamp,
+                                                         EncodedPacket &packet,
+                                                         int64_t sourceTimestamp) {
+    if (!initialized_) {
+        return false;
+    }
+    if (sourceTimestamp == std::numeric_limits<int64_t>::min()) {
+        return false;
+    }
+    const bool ok =
+        impl_->encodePackedTexture(packedNv12, wireWidth, wireHeight, timestamp, packet, sourceTimestamp);
+    if (ok && config_.requireEveryFrameKeyframe) {
+        protectedPacketContractHealthy_.store(
+            packet.codec == VideoCodec::VP9 && packet.isKeyframe,
+            std::memory_order_relaxed);
+    }
+    // The callback, the keyframe contract and the initialisation guard are the
+    // host-bytes path's, restated for this entry point so a caller can switch
+    // between the two without discovering a difference.
+    if (ok && packetCallback_) {
+        packetCallback_(packet);
+    }
+    return ok;
+}
+
 std::string VideoEncoder::resolveFfmpegPath(const std::string &configuredPath) {
     return resolveFfmpegPathImpl(configuredPath).string();
 }
@@ -6253,3 +6478,4 @@ FfmpegProbeInfo VideoEncoder::completedFfmpegProbe(const std::string &configured
 }
 
 }  // namespace versus::video
+

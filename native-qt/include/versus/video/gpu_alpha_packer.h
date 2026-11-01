@@ -131,6 +131,36 @@ class GpuAlphaPacker {
                           AlphaAssociation association,
                           std::vector<uint8_t> &nv12Out);
 
+    // Packs into the output TEXTURE and stops there: no staging copy, no Map and
+    // no host bytes at all. This is the hand-off the "zero-repack" texture accessor
+    // below exists for - an in-process Media Foundation encoder can be handed the
+    // surface as a DXGI surface buffer, which deletes the readback (measured
+    // 1.7-2.0 ms of blocking Map per 1080p frame) and every host copy downstream
+    // of it. The packed bytes, layout, straight-alpha contract and geometry rules
+    // are the same as every other overload; only the transport changes.
+    //
+    // dstBaseWidth/dstBaseHeight are the OUTPUT base geometry, and zero means
+    // identity, exactly as packScaledToNv12's do.
+    //
+    // Returns false and touches nothing on any failure, so a caller can fall back
+    // to the host-bytes overloads. On success `outputTexture()` is the surface
+    // this pack wrote and `lastBytesOut()` its byte count.
+    bool packToPackedTexture(const CapturedFrame &frame,
+                             int dstBaseWidth,
+                             int dstBaseHeight,
+                             AlphaAssociation association);
+    bool packToPackedTexture(ID3D11Texture2D *source,
+                             int sourceWidth,
+                             int sourceHeight,
+                             int dstBaseWidth,
+                             int dstBaseHeight,
+                             AlphaAssociation association);
+
+    // True when the last SUCCESSFUL pack wrote the texture and no host bytes, so a
+    // caller knows `outputTexture()` describes this frame rather than an earlier
+    // one. False after a host-bytes pack and before the first pack.
+    bool lastPackWroteTextureOnly() const { return lastPackTextureOnly_; }
+
     // The source texture's bytes, tightly packed at width * 4 per row, for the
     // consumers that genuinely need host pixels - the LQ encoder, which is an
     // H.264 stream that never packs and cannot be handed a texture. `bgraOut` is
@@ -162,7 +192,7 @@ class GpuAlphaPacker {
 
     // The packed NV12 output for the last successful pack: a real
     // DXGI_FORMAT_NV12 resource, 2W wide, carrying BIND_SHADER_RESOURCE so an
-    // encoder can take it directly.
+    // encoder can take it directly, and it belongs to `device()`.
     //
     // This is the zero-repack hand-off the texture-accessor requirement exists
     // for. It is written through two PLANE-SPECIFIC UAVs - an R8 view is the
@@ -174,8 +204,13 @@ class GpuAlphaPacker {
     // resource return type does not match is silently dropped by the driver
     // outside the debug layer.
     //
+    // There are TWO of these, pooled, and this accessor names the one the LAST
+    // pack wrote. A texture-only pack alternates between them, because the
+    // encoder it was handed to may still be reading that surface when the next
+    // frame's dispatch runs: see packToPackedTexture().
+    //
     // Borrowed, not owned; null before the first successful pack.
-    ID3D11Texture2D *outputTexture() const { return outputTexture_.Get(); }
+    ID3D11Texture2D *outputTexture() const;
 
     // The resource's height, which is the packed height ROUNDED UP TO EVEN. An
     // NV12 resource requires BOTH dimensions even, so an odd packed height costs
@@ -276,13 +311,26 @@ class GpuAlphaPacker {
                     std::size_t srcStride,
                     ID3D11Texture2D *sourceTexture,
                     AlphaAssociation association,
-                    std::vector<uint8_t> &nv12Out,
+                    std::vector<uint8_t> *nv12Out,
                     int scaleToBaseWidth,
                     int scaleToBaseHeight,
                     bool sampleSourceTexture = false);
 
     bool createDevice();
     bool createPipeline();
+    // Which pooled output texture the current pack writes. Slot 0 is the frame
+    // path's own; slot 1 exists only for the zero-copy hand-off, where the
+    // encoder may still be reading the previous frame's surface.
+    ID3D11Texture2D *activeOutputTexture() const {
+        return (activeOutputSlot_ == 1 && outputTextureAlt_) ? outputTextureAlt_.Get()
+                                                             : outputTexture_.Get();
+    }
+    ID3D11UnorderedAccessView *activeLumaView() const {
+        return (activeOutputSlot_ == 1 && lumaViewAlt_) ? lumaViewAlt_.Get() : lumaView_.Get();
+    }
+    ID3D11UnorderedAccessView *activeChromaView() const {
+        return (activeOutputSlot_ == 1 && chromaViewAlt_) ? chromaViewAlt_.Get() : chromaView_.Get();
+    }
     // Sizes everything the dispatch needs for a source of sourceWidth x
     // sourceHeight and an OUTPUT base geometry of outputBaseWidth x
     // outputBaseHeight. The two differ only when the letterbox scale is in use,
@@ -349,12 +397,18 @@ class GpuAlphaPacker {
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> xAxisView_;
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> yAxisView_;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> outputTexture_;
+    // The second pooled output, used only by the zero-copy hand-off: the encoder
+    // that was handed a surface may still be reading it while the next frame is
+    // dispatched, so consecutive texture-only packs alternate.
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> outputTextureAlt_;
     // Two PLANE-SPECIFIC views over the one NV12 resource: an R8 view is the
     // luminance plane and an R8G8 view at half width and height is the
     // chrominance plane. D3D11 has no plane index field, so the view format is
     // what selects the plane.
     Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> lumaView_;
     Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> chromaView_;
+    Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> lumaViewAlt_;
+    Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> chromaViewAlt_;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> stagingTexture_;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> readbackStagingTexture_;
     D3D11_TEXTURE2D_DESC readbackStagingDesc_{};
@@ -379,6 +433,10 @@ class GpuAlphaPacker {
     bool ready_ = false;
     bool timingQueriesReady_ = false;
     bool lastGpuSampleResolved_ = false;
+    // The slot activeOutputTexture() names, toggled by every texture-only pack.
+    int activeOutputSlot_ = 0;
+    // Whether the last successful pack wrote the texture and no host bytes.
+    bool lastPackTextureOnly_ = false;
     unsigned long long resolvedGpuSamples_ = 0;
     unsigned long long skippedGpuSamples_ = 0;
     int sourceWidth_ = 0;
