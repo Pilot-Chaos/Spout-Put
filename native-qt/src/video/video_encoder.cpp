@@ -2288,12 +2288,12 @@ class VideoEncoder::Impl {
                 activeCodec_.store(config_.codec, std::memory_order_relaxed);
                 // Every codec can lose the measured zero-copy route, H.264
                 // included; this used to be logged only for non-H.264, which made
-                // the H.264 case silent. The public initialize() names the detailed
-                // reason in the status panel when packing is active.
+                // the H.264 case silent. The line carries the same diagnosis the
+                // status panel gets, so a log-only report names the cause too.
                 if (!d3d11Aware_) {
                     spdlog::warn(
-                        "[VideoEncoder] '{}' is not D3D11-aware; packed zero-copy is disabled for this stream",
-                        activeEncoderName());
+                        "[VideoEncoder] '{}' is not D3D11-aware; packed zero-copy is disabled for this stream ({})",
+                        activeEncoderName(), packedZeroCopyUnavailableReason());
                 }
                 spdlog::info("[VideoEncoder] Using {} encoder: {}",
                              usingHardware_ ? "hardware" : "software", activeEncoderName());
