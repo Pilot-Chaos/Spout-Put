@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <map>
 #include <mutex>
 #include <cstdint>
 #include <string>
@@ -647,10 +648,11 @@ void TestNv12Passthrough::testPackedHandoffOwnershipRuleIsEnforced() {
     // 1. A confirmed hand-off: the call produced this frame's packet, so nothing is
     //    outstanding and the next hand-off is allowed.
     QVERIFY(packToSurface());
+    ID3D11Texture2D *const handledOver = packer.outputTexture();
     {
         versus::video::EncodedPacket packet;
         QVERIFY(encoder.encodePackedTextureWithSourceTimestamp(
-            packer.outputTexture(), wireWidth, wireHeight, 1000000, packet, 1000000));
+            handledOver, wireWidth, wireHeight, 1000000, packet, 1000000));
     }
     QVERIFY2(!encoder.packedTextureHandoffUnconfirmed(), "a produced packet left the hand-off unconfirmed");
     QVERIFY2(encoder.acceptsPackedNv12Texture(wireWidth, wireHeight),
@@ -675,9 +677,18 @@ void TestNv12Passthrough::testPackedHandoffOwnershipRuleIsEnforced() {
 
     // 3. The host-byte path is what the caller takes for that frame, and the packet it
     //    produces is the confirmation that clears the block.
+    //
+    //    The pack must land OUTSIDE the hand-off pool: one frame after a miss the
+    //    transform can still be reading the surface it was handed, and a byte pack
+    //    that reused that allocation would rewrite the pixels under the submission
+    //    the miss left outstanding. The surface it writes is asserted different from
+    //    the one handed over above, on the packer's own accessor.
     {
         const auto byteFrame = packToBytes();
         QVERIFY2(byteFrame.first, "the host-byte pack failed while testing the fallback");
+        QVERIFY2(packer.outputTexture() != handledOver,
+                 "the host-byte pack wrote the surface that was handed over and may still be in "
+                 "the transform's hands");
         versus::video::CapturedFrame frame = byteFrame.second;
         frame.timestamp = 1020000;
         versus::video::EncodedPacket packet;
@@ -699,6 +710,38 @@ void TestNv12Passthrough::testPackedHandoffOwnershipRuleIsEnforced() {
         QVERIFY(!packet.data.empty());
     }
     QVERIFY(encoder.packedTextureHandoffs() >= 3);
+
+    // 5. A packet that answers an EARLIER submission does not confirm this one. The
+    //    transform is async and answers in submission order, so "a packet came out"
+    //    is not the same as "this surface was consumed" - the seam makes one call
+    //    return an earlier frame's packet while this input was accepted, which is
+    //    precisely the state the old produced-a-packet test got wrong.
+    QVERIFY(packToSurface());
+    const bool confirmedAfterLast = !encoder.packedTextureHandoffUnconfirmed();
+    QVERIFY2(confirmedAfterLast, "the previous frame left the hand-off unconfirmed unexpectedly");
+    versus::video::VideoEncoder::testOnlySimulateHandoffPrefetchedPacket(true);
+    {
+        versus::video::EncodedPacket packet;
+        QVERIFY2(encoder.encodePackedTextureWithSourceTimestamp(
+                     packer.outputTexture(), wireWidth, wireHeight, 1040000, packet, 1040000),
+                 "the call that returned an earlier packet was reported as a failure");
+    }
+    QVERIFY2(encoder.packedTextureHandoffUnconfirmed(),
+             "a packet from an earlier submission confirmed THIS surface: the transform may still "
+             "be reading it and the pool would reuse it");
+    QVERIFY2(!encoder.acceptsPackedNv12Texture(wireWidth, wireHeight),
+             "the encoder claimed it could take another surface after an unconfirmed submission");
+    // ... and the host path is what clears it.
+    {
+        const auto byteFrame = packToBytes();
+        QVERIFY(byteFrame.first);
+        versus::video::CapturedFrame frame = byteFrame.second;
+        frame.timestamp = 1050000;
+        versus::video::EncodedPacket packet;
+        QVERIFY(encoder.encodeWithSourceTimestamp(frame, packet, 1050000));
+    }
+    QVERIFY2(!encoder.packedTextureHandoffUnconfirmed(),
+             "a later produced packet did not clear the unconfirmed hand-off");
 }
 
 // Gate: does the transform read the SAME PICTURE through the surface as through
@@ -734,6 +777,7 @@ void TestNv12Passthrough::testPackedTextureHandoffMatchesTheHostPathBitExactly()
     QVERIFY2(source != nullptr, "could not create the source texture on the packer's device");
 
     std::vector<std::vector<uint8_t>> hostPackets;
+    std::map<std::int64_t, std::vector<uint8_t>> referenceByTimestamp;
     {
         versus::video::VideoEncoder hostEncoder;
         if (!hostEncoder.initialize(config)) {
@@ -766,6 +810,7 @@ void TestNv12Passthrough::testPackedTextureHandoffMatchesTheHostPathBitExactly()
             versus::video::EncodedPacket packet;
             QVERIFY(hostEncoder.encodeWithSourceTimestamp(frame, packet, ts));
             hostPackets.push_back(packet.data);
+            referenceByTimestamp[packet.pts] = packet.data;
         }
     }
 
@@ -778,6 +823,10 @@ void TestNv12Passthrough::testPackedTextureHandoffMatchesTheHostPathBitExactly()
              "the hand-off was not available on the surface encoder");
 
     int compared = 0;
+    int missFrame = -1;
+    int recoveredPackets = 0;
+    int handoffAttempts = 0;
+    ID3D11Texture2D *handedOverFromPreviousFrame = nullptr;
     for (int i = 0; i < frames; ++i) {
         const std::int64_t ts = 2000000 + static_cast<std::int64_t>(i) * 166667;
         const std::vector<uint8_t> &fixture = fixtures[static_cast<std::size_t>(i) % fixtures.size()];
@@ -786,14 +835,77 @@ void TestNv12Passthrough::testPackedTextureHandoffMatchesTheHostPathBitExactly()
             packer.immediateContext()->UpdateSubresource(
                 source.Get(), 0, nullptr, fixture.data(), static_cast<UINT>(baseWidth * 4), 0);
         }
-        QVERIFY2(surfaceEncoder.acceptsPackedNv12Texture(wireWidth, wireHeight),
-                 "the previous hand-off was not confirmed before the next frame");
+        // The app's own decision, per frame: hand over only while the previous
+        // submission is confirmed; otherwise take the host-byte path.
+        if (!surfaceEncoder.acceptsPackedNv12Texture(wireWidth, wireHeight)) {
+            std::vector<uint8_t> packedBytes;
+            QVERIFY(packer.packScaledToNv12(source.Get(), baseWidth, baseHeight, baseWidth,
+                                            baseHeight, AlphaAssociation::Straight, packedBytes));
+            QVERIFY2(packer.outputTexture() != handedOverFromPreviousFrame,
+                     "the host-byte fallback wrote the surface the transform may still hold");
+            versus::video::CapturedFrame byteFrame;
+            byteFrame.format = CapturedFrame::Format::NV12;
+            byteFrame.width = wireWidth;
+            byteFrame.height = wireHeight;
+            byteFrame.stride = wireWidth;
+            byteFrame.data = std::move(packedBytes);
+            byteFrame.timestamp = ts;
+            versus::video::EncodedPacket recovered;
+            QVERIFY2(surfaceEncoder.encodeWithSourceTimestamp(byteFrame, recovered, ts),
+                     "the host-byte fallback did not encode the blocked frame");
+            if (recoveredPackets < 4) {
+                const auto reference = referenceByTimestamp.find(recovered.pts);
+                QVERIFY2(reference != referenceByTimestamp.end(),
+                         "a fallback packet came back with a timestamp no reference frame carries");
+                QVERIFY2(recovered.data == reference->second,
+                         "the frame recovered on the host path after the miss differs from the "
+                         "host-path reference for that frame");
+                ++recoveredPackets;
+            }
+            ++compared;
+            continue;
+        }
         QVERIFY(packer.packToPackedTexture(source.Get(), baseWidth, baseHeight, baseWidth, baseHeight,
                                            AlphaAssociation::Straight));
+        // One bounded miss, in the middle of the run: the call produces nothing, the
+        // ownership rule blocks the next hand-off, and the frame after it must go to
+        // the host path - whose pack has to stay off the surface the transform may
+        // still be holding.
+        ID3D11Texture2D *const handedOver = packer.outputTexture();
+        handedOverFromPreviousFrame = handedOver;
+        if (i == frames / 2) {
+            versus::video::VideoEncoder::testOnlySimulateHandoffMiss(true);
+            missFrame = i;
+            ++handoffAttempts;
+            versus::video::EncodedPacket missedPacket;
+            QVERIFY2(!surfaceEncoder.encodePackedTextureWithSourceTimestamp(
+                         handedOver, wireWidth, wireHeight, ts, missedPacket, ts),
+                     "the simulated bounded miss was reported as an encoded frame");
+            QVERIFY2(surfaceEncoder.packedTextureHandoffUnconfirmed(),
+                     "a bounded miss left the hand-off confirmed");
+            QVERIFY2(!surfaceEncoder.acceptsPackedNv12Texture(wireWidth, wireHeight),
+                     "the encoder offered another hand-off while one was unconfirmed");
+            continue;
+        }
         versus::video::EncodedPacket packet;
+        ++handoffAttempts;
         QVERIFY2(surfaceEncoder.encodePackedTextureWithSourceTimestamp(
-                     packer.outputTexture(), wireWidth, wireHeight, ts, packet, ts),
+                     handedOver, wireWidth, wireHeight, ts, packet, ts),
                  "a hand-off frame did not encode");
+        // Whatever this call returned - this frame's packet, or the missed frame's
+        // arriving late - it must match the reference for the frame it actually
+        // belongs to. A surface reused under an outstanding submission shows up here
+        // as a picture that codes to different bytes.
+        if (missFrame >= 0 && recoveredPackets < 4) {
+            const auto reference = referenceByTimestamp.find(packet.pts);
+            QVERIFY2(reference != referenceByTimestamp.end(),
+                     "a packet came back with a timestamp no reference frame carries");
+            QVERIFY2(packet.data == reference->second,
+                     "a packet produced around the bounded miss differs from the host-path "
+                     "reference for that frame: the surface was read while another submission "
+                     "still referenced it");
+            ++recoveredPackets;
+        }
 
         // AFTER the encode: the surface still holds the frame the transform was handed.
         std::vector<uint8_t> kernel;
@@ -811,10 +923,13 @@ void TestNv12Passthrough::testPackedTextureHandoffMatchesTheHostPathBitExactly()
                  "for the same frame: the transform did not read the same picture");
         ++compared;
     }
-    QCOMPARE(compared, frames);
+    QCOMPARE(compared, frames - 1);
+    QVERIFY2(missFrame >= 0, "the bounded miss was never injected");
+    QVERIFY2(recoveredPackets > 0, "no packet was compared against its reference after the miss");
     QVERIFY(!surfaceEncoder.packedTextureHandoffUnconfirmed());
     QCOMPARE(surfaceEncoder.packedTextureHandoffRefusals(), 0ull);
-    QCOMPARE(surfaceEncoder.packedTextureHandoffs(), static_cast<unsigned long long>(frames));
+    QCOMPARE(surfaceEncoder.packedTextureHandoffs(),
+             static_cast<unsigned long long>(handoffAttempts));
 }
 
 QTEST_MAIN(TestNv12Passthrough)

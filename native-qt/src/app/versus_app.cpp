@@ -1103,6 +1103,15 @@ bool VersusApp::startCapture(VideoSourceMode mode, const std::string &sourceId) 
         // device its manager holds. Given once here and kept by the encoder across
         // every re-initialisation it performs itself; anything that ends up on the
         // external FFmpeg child or in software ignores it and takes host bytes.
+        //
+        // What this costs, stated exactly: adopting the device is also what enables
+        // D3D11 multithread protection on it (a lock around every immediate-context
+        // call for the process). That is paid ONCE, here, at startup - not per frame
+        // - and it is paid on runs that turn out not to hand anything over as well
+        // (an AV1 run on the external child, a software fallback), because the device
+        // is adopted before the encoder has decided what it will be. The alternative,
+        // asking the config first, would leave the hand-off unavailable after a
+        // runtime switch to H.264, which is a worse trade for a startup cost.
         videoEncoder_.adoptD3D11Device(gpuPacker_.available() ? gpuPacker_.device() : nullptr);
         if (!videoEncoder_.initialize(primaryConfig)) {
             const std::string requestedEncoder = videoEncoder_.requestedEncoderMode();
@@ -7415,7 +7424,12 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
             // frame therefore takes the host-byte path, and the frame is encoded
             // instead of dropped. Failure path only - it costs a second pack once.
             const video::EncodeFailureKind refusal = videoEncoder_.lastEncodeFailureKind();
-            if (refusal == video::EncodeFailureKind::InvalidInput ||
+            // Timeout included deliberately: a bounded miss is not a reason to throw
+            // the frame away when the host path can still code it, and since the
+            // byte pack writes its own surface (GpuAlphaPacker::kBytePackSlot) it
+            // cannot disturb the surface the transform may still be reading.
+            if (refusal == video::EncodeFailureKind::Timeout ||
+                refusal == video::EncodeFailureKind::InvalidInput ||
                 refusal == video::EncodeFailureKind::Unsupported ||
                 refusal == video::EncodeFailureKind::Backpressure) {
                 static std::atomic<int> handoffFallbackLog{0};

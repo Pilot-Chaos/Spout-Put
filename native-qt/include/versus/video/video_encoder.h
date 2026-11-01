@@ -304,10 +304,14 @@ class VideoEncoder {
     // ownership rule in video_encoder.cpp). The bench and the gate read it to show
     // that the rule was exercised rather than merely compiled.
     bool packedTextureHandoffUnconfirmed() const;
-    // Test-only seam: make the next hand-off report a bounded miss, so the ownership
-    // rule's recovery can be gated without a stalled transform. Same shape as the
-    // other testOnly* hooks in this header: unreachable from any shipped call site.
+    // Test-only seams for the ownership rule, same shape as the other testOnly*
+    // hooks in this header and unreachable from any shipped call site.
+    //
+    // The first makes the next hand-off report a bounded miss (no packet produced).
+    // The second makes it report a packet that answers an EARLIER submission - the
+    // case the rule must also cover, and the one a produced-packet test alone misses.
     static void testOnlySimulateHandoffMiss(bool enable);
+    static void testOnlySimulateHandoffPrefetchedPacket(bool enable);
     // The external FFmpeg path parses packets in submission order and labels
     // each one at parse time, but only one identity is answerable per call: on
     // IVF it is the submitted frame's, on Annex-B it is the previously submitted

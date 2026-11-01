@@ -718,6 +718,8 @@ struct PackedArmResult {
     std::vector<std::uint32_t> packetSizes;
     unsigned long long packedTextureHandoffs = 0;
     unsigned long long packedTextureHandoffRefusals = 0;
+    // Frames the ownership rule blocked, recovered on the host path instead of dropped.
+    int handoffFallbackFrames = 0;
     // The shipped [PipelineDiag] ingest fields, read out of the encoder's own sink at
     // the end of the arm: the surface path has to record them exactly as the
     // host-byte path does, or the live line prints ingestFrames=0 while frames encode.
@@ -866,6 +868,7 @@ void printPackedResult(const PackedArmResult &r) {
               << "\"zeroCopy\":" << (r.zeroCopy ? "true" : "false") << ","
               << "\"packedTextureHandoffs\":" << r.packedTextureHandoffs << ","
               << "\"packedTextureHandoffRefusals\":" << r.packedTextureHandoffRefusals << ","
+              << "\"handoffFallbackFrames\":" << r.handoffFallbackFrames << ","
               << "\"ingestBytes\":" << r.ingestBytes << ","
               << "\"ingestFrames\":" << r.ingestFrames << ","
               << "\"ingestSizeMismatches\":" << r.ingestSizeMismatches << ","
@@ -1221,15 +1224,62 @@ PackedArmResult runPackedArm(PackVariant variant,
                 }
             }
             versus::video::EncodedPacket packet;
-            const double encodeStart = steadyNowUs();
-            const bool encoded = encoder.encodePackedTextureWithSourceTimestamp(
-                packer.outputTexture(),
-                config.width,
-                config.height,
-                frame.timestamp,
-                packet,
-                frame.timestamp);
-            const double encodeUs = steadyNowUs() - encodeStart;
+            double encodeUs = 0.0;
+            bool encoded = false;
+            const auto hostFallback = [&]() {
+                // What VersusApp does for the same frame: pack it to host bytes - off
+                // the hand-off pool - and encode it once.
+                std::vector<std::uint8_t> packedBytes;
+                bool packedOk = false;
+                if (sourceTexture != nullptr) {
+                    packedOk = packer.packScaledToNv12(sourceTexture.Get(), baseWidth, baseHeight,
+                                                       baseWidth, baseHeight,
+                                                       AlphaAssociation::Straight, packedBytes);
+                } else {
+                    packedOk = packer.packToNv12(frame, AlphaAssociation::Straight, packedBytes);
+                }
+                if (!packedOk) {
+                    return false;
+                }
+                versus::video::CapturedFrame byteFrame;
+                byteFrame.format = versus::video::CapturedFrame::Format::NV12;
+                byteFrame.width = config.width;
+                byteFrame.height = config.height;
+                byteFrame.stride = config.width;
+                byteFrame.data = std::move(packedBytes);
+                byteFrame.timestamp = frame.timestamp;
+                result.handoffFallbackFrames++;
+                const double start = steadyNowUs();
+                const bool ok = encoder.encodeWithSourceTimestamp(byteFrame, packet, frame.timestamp);
+                encodeUs = steadyNowUs() - start;
+                return ok;
+            };
+            if (!encoder.acceptsPackedNv12Texture(config.width, config.height)) {
+                // The ownership rule is blocking the hand-off for this frame; the app
+                // takes the host path here, and so does this arm.
+                encoded = hostFallback();
+            } else {
+                const double encodeStart = steadyNowUs();
+                encoded = encoder.encodePackedTextureWithSourceTimestamp(
+                    packer.outputTexture(),
+                    config.width,
+                    config.height,
+                    frame.timestamp,
+                    packet,
+                    frame.timestamp);
+                encodeUs = steadyNowUs() - encodeStart;
+                if (!encoded) {
+                    // A refused or missed hand-off is recovered on the host path,
+                    // exactly as the app's refusal fallback does it.
+                    const auto kind = encoder.lastEncodeFailureKind();
+                    if (kind == versus::video::EncodeFailureKind::Timeout ||
+                        kind == versus::video::EncodeFailureKind::InvalidInput ||
+                        kind == versus::video::EncodeFailureKind::Unsupported ||
+                        kind == versus::video::EncodeFailureKind::Backpressure) {
+                        encoded = hostFallback();
+                    }
+                }
+            }
             result.encodeUs.push_back(encodeUs);
             if (encoded) {
                 result.encodeOkFrames++;
@@ -1449,12 +1499,14 @@ int main(int argc, char **argv) {
     std::string packVariantFilter;
     bool paced = true;
 
-#ifdef _WIN32
-    // The [PipelineDiag] line only records when this is set, and this harness reads
-    // that line's own ingest fields back out of the encoder's sink.
-    _putenv_s("GAME_CAPTURE_PIPELINE_DIAG", "1");
-    SetEnvironmentVariableA("GAME_CAPTURE_PIPELINE_DIAG", "1");
-#endif
+// The [PipelineDiag] ingest fields are read back out of the encoder's sink at the
+    // end of each arm (ingestFrames=, ingestBytes=). They are recorded only when
+    // GAME_CAPTURE_PIPELINE_DIAG is set in the ENVIRONMENT BEFORE THIS PROCESS
+    // STARTS: setting it from inside main() does not reach the diag on this build
+    // (measured - the fields read -1 with it set in-process and populate when the
+    // shell sets it), because the harness links the static CRT while Qt reads its
+    // own copy of the environment. So a run started with the variable unset reports
+    // -1, which the arm prints as "not measured" rather than as zero.
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg.rfind("--width=", 0) == 0) {
@@ -1610,7 +1662,8 @@ int main(int argc, char **argv) {
                       << "\"surfaceBytesAtMismatch\":" << surface.surfaceBytesAtMismatch << ","
                       << "\"kernelBytesAtMismatch\":" << surface.kernelBytesAtMismatch << ","
                       << "\"surfaceHandoffs\":" << surface.packedTextureHandoffs << ","
-                      << "\"surfaceHandoffRefusals\":" << surface.packedTextureHandoffRefusals
+                      << "\"surfaceHandoffRefusals\":" << surface.packedTextureHandoffRefusals << ","
+                      << "\"surfaceFallbackFrames\":" << surface.handoffFallbackFrames
                       << "}" << std::endl;
             return identical ? 0 : 1;
         }

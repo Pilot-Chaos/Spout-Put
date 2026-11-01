@@ -321,14 +321,30 @@ class GpuAlphaPacker {
     // Which pooled output texture the current pack writes. Slot 0 is the frame
     // path's own; slot 1 exists only for the zero-copy hand-off, where the
     // encoder may still be reading the previous frame's surface.
+    // The slot a HOST-BYTE pack writes. Deliberately not one of the two hand-off
+    // surfaces: after a bounded miss the encoder can still reference the surface it
+    // was handed, and a byte pack that reused it would rewrite the pixels under a
+    // submission the transform has not consumed yet - the transform would then code
+    // the previous frame from the next frame's content. Keeping byte packs on their
+    // own allocation removes that hazard instead of bounding it.
+    static constexpr int kBytePackSlot = 2;
     ID3D11Texture2D *activeOutputTexture() const {
+        if (activeOutputSlot_ == kBytePackSlot && outputTextureByte_) {
+            return outputTextureByte_.Get();
+        }
         return (activeOutputSlot_ == 1 && outputTextureAlt_) ? outputTextureAlt_.Get()
                                                              : outputTexture_.Get();
     }
     ID3D11UnorderedAccessView *activeLumaView() const {
+        if (activeOutputSlot_ == kBytePackSlot && lumaViewByte_) {
+            return lumaViewByte_.Get();
+        }
         return (activeOutputSlot_ == 1 && lumaViewAlt_) ? lumaViewAlt_.Get() : lumaView_.Get();
     }
     ID3D11UnorderedAccessView *activeChromaView() const {
+        if (activeOutputSlot_ == kBytePackSlot && chromaViewByte_) {
+            return chromaViewByte_.Get();
+        }
         return (activeOutputSlot_ == 1 && chromaViewAlt_) ? chromaViewAlt_.Get() : chromaView_.Get();
     }
     // Sizes everything the dispatch needs for a source of sourceWidth x
@@ -401,6 +417,8 @@ class GpuAlphaPacker {
     // that was handed a surface may still be reading it while the next frame is
     // dispatched, so consecutive texture-only packs alternate.
     Microsoft::WRL::ComPtr<ID3D11Texture2D> outputTextureAlt_;
+    // The byte-pack surface: outside the hand-off pool on purpose (see kBytePackSlot).
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> outputTextureByte_;
     // Two PLANE-SPECIFIC views over the one NV12 resource: an R8 view is the
     // luminance plane and an R8G8 view at half width and height is the
     // chrominance plane. D3D11 has no plane index field, so the view format is
@@ -409,6 +427,8 @@ class GpuAlphaPacker {
     Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> chromaView_;
     Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> lumaViewAlt_;
     Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> chromaViewAlt_;
+    Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> lumaViewByte_;
+    Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> chromaViewByte_;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> stagingTexture_;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> readbackStagingTexture_;
     D3D11_TEXTURE2D_DESC readbackStagingDesc_{};
@@ -433,7 +453,8 @@ class GpuAlphaPacker {
     bool ready_ = false;
     bool timingQueriesReady_ = false;
     bool lastGpuSampleResolved_ = false;
-    // The slot activeOutputTexture() names, toggled by every texture-only pack.
+    // The slot activeOutputTexture() names: 0/1 for the hand-off pool, toggled by
+    // every texture-only pack, and kBytePackSlot for every host-byte pack.
     int activeOutputSlot_ = 0;
     // Whether the last successful pack wrote the texture and no host bytes.
     bool lastPackTextureOnly_ = false;

@@ -1824,6 +1824,7 @@ using Microsoft::WRL::ComPtr;
 // site can reach it.
 namespace {
 std::atomic<bool> g_testOnlyHandoffMiss{false};
+std::atomic<bool> g_testOnlyHandoffPrefetchedPacket{false};
 }  // namespace
 
 class VideoEncoder::Impl {
@@ -2155,8 +2156,13 @@ class VideoEncoder::Impl {
         resetCurrentTransform();
         shutdownCurrentActivation();
         // A torn-down transform consumes nothing: the pending confirmation goes with
-        // it, and a re-initialised one starts with nothing in flight.
+        // it, and a re-initialised one starts with nothing in flight. The host-level
+        // refusal latch is cleared for the same reason it exists - it may have been a
+        // transient, an allocation that failed once - and a runtime reconfigure that
+        // re-initialises this encoder must be allowed to decide again. If the cause is
+        // real it re-latches on the first hand-off and logs once more.
         packedHandoffAwaitingConfirmation_ = false;
+        packedTextureRefused_ = false;
         shutdownMf();
         releaseCom();
         initialized_ = false;
@@ -2202,8 +2208,17 @@ class VideoEncoder::Impl {
     // `inputSample` is borrowed for the duration of the call. `timestamp` is the
     // sample time already set on it, and `sourceTimestamp` the capture identity to
     // attach to whichever packet answers this frame (see takeSubmittedSource).
+    // `packetIsForThisSubmission`, when given, is set true only where the packet
+    // returned belongs to the sample just submitted, and false where an earlier
+    // frame's packet answered this call (the prefetch and not-accepting returns) or
+    // nothing was produced. The hand-off needs that distinction and cannot infer it
+    // from "a packet came out": the transform is async and answers in submission
+    // order, so a produced packet can belong to a submission made before this one.
     bool submitInputSample(IMFSample *inputSample, LONGLONG timestamp, int64_t sourceTimestamp,
-                           EncodedPacket &output) {
+                           EncodedPacket &output, bool *packetIsForThisSubmission = nullptr) {
+        if (packetIsForThisSubmission != nullptr) {
+            *packetIsForThisSubmission = false;
+        }
     // The submission's own HRESULT: encode() used to share one variable with the
     // sample-construction block that now lives in the caller.
     HRESULT hr = S_OK;
@@ -2484,6 +2499,9 @@ class VideoEncoder::Impl {
                 if (havePrefetchedOutput) {
                     requestKeyframe();
                 }
+                if (packetIsForThisSubmission != nullptr) {
+                    *packetIsForThisSubmission = true;
+                }
                 return true;
             }
             if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT) {
@@ -2548,6 +2566,9 @@ class VideoEncoder::Impl {
 
     if (produced) {
         frameCount_++;
+        if (packetIsForThisSubmission != nullptr) {
+            *packetIsForThisSubmission = true;
+        }
     }
     return produced;
     }
@@ -2697,14 +2718,18 @@ class VideoEncoder::Impl {
         packedNv12->GetDesc(&desc);
         if (desc.Format != DXGI_FORMAT_NV12 || desc.Width != static_cast<UINT>(dstW) ||
             desc.Height != static_cast<UINT>(dstH)) {
-            spdlog::error(
-                "[VideoEncoder] Refusing a packed texture of {}x{} ({}) as the encoder's {}x{} NV12 "
-                "input; the packer's surface and the configured geometry must agree",
-                desc.Width,
-                desc.Height,
-                static_cast<int>(desc.Format),
-                dstW,
-                dstH);
+            // Behind the latch: this is a public entry point, and a caller that does
+            // not pre-check would otherwise write one error per frame.
+            if (!packedTextureRefused_) {
+                spdlog::error(
+                    "[VideoEncoder] Refusing a packed texture of {}x{} ({}) as the encoder's {}x{} NV12 "
+                    "input; the packer's surface and the configured geometry must agree",
+                    desc.Width,
+                    desc.Height,
+                    static_cast<int>(desc.Format),
+                    dstW,
+                    dstH);
+            }
             refusePackedTexture("geometry");
             lastEncodeFailureKind_.store(EncodeFailureKind::InvalidInput, std::memory_order_relaxed);
             return false;
@@ -2712,9 +2737,11 @@ class VideoEncoder::Impl {
         ComPtr<ID3D11Device> owner;
         packedNv12->GetDevice(owner.GetAddressOf());
         if (!owner || owner.Get() != adoptedDevice_.Get()) {
-            spdlog::error(
-                "[VideoEncoder] Refusing a packed texture that was not created on the adopted "
-                "device; a DXGI surface buffer is only usable by the device its manager holds");
+            if (!packedTextureRefused_) {
+                spdlog::error(
+                    "[VideoEncoder] Refusing a packed texture that was not created on the adopted "
+                    "device; a DXGI surface buffer is only usable by the device its manager holds");
+            }
             refusePackedTexture("foreign device");
             lastEncodeFailureKind_.store(EncodeFailureKind::Unsupported, std::memory_order_relaxed);
             return false;
@@ -2757,20 +2784,29 @@ class VideoEncoder::Impl {
         const LONGLONG timestamp = nextSampleTime(frameTimestamp, sampleDuration);
         inputSample->SetSampleTime(timestamp);
         inputSample->SetSampleDuration(sampleDuration);
-        const unsigned long long producedBefore = producedPackets_;
-        bool submitted = submitInputSample(inputSample.Get(), timestamp, sourceTimestamp, output);
+        bool packetIsForThisSubmission = false;
+        bool submitted = submitInputSample(inputSample.Get(), timestamp, sourceTimestamp, output,
+                                          &packetIsForThisSubmission);
         if (g_testOnlyHandoffMiss.exchange(false, std::memory_order_relaxed)) {
             // Test-only seam: pretend this call produced nothing, which is what a
             // bounded miss looks like from here. The rule under test is what happens
             // NEXT, not how the miss was made.
             submitted = false;
+            packetIsForThisSubmission = false;
             lastEncodeFailureKind_.store(EncodeFailureKind::Backpressure,
                                          std::memory_order_relaxed);
         }
-        // A call that produced output has had its surface consumed; one that did not
-        // (a prefetched packet answered an earlier frame, or the submit failed) has
-        // not been confirmed, and nothing is handed over until it is.
-        if (!submitted || producedPackets_ == producedBefore) {
+        if (g_testOnlyHandoffPrefetchedPacket.exchange(false, std::memory_order_relaxed)) {
+            // Test-only seam for the OTHER way a call fails to confirm: it returned a
+            // packet, but that packet answers an earlier submission, so the surface
+            // just handed over is not confirmed consumed. Faked at the same boundary
+            // the real distinction arrives on, so the wiring under test is the real one.
+            packetIsForThisSubmission = false;
+        }
+        // Confirmed only when the packet that came back is this submission's own. A
+        // produced packet is not enough: an async transform answers in submission
+        // order, so it can answer an earlier frame while this input is still queued.
+        if (!submitted || !packetIsForThisSubmission) {
             if (!packedHandoffAwaitingConfirmation_) {
                 ++packedHandoffUnconfirmed_;
             }
@@ -6119,6 +6155,10 @@ class VideoEncoder::Impl {
 // unreachable from any shipped call site.
 void VideoEncoder::testOnlySimulateHandoffMiss(bool enable) {
     g_testOnlyHandoffMiss.store(enable, std::memory_order_relaxed);
+}
+
+void VideoEncoder::testOnlySimulateHandoffPrefetchedPacket(bool enable) {
+    g_testOnlyHandoffPrefetchedPacket.store(enable, std::memory_order_relaxed);
 }
 
 #else

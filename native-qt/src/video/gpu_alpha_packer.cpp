@@ -603,6 +603,9 @@ bool GpuAlphaPacker::ensureOutputFor(int sourceWidth,
     yAxisView_.Reset();
     outputTexture_.Reset();
     outputTextureAlt_.Reset();
+    outputTextureByte_.Reset();
+    lumaViewByte_.Reset();
+    chromaViewByte_.Reset();
     lumaView_.Reset();
     chromaView_.Reset();
     lumaViewAlt_.Reset();
@@ -703,6 +706,20 @@ bool GpuAlphaPacker::ensureOutputFor(int sourceWidth,
         failed(device_->CreateUnorderedAccessView(outputTextureAlt_.Get(), &chromaDesc,
                                                  chromaViewAlt_.GetAddressOf()),
                "CreateUnorderedAccessView(chroma alt)")) {
+        return false;
+    }
+    // The byte-pack surface, outside the hand-off pool. Same description, its own
+    // allocation: a host-byte pack may run in the very frame after a bounded miss,
+    // when the transform can still be reading the surface it was handed, and this is
+    // what keeps that write off it.
+    if (failed(device_->CreateTexture2D(&outputDesc, nullptr, outputTextureByte_.GetAddressOf()),
+               "CreateTexture2D(output NV12 byte)") ||
+        failed(device_->CreateUnorderedAccessView(outputTextureByte_.Get(), &lumaDesc,
+                                                 lumaViewByte_.GetAddressOf()),
+               "CreateUnorderedAccessView(luma byte)") ||
+        failed(device_->CreateUnorderedAccessView(outputTextureByte_.Get(), &chromaDesc,
+                                                 chromaViewByte_.GetAddressOf()),
+               "CreateUnorderedAccessView(chroma byte)")) {
         return false;
     }
     activeOutputSlot_ = 0;
@@ -1274,14 +1291,20 @@ bool GpuAlphaPacker::packPixels(const uint8_t *bgra,
     if (!ensureOutputFor(width, height, bufferStride, outputBaseWidth, outputBaseHeight)) {
         return false;
     }
-    // A texture-only pack is a hand-off: the surface it wrote is about to be read
-    // by an encoder that may still be reading the PREVIOUS one, so consecutive
-    // hand-offs alternate between the two pooled outputs. Done before the dispatch
-    // because the dispatch binds the active slot's views.
-    // shortcut: two pooled outputs assume at most one handed-off surface is in
-    // flight, {upgrade to a busy-tracked pool of N if the encoder ever accepts
-    // more than one input sample before producing output}.
-    if (nv12Out == nullptr) {
+    // Which surface this pack writes, decided before the dispatch because the
+    // dispatch binds the active slot's views.
+    //
+    // A texture-only pack is a hand-off, and consecutive hand-offs alternate between
+    // the pool's two surfaces - the transform may still be reading the one it was
+    // given while the next frame is dispatched. The safety of that reuse is ENFORCED
+    // by the encoder (VideoEncoder::acceptsPackedNv12Texture refuses a hand-off until
+    // the previous submission has produced its packet); the pool only bounds the
+    // window. A host-byte pack never touches either of them: it writes the separate
+    // kBytePackSlot allocation, because the frame after a miss is exactly when the
+    // transform may still be reading a handed-over surface.
+    if (nv12Out != nullptr) {
+        activeOutputSlot_ = kBytePackSlot;
+    } else {
         activeOutputSlot_ ^= 1;
     }
     const bool timing = timingQueriesReady_;
