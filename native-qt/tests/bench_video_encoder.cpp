@@ -1499,7 +1499,7 @@ int main(int argc, char **argv) {
     std::string packVariantFilter;
     bool paced = true;
 
-// The [PipelineDiag] ingest fields are read back out of the encoder's sink at the
+    // The [PipelineDiag] ingest fields are read back out of the encoder's sink at the
     // end of each arm (ingestFrames=, ingestBytes=). They are recorded only when
     // GAME_CAPTURE_PIPELINE_DIAG is set in the ENVIRONMENT BEFORE THIS PROCESS
     // STARTS: setting it from inside main() does not reach the diag on this build

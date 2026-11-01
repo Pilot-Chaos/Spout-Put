@@ -1302,10 +1302,18 @@ bool GpuAlphaPacker::packPixels(const uint8_t *bgra,
     // window. A host-byte pack never touches either of them: it writes the separate
     // kBytePackSlot allocation, because the frame after a miss is exactly when the
     // transform may still be reading a handed-over surface.
+    //
+    // The hand-off toggle is written against the SLOT NUMBER, not as a bit flip.
+    // `^= 1` reads as "the other one of two" only while the slot is 0 or 1; after a
+    // byte pack (slot 2) it walks 2 -> 3 -> 2, and 3 resolves to the PRIMARY hand-off
+    // surface while 2 resolves to the byte surface - so a flip would hand the byte
+    // surface over on every second hand-off and the next host pack would then write
+    // the surface just handed over. Written out, the two invariants are explicit:
+    // a hand-off selects only slot 0 or slot 1, a byte pack selects only slot 2.
     if (nv12Out != nullptr) {
         activeOutputSlot_ = kBytePackSlot;
     } else {
-        activeOutputSlot_ ^= 1;
+        activeOutputSlot_ = (activeOutputSlot_ == 1) ? 0 : 1;
     }
     const bool timing = timingQueriesReady_;
     // The upload is a CPU-side copy into the source buffer, timed on the host. On

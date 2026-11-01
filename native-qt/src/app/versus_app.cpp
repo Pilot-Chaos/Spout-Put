@@ -7424,12 +7424,16 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
             // frame therefore takes the host-byte path, and the frame is encoded
             // instead of dropped. Failure path only - it costs a second pack once.
             const video::EncodeFailureKind refusal = videoEncoder_.lastEncodeFailureKind();
-            // Timeout included deliberately: a bounded miss is not a reason to throw
-            // the frame away when the host path can still code it, and since the
-            // byte pack writes its own surface (GpuAlphaPacker::kBytePackSlot) it
-            // cannot disturb the surface the transform may still be reading.
-            if (refusal == video::EncodeFailureKind::Timeout ||
-                refusal == video::EncodeFailureKind::InvalidInput ||
+            // Timeout is deliberately NOT in this set, and must not be added back.
+            // A bounded miss is not a lost frame: the transform still holds the input,
+            // and the next call's prefetch delivers that frame's packet late. Re-packing
+            // it would code the SAME sourceTimestamp a second time one interval later -
+            // two packets for one frame, the second one behind the first in the
+            // reference chain - which is worse than dropping the one frame. What a miss
+            // needs is the surface it was handed left alone until the packet arrives,
+            // and that is the ownership rule's job (acceptsPackedNv12Texture refuses
+            // the next hand-off) plus the byte pack's own surface (kBytePackSlot).
+            if (refusal == video::EncodeFailureKind::InvalidInput ||
                 refusal == video::EncodeFailureKind::Unsupported ||
                 refusal == video::EncodeFailureKind::Backpressure) {
                 static std::atomic<int> handoffFallbackLog{0};

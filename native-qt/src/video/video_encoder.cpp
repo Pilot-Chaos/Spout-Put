@@ -2208,17 +2208,33 @@ class VideoEncoder::Impl {
     // `inputSample` is borrowed for the duration of the call. `timestamp` is the
     // sample time already set on it, and `sourceTimestamp` the capture identity to
     // attach to whichever packet answers this frame (see takeSubmittedSource).
-    // `packetIsForThisSubmission`, when given, is set true only where the packet
-    // returned belongs to the sample just submitted, and false where an earlier
-    // frame's packet answered this call (the prefetch and not-accepting returns) or
-    // nothing was produced. The hand-off needs that distinction and cannot infer it
-    // from "a packet came out": the transform is async and answers in submission
-    // order, so a produced packet can belong to a submission made before this one.
+    // `packetIsForThisSubmission`, when given, is set TRUE only where the packet
+    // returned is the one this submission asked for, decided by comparing the packet's
+    // own pts with the sample time handed to ProcessInput - not by the mere fact that
+    // some packet came back. The transform is async and answers in submission order,
+    // so with two output events queued the single prefetch drains one and the
+    // post-ProcessInput pull can return the EARLIER frame's packet; "a packet came
+    // out" is true in that case and "this packet is mine" is not.
+    //
+    // Every other return leaves it false: the prefetch returns, the not-accepting
+    // drains, NEED_MORE_INPUT, STREAM_CHANGE and the failures.
     bool submitInputSample(IMFSample *inputSample, LONGLONG timestamp, int64_t sourceTimestamp,
                            EncodedPacket &output, bool *packetIsForThisSubmission = nullptr) {
         if (packetIsForThisSubmission != nullptr) {
             *packetIsForThisSubmission = false;
         }
+        // Consumed here, at the top, so the seam changes what the comparison SEES (the
+        // packet looks like an earlier frame's) rather than what the comparison
+        // decides. That is what lets a hard-coded `= true` mutation fail the gate.
+        const bool testOnlyEarlierPacket =
+            g_testOnlyHandoffPrefetchedPacket.exchange(false, std::memory_order_relaxed);
+        const auto recordPacketIdentity = [&](const EncodedPacket &packet) {
+            if (packetIsForThisSubmission == nullptr) {
+                return;
+            }
+            const LONGLONG observedPts = testOnlyEarlierPacket ? (timestamp - 1) : packet.pts;
+            *packetIsForThisSubmission = (observedPts == timestamp);
+        };
     // The submission's own HRESULT: encode() used to share one variable with the
     // sample-construction block that now lives in the caller.
     HRESULT hr = S_OK;
@@ -2499,9 +2515,7 @@ class VideoEncoder::Impl {
                 if (havePrefetchedOutput) {
                     requestKeyframe();
                 }
-                if (packetIsForThisSubmission != nullptr) {
-                    *packetIsForThisSubmission = true;
-                }
+                recordPacketIdentity(output);
                 return true;
             }
             if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT) {
@@ -2566,9 +2580,7 @@ class VideoEncoder::Impl {
 
     if (produced) {
         frameCount_++;
-        if (packetIsForThisSubmission != nullptr) {
-            *packetIsForThisSubmission = true;
-        }
+        recordPacketIdentity(output);
     }
     return produced;
     }
@@ -2796,13 +2808,10 @@ class VideoEncoder::Impl {
             lastEncodeFailureKind_.store(EncodeFailureKind::Backpressure,
                                          std::memory_order_relaxed);
         }
-        if (g_testOnlyHandoffPrefetchedPacket.exchange(false, std::memory_order_relaxed)) {
-            // Test-only seam for the OTHER way a call fails to confirm: it returned a
-            // packet, but that packet answers an earlier submission, so the surface
-            // just handed over is not confirmed consumed. Faked at the same boundary
-            // the real distinction arrives on, so the wiring under test is the real one.
-            packetIsForThisSubmission = false;
-        }
+        // The prefetched-packet case needs no seam here: submitInputSample decides
+        // identity from the packet's pts, so an earlier frame's packet reports false
+        // on its own (and testOnlySimulateHandoffPrefetchedPacket makes its pts look
+        // like one, inside the comparison rather than after it).
         // Confirmed only when the packet that came back is this submission's own. A
         // produced packet is not enough: an async transform answers in submission
         // order, so it can answer an earlier frame while this input is still queued.

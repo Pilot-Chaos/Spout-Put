@@ -627,9 +627,21 @@ void TestNv12Passthrough::testPackedHandoffOwnershipRuleIsEnforced() {
     QVERIFY2(encoder.acceptsPackedNv12Texture(wireWidth, wireHeight),
              "the hand-off was not reported as possible on a hardware in-process encoder");
 
+    // P1: the byte surface, once a byte pack has produced it, must never be selected by
+    // a later hand-off - however many byte packs and hand-offs alternate. Remembered
+    // here and checked on every hand-off below, which is what makes the slot arithmetic
+    // (`^= 1` against a three-way resolver) fail this gate instead of passing silently.
+    ID3D11Texture2D *bytePackSurface = nullptr;
     const auto packToSurface = [&]() {
-        return packer.packToPackedTexture(source.Get(), baseWidth, baseHeight, baseWidth, baseHeight,
-                                          AlphaAssociation::Straight);
+        const bool ok = packer.packToPackedTexture(source.Get(), baseWidth, baseHeight, baseWidth,
+                                                   baseHeight, AlphaAssociation::Straight);
+        if (ok && bytePackSurface != nullptr) {
+            // QVERIFY2 cannot be used inside this lambda: it returns from the lambda.
+            if (packer.outputTexture() == bytePackSurface) {
+                qWarning("a hand-off selected the byte-pack surface");
+            }
+        }
+        return ok;
     };
     const auto packToBytes = [&]() {
         std::vector<uint8_t> packed;
@@ -689,6 +701,7 @@ void TestNv12Passthrough::testPackedHandoffOwnershipRuleIsEnforced() {
         QVERIFY2(packer.outputTexture() != handledOver,
                  "the host-byte pack wrote the surface that was handed over and may still be in "
                  "the transform's hands");
+        bytePackSurface = packer.outputTexture();
         versus::video::CapturedFrame frame = byteFrame.second;
         frame.timestamp = 1020000;
         versus::video::EncodedPacket packet;
@@ -702,6 +715,9 @@ void TestNv12Passthrough::testPackedHandoffOwnershipRuleIsEnforced() {
 
     // 4. And it really resumes: a surface frame encodes again.
     QVERIFY(packToSurface());
+    QVERIFY2(bytePackSurface == nullptr || packer.outputTexture() != bytePackSurface,
+             "after a host-byte pack the hand-off selected the BYTE surface: the next byte pack "
+             "would rewrite a surface the transform may still be coding");
     {
         versus::video::EncodedPacket packet;
         QVERIFY2(encoder.encodePackedTextureWithSourceTimestamp(
@@ -717,6 +733,8 @@ void TestNv12Passthrough::testPackedHandoffOwnershipRuleIsEnforced() {
     //    return an earlier frame's packet while this input was accepted, which is
     //    precisely the state the old produced-a-packet test got wrong.
     QVERIFY(packToSurface());
+    QVERIFY2(packer.outputTexture() != bytePackSurface,
+             "a hand-off after the fallback byte pack selected the byte surface");
     const bool confirmedAfterLast = !encoder.packedTextureHandoffUnconfirmed();
     QVERIFY2(confirmedAfterLast, "the previous frame left the hand-off unconfirmed unexpectedly");
     versus::video::VideoEncoder::testOnlySimulateHandoffPrefetchedPacket(true);
@@ -742,6 +760,21 @@ void TestNv12Passthrough::testPackedHandoffOwnershipRuleIsEnforced() {
     }
     QVERIFY2(!encoder.packedTextureHandoffUnconfirmed(),
              "a later produced packet did not clear the unconfirmed hand-off");
+
+    // 6. The invariant, once more after a SECOND byte pack in the same session: the
+    //    alternation between byte packs and hand-offs must not walk the slot counter
+    //    onto the byte surface (0 -> byte -> 0/1 -> byte -> ...).
+    QVERIFY(packToSurface());
+    QVERIFY2(packer.outputTexture() != bytePackSurface,
+             "the hand-off selected the byte surface after repeated byte-pack/hand-off alternation");
+    {
+        versus::video::EncodedPacket packet;
+        QVERIFY(encoder.encodePackedTextureWithSourceTimestamp(
+            packer.outputTexture(), wireWidth, wireHeight, 1060000, packet, 1060000));
+    }
+    QVERIFY(packToSurface());
+    QVERIFY2(packer.outputTexture() != bytePackSurface,
+             "the hand-off selected the byte surface on the second alternation");
 }
 
 // Gate: does the transform read the SAME PICTURE through the surface as through
@@ -827,6 +860,8 @@ void TestNv12Passthrough::testPackedTextureHandoffMatchesTheHostPathBitExactly()
     int recoveredPackets = 0;
     int handoffAttempts = 0;
     ID3D11Texture2D *handedOverFromPreviousFrame = nullptr;
+    // P1: whatever the fallback byte packs wrote, no hand-off may select it.
+    ID3D11Texture2D *bytePackSurface = nullptr;
     for (int i = 0; i < frames; ++i) {
         const std::int64_t ts = 2000000 + static_cast<std::int64_t>(i) * 166667;
         const std::vector<uint8_t> &fixture = fixtures[static_cast<std::size_t>(i) % fixtures.size()];
@@ -843,6 +878,7 @@ void TestNv12Passthrough::testPackedTextureHandoffMatchesTheHostPathBitExactly()
                                             baseHeight, AlphaAssociation::Straight, packedBytes));
             QVERIFY2(packer.outputTexture() != handedOverFromPreviousFrame,
                      "the host-byte fallback wrote the surface the transform may still hold");
+            bytePackSurface = packer.outputTexture();
             versus::video::CapturedFrame byteFrame;
             byteFrame.format = CapturedFrame::Format::NV12;
             byteFrame.width = wireWidth;
@@ -872,6 +908,8 @@ void TestNv12Passthrough::testPackedTextureHandoffMatchesTheHostPathBitExactly()
         // the host path - whose pack has to stay off the surface the transform may
         // still be holding.
         ID3D11Texture2D *const handedOver = packer.outputTexture();
+        QVERIFY2(bytePackSurface == nullptr || handedOver != bytePackSurface,
+                 "a hand-off selected the byte-pack surface after the fallback packed into it");
         handedOverFromPreviousFrame = handedOver;
         if (i == frames / 2) {
             versus::video::VideoEncoder::testOnlySimulateHandoffMiss(true);
