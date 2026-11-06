@@ -2286,15 +2286,6 @@ class VideoEncoder::Impl {
                 // The MF path is no longer H.264-only: the codec decides the
                 // output type, so the reported codec must follow it.
                 activeCodec_.store(config_.codec, std::memory_order_relaxed);
-                // Every codec can lose the measured zero-copy route, H.264
-                // included; this used to be logged only for non-H.264, which made
-                // the H.264 case silent. The line carries the same diagnosis the
-                // status panel gets, so a log-only report names the cause too.
-                if (!d3d11Aware_) {
-                    spdlog::warn(
-                        "[VideoEncoder] '{}' is not D3D11-aware; packed zero-copy is disabled for this stream ({})",
-                        activeEncoderName(), packedZeroCopyUnavailableReason());
-                }
                 spdlog::info("[VideoEncoder] Using {} encoder: {}",
                              usingHardware_ ? "hardware" : "software", activeEncoderName());
                 return true;
@@ -2941,6 +2932,13 @@ class VideoEncoder::Impl {
             d3d11Aware_, adoptedDevice_ != nullptr, dxgiDeviceManager_ != nullptr,
             packedTextureRefused_,
             inputPackingFromSubtype(inputSubtype_) == InputPacking::NV12);
+    }
+    // Whether a GPU surface source exists at all: a texture-carrying capture path
+    // adopted its device, or the route is the child. Distinguishes "zero-copy was
+    // possible and lost" (warn) from "this stream never had a surface to hand over"
+    // (info), so byte-source packed streams do not produce a warning per start.
+    bool packedSurfaceSourceAvailable() const {
+        return !usingExternalFfmpeg_ && adoptedDevice_ != nullptr;
     }
     bool encodePackedTexture(ID3D11Texture2D *packedNv12,
                              int wireWidth,
@@ -6505,6 +6503,7 @@ class VideoEncoder::Impl {
     std::string packedZeroCopyUnavailableReason() const {
         return "the in-process transform is not initialised";
     }
+    bool packedSurfaceSourceAvailable() const { return false; }
     bool encodePackedTexture(ID3D11Texture2D *, int, int, int64_t, EncodedPacket &, int64_t) {
         return false;
     }
@@ -6820,6 +6819,24 @@ bool VideoEncoder::initialize(const EncoderConfig &config, const CapturedFrame *
         if (!unavailable.empty()) {
             fallbackReason_ = "Zero-copy packed hand-off unavailable (" + unavailable +
                               "); packed frames use host copies.";
+        }
+    }
+    // One always-on line per start when packing was requested, so a log-only
+    // report can tell "active" from "never logged" without the pipeline-diag env
+    // var. The inactive branch is the same diagnosis the panel reason carries.
+    if (initialized_ && config_.prefersNv12Frames) {
+        const std::string unavailable = impl_->packedZeroCopyUnavailableReason();
+        if (unavailable.empty()) {
+            spdlog::info("[VideoEncoder] Zero-copy packed hand-off available: {}",
+                         impl_->activeEncoderName());
+        } else if (impl_->packedSurfaceSourceAvailable()) {
+            spdlog::warn(
+                "[VideoEncoder] Zero-copy packed hand-off unavailable ({}); packed frames use host copies",
+                unavailable);
+        } else {
+            spdlog::info(
+                "[VideoEncoder] Zero-copy packed hand-off not in use ({}); packed frames use host bytes",
+                unavailable);
         }
     }
     protectedPacketContractHealthy_.store(
