@@ -521,15 +521,20 @@ bool SpoutCapture::startCapture(const std::string &senderName, int, int, int fps
             // before this used, and stays the fallback.
             //
             // The texture route copies the sender's texture 1:1, so the frame
-            // carries the sender's own format, and the packer reads BGRA
-            // textures only. A sender publishing anything else (Warudo publishes
-            // DXGI_FORMAT_R8G8B8A8_UNORM) must take the pixel route, which is
-            // where its conversion happens: Spout's staging copy, asked for
-            // BGRA. Taking the texture route there hands the packer a texture it
-            // refuses, and that is a dropped frame, not a fallback.
-            // shortcut: BGRA senders get the zero-copy route, every other sender
-            // the staging copy; teach the packer to swizzle when a non-BGRA
-            // sender needs zero-copy to hold the frame budget.
+            // carries the sender's own format. The packer samples a typed view and
+            // therefore reads either 32-bit order (BGRA or RGBA - Warudo publishes
+            // DXGI_FORMAT_R8G8B8A8_UNORM), and converts to BGRA at the one place it
+            // crosses to host bytes. A sender publishing any other format takes the
+            // pixel route, which is where Spout's staging copy does the conversion:
+            // asking it for BGRA. Taking the texture route there hands the packer a
+            // texture it refuses, and that is a dropped frame, not a fallback.
+            //
+            // This used to send every non-BGRA sender down the pixel route, which
+            // costs a full-frame host copy per frame and was the page-fault storm
+            // measured live in 2026-11. The RGBA order now rides the texture route.
+            // shortcut: only the two 32-bit orders get the zero-copy route; a wider
+            // sender (10-bit) still takes the staging copy until the packer's
+            // addressing is widened.
             const bool textureRoute = receiver && impl_->gpuReceiverReady &&
                 impl_->textureRouteAllowed && impl_->textureRouteAllowed() &&
                 GpuAlphaPacker::acceptsSourceTextureFormat(

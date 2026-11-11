@@ -60,14 +60,22 @@ class GpuAlphaPacker {
     // caller's signal to use the fused CPU kernel instead.
     bool available() const { return ready_; }
 
-    // The source texture formats this packer can read: the BGRA pair. Every
-    // texture input path assumes that channel order - textureRowPitch, the
-    // resident view and the readback - so a producer of anything else must hand
-    // over host bytes instead. A caller that copies a foreign texture 1:1 (the
-    // Spout texture route, which inherits the sender's format) asks this before
-    // it copies, because the format cannot be converted after the fact.
+    // The source texture formats this packer can read: the 32-bit orders. The
+    // resident view is a TYPED view of the resource, so .rgb is the logical
+    // colour whichever of these orders the pixels are stored in - the channel
+    // positions are the format's job, and the shader's one reorder produces the
+    // B,G,R the kernel's coefficients want from either. The order only has to be
+    // known where the packer crosses to host bytes for a consumer that expects
+    // BGRA (readbackBgra, uploadTexture), and both convert.
+    //
+    // Four bytes per pixel is the real constraint: every addressing constant here
+    // (textureRowPitch, srcStride, the readback's row copy) assumes it. A caller
+    // that copies a foreign texture 1:1 (the Spout texture route, which inherits
+    // the sender's format) asks this before it copies, because the format cannot
+    // be converted after the fact.
     static bool acceptsSourceTextureFormat(DXGI_FORMAT format) {
-        return format == DXGI_FORMAT_B8G8R8A8_UNORM || format == DXGI_FORMAT_B8G8R8X8_UNORM;
+        return format == DXGI_FORMAT_B8G8R8A8_UNORM || format == DXGI_FORMAT_B8G8R8X8_UNORM ||
+            format == DXGI_FORMAT_R8G8B8A8_UNORM;
     }
 
     // Packs `frame` (base-geometry BGRA, honouring frame.stride) into the packed
@@ -80,9 +88,10 @@ class GpuAlphaPacker {
                     AlphaAssociation association,
                     std::vector<uint8_t> &nv12Out);
 
-    // The same pack for a caller that already holds a BGRA texture on this
-    // device - a WGC frame arrives that way. `width`/`height` are the base
-    // geometry; the texture is expected to be BGRA at exactly that size.
+    // The same pack for a caller that already holds a texture on this device - a
+    // WGC frame arrives that way. `width`/`height` are the base geometry; the
+    // texture is expected to be one of acceptsSourceTextureFormat's orders at
+    // exactly that size.
     bool packToNv12(ID3D11Texture2D *source,
                     int width,
                     int height,
@@ -161,10 +170,11 @@ class GpuAlphaPacker {
     // one. False after a host-bytes pack and before the first pack.
     bool lastPackWroteTextureOnly() const { return lastPackTextureOnly_; }
 
-    // The source texture's bytes, tightly packed at width * 4 per row, for the
-    // consumers that genuinely need host pixels - the LQ encoder, which is an
-    // H.264 stream that never packs and cannot be handed a texture. `bgraOut` is
-    // resized on success and untouched on failure.
+    // The source texture's bytes, tightly packed at width * 4 per row, in BGRA
+    // order whatever order the resource stores - the consumers that genuinely need
+    // host pixels (the LQ encoder, which is an H.264 stream that never packs and
+    // cannot be handed a texture, and the alpha classifier) are handed a frame
+    // declared BGRA. `bgraOut` is resized on success and untouched on failure.
     bool readbackBgra(ID3D11Texture2D *source,
                       int width,
                       int height,
@@ -367,6 +377,12 @@ class GpuAlphaPacker {
     // The row pitch the source texture's staging copy will report. Zero for a
     // texture that is not BGRA, which the caller treats as a refusal.
     static std::size_t textureRowPitch(ID3D11Texture2D *source);
+    // The source bytes as the byte path needs them, which is BGRA. `uploadTexture`
+    // stages a texture of any accepted order through this, and a format-28
+    // source's staged bytes are RGBA: the copy into the source buffer is the one
+    // place that order has to be changed, because a buffer has no format to say
+    // it. Sized by the staging pitch and reused between packs.
+    std::vector<uint8_t> uploadScratch_;
     bool uploadPixels(const uint8_t *bgra, int width, int height, std::size_t stride);
     bool uploadTexture(ID3D11Texture2D *source, int width, int height);
     // The view the resident-source shader reads t0 through. Recreated per pack,

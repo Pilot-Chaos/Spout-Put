@@ -146,6 +146,49 @@ CapturedFrame frameOf(const std::vector<uint8_t> &bgra, int width, int height, i
     return frame;
 }
 
+// The same picture in the memory order DXGI_FORMAT_R8G8B8A8_UNORM expects: byte
+// 0 is R and byte 2 is B, where a BGRA frame has B then R. A Spout sender that
+// publishes format 28 hands the packer this order, and the frame's pixels are
+// the SAME picture either way - only the byte positions move.
+std::vector<uint8_t> asRgbaBytes(const std::vector<uint8_t> &bgra) {
+    std::vector<uint8_t> rgba = bgra;
+    for (std::size_t index = 0; index + 3 < rgba.size(); index += 4) {
+        std::swap(rgba[index], rgba[index + 2]);
+    }
+    return rgba;
+}
+
+// A source texture on the packer's own device, which is the only device that can
+// read it. The format is a parameter because the channel-order contract is what
+// the RGBA tests are about: the bytes and the format together describe the
+// picture, and asking for one without the other would test nothing.
+Microsoft::WRL::ComPtr<ID3D11Texture2D> makeSourceTexture(ID3D11Device *device,
+                                                          DXGI_FORMAT format,
+                                                          const std::vector<uint8_t> &bytes,
+                                                          int width,
+                                                          int height) {
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
+    if (device == nullptr) {
+        return texture;
+    }
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = static_cast<UINT>(width);
+    desc.Height = static_cast<UINT>(height);
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    desc.Format = format;
+    desc.SampleDesc.Count = 1;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    D3D11_SUBRESOURCE_DATA init{};
+    init.pSysMem = bytes.data();
+    init.SysMemPitch = static_cast<UINT>(width) * 4u;
+    if (FAILED(device->CreateTexture2D(&desc, &init, texture.GetAddressOf()))) {
+        return {};
+    }
+    return texture;
+}
+
 // The failing-path description. Built only when an assertion has already failed,
 // so a passing run never pays for it and it can never be mistaken for the gate.
 std::string describeMismatch(const std::vector<uint8_t> &gpu,
@@ -196,7 +239,10 @@ class TestGpuAlphaPacker : public QObject {
     void testOutputIsNotTriviallyFlat();
     void testRefusesUnreadableFrameWithoutTouchingOutput();
     void testGpuTimingsAreMeasured();
-    void testAcceptsOnlyBgraSourceTextures();
+    void testAcceptsBgraAndRgbaSourceTextures();
+    void testRgbaSourceTextureReadbackIsBgra();
+    void testRgbaSourceTextureStagingOverloadMatchesKernel();
+    void testRgbaSourceTextureHandoffMatchesKernel();
     void testPackedTextureHandoffMatchesKernelAndAlternates();
 };
 
@@ -1226,17 +1272,110 @@ void TestGpuAlphaPacker::testScaledLetterboxPadIsTransparent() {
     QCOMPARE(int(fromGpu[colourChroma]), 128);
 }
 
-void TestGpuAlphaPacker::testAcceptsOnlyBgraSourceTextures() {
-    // The texture input paths read a source texture as BGRA, so the packer's own
-    // answer is what the capture gate asks before it copies a sender's texture
-    // 1:1. A sender publishing RGBA (Warudo: DXGI_FORMAT_R8G8B8A8_UNORM) must be
-    // told no, or it takes the texture route and every frame is dropped in the
-    // alpha classifier's readback instead of being converted on the pixel route.
+void TestGpuAlphaPacker::testAcceptsBgraAndRgbaSourceTextures() {
+    // The texture input paths sample a TYPED view of the resource, so .rgb is the
+    // logical colour in either 32-bit order - the channel positions are the
+    // format's job. The order only matters where the packer crosses to host
+    // bytes, and both crossings convert (readbackBgra and uploadTexture), which
+    // the three RGBA tests below hold to the CPU kernel. A sender publishing
+    // either order can therefore take the texture route; a wider or unknown
+    // format still cannot, because four bytes per pixel is what every addressing
+    // constant here assumes.
     QVERIFY(GpuAlphaPacker::acceptsSourceTextureFormat(DXGI_FORMAT_B8G8R8A8_UNORM));
     QVERIFY(GpuAlphaPacker::acceptsSourceTextureFormat(DXGI_FORMAT_B8G8R8X8_UNORM));
-    QVERIFY(!GpuAlphaPacker::acceptsSourceTextureFormat(DXGI_FORMAT_R8G8B8A8_UNORM));
+    QVERIFY(GpuAlphaPacker::acceptsSourceTextureFormat(DXGI_FORMAT_R8G8B8A8_UNORM));
     QVERIFY(!GpuAlphaPacker::acceptsSourceTextureFormat(DXGI_FORMAT_R10G10B10A2_UNORM));
     QVERIFY(!GpuAlphaPacker::acceptsSourceTextureFormat(DXGI_FORMAT_UNKNOWN));
+}
+
+void TestGpuAlphaPacker::testRgbaSourceTextureReadbackIsBgra() {
+    // A format-28 texture's bytes are RGBA, and the consumer of this readback
+    // (the alpha classifier and the LQ encoder) is handed a frame declared BGRA.
+    // Passing the staged bytes through unchanged would swap red and blue in a
+    // buffer, and a buffer has no format to say so.
+    GpuAlphaPacker p;
+    if (!p.available()) {
+        QSKIP("no D3D11 device on this host");
+    }
+    constexpr int kWidth = 64;
+    constexpr int kHeight = 36;
+    const std::vector<uint8_t> bgra = makeAlphaTestPattern(kWidth, kHeight);
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> texture = makeSourceTexture(
+        p.device(), DXGI_FORMAT_R8G8B8A8_UNORM, asRgbaBytes(bgra), kWidth, kHeight);
+    QVERIFY2(texture, "could not create the RGBA source texture on the packer's device");
+
+    std::vector<uint8_t> readback;
+    QVERIFY2(p.readbackBgra(texture.Get(), kWidth, kHeight, readback),
+             "the readback refused a format the packer now accepts");
+    QVERIFY2(readback == bgra,
+             describeMismatch(readback, bgra, kWidth, kHeight, AlphaAssociation::Straight)
+                 .c_str());
+}
+
+void TestGpuAlphaPacker::testRgbaSourceTextureStagingOverloadMatchesKernel() {
+    // The staging overload copies the texture to host bytes and uploads them into
+    // the byte path's buffer, whose channel order is the BGRA one the CPU kernel
+    // reads. For a format-28 source that pipe carries RGBA bytes, so the upload is
+    // the second place a conversion is required - and the place a wrong one would
+    // show up as a plausible-looking colour shift rather than a failure.
+    GpuAlphaPacker p;
+    if (!p.available()) {
+        QSKIP("no D3D11 device on this host");
+    }
+    constexpr int kWidth = 64;
+    constexpr int kHeight = 36;
+    const std::vector<uint8_t> bgra = makeAlphaTestPattern(kWidth, kHeight);
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> texture = makeSourceTexture(
+        p.device(), DXGI_FORMAT_R8G8B8A8_UNORM, asRgbaBytes(bgra), kWidth, kHeight);
+    QVERIFY2(texture, "could not create the RGBA source texture on the packer's device");
+
+    std::vector<uint8_t> fromTexture;
+    QVERIFY2(p.packToNv12(texture.Get(), kWidth, kHeight, AlphaAssociation::Straight,
+                          fromTexture),
+             "the staging overload refused a format the packer now accepts");
+
+    std::vector<uint8_t> fromCpu;
+    QVERIFY(versus::video::fuseToPackedNv12(bgra.data(), bgra.size(), kWidth, kHeight,
+                                            static_cast<std::size_t>(kWidth) * 4u,
+                                            AlphaAssociation::Straight, fromCpu));
+    QVERIFY2(fromTexture == fromCpu,
+             describeMismatch(fromTexture, fromCpu, kWidth, kHeight, AlphaAssociation::Straight)
+                 .c_str());
+}
+
+void TestGpuAlphaPacker::testRgbaSourceTextureHandoffMatchesKernel() {
+    // The resident path the live Spout route takes: the shader samples the
+    // sender's texture where it lies, and no host bytes exist at either end. The
+    // whole point of the fix that accepts this format is this path, so it is held
+    // to the same CPU kernel as every other pack - not to a second texture pack,
+    // which would agree with a consistently wrong channel order.
+    GpuAlphaPacker p;
+    if (!p.available()) {
+        QSKIP("no D3D11 device on this host");
+    }
+    constexpr int kWidth = 64;
+    constexpr int kHeight = 36;
+    const std::vector<uint8_t> bgra = makeAlphaTestPattern(kWidth, kHeight);
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> texture = makeSourceTexture(
+        p.device(), DXGI_FORMAT_R8G8B8A8_UNORM, asRgbaBytes(bgra), kWidth, kHeight);
+    QVERIFY2(texture, "could not create the RGBA source texture on the packer's device");
+
+    QVERIFY2(p.packToPackedTexture(texture.Get(), kWidth, kHeight, 0, 0,
+                                   AlphaAssociation::Straight),
+             "the resident pack refused a format the packer now accepts");
+    QVERIFY2(p.lastPackWroteTextureOnly(), "the resident pack did not write only the surface");
+    const std::vector<uint8_t> surface = p.mapResourceForVerification();
+    QVERIFY2(!surface.empty(), "the hand-off's surface could not be mapped for verification");
+
+    std::vector<uint8_t> fromCpu;
+    QVERIFY(versus::video::fuseToPackedNv12(bgra.data(), bgra.size(), kWidth, kHeight,
+                                            static_cast<std::size_t>(kWidth) * 4u,
+                                            AlphaAssociation::Straight, fromCpu));
+    const std::vector<uint8_t> kernelExtent(
+        fromCpu.begin(), fromCpu.begin() + static_cast<std::ptrdiff_t>(surface.size()));
+    QVERIFY2(surface == kernelExtent,
+             describeMismatch(surface, kernelExtent, kWidth, kHeight, AlphaAssociation::Straight)
+                 .c_str());
 }
 
 // The zero-copy hand-off's own gate: packToPackedTexture stops at the output

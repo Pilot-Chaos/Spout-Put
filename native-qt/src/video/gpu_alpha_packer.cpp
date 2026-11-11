@@ -323,6 +323,25 @@ bool failed(HRESULT hr, const char *what) {
     return true;
 }
 
+// True when the resource's bytes are R,G,B,A rather than B,G,R,A. The resident
+// view samples logical colour from either order, so this is asked only where the
+// packer crosses to host bytes for a BGRA-typed consumer.
+bool sourceTextureIsRgba(DXGI_FORMAT format) {
+    return format == DXGI_FORMAT_R8G8B8A8_UNORM;
+}
+
+// One mapped row of RGBA into one row of BGRA. Alpha stays where it is; only the
+// two colour bytes swap, which is the whole difference between the orders at this
+// depth.
+void copyRgbaRowAsBgra(const uint8_t *source, uint8_t *destination, std::size_t rowBytes) {
+    for (std::size_t index = 0; index + 3 < rowBytes; index += 4) {
+        destination[index + 0] = source[index + 2];
+        destination[index + 1] = source[index + 1];
+        destination[index + 2] = source[index + 0];
+        destination[index + 3] = source[index + 3];
+    }
+}
+
 }  // namespace
 
 // The tick conversion resolvePreviousGpuPhase uses, deliberately outside the anonymous
@@ -856,7 +875,7 @@ std::size_t GpuAlphaPacker::textureRowPitch(ID3D11Texture2D *source) {
     D3D11_TEXTURE2D_DESC desc{};
     source->GetDesc(&desc);
     if (!acceptsSourceTextureFormat(desc.Format)) {
-        spdlog::warn("[GpuAlphaPacker] source texture format {} is not BGRA",
+        spdlog::warn("[GpuAlphaPacker] source texture format {} is not a 32-bit RGBA/BGRA order",
                      static_cast<unsigned>(desc.Format));
         return 0;
     }
@@ -898,17 +917,31 @@ bool GpuAlphaPacker::uploadTexture(ID3D11Texture2D *source, int width, int heigh
         return false;
     }
     // Uploaded with the staging pitch as the row stride, so the shader reads the
-    // rows from the same layout the mapping reported.
-    context_->UpdateSubresource(sourceBuffer_.Get(), 0, nullptr, mapped.pData,
+    // rows from the same layout the mapping reported. A format-28 source's rows
+    // are RGBA and the byte-path shader reads the source buffer's words as
+    // B,G,R,A, so that order is changed here - the one crossing into host bytes
+    // where the resource's format is still known.
+    const void *sourceRows = mapped.pData;
+    if (sourceTextureIsRgba(desc.Format)) {
+        const std::size_t pitch = static_cast<std::size_t>(mapped.RowPitch);
+        uploadScratch_.resize(pitch * static_cast<std::size_t>(height));
+        for (int y = 0; y < height; ++y) {
+            copyRgbaRowAsBgra(static_cast<const uint8_t *>(mapped.pData) +
+                                  static_cast<std::size_t>(y) * pitch,
+                              uploadScratch_.data() + static_cast<std::size_t>(y) * pitch, pitch);
+        }
+        sourceRows = uploadScratch_.data();
+    }
+    context_->UpdateSubresource(sourceBuffer_.Get(), 0, nullptr, sourceRows,
                                 mapped.RowPitch, 0);
     context_->Unmap(staging.Get(), 0);
     return true;
 }
 
 bool GpuAlphaPacker::createResidentView(ID3D11Texture2D *source) {
-    // A null descriptor takes the resource's own format, which is BGRA for both
-    // producers of these textures (the WGC texture and the Spout receiver's copy,
-    // which is created to match the sender's). No format is guessed here.
+    // A null descriptor takes the resource's own format, which is what makes the
+    // sample's .rgb the logical colour whichever of the accepted 32-bit orders the
+    // producer wrote. No format is guessed here.
     residentView_.Reset();
     return !failed(device_->CreateShaderResourceView(source, nullptr,
                                                      residentView_.GetAddressOf()),
@@ -1524,12 +1557,19 @@ bool GpuAlphaPacker::readbackBgra(ID3D11Texture2D *source,
     }
     bgraOut.resize(stride * static_cast<std::size_t>(height));
     // Tight rows: the frame this feeds is one whose stride IS width * 4, so the
-    // mapped pitch is dropped here rather than carried in the frame.
+    // mapped pitch is dropped here rather than carried in the frame. A format-28
+    // source's rows are RGBA and this vector is declared BGRA to its consumers, so
+    // the same row is where that order is changed.
+    const bool sourceIsRgba = sourceTextureIsRgba(desc.Format);
     for (int y = 0; y < height; ++y) {
-        std::memcpy(bgraOut.data() + static_cast<std::size_t>(y) * stride,
-                    static_cast<const uint8_t *>(mapped.pData) +
-                        static_cast<std::size_t>(y) * mapped.RowPitch,
-                    stride);
+        const uint8_t *sourceRow = static_cast<const uint8_t *>(mapped.pData) +
+                                   static_cast<std::size_t>(y) * mapped.RowPitch;
+        uint8_t *destinationRow = bgraOut.data() + static_cast<std::size_t>(y) * stride;
+        if (sourceIsRgba) {
+            copyRgbaRowAsBgra(sourceRow, destinationRow, stride);
+        } else {
+            std::memcpy(destinationRow, sourceRow, stride);
+        }
     }
     context_->Unmap(readbackStagingTexture_.Get(), 0);
     return true;
