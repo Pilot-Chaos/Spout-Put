@@ -68,10 +68,10 @@ QString appDataPath(const QString &leaf) {
 #else
     QDir dir(QDir::homePath());
 #endif
-    if (!dir.exists("GameCapture")) {
-        dir.mkpath("GameCapture");
+    if (!dir.exists("SpoutPut")) {
+        dir.mkpath("SpoutPut");
     }
-    dir.cd("GameCapture");
+    dir.cd("SpoutPut");
     return dir.filePath(leaf);
 }
 

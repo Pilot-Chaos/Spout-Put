@@ -20,26 +20,26 @@ if (-not (Test-Path -LiteralPath $resolvedDistDir -PathType Container)) {
 $pairs = @(
     [pscustomobject]@{
         name = 'setup'
-        versioned = "game-capture-$Version-setup.exe"
-        stable = 'game-capture-setup.exe'
+        versioned = "spout-put-$Version-setup.exe"
+        stable = 'spout-put-setup.exe'
         required = $true
     },
     [pscustomobject]@{
         name = 'portable'
-        versioned = "game-capture-$Version-portable.exe"
-        stable = 'game-capture-portable.exe'
+        versioned = "spout-put-$Version-portable.exe"
+        stable = 'spout-put-portable.exe'
         required = $true
     },
     [pscustomobject]@{
         name = 'win64-zip'
-        versioned = "game-capture-$Version-win64.zip"
-        stable = 'game-capture-win64.zip'
+        versioned = "spout-put-$Version-win64.zip"
+        stable = 'spout-put-win64.zip'
         required = $true
     },
     [pscustomobject]@{
         name = 'ffmpeg-source-info'
-        versioned = "game-capture-$Version-ffmpeg-source-info.zip"
-        stable = 'game-capture-ffmpeg-source-info.zip'
+        versioned = "spout-put-$Version-ffmpeg-source-info.zip"
+        stable = 'spout-put-ffmpeg-source-info.zip'
         required = -not $AllowMissingFfmpeg
     }
 )

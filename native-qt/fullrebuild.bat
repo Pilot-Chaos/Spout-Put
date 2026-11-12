@@ -22,5 +22,5 @@ if errorlevel 1 (
 
 echo.
 echo === Build Success ===
-dir bin\game-capture.exe
+dir bin\spout-put.exe
 

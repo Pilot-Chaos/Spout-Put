@@ -1,8 +1,8 @@
-﻿<!DOCTYPE RCC>
+<!DOCTYPE RCC>
 <RCC version="1.0">
   <qresource prefix="/icons">
-    <file>vdoninja.ico</file>
-    <file>logo.png</file>
+    <file>spout-put.ico</file>
+    <file>spout-put.png</file>
     <file>chevron-down.xpm</file>
     <file>chevron-up.xpm</file>
     <file>checkmark.xpm</file>

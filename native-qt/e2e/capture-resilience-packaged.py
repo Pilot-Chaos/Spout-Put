@@ -7,7 +7,7 @@ import psutil
 if '--fixture' in sys.argv:
     import tkinter,winsound
     ctypes.windll.user32.SetProcessDPIAware()
-    folder=Path(sys.argv[-1]);window=tkinter.Tk();window.title('Game Capture Resilience Fixture')
+    folder=Path(sys.argv[-1]);window=tkinter.Tk();window.title('Spout Put Resilience Fixture')
     window.maxsize(8200,8200);window.geometry('1280x720+10+10')
     canvas=tkinter.Canvas(window,bg='#234561',highlightthickness=0);canvas.pack(fill='both',expand=True)
     marker=canvas.create_rectangle(0,100,150,300,fill='#ffbb22');label=canvas.create_text(40,40,anchor='nw',fill='white',font=('Arial',26))
@@ -83,7 +83,7 @@ try:
     with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as sock:sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
     receiver=launch([ffmpeg,'-v','warning','-i',f'udp://127.0.0.1:{port}?fifo_size=8192&overrun_nonfatal=1','-map','0','-c','copy',movie],'receiver')
     time.sleep(.4)
-    app=launch([exe,'--headless','--output=udp',f'--output-url=udp://127.0.0.1:{port}','--source=window','--window=Game Capture Resilience Fixture',
+    app=launch([exe,'--headless','--output=udp',f'--output-url=udp://127.0.0.1:{port}','--source=window','--window=Spout Put Resilience Fixture',
         '--resolution=1280x720',f'--fps={a.fps}',f'--video-encoder={a.encoder}','--audio-source=selected-window','--bitrate-kbps=4000',
         '--duration-ms=1800000','--local-control','--local-control-discovery='+str(discovery)],'app')
     root=psutil.Process(app.pid);deadline=time.monotonic()+45

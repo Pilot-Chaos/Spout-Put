@@ -12,8 +12,8 @@ namespace versus::ui::presets {
 
 namespace {
 
-const QString kSettingsOrg = QStringLiteral("VDO.Ninja");
-const QString kSettingsApp = QStringLiteral("Game Capture");
+const QString kSettingsOrg = QStringLiteral("Spout Put");
+const QString kSettingsApp = QStringLiteral("Spout Put");
 const QString kConnectionSlotCountKey = QStringLiteral("presets/connection/slotCount");
 const QString kQualitySlotCountKey = QStringLiteral("presets/quality/slotCount");
 
@@ -90,7 +90,7 @@ QByteArray protectBytes(const QByteArray &input, bool decrypt)
     const BOOL ok = decrypt
         ? CryptUnprotectData(&source, nullptr, nullptr, nullptr, nullptr,
                              CRYPTPROTECT_UI_FORBIDDEN, &result)
-        : CryptProtectData(&source, L"Game Capture presets", nullptr, nullptr, nullptr,
+        : CryptProtectData(&source, L"Spout Put presets", nullptr, nullptr, nullptr,
                            CRYPTPROTECT_UI_FORBIDDEN, &result);
     if (!ok) return {};
     QByteArray bytes(reinterpret_cast<const char *>(result.pbData),

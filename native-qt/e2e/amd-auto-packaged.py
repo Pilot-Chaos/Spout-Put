@@ -66,7 +66,7 @@ try:
     def output(pid,fd,data):
         if root and pid==root.pid:app_log.write(data);app_log.flush()
     device.on('output',output)
-    argv=[str(exe),'--headless','--source=window','--window=Game Capture Resilience Fixture',
+    argv=[str(exe),'--headless','--source=window','--window=Spout Put Resilience Fixture',
           '--output=udp',f'--output-url=udp://127.0.0.1:{port}','--resolution=1280x720','--fps=30',
           '--video-encoder=auto','--audio-source=selected-window','--duration-ms=90000',
           '--local-control','--local-control-discovery='+str(discovery)]

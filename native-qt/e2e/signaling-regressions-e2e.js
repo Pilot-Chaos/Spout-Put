@@ -558,8 +558,8 @@ function validatePackagedPublisherArtifact(config) {
     throw new Error('Release artifact manifest packagedAtUtc must be an ISO-8601 UTC timestamp');
   }
   if (!manifest.artifact || typeof manifest.artifact !== 'object' ||
-      manifest.artifact.relativePath !== 'game-capture.exe') {
-    throw new Error('Release artifact manifest must bind artifact.relativePath exactly to game-capture.exe');
+      manifest.artifact.relativePath !== 'spout-put.exe') {
+    throw new Error('Release artifact manifest must bind artifact.relativePath exactly to spout-put.exe');
   }
   if (!Number.isSafeInteger(manifest.artifact.size) || manifest.artifact.size < 1) {
     throw new Error('Release artifact manifest artifact.size must be a positive safe integer');
@@ -1707,7 +1707,7 @@ function startOutputFixture(command, args, cwd) {
 
 function startSignalingMediaFixture(durationMs, spoutArtifact) {
   const spoutPath = assertSpoutSenderArtifactUnchanged(spoutArtifact);
-  const senderName = `Game Capture Signaling Media ${process.pid} ${Date.now()}`;
+  const senderName = `Spout Put Signaling Media ${process.pid} ${Date.now()}`;
   const spout = startOutputFixture(spoutPath, [
     `--name=${senderName}`,
     '--width=640',
@@ -1737,7 +1737,7 @@ function startLifecycleMediaFixtures(durationMs, spoutArtifact) {
       missing: [tonePath]
     };
   }
-  const senderName = `Game Capture Signaling Lifecycle ${process.pid} ${Date.now()}`;
+  const senderName = `Spout Put Signaling Lifecycle ${process.pid} ${Date.now()}`;
   const spout = startOutputFixture(spoutPath, [
     `--name=${senderName}`,
     '--width=640',

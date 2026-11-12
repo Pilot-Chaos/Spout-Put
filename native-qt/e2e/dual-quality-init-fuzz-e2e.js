@@ -119,9 +119,9 @@ function detectPublisherBinary(explicitPath) {
   }
 
   const candidates = [
-    path.resolve(__dirname, '../build-review2/bin/Release/game-capture.exe'),
-    path.resolve(__dirname, '../build-test/bin/Release/game-capture.exe'),
-    path.resolve(__dirname, '../build/bin/Release/game-capture.exe')
+    path.resolve(__dirname, '../build-review2/bin/Release/spout-put.exe'),
+    path.resolve(__dirname, '../build-test/bin/Release/spout-put.exe'),
+    path.resolve(__dirname, '../build/bin/Release/spout-put.exe')
   ];
 
   for (const candidate of candidates) {
@@ -148,7 +148,7 @@ function buildViewerUrl(config) {
 function spawnPublisher(config) {
   const command = detectPublisherBinary(config.publisherPath);
   if (!command) {
-    throw new Error('Could not find game-capture.exe. Build native-qt first or pass --publisher-path.');
+    throw new Error('Could not find spout-put.exe. Build native-qt first or pass --publisher-path.');
   }
 
   const durationMs = Math.max(300000, config.startupDelayMs + config.timeoutMs + config.holdMs + 120000);

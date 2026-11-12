@@ -41,7 +41,7 @@ check(
   fastGateBlock.includes('-FirefoxPath') &&
     readinessParameters.every((parameter) => readinessBlock.includes(parameter)) &&
     !!versionMatch &&
-    readinessBlock.includes(`game-capture-${versionMatch[1]}-win64`),
+    readinessBlock.includes(`spout-put-${versionMatch[1]}-win64`),
   'Developer guide commands must include every required workflow argument and the current package version'
 );
 

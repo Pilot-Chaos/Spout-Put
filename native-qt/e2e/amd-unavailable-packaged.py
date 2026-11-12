@@ -10,7 +10,7 @@ try:
     fixture=launch([sys.executable,Path(__file__).with_name('capture-resilience-packaged.py'),'--fixture',out],'fixture');time.sleep(1)
     discovery=out/'control.json';started=time.monotonic()
     destination=['--output=udp','--output-url=udp://127.0.0.1:18987'] if a.codec=='h264' else ['--server=ws://127.0.0.1:9']
-    app=launch([exe,'--headless','--source=window','--window=Game Capture Resilience Fixture',*destination,
+    app=launch([exe,'--headless','--source=window','--window=Spout Put Resilience Fixture',*destination,
         '--video-codec='+a.codec,'--resolution=1280x720','--fps=30','--video-encoder=amf','--audio-source=none',
         '--duration-ms=15000','--local-control','--local-control-discovery='+str(discovery)],'app')
     root=psutil.Process(app.pid);children=[];encoder_args=None

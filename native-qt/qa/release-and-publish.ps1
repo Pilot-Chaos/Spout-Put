@@ -97,7 +97,7 @@ if ($packageExit -ne 0) {
 }
 
 $distRoot = Join-Path $repoRoot "native-qt\dist"
-$packagedPublisher = Join-Path $distRoot "game-capture-$Version-win64/game-capture.exe"
+$packagedPublisher = Join-Path $distRoot "spout-put-$Version-win64/spout-put.exe"
 $artifactManifestPath = [System.IO.Path]::Combine([System.IO.Path]::GetDirectoryName([System.IO.Path]::GetFullPath($packagedPublisher)), 'release-artifact-manifest.json')
 if (-not (Test-Path -LiteralPath $artifactManifestPath -PathType Leaf)) {
     throw "Packaged release artifact manifest is missing: $artifactManifestPath"
@@ -106,14 +106,14 @@ $artifactManifestSha256 = (Microsoft.PowerShell.Utility\Get-FileHash -LiteralPat
 if ($artifactManifestSha256 -notmatch '^[0-9a-f]{64}$') {
     throw "Packaged release artifact manifest SHA-256 is invalid."
 }
-$versionedSetup = Join-Path $distRoot "game-capture-$Version-setup.exe"
-$versionedPortable = Join-Path $distRoot "game-capture-$Version-portable.exe"
-$versionedZip = Join-Path $distRoot "game-capture-$Version-win64.zip"
-$versionedFfmpegSourceInfo = Join-Path $distRoot "game-capture-$Version-ffmpeg-source-info.zip"
-$stableSetup = Join-Path $distRoot "game-capture-setup.exe"
-$stablePortable = Join-Path $distRoot "game-capture-portable.exe"
-$stableZip = Join-Path $distRoot "game-capture-win64.zip"
-$stableFfmpegSourceInfo = Join-Path $distRoot "game-capture-ffmpeg-source-info.zip"
+$versionedSetup = Join-Path $distRoot "spout-put-$Version-setup.exe"
+$versionedPortable = Join-Path $distRoot "spout-put-$Version-portable.exe"
+$versionedZip = Join-Path $distRoot "spout-put-$Version-win64.zip"
+$versionedFfmpegSourceInfo = Join-Path $distRoot "spout-put-$Version-ffmpeg-source-info.zip"
+$stableSetup = Join-Path $distRoot "spout-put-setup.exe"
+$stablePortable = Join-Path $distRoot "spout-put-portable.exe"
+$stableZip = Join-Path $distRoot "spout-put-win64.zip"
+$stableFfmpegSourceInfo = Join-Path $distRoot "spout-put-ffmpeg-source-info.zip"
 
 $required = @(
     $versionedSetup,
@@ -188,10 +188,10 @@ if (-not $SkipVirusTotal) {
 }
 
 $tag = "v$Version"
-$title = "Game Capture v$Version"
+$title = "Spout Put v$Version"
 $notesPath = Join-Path $repoRoot ("release-notes-{0}.md" -f $tag)
 $notes = @"
-## Game Capture $Version
+## Spout Put $Version
 
 Automated release from native QA flow:
 - Fresh failure-blocking release build

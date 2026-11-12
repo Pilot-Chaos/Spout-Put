@@ -19,7 +19,7 @@ try:
     fixture=launch([sys.executable,Path(__file__).with_name('capture-resilience-packaged.py'),'--fixture',out],'fixture');time.sleep(1)
     with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as sock:sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
     receiver=launch([ffmpeg,'-v','warning','-i',f'udp://127.0.0.1:{port}?fifo_size=8192&overrun_nonfatal=1','-t',a.seconds,'-map','0','-c','copy',movie],'receiver')
-    argv=[str(exe),'--headless','--source=window','--window=Game Capture Resilience Fixture',
+    argv=[str(exe),'--headless','--source=window','--window=Spout Put Resilience Fixture',
           '--output=udp',f'--output-url=udp://127.0.0.1:{port}','--resolution=1280x720','--fps=30',
           '--video-encoder=software','--audio-source=selected-window','--duration-ms='+str((a.seconds+90)*1000),
           '--local-control','--local-control-discovery='+str(discovery)]

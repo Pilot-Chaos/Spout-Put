@@ -226,7 +226,7 @@ endif()
 
 add_executable(game-capture WIN32 ${VERSUS_SOURCES} ${VERSUS_HEADERS} ${VERSUS_RESOURCES} ${APP_ICON_RC})
 
-set_target_properties(game-capture PROPERTIES AUTOMOC ON)
+set_target_properties(game-capture PROPERTIES AUTOMOC ON OUTPUT_NAME "spout-put")
 
 target_compile_definitions(game-capture PRIVATE
     APP_VERSION="${PROJECT_VERSION}"

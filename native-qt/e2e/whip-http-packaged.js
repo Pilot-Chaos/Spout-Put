@@ -100,7 +100,7 @@ async function main(){
           if(mode!=='cancel'&&!rtmps)assert(trace.some(t=>t.mode===mode&&t.method==='DELETE'),'Session was not deleted on stop');
         }
         assert(!fs.readFileSync(path.join(out,mode+'-publisher.log'),'utf8').includes(token),'Token leaked into console log');
-        const log=path.join(dir,'GameCapture/logs/game-capture-debug.log');if(fs.existsSync(log))assert(!fs.readFileSync(log,'utf8').includes(token),'Token leaked into application log');
+        const log=path.join(dir,'GameCapture/logs/spout-put-debug.log');if(fs.existsSync(log))assert(!fs.readFileSync(log,'utf8').includes(token),'Token leaked into application log');
         result.passed=true;
       }catch(e){result.error=String(e);console.error(mode,e);}
       finally{if(receiver)await receiver.close();if(publisher.exitCode===null){publisher.kill();await publisher.closed;}fs.writeFileSync(path.join(out,'results.json'),JSON.stringify({...report,trace},null,2));}

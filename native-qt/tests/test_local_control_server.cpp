@@ -162,7 +162,7 @@ void TestLocalControlServer::testRoomQualityDiagnosticsPassThrough() {
 void TestLocalControlServer::testSourcesAndIssueReport() {
     QTemporaryDir dir;
     QVERIFY(dir.isValid());
-    const QString logPath = dir.filePath("game-capture-debug.log");
+    const QString logPath = dir.filePath("spout-put-debug.log");
     {
         QFile log(logPath);
         QVERIFY(log.open(QIODevice::WriteOnly | QIODevice::Text));

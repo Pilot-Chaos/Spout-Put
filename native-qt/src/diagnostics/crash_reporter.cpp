@@ -246,7 +246,7 @@ std::string defaultCrashDirectory() {
     std::filesystem::path crashDir = localAppData && *localAppData
         ? std::filesystem::path(localAppData)
         : std::filesystem::current_path();
-    crashDir /= "GameCapture";
+    crashDir /= "SpoutPut";
     crashDir /= "crashes";
     return crashDir.string();
 #else

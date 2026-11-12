@@ -1,6 +1,6 @@
 ﻿;!@Install@!UTF-8!
-Title="Game Capture"
-BeginPrompt="Extract and run Game Capture?"
-RunProgram="game-capture.exe"
+Title="Spout Put"
+BeginPrompt="Extract and run Spout Put?"
+RunProgram="spout-put.exe"
 ;!@InstallEnd@!
 

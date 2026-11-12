@@ -6,5 +6,5 @@ echo Running ninja...
 ninja game-capture
 echo Build complete. Exit code: %ERRORLEVEL%
 echo.
-dir bin\game-capture.exe
+dir bin\spout-put.exe
 

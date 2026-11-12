@@ -1,10 +1,10 @@
-﻿; Game Capture Native Qt Installer Script
+; Spout Put Native Qt Installer Script
 ; NSIS 3.x
 
 !include "MUI2.nsh"
 
 ; General
-Name "Game Capture"
+Name "Spout Put"
 !ifndef VERSION
 !define VERSION "0.2.65"
 !endif
@@ -12,26 +12,27 @@ Name "Game Capture"
 !define BUILD_BIN_DIR "build\bin"
 !endif
 !ifndef OUTFILE
-!define OUTFILE "dist\game-capture-setup.exe"
+!define OUTFILE "dist\spout-put-setup.exe"
 !endif
-!define FIREWALL_RULE_UDP "Game Capture WebRTC UDP"
+!define FIREWALL_RULE_UDP "Spout Put WebRTC UDP"
 OutFile "${OUTFILE}"
-InstallDir "$PROGRAMFILES64\Game Capture"
-InstallDirRegKey HKLM "Software\GameCapture" "InstallDir"
+InstallDir "$PROGRAMFILES64\Spout Put"
+InstallDirRegKey HKLM "Software\SpoutPut" "InstallDir"
 RequestExecutionLevel admin
 
 ; Version Info
 VIProductVersion "${VERSION}.0"
-VIAddVersionKey "ProductName" "Game Capture"
+VIAddVersionKey "ProductName" "Spout Put"
 VIAddVersionKey "ProductVersion" "${VERSION}"
-VIAddVersionKey "FileDescription" "Game Capture - Windows Game Capture"
+VIAddVersionKey "FileDescription" "Spout Put - Windows Spout Sender"
 VIAddVersionKey "FileVersion" "${VERSION}"
+VIAddVersionKey "CompanyName" "Pilot-Chaos"
 VIAddVersionKey "LegalCopyright" "Copyright (c) 2026"
 
 ; Interface Settings
 !define MUI_ABORTWARNING
-!define MUI_ICON "resources\vdoninja.ico"
-!define MUI_UNICON "resources\vdoninja.ico"
+!define MUI_ICON "resources\spout-put.ico"
+!define MUI_UNICON "resources\spout-put.ico"
 
 ; Pages
 !insertmacro MUI_PAGE_WELCOME
@@ -45,15 +46,15 @@ VIAddVersionKey "LegalCopyright" "Copyright (c) 2026"
 ; Languages
 !insertmacro MUI_LANGUAGE "English"
 
-Function EnsureGameCaptureClosed
+Function EnsureSpoutPutClosed
     ; Avoid "Error opening file for writing" when Qt DLLs are still locked.
-    nsExec::ExecToLog 'taskkill /F /T /IM game-capture.exe'
+    nsExec::ExecToLog 'taskkill /F /T /IM spout-put.exe'
     Pop $0
 FunctionEnd
 
-Function un.EnsureGameCaptureClosed
+Function un.EnsureSpoutPutClosed
     ; Uninstaller needs its own function namespace in NSIS.
-    nsExec::ExecToLog 'taskkill /F /T /IM game-capture.exe'
+    nsExec::ExecToLog 'taskkill /F /T /IM spout-put.exe'
     Pop $0
 FunctionEnd
 
@@ -65,24 +66,24 @@ done:
 FunctionEnd
 
 Function AddFirewallRules
-    DetailPrint "Adding Windows Firewall rule for Game Capture WebRTC..."
+    DetailPrint "Adding Windows Firewall rule for Spout Put WebRTC..."
     ; Replace stale rules so upgrades keep the installed executable path current.
     nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="${FIREWALL_RULE_UDP}"'
     Pop $0
-    nsExec::ExecToLog 'netsh advfirewall firewall add rule name="${FIREWALL_RULE_UDP}" dir=in action=allow program="$INSTDIR\game-capture.exe" protocol=UDP enable=yes profile=any'
+    nsExec::ExecToLog 'netsh advfirewall firewall add rule name="${FIREWALL_RULE_UDP}" dir=in action=allow program="$INSTDIR\spout-put.exe" protocol=UDP enable=yes profile=any'
     Pop $0
     StrCmp $0 "0" firewall_added
     DetailPrint "WARNING: Windows Firewall rule could not be added (netsh result: $0)."
-    MessageBox MB_ICONEXCLAMATION|MB_OK "Game Capture was copied, but Windows Firewall could not be configured (result: $0). Direct viewer connections may be blocked. Allow inbound UDP for $INSTDIR\game-capture.exe in Windows Firewall, or ask your administrator if policy manages these rules." /SD IDOK
+    MessageBox MB_ICONEXCLAMATION|MB_OK "Spout Put was copied, but Windows Firewall could not be configured (result: $0). Direct viewer connections may be blocked. Allow inbound UDP for $INSTDIR\spout-put.exe in Windows Firewall, or ask your administrator if policy manages these rules." /SD IDOK
     Goto firewall_done
 firewall_added:
-    DetailPrint "Windows Firewall rule added for $INSTDIR\game-capture.exe."
+    DetailPrint "Windows Firewall rule added for $INSTDIR\spout-put.exe."
 firewall_done:
 FunctionEnd
 
 Function un.RemoveFirewallRules
-    DetailPrint "Removing Windows Firewall rule for Game Capture WebRTC..."
-    nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="${FIREWALL_RULE_UDP}" program="$INSTDIR\game-capture.exe"'
+    DetailPrint "Removing Windows Firewall rule for Spout Put WebRTC..."
+    nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="${FIREWALL_RULE_UDP}" program="$INSTDIR\spout-put.exe"'
     Pop $0
     StrCmp $0 "0" firewall_removed
     DetailPrint "Windows Firewall rule was absent or could not be removed (netsh result: $0)."
@@ -91,26 +92,24 @@ FunctionEnd
 
 ; Installer Section
 Section "Install"
-    Call EnsureGameCaptureClosed
+    Call EnsureSpoutPutClosed
     Call RemoveExistingInstall
-    Call EnsureGameCaptureClosed
+    Call EnsureSpoutPutClosed
     Sleep 600
 
     SetOutPath "$INSTDIR"
 
     ; Best effort cleanup of stale/legacy file names before copy.
-    Delete /REBOOTOK "$INSTDIR\game-capture.exe"
-    Delete /REBOOTOK "$INSTDIR\game-catpure.exe"
-    Delete /REBOOTOK "$INSTDIR\game-catpure.ede"
+    Delete /REBOOTOK "$INSTDIR\spout-put.exe"
 
     ; Main executable
     ClearErrors
-    File "${BUILD_BIN_DIR}\game-capture.exe"
+    File "${BUILD_BIN_DIR}\spout-put.exe"
     IfErrors 0 +3
-    MessageBox MB_ICONSTOP|MB_OK "Game Capture is still running or files are locked. Close the app and retry setup."
+    MessageBox MB_ICONSTOP|MB_OK "Spout Put is still running or files are locked. Close the app and retry setup."
     Abort
     File /nonfatal "${BUILD_BIN_DIR}\*.dll"
-    File /nonfatal "${BUILD_BIN_DIR}\vdoninja.ico"
+    File /nonfatal "${BUILD_BIN_DIR}\spout-put.ico"
     File /nonfatal "${BUILD_BIN_DIR}\RELEASE-NOTES.txt"
 
     ; Bundled FFmpeg - isolated under $INSTDIR\ffmpeg, never added to PATH.
@@ -146,20 +145,20 @@ Section "Install"
 
     ; Create shortcuts
     SetOutPath "$INSTDIR"
-    CreateDirectory "$SMPROGRAMS\Game Capture"
-    CreateShortcut "$SMPROGRAMS\Game Capture\Game Capture.lnk" "$INSTDIR\game-capture.exe" "" "$INSTDIR\game-capture.exe"
-    CreateShortcut "$SMPROGRAMS\Game Capture\Uninstall.lnk" "$INSTDIR\uninstall.exe"
-    CreateShortcut "$DESKTOP\Game Capture.lnk" "$INSTDIR\game-capture.exe" "" "$INSTDIR\game-capture.exe"
+    CreateDirectory "$SMPROGRAMS\Spout Put"
+    CreateShortcut "$SMPROGRAMS\Spout Put\Spout Put.lnk" "$INSTDIR\spout-put.exe" "" "$INSTDIR\spout-put.exe"
+    CreateShortcut "$SMPROGRAMS\Spout Put\Uninstall.lnk" "$INSTDIR\uninstall.exe"
+    CreateShortcut "$DESKTOP\Spout Put.lnk" "$INSTDIR\spout-put.exe" "" "$INSTDIR\spout-put.exe"
 
     ; Registry
-    WriteRegStr HKLM "Software\GameCapture" "InstallDir" "$INSTDIR"
-    WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\GameCapture" "DisplayName" "Game Capture"
-    WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\GameCapture" "UninstallString" "$INSTDIR\uninstall.exe"
-    WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\GameCapture" "DisplayVersion" "${VERSION}"
-    WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\GameCapture" "DisplayIcon" "$INSTDIR\game-capture.exe"
-    WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\GameCapture" "Publisher" "VDO.Ninja"
-    WriteRegDWORD HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\GameCapture" "NoModify" 1
-    WriteRegDWORD HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\GameCapture" "NoRepair" 1
+    WriteRegStr HKLM "Software\SpoutPut" "InstallDir" "$INSTDIR"
+    WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\SpoutPut" "DisplayName" "Spout Put"
+    WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\SpoutPut" "UninstallString" "$INSTDIR\uninstall.exe"
+    WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\SpoutPut" "DisplayVersion" "${VERSION}"
+    WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\SpoutPut" "DisplayIcon" "$INSTDIR\spout-put.exe"
+    WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\SpoutPut" "Publisher" "Pilot-Chaos"
+    WriteRegDWORD HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\SpoutPut" "NoModify" 1
+    WriteRegDWORD HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\SpoutPut" "NoRepair" 1
 
     ; Create uninstaller
     WriteUninstaller "$INSTDIR\uninstall.exe"
@@ -167,7 +166,7 @@ SectionEnd
 
 ; Uninstaller Section
 Section "Uninstall"
-    Call un.EnsureGameCaptureClosed
+    Call un.EnsureSpoutPutClosed
     Call un.RemoveFirewallRules
 
     ; Remove files
@@ -185,13 +184,12 @@ Section "Uninstall"
     RMDir "$INSTDIR"
 
     ; Remove shortcuts
-    Delete "$SMPROGRAMS\Game Capture\Game Capture.lnk"
-    Delete "$SMPROGRAMS\Game Capture\Uninstall.lnk"
-    Delete "$DESKTOP\Game Capture.lnk"
-    RMDir "$SMPROGRAMS\Game Capture"
+    Delete "$SMPROGRAMS\Spout Put\Spout Put.lnk"
+    Delete "$SMPROGRAMS\Spout Put\Uninstall.lnk"
+    Delete "$DESKTOP\Spout Put.lnk"
+    RMDir "$SMPROGRAMS\Spout Put"
 
     ; Remove registry
-    DeleteRegKey HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\GameCapture"
-    DeleteRegKey HKLM "Software\GameCapture"
+    DeleteRegKey HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\SpoutPut"
+    DeleteRegKey HKLM "Software\SpoutPut"
 SectionEnd
-

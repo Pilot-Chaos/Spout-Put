@@ -5204,7 +5204,7 @@ void VersusApp::sendPeerRemoteStats(const std::shared_ptr<PeerSession> &peer) {
 
     nlohmann::json stats;
     stats["label"] = lifecycleState.startOptions.label.empty()
-        ? "Game Capture"
+        ? "Spout Put"
         : lifecycleState.startOptions.label;
     stats["video_bitrate_kbps"] = aggregateVideoKbps;
     stats["audio_bitrate_kbps"] = aggregateAudioKbps;
@@ -5292,7 +5292,7 @@ void VersusApp::sendPeerAudioOptions(const std::shared_ptr<PeerSession> &peer) {
         }
 
         nlohmann::json track;
-        track["trackLabel"] = label.empty() ? "Game Capture audio" : label;
+        track["trackLabel"] = label.empty() ? "Spout Put audio" : label;
         track["deviceId"] = microphoneDeviceId.empty() ? "game-capture-audio" : microphoneDeviceId;
         track["audioConstraints"] = nlohmann::json::object();
         track["currentAudioConstraints"] = {
@@ -5326,7 +5326,7 @@ void VersusApp::sendPeerVideoOptions(const std::shared_ptr<PeerSession> &peer) {
     const int fps = std::max(1, videoState.config.frameRate);
 
     nlohmann::json options;
-    options["trackLabel"] = "Game Capture window";
+    options["trackLabel"] = "Spout Put window";
     options["currentCameraConstraints"] = {
         {"width", width},
         {"height", height},
@@ -5355,7 +5355,7 @@ void VersusApp::sendPeerMediaDevices(const std::shared_ptr<PeerSession> &peer) {
     devices.push_back({
         {"deviceId", selectedWindowId.empty() ? "game-capture-window" : selectedWindowId},
         {"kind", "videoinput"},
-        {"label", "Game Capture window"},
+        {"label", "Spout Put window"},
         {"groupId", "game-capture"}
     });
 
@@ -5405,9 +5405,9 @@ void VersusApp::sendPeerConnectionMap(
     connectionMap["uuid"] = sourceStreamId;
     connectionMap["streamID"] = sourceStreamId;
     connectionMap["label"] = sourceLabel;
-    connectionMap["browser"] = std::string("Game Capture ") + APP_VERSION;
+    connectionMap["browser"] = std::string("Spout Put ") + APP_VERSION;
     connectionMap["runtime"] = {
-        {"name", "Game Capture Native Qt"},
+        {"name", "Spout Put Native Qt"},
         {"version", APP_VERSION},
 #if defined(_WIN32)
         {"platform", "Windows"}
@@ -5424,7 +5424,7 @@ void VersusApp::sendPeerConnectionMap(
     };
     // The UUID carried in the request identifies the requested guest from the
     // director's side. The peer UUID here is the director identity as observed
-    // by Game Capture, which is what VDO.Ninja uses to join this edge back to
+    // by Spout Put, which is what VDO.Ninja uses to join this edge back to
     // the director node.
     connectionMap["requesterUUID"] = requestingPeer->uuid;
     if (request.contains("meshRequestId")) {
@@ -5580,7 +5580,7 @@ void VersusApp::sendPeerMediaDeviceChange(const std::shared_ptr<PeerSession> &pe
             msg["rejected"] = "changeSpeaker";
         }
         msg["reason"] = "unsupported";
-        msg["message"] = error.empty() ? "Device change is not supported by Game Capture." : error;
+        msg["message"] = error.empty() ? "Device change is not supported by Spout Put." : error;
     }
     peer->client->sendDataMessage(msg.dump());
 }
@@ -5974,7 +5974,7 @@ void VersusApp::handlePeerDataMessage(const std::shared_ptr<PeerSession> &peer, 
                     ? ""
                     : (microphoneAvailable
                            ? "Changing microphone devices live from VDO.Ninja Control Center is not supported."
-                           : "Game Capture is not publishing a microphone track."));
+                           : "Spout Put is not publishing a microphone track."));
             if (sameDevice) {
                 sendPeerAudioOptions(peer);
                 sendPeerMediaDevices(peer);
@@ -5993,7 +5993,7 @@ void VersusApp::handlePeerDataMessage(const std::shared_ptr<PeerSession> &peer, 
                 "speaker",
                 false,
                 deviceId,
-                "Changing speaker/output devices from Game Capture is not applicable.");
+                "Changing speaker/output devices from Spout Put is not applicable.");
         }
     }
     const std::array<const char *, 39> unsupportedVdoControlKeys = {
@@ -6042,7 +6042,7 @@ void VersusApp::handlePeerDataMessage(const std::shared_ptr<PeerSession> &peer, 
             sendRejectedControl(
                 unsupportedKey,
                 "unsupported",
-                "This VDO.Ninja Control Center command is not supported by Game Capture.");
+                "This VDO.Ninja Control Center command is not supported by Spout Put.");
         }
     }
     if (msg.contains("group")) {
@@ -6050,21 +6050,21 @@ void VersusApp::handlePeerDataMessage(const std::shared_ptr<PeerSession> &peer, 
         sendRejectedControl(
             "group",
             "unsupported",
-            "This VDO.Ninja Control Center command is not supported by Game Capture.");
+            "This VDO.Ninja Control Center command is not supported by Spout Put.");
     }
     if (msg.contains("rotate")) {
         spdlog::warn("[App] Rejected unsupported VDO control rotate from {}", peer->uuid);
         sendRejectedControl(
             "rotate",
             "unsupported",
-            "This VDO.Ninja Control Center command is not supported by Game Capture.");
+            "This VDO.Ninja Control Center command is not supported by Spout Put.");
     }
     if (msg.contains("mirrorGuestState") && msg.contains("mirrorGuestTarget")) {
         spdlog::warn("[App] Rejected unsupported VDO control mirrorGuestState from {}", peer->uuid);
         sendRejectedControl(
             "mirrorGuestState",
             "unsupported",
-            "This VDO.Ninja Control Center command is not supported by Game Capture.");
+            "This VDO.Ninja Control Center command is not supported by Spout Put.");
     }
     if (msg.contains("getConnectionMap") && jsonBoolLike(msg["getConnectionMap"], true)) {
         if (!sharedControlAuthorized) {
@@ -6078,7 +6078,7 @@ void VersusApp::handlePeerDataMessage(const std::shared_ptr<PeerSession> &peer, 
         sendRejectedControl(
             "reconnectPeer",
             "unsupported",
-            "This VDO.Ninja Control Center command is not supported by Game Capture.");
+            "This VDO.Ninja Control Center command is not supported by Spout Put.");
     }
 
     const bool hasInlineInitFields =
@@ -6549,7 +6549,7 @@ void VersusApp::handlePeerDataMessage(const std::shared_ptr<PeerSession> &peer, 
                 nlohmann::json rejected;
                 rejected["rejected"] = "requestVideoHack";
                 rejected["reason"] = "unsupported";
-                rejected["message"] = "This Game Capture setting cannot be changed from VDO.Ninja Control Center.";
+                rejected["message"] = "This Spout Put setting cannot be changed from VDO.Ninja Control Center.";
                 if (!keyName.empty()) {
                     rejected["keyname"] = keyName;
                 }

@@ -20,7 +20,7 @@ function launch(program,args,name,env={}){
 async function until(fn,label,ms=45000){const end=Date.now()+ms;while(Date.now()<end){if(await fn())return;await sleep(200);}throw Error('Timed out: '+label);}
 async function api(discovery,route,body){const d=JSON.parse(fs.readFileSync(discovery));const r=await fetch(d.base_url+route,{method:body?'POST':'GET',headers:{Authorization:'Bearer '+d.token,'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined,signal:AbortSignal.timeout(5000)});assert(r.ok);return r.json();}
 async function main(){
-  const running=execFileSync('powershell.exe',['-NoProfile','-Command',"Get-Process -Name game-capture -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id\nexit 0"],{encoding:'utf8',windowsHide:true});
+  const running=execFileSync('powershell.exe',['-NoProfile','-Command',"Get-Process -Name spout-put -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id\nexit 0"],{encoding:'utf8',windowsHide:true});
   assert(!running.trim(),'Serialize capture quality runs');
   const config=path.join(out,'mediamtx.yml');
   const tls=opts['tls-dir']?path.resolve(opts['tls-dir']):null;
@@ -111,7 +111,7 @@ paths:
           [path.join(__dirname,'encoder-contention.py'),'--workers',opts['load-workers'],'--seconds',String(seconds+20)],id+'-load');
         await sleep(1500);
       }
-      const args=['--headless','--output='+protocol,'--output-url='+url,'--source=window','--window=Game Capture Quality Source',
+      const args=['--headless','--output='+protocol,'--output-url='+url,'--source=window','--window=Spout Put Quality Source',
         '--resolution='+(configuration.resolution||opts.resolution||'1280x720'),'--fps='+(configuration.fps||opts.fps||60),'--audio-source='+(silent?'none':'selected-window'),'--audio-channels='+(mono?1:2),
         '--duration-ms='+Math.max(1800000,(seconds+300)*1000),'--local-control','--local-control-discovery='+discovery];
       if(freshDefaults){

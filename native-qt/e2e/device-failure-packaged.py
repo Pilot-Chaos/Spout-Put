@@ -24,9 +24,9 @@ try:
     missing='qa-not-present-'+str(uuid.uuid4())
     cases=[('missing-camera',['--source=camera','--camera='+missing,'--audio-source=none'],False),
            ('missing-spout',['--source=spout','--spout-sender='+missing,'--audio-source=none'],False),
-           ('missing-optional-mic',['--source=window','--window=Game Capture Resilience Fixture','--audio-source=selected-window',
+           ('missing-optional-mic',['--source=window','--window=Spout Put Resilience Fixture','--audio-source=selected-window',
                                     '--include-microphone','--microphone-device='+missing],True),
-           ('missing-primary-mic',['--source=window','--window=Game Capture Resilience Fixture','--audio-source=default-microphone',
+           ('missing-primary-mic',['--source=window','--window=Spout Put Resilience Fixture','--audio-source=default-microphone',
                                   '--microphone-device='+missing],True)]
     for name,args,required in cases:
         discovery=out/(name+'-control.json');movie=out/(name+'.mkv');receiver=None

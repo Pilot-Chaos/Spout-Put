@@ -441,7 +441,7 @@ void TestMainWindow::cleanupTestCase() {
 }
 
 void TestMainWindow::init() {
-    QSettings settings(QSettings::IniFormat, QSettings::UserScope, "VDO.Ninja", "Game Capture");
+    QSettings settings(QSettings::IniFormat, QSettings::UserScope, "Spout Put", "Spout Put");
     settings.clear();
     settings.sync();
 
@@ -456,7 +456,7 @@ void TestMainWindow::cleanup() {
 
 void TestMainWindow::testInitialState() {
     QVERIFY(window_ != nullptr);
-    QCOMPARE(window_->windowTitle(), QString("Game Capture - Powered by VDO.Ninja"));
+    QCOMPARE(window_->windowTitle(), QString("Spout Put - Powered by VDO.Ninja"));
     QVERIFY(window_->width() >= 900);
     QVERIFY(window_->height() <= 760);
 }
@@ -467,7 +467,7 @@ void TestMainWindow::testCustomResolutionPersistence() {
     QVERIFY(resolution->findData("3840x2160") >= 0);
     QCOMPARE(resolution->currentText(), QString("1280x720"));
     resolution->setEditText(" 3440 X 1440 ");
-    QSettings settings(QSettings::IniFormat, QSettings::UserScope, "VDO.Ninja", "Game Capture");
+    QSettings settings(QSettings::IniFormat, QSettings::UserScope, "Spout Put", "Spout Put");
     QCOMPARE(settings.value("video/resolution").toString(), QString("3440x1440"));
     for (const auto &invalid : {"", "1921x1080", "8192x8192", "0x0", "-1920x1080", "1920x", "160x89"}) {
         resolution->setEditText(QString::fromLatin1(invalid));
@@ -600,7 +600,7 @@ void TestMainWindow::testResetDefaultsRestoresFreshInstallState() {
     QCoreApplication::processEvents();
     QVERIFY(goLiveButton->isEnabled());
 
-    QSettings settings(QSettings::IniFormat, QSettings::UserScope, "VDO.Ninja", "Game Capture");
+    QSettings settings(QSettings::IniFormat, QSettings::UserScope, "Spout Put", "Spout Put");
     settings.setValue("test/obsoleteValue", "remove-me");
     settings.sync();
 
@@ -646,7 +646,7 @@ void TestMainWindow::testSystemTrayExists() {
     auto *trayIcon = window_->findChild<QSystemTrayIcon*>();
     QVERIFY(trayIcon != nullptr);
     QVERIFY(trayIcon->isVisible());
-    QCOMPARE(trayIcon->toolTip(), QString("Game Capture - Idle"));
+    QCOMPARE(trayIcon->toolTip(), QString("Spout Put - Idle"));
 }
 
 void TestMainWindow::testStatsPanelHiddenInitially() {
@@ -859,7 +859,7 @@ void TestMainWindow::testPersistedCameraOptions() {
     delete window_;
     window_ = nullptr;
 
-    QSettings settings(QSettings::IniFormat, QSettings::UserScope, "VDO.Ninja", "Game Capture");
+    QSettings settings(QSettings::IniFormat, QSettings::UserScope, "Spout Put", "Spout Put");
     settings.setValue("video/sourceMode", "camera");
     settings.setValue("camera/resolution", "1280x720");
     settings.setValue("camera/fps", 24);
@@ -881,7 +881,7 @@ void TestMainWindow::testPersistedSpoutModeUsesNoAudio() {
     delete window_;
     window_ = nullptr;
 
-    QSettings settings(QSettings::IniFormat, QSettings::UserScope, "VDO.Ninja", "Game Capture");
+    QSettings settings(QSettings::IniFormat, QSettings::UserScope, "Spout Put", "Spout Put");
     settings.setValue("video/sourceMode", "spout");
     settings.setValue("audio/source", "selected-window");
     settings.sync();
@@ -900,7 +900,7 @@ void TestMainWindow::testPersistedCameraModeLeavesMicrophoneOff() {
     delete window_;
     window_ = nullptr;
 
-    QSettings settings(QSettings::IniFormat, QSettings::UserScope, "VDO.Ninja", "Game Capture");
+    QSettings settings(QSettings::IniFormat, QSettings::UserScope, "Spout Put", "Spout Put");
     settings.setValue("video/sourceMode", "camera");
     settings.setValue("audio/source", "selected-window");
     settings.sync();
@@ -921,7 +921,7 @@ void TestMainWindow::testPersistedCameraModeLeavesMicrophoneOff() {
 void TestMainWindow::testMissingSavedMicrophoneDisablesCapture() {
     delete window_;
     window_ = nullptr;
-    QSettings settings(QSettings::IniFormat, QSettings::UserScope, "VDO.Ninja", "Game Capture");
+    QSettings settings(QSettings::IniFormat, QSettings::UserScope, "Spout Put", "Spout Put");
     settings.setValue("audio/source", "default-microphone");
     settings.setValue("audio/includeMicrophone", true);
     settings.setValue("audio/microphoneDeviceId", "disconnected-fixture-device");
@@ -1047,7 +1047,7 @@ void TestMainWindow::testPersistedIceModePreserved() {
     delete window_;
     window_ = nullptr;
 
-    QSettings settings(QSettings::IniFormat, QSettings::UserScope, "VDO.Ninja", "Game Capture");
+    QSettings settings(QSettings::IniFormat, QSettings::UserScope, "Spout Put", "Spout Put");
     settings.setValue("network/iceMode", savedMode);
     settings.sync();
 
@@ -1061,7 +1061,7 @@ void TestMainWindow::testInvalidPersistedIceModeDefaultsToAuto() {
     delete window_;
     window_ = nullptr;
 
-    QSettings settings(QSettings::IniFormat, QSettings::UserScope, "VDO.Ninja", "Game Capture");
+    QSettings settings(QSettings::IniFormat, QSettings::UserScope, "Spout Put", "Spout Put");
     settings.setValue("network/iceMode", "invalid-mode");
     settings.sync();
 
@@ -1246,7 +1246,7 @@ void TestMainWindow::testRoomQualityUnavailableUi() {
     QCOMPARE(accessible->text(QAccessible::Description),
              kRoomQualityUnavailableAccessibleDescription);
 
-    QSettings settings(QSettings::IniFormat, QSettings::UserScope, "VDO.Ninja", "Game Capture");
+    QSettings settings(QSettings::IniFormat, QSettings::UserScope, "Spout Put", "Spout Put");
     settings.sync();
     QCOMPARE(settings.value("stream/roomModeLqEnabled").toBool(), true);
 
@@ -1271,7 +1271,7 @@ void TestMainWindow::testRoomQualityLatentPreferenceSurvivesRestart() {
     QCoreApplication::processEvents();
     QCOMPARE(roomQualityToggles.count(), 0);
 
-    QSettings settings(QSettings::IniFormat, QSettings::UserScope, "VDO.Ninja", "Game Capture");
+    QSettings settings(QSettings::IniFormat, QSettings::UserScope, "Spout Put", "Spout Put");
     settings.sync();
     QCOMPARE(settings.value("video/codec").toString(), QStringLiteral("vp9"));
     QCOMPARE(settings.value("stream/roomModeLqEnabled").toBool(), true);
@@ -1313,7 +1313,7 @@ void TestMainWindow::testRoomQualityFalsePreferenceRemainsFalse() {
     QVERIFY(!roomQuality->isChecked());
     QCOMPARE(roomQualityToggles.count(), 0);
 
-    QSettings settings(QSettings::IniFormat, QSettings::UserScope, "VDO.Ninja", "Game Capture");
+    QSettings settings(QSettings::IniFormat, QSettings::UserScope, "Spout Put", "Spout Put");
     settings.sync();
     QCOMPARE(settings.value("stream/roomModeLqEnabled").toBool(), false);
 }
@@ -1367,7 +1367,7 @@ void TestMainWindow::testRoomQualityStartUsesLatentPreference() {
     encoder->setCurrentIndex(encoder->findData(QStringLiteral("software")));
     QCoreApplication::processEvents();
 
-    QSettings settings(QSettings::IniFormat, QSettings::UserScope, "VDO.Ninja", "Game Capture");
+    QSettings settings(QSettings::IniFormat, QSettings::UserScope, "Spout Put", "Spout Put");
     settings.sync();
     QCOMPARE(settings.value("stream/roomModeLqEnabled").toBool(), requested);
 
@@ -1501,7 +1501,7 @@ void TestMainWindow::testRoomQualityUnavailableStartupPersistence() {
 
     delete window_;
     window_ = nullptr;
-    QSettings settings(QSettings::IniFormat, QSettings::UserScope, "VDO.Ninja", "Game Capture");
+    QSettings settings(QSettings::IniFormat, QSettings::UserScope, "Spout Put", "Spout Put");
     settings.clear();
     settings.setValue("video/codec", codecValue);
     settings.setValue("video/encoderMode", QStringLiteral("software"));
@@ -1672,7 +1672,7 @@ void TestMainWindow::testRoomQualityCodecSyncPreservesAlphaAndEncoder() {
     const bool unavailableBeforeRestart =
         !roomQuality->isEnabled() && !roomQuality->isChecked();
 
-    QSettings settings(QSettings::IniFormat, QSettings::UserScope, "VDO.Ninja", "Game Capture");
+    QSettings settings(QSettings::IniFormat, QSettings::UserScope, "Spout Put", "Spout Put");
     settings.sync();
     QCOMPARE(settings.value("video/codec").toString(), codecValue);
     QCOMPARE(settings.value("video/encoderMode").toString(), QStringLiteral("software"));
@@ -1845,7 +1845,7 @@ void TestMainWindow::testRoomQualityH265LatentAlphaEffectiveUi() {
     QCoreApplication::processEvents();
     const QString previewText = preview->text();
 
-    QSettings settings(QSettings::IniFormat, QSettings::UserScope, "VDO.Ninja", "Game Capture");
+    QSettings settings(QSettings::IniFormat, QSettings::UserScope, "Spout Put", "Spout Put");
     settings.sync();
     QCOMPARE(settings.value("video/codec").toString(), QStringLiteral("h265"));
     QCOMPARE(settings.value("video/encoderMode").toString(), QStringLiteral("software"));
@@ -2763,7 +2763,7 @@ void TestMainWindow::testAlphaPackingForcesNoBackgroundCompositing() {
 
     // The clamp is confined to the built config: the persisted choice stays put
     // so it applies again the moment packing is switched off.
-    QSettings settings(QSettings::IniFormat, QSettings::UserScope, "VDO.Ninja", "Game Capture");
+    QSettings settings(QSettings::IniFormat, QSettings::UserScope, "Spout Put", "Spout Put");
     settings.sync();
     QCOMPARE(settings.value("video/alphaBackgroundMode").toString(), QStringLiteral("chroma"));
 
@@ -2812,7 +2812,7 @@ void TestMainWindow::testSendPacingQueueBoundControlExistsAndDefaultsToTodaysVal
     // clamped on the way in rather than silently kept on disk.
     bound->setValue(expected * 2);
     QCoreApplication::processEvents();
-    QSettings settings(QSettings::IniFormat, QSettings::UserScope, "VDO.Ninja", "Game Capture");
+    QSettings settings(QSettings::IniFormat, QSettings::UserScope, "Spout Put", "Spout Put");
     settings.sync();
     QCOMPARE(settings.value("video/sendPacingQueueMs").toInt(), expected * 2);
 
@@ -2885,7 +2885,7 @@ void TestMainWindow::testSendPacingCheckboxPersistsAcrossRestart() {
     QCoreApplication::processEvents();
     QVERIFY(sendPacing->isChecked());
 
-    QSettings settings(QSettings::IniFormat, QSettings::UserScope, "VDO.Ninja", "Game Capture");
+    QSettings settings(QSettings::IniFormat, QSettings::UserScope, "Spout Put", "Spout Put");
     settings.sync();
     QCOMPARE(settings.value("video/sendPacing").toBool(), true);
 
@@ -2997,7 +2997,7 @@ void TestMainWindow::testTogglingSendPacingWithoutACoreDoesNotCrash() {
     QVERIFY2(sendPacing->isChecked(), "Toggling with no core must not crash or bounce back");
     QVERIFY(sendPacing->isEnabled());
 
-    QSettings settings(QSettings::IniFormat, QSettings::UserScope, "VDO.Ninja", "Game Capture");
+    QSettings settings(QSettings::IniFormat, QSettings::UserScope, "Spout Put", "Spout Put");
     settings.sync();
     QCOMPARE(settings.value("video/sendPacing").toBool(), true);
 
@@ -3184,7 +3184,7 @@ void TestMainWindow::testSendPacingPersistedOnSurvivesTheVp9Detour() {
     QCoreApplication::processEvents();
     QVERIFY(sendPacing->isChecked());
 
-    QSettings settings(QSettings::IniFormat, QSettings::UserScope, "VDO.Ninja", "Game Capture");
+    QSettings settings(QSettings::IniFormat, QSettings::UserScope, "Spout Put", "Spout Put");
     settings.sync();
     QCOMPARE(settings.value("video/sendPacing").toBool(), true);
 

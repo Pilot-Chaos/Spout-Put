@@ -10,7 +10,7 @@ try:
     fixture=launch([sys.executable,Path(__file__).with_name('capture-resilience-packaged.py'),'--fixture',out],'fixture');time.sleep(1)
     for codec in a.codecs.split(','):
         folder=out/codec;folder.mkdir(exist_ok=True);discovery=folder/'control.json';stream='amd'+uuid.uuid4().hex
-        app=launch([exe,'--headless','--source=window','--window=Game Capture Resilience Fixture',
+        app=launch([exe,'--headless','--source=window','--window=Spout Put Resilience Fixture',
                     '--stream='+stream,'--password=false','--video-codec='+codec,'--video-encoder='+('auto' if codec=='vp9' else 'amf'),
                     '--resolution=1280x720','--fps=30','--bitrate-kbps=4000','--audio-source=selected-window',
                     '--duration-ms=240000','--local-control','--local-control-discovery='+str(discovery)],codec)

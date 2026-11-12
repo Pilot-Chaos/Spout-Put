@@ -69,7 +69,7 @@ Interceptor.attach(get, {onEnter(args) {
 Interceptor.attach(net.enumerateExports().find(e => e.name.startsWith('?errorOccurred@QNetworkReply')).address,
     {onEnter(args) { send({kind:'network_error', code:args[1].toInt32()}); }});
 Process.attachModuleObserver({onAdded(m) {
-    if (/game-capture|qt6network|qschannelbackend|qopensslbackend/i.test(m.name)) send({kind:'module', path:m.path});
+    if (/spout-put|qt6network|qschannelbackend|qopensslbackend/i.test(m.name)) send({kind:'module', path:m.path});
     if (m.name.toLowerCase() === 'shell32.dll') {
         Interceptor.attach(m.getExportByName('ShellExecuteW'), {onEnter(args) {
             if (!args[2].isNull()) send({kind:'browser_open', url:args[2].readUtf16String()});
@@ -186,8 +186,8 @@ def main():
     if not (exe.parent / 'tls/qschannelbackend.dll').is_file():
         raise RuntimeError('Packaged Schannel backend is required')
     device = frida.get_local_device()
-    if any(p.name.lower() == 'game-capture.exe' for p in device.enumerate_processes()):
-        raise RuntimeError('Close existing Game Capture instances')
+    if any(p.name.lower() == 'spout-put.exe' for p in device.enumerate_processes()):
+        raise RuntimeError('Close existing Spout Put instances')
     cache = Path(os.environ['LOCALAPPDATA']) / 'GameCapture/update-check.ini'
     saved_cache = cache.read_bytes() if cache.exists() else None
     saved_settings = snapshot(SETTINGS_KEY)

@@ -22,8 +22,8 @@ $ErrorActionPreference = "Stop"
 
 function Resolve-ExecutablePath([string]$RepoRoot, [string]$BuildDir, [string]$Configuration) {
     $candidates = @(
-        (Join-Path $RepoRoot "$BuildDir/bin/$Configuration/game-capture.exe"),
-        (Join-Path $RepoRoot "$BuildDir/bin/game-capture.exe")
+        (Join-Path $RepoRoot "$BuildDir/bin/$Configuration/spout-put.exe"),
+        (Join-Path $RepoRoot "$BuildDir/bin/spout-put.exe")
     )
     foreach ($candidate in $candidates) {
         if (Test-Path $candidate) {
@@ -315,7 +315,7 @@ if ([string]::IsNullOrWhiteSpace($FfmpegBundleRoot)) {
 
 $exePath = Resolve-ExecutablePath -RepoRoot $repoRoot -BuildDir $BuildDir -Configuration $Configuration
 if (-not $exePath) {
-    throw "Could not locate game-capture.exe in build output. Build first: $BuildDir"
+    throw "Could not locate spout-put.exe in build output. Build first: $BuildDir"
 }
 if (-not (Test-BinaryContainsAsciiString -Path $exePath -Needle $Version)) {
     throw "Selected executable does not contain the requested version string '$Version': $exePath. Rebuild before packaging."
@@ -324,7 +324,7 @@ $sourceExecutableRelativePath = ConvertTo-RootRelativePath -Root $repoRoot -Path
 $sourceExecutableInfo = Get-Item -LiteralPath $exePath -ErrorAction Stop
 $sourceExecutableSha256 = (Get-FileHash -LiteralPath $exePath -Algorithm SHA256).Hash.ToLowerInvariant()
 
-$artifactPrefix = "game-capture"
+$artifactPrefix = "spout-put"
 $distRoot = Join-Path $repoRoot "dist"
 $stageDir = Join-Path $distRoot "$artifactPrefix-$Version-win64"
 $zipPath = Join-Path $distRoot "$artifactPrefix-$Version-win64.zip"
@@ -417,13 +417,13 @@ if (Test-Path -LiteralPath $portableArchive) {
 
 Write-Step "Stage Artifacts"
 New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
-$stagedExecutablePath = Join-Path $stageDir "game-capture.exe"
+$stagedExecutablePath = Join-Path $stageDir "spout-put.exe"
 Copy-Item -Path $exePath -Destination $stagedExecutablePath -Force
 $stagedCopySha256 = (Get-FileHash -LiteralPath $stagedExecutablePath -Algorithm SHA256).Hash.ToLowerInvariant()
 if ($stagedCopySha256 -ne $sourceExecutableSha256) {
-    throw "Staged game-capture.exe does not match the selected build executable before signing."
+    throw "Staged spout-put.exe does not match the selected build executable before signing."
 }
-Copy-Item -Path (Join-Path $repoRoot "resources/vdoninja.ico") -Destination (Join-Path $stageDir "vdoninja.ico") -Force
+Copy-Item -Path (Join-Path $repoRoot "resources/spout-put.ico") -Destination (Join-Path $stageDir "spout-put.ico") -Force
 
 $windeployqt = Resolve-Windeployqt
 if ($windeployqt) {
@@ -552,26 +552,26 @@ if ($ffmpegManifest) {
 }
 
 $notes = @()
-$notes += "Game Capture Native Qt Release"
+$notes += "Spout Put Native Qt Release"
 $notes += "Version: $Version"
 $notes += "BuildDir: $BuildDir"
 $notes += "Configuration: $Configuration"
 $notes += "Built: $(Get-Date -Format "yyyy-MM-dd HH:mm:ss")"
 $notes += ""
 $notes += "Contents:"
-$notes += "- game-capture.exe"
+$notes += "- spout-put.exe"
 $notes += "- Qt runtime files (if windeployqt is available)"
-$notes += "- vdoninja.ico"
+$notes += "- spout-put.ico"
 if ($ffmpegManifest) {
     $notes += "- FFmpeg LGPL shared bundle ($($ffmpegManifest.ffmpeg_version))"
     $notes += "- FFmpeg source/build info archive: $artifactPrefix-$Version-ffmpeg-source-info.zip"
 }
 $notes += ""
 $notes += "Running this build on a remote machine"
-$notes += "- Run game-capture-setup.exe as administrator: it installs to Program Files"
+$notes += "- Run spout-put-setup.exe as administrator: it installs to Program Files"
 $notes += "  and adds one inbound UDP firewall rule for direct viewer connections."
 $notes += "- Setup replaces an existing install: it runs the previous uninstaller and"
-$notes += "  stops a running game-capture.exe, so close the app before starting setup."
+$notes += "  stops a running spout-put.exe, so close the app before starting setup."
 $notes += "- When packed-bitrate auto-scale is on, read the applied bitrate from the log"
 $notes += "  or diagnostics, not the configured field."
 
@@ -624,14 +624,14 @@ if (Test-Path $signScript) {
 
 Write-Step "Release Artifact Manifest"
 if (-not (Test-Path -LiteralPath $stagedExecutablePath -PathType Leaf)) {
-    throw "Final staged game-capture.exe is missing after signing: $stagedExecutablePath"
+    throw "Final staged spout-put.exe is missing after signing: $stagedExecutablePath"
 }
 $payloadInventory = Get-ReleasePayloadInventory -StageRoot $stageDir -ExcludedRelativePath `
     'release-artifact-manifest.json'
 $stagedExecutableInfo = Get-Item -LiteralPath $stagedExecutablePath -ErrorAction Stop
 $stagedExecutableSha256 = (Get-FileHash -LiteralPath $stagedExecutablePath -Algorithm SHA256).Hash.ToLowerInvariant()
 $payloadExecutableEntries = @($payloadInventory.files | Where-Object {
-    $_.relativePath -ceq 'game-capture.exe'
+    $_.relativePath -ceq 'spout-put.exe'
 })
 if ($payloadExecutableEntries.Count -ne 1 -or
     [int64]$payloadExecutableEntries[0].size -ne [int64]$stagedExecutableInfo.Length -or
@@ -667,7 +667,7 @@ $releaseManifest = [ordered]@{
     version = $Version
     packagedAtUtc = [System.DateTime]::UtcNow.ToString('o', [System.Globalization.CultureInfo]::InvariantCulture)
     artifact = [ordered]@{
-        relativePath = 'game-capture.exe'
+        relativePath = 'spout-put.exe'
         size = [int64]$stagedExecutableInfo.Length
         sha256 = $stagedExecutableSha256
     }
@@ -757,7 +757,7 @@ if (Test-Path -LiteralPath $installerVersionedPath -PathType Leaf) {
 
 if ($RequireReleaseArtifacts) {
     $requiredReleaseArtifacts = @(
-        (Join-Path $stageDir "game-capture.exe"),
+        (Join-Path $stageDir "spout-put.exe"),
         $releaseManifestPath,
         $zipPath,
         $zipStablePath,

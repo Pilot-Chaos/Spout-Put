@@ -83,11 +83,11 @@ if (-not $curl) {
 }
 
 $allExes = Get-ChildItem -Path $DistDir -File -Filter "*.exe" -ErrorAction SilentlyContinue |
-    Where-Object { $_.Name -like "game-capture*.exe" -and $_.Name -notlike "*uninstall*" }
+    Where-Object { $_.Name -like "spout-put*.exe" -and $_.Name -notlike "*uninstall*" }
 
 if ($Version) {
-    $stableNames = @("game-capture-setup.exe", "game-capture-portable.exe")
-    $versionPrefix = "game-capture-$Version-"
+    $stableNames = @("spout-put-setup.exe", "spout-put-portable.exe")
+    $versionPrefix = "spout-put-$Version-"
     $allExes = $allExes | Where-Object {
         ($stableNames -contains $_.Name) -or $_.Name.StartsWith($versionPrefix, [System.StringComparison]::OrdinalIgnoreCase)
     }
@@ -96,7 +96,7 @@ if ($Version) {
 $allExes = $allExes | Sort-Object Name
 
 if (-not $allExes) {
-    Write-Host "VirusTotal: no game-capture EXEs found in $DistDir; skipping."
+    Write-Host "VirusTotal: no spout-put EXEs found in $DistDir; skipping."
     exit 0
 }
 

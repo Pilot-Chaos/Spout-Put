@@ -86,13 +86,11 @@ static const QString COLOR_TEXT = "#eaf4ff";
 static const QString COLOR_TEXT_DIM = "#89a2ba";
 static const QString COLOR_RED = "#ff4d5a";
 static const QString COLOR_YELLOW = "#f0b84d";
-static const QString APP_WINDOW_TITLE = "Game Capture - Powered by VDO.Ninja";
-static const QString APP_BRAND = "Game Capture";
-static const QString APP_TRAY_IDLE = "Game Capture - Idle";
-static const QString APP_TRAY_LIVE = "Game Capture - LIVE";
+static const QString APP_WINDOW_TITLE = "Spout Put - Powered by VDO.Ninja";
+static const QString APP_BRAND = "Spout Put";
+static const QString APP_TRAY_IDLE = "Spout Put - Idle";
+static const QString APP_TRAY_LIVE = "Spout Put - LIVE";
 static const QString APP_VERSION_TEXT = QStringLiteral(APP_VERSION);
-static const QString APP_SETTINGS_ORG = "VDO.Ninja";
-static const QString APP_SETTINGS_NAME = "Game Capture";
 
 static QString canonicalResolution(const QString &text) {
     static const QRegularExpression pattern(QStringLiteral("^\\s*([0-9]{1,4})\\s*[xX\\x{00d7}]\\s*([0-9]{1,4})\\s*$"));
@@ -167,20 +165,20 @@ QString codecTooltipFor(versus::video::VideoCodec codec) {
     if (codec == versus::video::VideoCodec::H265) {
         return "H.265 encodes with NVENC, AMF, QuickSync or software libkvazaar, but OBS Studio's Browser Source "
                "only accepts H.265 from OBS 33.0 onwards (CEF 150). Before that the viewer rejects the video and "
-               "Game Capture falls back to H.264 automatically.";
+               "Spout Put falls back to H.264 automatically.";
     }
     if (codec == versus::video::VideoCodec::AV1) {
-        return "AV1 publish is experimental. Game Capture will try the selected encoder preference and fall back to "
+        return "AV1 publish is experimental. Spout Put will try the selected encoder preference and fall back to "
                "H.264 if startup or encode stability fails. Alpha-preserving AV1 paths vary by viewer; the current "
                "OBS VDO.Ninja transparency workflow uses VP9 instead.";
     }
     if (codec == versus::video::VideoCodec::VP9) {
-        return "VP9 publish is experimental and software-heavy. Game Capture will fall back to H.264 if startup or "
+        return "VP9 publish is experimental and software-heavy. Spout Put will fall back to H.264 if startup or "
                "encode stability fails. Transparency in OBS requires the VDO.Ninja OBS plugin native receiver; "
                "browser viewers stay standard color video.";
     }
     if (codec == versus::video::VideoCodec::H264) {
-        return "H.264 supports hardware encoding. With alpha workflow enabled, Game Capture sends H.264 color plus a "
+        return "H.264 supports hardware encoding. With alpha workflow enabled, Spout Put sends H.264 color plus a "
                "separate CPU-encoded VP9 alpha mask for the OBS native receiver.";
     }
     return QString();
@@ -582,7 +580,7 @@ QString defaultLogFolderPath() {
     if (localAppData.isEmpty()) {
         localAppData = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
     } else {
-        localAppData = QDir(localAppData).filePath("GameCapture/logs");
+        localAppData = QDir(localAppData).filePath("SpoutPut/logs");
     }
     if (localAppData.isEmpty()) {
         localAppData = QDir::currentPath();
@@ -618,7 +616,7 @@ bool currentExecutableLooksInstalled(const QString &exePath) {
         if (root.isEmpty()) {
             continue;
         }
-        const QString installedRoot = normalizedAbsolutePath(QDir(root).filePath("Game Capture"));
+        const QString installedRoot = normalizedAbsolutePath(QDir(root).filePath("Spout Put"));
         if (!installedRoot.isEmpty() && normalizedExe.startsWith(installedRoot + "\\")) {
             return true;
         }
@@ -650,7 +648,7 @@ FirewallRuleState queryFirewallRuleForCurrentExe() {
             "firewall",
             "show",
             "rule",
-            "name=Game Capture WebRTC UDP",
+            "name=Spout Put WebRTC UDP",
             "verbose"
         });
     if (!netsh.waitForFinished(2500)) {
@@ -892,10 +890,10 @@ void MainWindow::showFirewallWarningIfNeeded() {
     const bool installedPath = currentExecutableLooksInstalled(currentExe);
     const QString issue = firewall.present
         ? QString("The existing Windows Firewall rule points to:\n%1").arg(firewall.programPath)
-        : QString("Windows Firewall does not have the Game Capture WebRTC UDP rule.");
+        : QString("Windows Firewall does not have the Spout Put WebRTC UDP rule.");
     const QString guidance = installedPath
-        ? "Re-run the Game Capture setup installer or add an inbound UDP allow rule for this executable."
-        : "Portable and ZIP copies cannot add this rule automatically. Use the Game Capture setup installer or add an inbound UDP allow rule for this executable.";
+        ? "Re-run the Spout Put setup installer or add an inbound UDP allow rule for this executable."
+        : "Portable and ZIP copies cannot add this rule automatically. Use the Spout Put setup installer or add an inbound UDP allow rule for this executable.";
 
     spdlog::warn("[UI] Windows Firewall rule is missing or does not match current executable: exe='{}' rulePresent={} ruleProgram='{}'",
                  currentExe.toStdString(),
@@ -1290,10 +1288,10 @@ void MainWindow::onResetToDefaults() {
 
     const auto answer = QMessageBox::question(
         this,
-        "Reset Game Capture to Defaults?",
+        "Reset Spout Put to Defaults?",
         "This clears saved stream details, presets, room and password values, video, audio, remote-control settings, "
         "and the saved window layout.\n\n"
-        "It does not uninstall Game Capture, change Windows Firewall rules, or delete logs.",
+        "It does not uninstall Spout Put, change Windows Firewall rules, or delete logs.",
         QMessageBox::Reset | QMessageBox::Cancel,
         QMessageBox::Cancel);
     if (answer != QMessageBox::Reset) {
@@ -1304,7 +1302,7 @@ void MainWindow::onResetToDefaults() {
         QMessageBox::warning(
             this,
             "Reset Failed",
-            "Game Capture could not reset its saved settings. Stop streaming and try again.");
+            "Spout Put could not reset its saved settings. Stop streaming and try again.");
     }
 }
 
@@ -1526,12 +1524,12 @@ void MainWindow::setupMenuBar() {
     });
 
     auto *helpMenu = menuBar()->addMenu("&Help");
-    auto *aboutAction = helpMenu->addAction("About Game Capture");
+    auto *aboutAction = helpMenu->addAction("About Spout Put");
     connect(aboutAction, &QAction::triggered, this, [this]() {
         QMessageBox::about(
             this,
-            "About Game Capture",
-            QString("%1\nVersion %2\nPowered by VDO.Ninja")
+            "About Spout Put",
+            QString("%1\nVersion %2\nPowered by VDO.Ninja\nBased on Game Capture by Steve Seguin, AGPL-3.0")
                 .arg(APP_BRAND, APP_VERSION_TEXT));
     });
     helpMenu->addSeparator();
@@ -1641,7 +1639,7 @@ void MainWindow::setupUI() {
     cameraResolutionSelect_->addItem("960x540", QVariant("960x540"));
     cameraResolutionSelect_->addItem("640x480", QVariant("640x480"));
     cameraResolutionSelect_->setToolTip(
-        "Requested camera capture resolution. If the camera does not offer this exact mode, Game Capture uses the closest supported mode.");
+        "Requested camera capture resolution. If the camera does not offer this exact mode, Spout Put uses the closest supported mode.");
     installComboWheelGuard(cameraResolutionSelect_);
     cameraResolutionLabel->setBuddy(cameraResolutionSelect_);
 
@@ -1656,7 +1654,7 @@ void MainWindow::setupUI() {
     cameraFpsSelect_->addItem("24 fps", QVariant(24));
     cameraFpsSelect_->setCurrentIndex(1);
     cameraFpsSelect_->setToolTip(
-        "Requested camera frame rate. If the camera does not offer this exact rate, Game Capture uses the closest supported rate.");
+        "Requested camera frame rate. If the camera does not offer this exact rate, Spout Put uses the closest supported rate.");
     installComboWheelGuard(cameraFpsSelect_);
     cameraFpsLabel->setBuddy(cameraFpsSelect_);
 
@@ -1738,7 +1736,7 @@ void MainWindow::setupUI() {
     sep1->setStyleSheet("background-color: #333;");
     layout->addWidget(sep1);
 
-    auto *heroTitle = new QLabel("Game Capture Live", this);
+    auto *heroTitle = new QLabel("Spout Put Live", this);
     heroTitle->setStyleSheet(QString("color: %1; font-size: 18px; font-weight: 700;").arg(COLOR_TEXT));
     layout->addWidget(heroTitle);
 
@@ -1778,7 +1776,7 @@ void MainWindow::setupUI() {
     }
     vdoTargetLayout->addLayout(basicForm);
 
-    auto *urlHint = new QLabel("Tip: paste a full VDO URL and Game Capture auto-uses stream/room/password.", this);
+    auto *urlHint = new QLabel("Tip: paste a full VDO URL and Spout Put auto-uses stream/room/password.", this);
     urlHint->setStyleSheet(QString("color: %1; font-size: 11px;").arg(COLOR_TEXT_DIM));
     urlHint->setWordWrap(true);
     vdoTargetLayout->addWidget(urlHint);
@@ -2147,7 +2145,7 @@ void MainWindow::setupUI() {
     // chosen instead of leaving the operator to discover it from the log.
     codecNote_ = new QLabel(
         "OBS Studio's Browser Source cannot receive H.265 before OBS 33.0. On older OBS the viewer rejects it "
-        "and Game Capture falls back to H.264 automatically.",
+        "and Spout Put falls back to H.264 automatically.",
         this);
     codecNote_->setObjectName("codecNote");
     codecNote_->setWordWrap(true);
@@ -2216,7 +2214,7 @@ void MainWindow::setupUI() {
     ffmpegOptionsInput_->setObjectName("ffmpegOptionsInput");
     ffmpegOptionsInput_->setPlaceholderText("Optional FFmpeg options (for example: -threads 6 or -preset p4)");
     ffmpegOptionsInput_->setToolTip(
-        "Advanced FFmpeg output options are preserved where safe. During dual-track transparency, Game Capture "
+        "Advanced FFmpeg output options are preserved where safe. During dual-track transparency, Spout Put "
         "enforces the VP9 codec, zero encoder lag, and an all-keyframe GOP; conflicting options are ignored and logged.");
     ffmpegOptionsInput_->setEnabled(false);
     encodingForm_->addRow("FFmpeg Options", ffmpegOptionsInput_);
@@ -2544,7 +2542,7 @@ void MainWindow::setupUI() {
 
     if (runtimeOptions_.systemIntegrationsEnabled) {
         const QString cachePath = QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation)
-                                  + "/GameCapture/update-check.ini";
+                                  + "/SpoutPut/update-check.ini";
         auto *checker = new UpdateChecker(APP_VERSION_TEXT, cachePath, this);
         const auto refreshUpdateStatus = [checker, updateLabel, releasesLink] {
             const auto &result = checker->result();
@@ -2595,9 +2593,9 @@ void MainWindow::setupTrayIcon() {
     }
 
     trayIcon_ = new QSystemTrayIcon(this);
-    trayBaseIcon_ = QIcon(":/icons/logo.png");
+    trayBaseIcon_ = QIcon(":/icons/spout-put.png");
     if (trayBaseIcon_.isNull()) {
-        trayBaseIcon_ = QIcon(":/icons/vdoninja.ico");
+        trayBaseIcon_ = QIcon(":/icons/spout-put.ico");
     }
     if (trayBaseIcon_.isNull()) {
         trayBaseIcon_ = windowIcon();
@@ -2851,6 +2849,9 @@ void MainWindow::applyDarkTheme() {
             color: %2;
             border: 1px solid #50667b;
         }
+        QMenu::item {
+            padding: 4px 24px 4px 24px;
+        }
         QMenu::item:selected {
             background-color: %4;
             color: %6;
@@ -2860,6 +2861,10 @@ void MainWindow::applyDarkTheme() {
         }
         QMenuBar {
             background-color: #0d151f;
+        }
+        QMenuBar::item {
+            background-color: #0d151f;
+            padding: 4px 10px;
         }
         QMenuBar::item:selected {
             background-color: #162634;
@@ -3003,7 +3008,7 @@ void MainWindow::refreshMicrophoneDevices(const QString &preferredDeviceId) {
                     device.channels != 2 ||
                     device.bitsPerSample != 32 ||
                     !device.floatingPoint) {
-                    tooltip += "\nGame Capture will convert this input to 48 kHz for mixing and Opus encoding.";
+                    tooltip += "\nSpout Put will convert this input to 48 kHz for mixing and Opus encoding.";
                 }
             }
             microphoneDeviceSelect_->setItemData(index, tooltip, Qt::ToolTipRole);
@@ -3573,7 +3578,7 @@ void MainWindow::updateGoLiveButton() {
     if (startInProgress_) {
         goLiveButton_->setText("STARTING...");
         goLiveButton_->setAccessibleName("Starting stream");
-        goLiveButton_->setAccessibleDescription("Game Capture is starting the stream.");
+        goLiveButton_->setAccessibleDescription("Spout Put is starting the stream.");
         goLiveButton_->setToolTip("Starting the stream...");
         goLiveButton_->setEnabled(false);
         goLiveButton_->setStyleSheet(QString(
@@ -3594,7 +3599,7 @@ void MainWindow::updateGoLiveButton() {
     if (stopInProgress_) {
         goLiveButton_->setText("STOPPING...");
         goLiveButton_->setAccessibleName("Stopping stream");
-        goLiveButton_->setAccessibleDescription("Game Capture is stopping the stream.");
+        goLiveButton_->setAccessibleDescription("Spout Put is stopping the stream.");
         goLiveButton_->setToolTip("Stopping the stream...");
         goLiveButton_->setEnabled(false);
         goLiveButton_->setStyleSheet(QString(
@@ -4042,7 +4047,7 @@ void MainWindow::syncCodecUiState() {
         alphaBackgroundModeSelect_->setToolTip(packingSelected
             ? packedModeAlphaBackgroundTooltip()
             : (alphaWorkflowEnabled
-                ? "Alpha-preserving encode is enabled, so Game Capture keeps the source alpha instead of compositing a background."
+                ? "Alpha-preserving encode is enabled, so Spout Put keeps the source alpha instead of compositing a background."
                 : "Composites transparent BGRA/Spout2 pixels over a solid color before encoding. Use chroma background with H.264/NVENC when true VP9 alpha is too CPU-heavy."));
     }
     if (alphaBackgroundColorButton_) {

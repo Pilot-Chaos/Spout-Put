@@ -9,11 +9,11 @@ import { randomBytes } from 'node:crypto';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 
-const server = new McpServer({ name: 'game-capture', version: '0.1.0' });
+const server = new McpServer({ name: 'spout-put', version: '0.1.0' });
 const defaultDiscovery = process.env.GAME_CAPTURE_MCP_DISCOVERY ||
-  path.join(process.env.LOCALAPPDATA || process.cwd(), 'GameCapture', 'control.json');
+  path.join(process.env.LOCALAPPDATA || process.cwd(), 'SpoutPut', 'control.json');
 const executable = process.env.GAME_CAPTURE_MCP_EXECUTABLE ||
-  path.join(process.env.ProgramW6432 || 'C:\\Program Files', 'Game Capture', 'game-capture.exe');
+  path.join(process.env.ProgramW6432 || 'C:\\Program Files', 'Spout Put', 'spout-put.exe');
 let target;
 let owned;
 let closing = false;
@@ -71,7 +71,7 @@ async function request(c, route, body) {
     body: body ? JSON.stringify(body) : undefined
   });
   const result = await response.json();
-  if (!response.ok) throw new Error(`Game Capture HTTP ${response.status}: ${result.error || JSON.stringify(result)}`);
+  if (!response.ok) throw new Error(`Spout Put HTTP ${response.status}: ${result.error || JSON.stringify(result)}`);
   return result;
 }
 async function health(c) {

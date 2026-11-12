@@ -3,7 +3,7 @@
 
 // One-off end-to-end pixel probe for SBS alpha packing.
 //
-// Runs the real game-capture.exe against a live Spout sender, publishes to
+// Runs the real spout-put.exe against a live Spout sender, publishes to
 // VDO.Ninja, opens a real Chromium viewer, and reads the DECODED WIRE PIXELS
 // back out of the <video> element via canvas. That is the only way to check the
 // packed wire contract (left = colour, right = greyscale mask, colour straight)
@@ -30,11 +30,11 @@ const width = Number(arg('width', '1920'));
 const height = Number(arg('height', '1080'));
 const fps = Number(arg('fps', '30'));
 const bitrate = Number(arg('bitrate', '12000'));
-const sender = arg('sender', 'Game Capture Spout Alpha Test');
+const sender = arg('sender', 'Spout Put Spout Alpha Test');
 const outDir = path.resolve(arg('out', path.resolve(__dirname, '../../.research/e2e-probe')));
 fs.mkdirSync(outDir, { recursive: true });
 
-const exe = path.resolve(__dirname, '../build-ci/bin/game-capture.exe');
+const exe = path.resolve(__dirname, '../build-ci/bin/spout-put.exe');
 
 const args = [
   '--headless',

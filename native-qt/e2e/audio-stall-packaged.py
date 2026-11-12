@@ -19,7 +19,7 @@ try:
     with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as sock:sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
     receiver=launch([ffmpeg,'-v','warning','-i',f'udp://127.0.0.1:{port}?fifo_size=8192&overrun_nonfatal=1',
         '-t',('40' if a.fuzz else '32'),'-map','0','-c','copy',movie],'receiver');time.sleep(.3)
-    app=launch([exe,'--headless','--source=window','--window=Game Capture Resilience Fixture',
+    app=launch([exe,'--headless','--source=window','--window=Spout Put Resilience Fixture',
         '--output=udp',f'--output-url=udp://127.0.0.1:{port}','--resolution=1280x720','--fps=30',
         '--video-encoder=software','--audio-source=selected-window','--duration-ms=70000',
         '--local-control','--local-control-discovery='+str(discovery)],'app')

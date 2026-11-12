@@ -51,13 +51,13 @@ std::string resolveLogFilePath() {
     std::filesystem::path logDir = localAppData && *localAppData
         ? std::filesystem::path(localAppData)
         : std::filesystem::current_path();
-    logDir /= "GameCapture";
+    logDir /= "SpoutPut";
     logDir /= "logs";
     std::error_code ec;
     std::filesystem::create_directories(logDir, ec);
-    return (logDir / "game-capture-debug.log").string();
+    return (logDir / "spout-put-debug.log").string();
 #else
-    return "game-capture-debug.log";
+    return "spout-put-debug.log";
 #endif
 }
 
@@ -536,12 +536,12 @@ int main(int argc, char *argv[]) {
         if (headless) {
             sinks.push_back(std::make_shared<spdlog::sinks::stdout_sink_mt>());
         }
-        auto logger = std::make_shared<spdlog::logger>("game-capture", sinks.begin(), sinks.end());
+        auto logger = std::make_shared<spdlog::logger>("spout-put", sinks.begin(), sinks.end());
         spdlog::set_default_logger(logger);
         spdlog::set_level(spdlog::level::debug);
         spdlog::flush_on(spdlog::level::debug);
         spdlog::info("Logging to {}", logPath);
-        spdlog::info("Game Capture app starting (headless={})", headless);
+        spdlog::info("Spout Put app starting (headless={})", headless);
     } catch (...) {
         // Fall back to default logger
     }
@@ -603,7 +603,7 @@ int main(int argc, char *argv[]) {
     }
 
     QApplication app(argc, argv);
-    app.setWindowIcon(QIcon(":/icons/vdoninja.ico"));
+    app.setWindowIcon(QIcon(":/icons/spout-put.ico"));
     app.setProperty("force_exit_without_shutdown", false);
     auto coreHolder = std::make_unique<versus::app::VersusApp>();
     auto &core = *coreHolder;

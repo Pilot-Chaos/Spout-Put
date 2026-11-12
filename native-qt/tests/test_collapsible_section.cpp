@@ -34,8 +34,8 @@ void TestCollapsibleSection::initTestCase()
 
 void TestCollapsibleSection::init()
 {
-    QSettings settings(QSettings::IniFormat, QSettings::UserScope, QStringLiteral("VDO.Ninja"),
-                       QStringLiteral("Game Capture"));
+    QSettings settings(QSettings::IniFormat, QSettings::UserScope, QStringLiteral("Spout Put"),
+                       QStringLiteral("Spout Put"));
     settings.clear();
     settings.sync();
 }

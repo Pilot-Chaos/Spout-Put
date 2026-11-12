@@ -1,5 +1,5 @@
-﻿// Windows resource file for Game Capture application
+// Windows resource file for Spout Put application
 // This embeds the application icon into the .exe
 
-IDI_ICON1 ICON "vdoninja.ico"
+IDI_ICON1 ICON "spout-put.ico"
 

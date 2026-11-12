@@ -206,7 +206,7 @@ try {
         $PublisherPath = Get-ChildItem -LiteralPath (Join-Path $nativeQtRoot "dist") -Directory -ErrorAction Stop |
             Where-Object { $_.Name -match '^game-capture-\d+\.\d+\.\d+-win64$' } |
             Sort-Object LastWriteTimeUtc -Descending |
-            ForEach-Object { Join-Path $_.FullName "game-capture.exe" } |
+            ForEach-Object { Join-Path $_.FullName "spout-put.exe" } |
             Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } |
             Select-Object -First 1
     }
@@ -385,7 +385,7 @@ try {
                     $diagnosticsPath = [string]$summary.gameCaptureDiagnostics
                     if (-not $diagnosticsPath -or
                         -not (Test-Path -LiteralPath $diagnosticsPath -PathType Leaf)) {
-                        throw "H.264 mismatched-alpha workflow did not produce Game Capture diagnostics"
+                        throw "H.264 mismatched-alpha workflow did not produce Spout Put diagnostics"
                     }
                     $diagnostics = Get-Content -LiteralPath $diagnosticsPath -Raw | ConvertFrom-Json
                     $case.gameCaptureDiagnostics = Get-FileBinding $diagnosticsPath
