@@ -5,6 +5,7 @@
 #include <spdlog/spdlog.h>
 
 #include <d3d10.h>
+#include <d3d11_4.h>
 #include <d3dcompiler.h>
 
 #include <chrono>
@@ -69,6 +70,10 @@ cbuffer PackConstants : register(b0) {
     int fitY;
     int fitW;
     int fitH;
+    int cFitX;
+    int cFitY;
+    int cFitW;
+    int cFitH;
     int pad0;
     int pad1;
     int pad2;
@@ -163,7 +168,11 @@ uint4 sourceTexel(int column, int row) {
 // bytes, and the CPU reference is the shipped one.
 uint4 sourcePixel(int column, int row) {
     if (column < fitX || column >= fitX + fitW || row < fitY || row >= fitY + fitH) {
+#ifdef OPAQUE_UNPACKED
+        return uint4(0u, 0u, 0u, 255u);
+#else
         return uint4(0u, 0u, 0u, 0u);
+#endif
     }
     const int dx = column - fitX;
     const int dy = row - fitY;
@@ -189,6 +198,9 @@ uint4 sourcePixel(int column, int row) {
 // with the truncation and the clamp the kernel uses. Returns B, G, R.
 int3 packedColourOf(int column, int row) {
     const uint4 pixel = sourcePixel(column, row);
+#ifdef OPAQUE_UNPACKED
+    return int3((int)pixel.x, (int)pixel.y, (int)pixel.z);
+#else
     const int alpha = (int)pixel.w;
     if (alpha == 0) {
         return int3(0, 0, 0);
@@ -199,17 +211,30 @@ int3 packedColourOf(int column, int row) {
     return min(int3((int)pixel.x * 255 / alpha, (int)pixel.y * 255 / alpha,
                     (int)pixel.z * 255 / alpha),
                int3(255, 255, 255));
+#endif
 }
 
 [numthreads(16, 8, 1)]
 void PackNv12(uint3 id : SV_DispatchThreadID) {
     const int x = (int)id.x;
     const int y = (int)id.y;
+#ifdef OPAQUE_UNPACKED
+    if (x >= baseWidth) {
+        return;
+    }
+#else
     if (x >= packedWidth) {
         return;
     }
+#endif
 
     if (y < yRows) {
+#ifdef OPAQUE_UNPACKED
+        const int3 colour = packedColourOf(x, y);
+        const int luma = ((66 * colour.z + 129 * colour.y + 25 * colour.x + 128) >> 8) + 16;
+        lumaPlane[int2(x, y)] = (uint)clamp(luma, 0, 255);
+        return;
+#else
         // Luma. The colour half reads base column x; the mask half reads base
         // column x - baseWidth.
         if (x < baseWidth) {
@@ -229,6 +254,7 @@ void PackNv12(uint3 id : SV_DispatchThreadID) {
             lumaPlane[int2(x, y)] = (uint)clamp(luma, 0, 255);
         }
         return;
+#endif
     }
 
     // Chroma. One thread per interleaved PAIR, not per byte: the plane view is
@@ -252,6 +278,19 @@ void PackNv12(uint3 id : SV_DispatchThreadID) {
     // both are already 128 from the clear.
     const int lumaRow0 = chromaRow * 2;
     if (lumaRow0 + 1 < baseHeight) {
+#ifdef OPAQUE_UNPACKED
+        const int packedColumn0 = 2 * x;
+        if (packedColumn0 >= baseWidth) {
+            return;
+        }
+        const int packedColumn1 = min(2 * x + 1, baseWidth - 1);
+        const int bottomLumaRow = min(lumaRow0 + 1, baseHeight - 1);
+        int3 triple[4];
+        triple[0] = packedColourOf(packedColumn0, lumaRow0);
+        triple[1] = packedColourOf(packedColumn1, lumaRow0);
+        triple[2] = packedColourOf(packedColumn0, bottomLumaRow);
+        triple[3] = packedColourOf(packedColumn1, bottomLumaRow);
+#else
         // The kernel clamps the block's bottom row to the frame edge
         // (`std::min(y + 1, dstH - 1)`) and its right column to the packed
         // width, so the block at the colour/mask boundary reuses the last column
@@ -275,6 +314,7 @@ void PackNv12(uint3 id : SV_DispatchThreadID) {
                 triple[i] = int3(sampleAlpha, sampleAlpha, sampleAlpha);
             }
         }
+#endif
         const int b = (triple[0].x + triple[1].x + triple[2].x + triple[3].x + 2) / 4;
         const int g = (triple[0].y + triple[1].y + triple[2].y + triple[3].y + 2) / 4;
         const int r = (triple[0].z + triple[1].z + triple[2].z + triple[3].z + 2) / 4;
@@ -282,6 +322,101 @@ void PackNv12(uint3 id : SV_DispatchThreadID) {
         const int v = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
         chromaPlane[int2(x, chromaRow)] = uint2((uint)clamp(u, 0, 255), (uint)clamp(v, 0, 255));
     }
+}
+)HLSL";
+
+// Aspect-fit integer bilinear scaler for NV12 texture sources (e.g. hardware
+// Media Foundation camera capture). Reads luma (R8_UNORM) and chroma
+// (R8G8_UNORM) plane SRVs directly and writes the pooled NV12 output surface,
+// padding letterbox margins with BT.601 limited-range black (Y=16, UV=128).
+const char *const kNv12ScaleShaderSource = R"HLSL(
+cbuffer PackConstants : register(b0) {
+    int baseWidth;
+    int baseHeight;
+    int srcStride;
+    int association;
+    int packedWidth;
+    int yRows;
+    int uvRows;
+    int uvRowBase;
+    int uvBytes;
+    int fitX;
+    int fitY;
+    int fitW;
+    int fitH;
+    int cFitX;
+    int cFitY;
+    int cFitW;
+    int cFitH;
+    int pad0;
+    int pad1;
+    int pad2;
+};
+
+Texture2D<float> srcLuma : register(t0);
+StructuredBuffer<int4> xAxis : register(t1);
+StructuredBuffer<int4> yAxis : register(t2);
+Texture2D<float2> srcChroma : register(t3);
+StructuredBuffer<int4> cxAxis : register(t4);
+StructuredBuffer<int4> cyAxis : register(t5);
+RWTexture2D<uint> lumaPlane : register(u0);
+RWTexture2D<uint2> chromaPlane : register(u1);
+
+uint sampleLumaByte(int sx, int sy) {
+    return (uint)(srcLuma.Load(int3(sx, sy, 0)) * 255.0f + 0.5f);
+}
+
+uint2 sampleChromaBytes(int sx, int sy) {
+    const float2 uv = srcChroma.Load(int3(sx, sy, 0));
+    return uint2((uint)(uv.x * 255.0f + 0.5f), (uint)(uv.y * 255.0f + 0.5f));
+}
+
+[numthreads(16, 8, 1)]
+void ScaleNv12(uint3 id : SV_DispatchThreadID) {
+    const int x = (int)id.x;
+    const int y = (int)id.y;
+    if (x >= baseWidth) {
+        return;
+    }
+
+    if (y < yRows) {
+        if (x < fitX || x >= fitX + fitW || y < fitY || y >= fitY + fitH) {
+            lumaPlane[int2(x, y)] = 16u;
+            return;
+        }
+        const int4 ax = xAxis[x - fitX];
+        const int4 ay = yAxis[y - fitY];
+        const int iwx = 256 - ax.z;
+        const int iwy = 256 - ay.z;
+        const int top = (int)sampleLumaByte(ax.x, ay.x) * iwx + (int)sampleLumaByte(ax.y, ay.x) * ax.z;
+        const int bottom = (int)sampleLumaByte(ax.x, ay.y) * iwx + (int)sampleLumaByte(ax.y, ay.y) * ax.z;
+        lumaPlane[int2(x, y)] = (uint)((top * iwy + bottom * ay.z + 32768) >> 16);
+        return;
+    }
+
+    const int chromaRow = y - uvRowBase;
+    if (chromaRow < 0 || chromaRow >= uvRows || 2 * x >= baseWidth) {
+        return;
+    }
+    if (x < cFitX || x >= cFitX + cFitW || chromaRow < cFitY || chromaRow >= cFitY + cFitH) {
+        chromaPlane[int2(x, chromaRow)] = uint2(128u, 128u);
+        return;
+    }
+    const int4 ax = cxAxis[x - cFitX];
+    const int4 ay = cyAxis[chromaRow - cFitY];
+    const int iwx = 256 - ax.z;
+    const int iwy = 256 - ay.z;
+    const uint2 p00 = sampleChromaBytes(ax.x, ay.x);
+    const uint2 p01 = sampleChromaBytes(ax.y, ay.x);
+    const uint2 p10 = sampleChromaBytes(ax.x, ay.y);
+    const uint2 p11 = sampleChromaBytes(ax.y, ay.y);
+    const int uTop = (int)p00.x * iwx + (int)p01.x * ax.z;
+    const int uBot = (int)p10.x * iwx + (int)p11.x * ax.z;
+    const int vTop = (int)p00.y * iwx + (int)p01.y * ax.z;
+    const int vBot = (int)p10.y * iwx + (int)p11.y * ax.z;
+    chromaPlane[int2(x, chromaRow)] = uint2(
+        (uint)((uTop * iwy + uBot * ay.z + 32768) >> 16),
+        (uint)((vTop * iwy + vBot * ay.z + 32768) >> 16));
 }
 )HLSL";
 
@@ -302,6 +437,10 @@ struct PackConstants {
     int fitY;
     int fitW;
     int fitH;
+    int cFitX;
+    int cFitY;
+    int cFitW;
+    int cFitH;
     int pad0;
     int pad1;
     int pad2;
@@ -445,23 +584,27 @@ bool GpuAlphaPacker::createPipeline() {
     // One source, compiled twice: the byte path and the resident-texture path
     // differ only in how sourceTexel reads its four bytes, and a second copy of
     // the shader would be a second place for the arithmetic to drift.
-    const auto compileShader = [&](const D3D_SHADER_MACRO *defines,
+    const auto compileShader = [&](const char *source,
+                                   const char *sourceName,
+                                   const char *entryPoint,
+                                   const D3D_SHADER_MACRO *defines,
                                    Microsoft::WRL::ComPtr<ID3D11ComputeShader> &out) {
         Microsoft::WRL::ComPtr<ID3DBlob> bytecode;
         Microsoft::WRL::ComPtr<ID3DBlob> errors;
-        const HRESULT hr = D3DCompile(kPackingShaderSource,
-                                      std::strlen(kPackingShaderSource),
-                                      "gpu_alpha_packer.hlsl",
+        const HRESULT hr = D3DCompile(source,
+                                      std::strlen(source),
+                                      sourceName,
                                       defines,
                                       nullptr,
-                                      "PackNv12",
+                                      entryPoint,
                                       "cs_5_0",
                                       0,
                                       0,
                                       bytecode.GetAddressOf(),
                                       errors.GetAddressOf());
         if (FAILED(hr)) {
-            spdlog::error("[GpuAlphaPacker] shader compile failed hr=0x{:08x}: {}",
+            spdlog::error("[GpuAlphaPacker] shader compile ({}) failed hr=0x{:08x}: {}",
+                          entryPoint,
                           static_cast<unsigned>(hr),
                           errors ? static_cast<const char *>(errors->GetBufferPointer())
                                  : "no detail");
@@ -474,7 +617,14 @@ bool GpuAlphaPacker::createPipeline() {
                        "CreateComputeShader");
     };
     const D3D_SHADER_MACRO textureDefines[] = {{"SOURCE_TEXTURE", "1"}, {nullptr, nullptr}};
-    if (!compileShader(nullptr, shader_) || !compileShader(textureDefines, textureShader_)) {
+    const D3D_SHADER_MACRO opaqueByteDefines[] = {{"OPAQUE_UNPACKED", "1"}, {nullptr, nullptr}};
+    const D3D_SHADER_MACRO opaqueTextureDefines[] = {
+        {"SOURCE_TEXTURE", "1"}, {"OPAQUE_UNPACKED", "1"}, {nullptr, nullptr}};
+    if (!compileShader(kPackingShaderSource, "gpu_alpha_packer.hlsl", "PackNv12", nullptr, shader_) ||
+        !compileShader(kPackingShaderSource, "gpu_alpha_packer.hlsl", "PackNv12", textureDefines, textureShader_) ||
+        !compileShader(kPackingShaderSource, "gpu_alpha_packer.hlsl", "PackNv12", opaqueByteDefines, opaqueByteShader_) ||
+        !compileShader(kPackingShaderSource, "gpu_alpha_packer.hlsl", "PackNv12", opaqueTextureDefines, opaqueTextureShader_) ||
+        !compileShader(kNv12ScaleShaderSource, "gpu_nv12_scaler.hlsl", "ScaleNv12", nullptr, nv12ScaleShader_)) {
         return false;
     }
 
@@ -587,30 +737,61 @@ bool GpuAlphaPacker::createPipeline() {
     return true;
 }
 
+bool GpuAlphaPacker::ensureSourceBuffer(int sourceHeight, std::size_t sourceStride) {
+    if (sourceHeight <= 0 || sourceStride == 0) {
+        return false;
+    }
+    const UINT requiredBytes = static_cast<UINT>(sourceStride * static_cast<std::size_t>(sourceHeight));
+    if (sourceBuffer_ && sourceView_) {
+        D3D11_BUFFER_DESC existing{};
+        sourceBuffer_->GetDesc(&existing);
+        if (existing.ByteWidth == requiredBytes) {
+            sourceStride_ = sourceStride;
+            return true;
+        }
+    }
+    sourceBuffer_.Reset();
+    sourceView_.Reset();
+    D3D11_BUFFER_DESC sourceDesc{};
+    sourceDesc.ByteWidth = requiredBytes;
+    sourceDesc.Usage = D3D11_USAGE_DEFAULT;
+    sourceDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    if (failed(device_->CreateBuffer(&sourceDesc, nullptr, sourceBuffer_.GetAddressOf()),
+               "CreateBuffer(source)")) {
+        return false;
+    }
+    D3D11_SHADER_RESOURCE_VIEW_DESC sourceViewDesc{};
+    sourceViewDesc.Format = DXGI_FORMAT_R32_UINT;
+    sourceViewDesc.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+    sourceViewDesc.Buffer.FirstElement = 0;
+    sourceViewDesc.Buffer.NumElements = sourceDesc.ByteWidth / 4u;
+    if (failed(device_->CreateShaderResourceView(sourceBuffer_.Get(), &sourceViewDesc,
+                                                 sourceView_.GetAddressOf()),
+               "CreateShaderResourceView(source)")) {
+        sourceBuffer_.Reset();
+        return false;
+    }
+    sourceStride_ = sourceStride;
+    return true;
+}
+
 bool GpuAlphaPacker::ensureOutputFor(int sourceWidth,
                                      int sourceHeight,
                                      std::size_t sourceStride,
                                      int outputBaseWidth,
-                                     int outputBaseHeight) {
-    const int outputWidth = outputBaseWidth * 2;
-    // An NV12 resource requires BOTH dimensions even. The debug layer states it
-    // exactly: "The dimensions ... must be multiples of (Width: 2, Height: 2)",
-    // and 130x37 fails outright with E_INVALIDARG. Since the packed height IS the
-    // base height, an odd base height cannot be the resource height.
-    //
-    // Rounding up costs one luma row and one extra chroma row, and the BYTE-COUNT
-    // consequence is worth stating plainly: the RESOURCE is then larger than the
-    // FRAME. The encoder's expectation is the frame - `lastBytesOut()` stays
-    // packedNv12Bytes(base) and the readback drops the extra rows - so a consumer
-    // must not size a copy from the resource's own dimensions.
-    // `outputResourceHeight()` is exposed for exactly that reason.
+                                     int outputBaseHeight,
+                                     DispatchMode mode,
+                                     bool needSourceBuffer) {
+    const int outputWidth = mode == DispatchMode::PackedSbs ? outputBaseWidth * 2 : outputBaseWidth;
+    const int resourceWidth = outputWidth + (outputWidth & 1);
     const int resourceHeight = outputBaseHeight + (outputBaseHeight & 1);
-    // Chroma is one interleaved row per complete 2x2 block of luma rows, and the
-    // frame's own chroma plane is H/2 rows.
     const int outputHeight = outputBaseHeight + outputBaseHeight / 2;
     if (sourceWidth_ == sourceWidth && sourceHeight_ == sourceHeight &&
-        sourceStride_ == sourceStride && outputBaseWidth_ == outputBaseWidth &&
-        outputBaseHeight_ == outputBaseHeight && outputTexture_) {
+        outputBaseWidth_ == outputBaseWidth && outputBaseHeight_ == outputBaseHeight &&
+        outputMode_ == mode && outputTexture_) {
+        if (needSourceBuffer && !ensureSourceBuffer(sourceHeight, sourceStride)) {
+            return false;
+        }
         return true;
     }
 
@@ -620,6 +801,10 @@ bool GpuAlphaPacker::ensureOutputFor(int sourceWidth,
     yAxisBuffer_.Reset();
     xAxisView_.Reset();
     yAxisView_.Reset();
+    cxAxisBuffer_.Reset();
+    cyAxisBuffer_.Reset();
+    cxAxisView_.Reset();
+    cyAxisView_.Reset();
     outputTexture_.Reset();
     outputTextureAlt_.Reset();
     outputTextureByte_.Reset();
@@ -637,64 +822,23 @@ bool GpuAlphaPacker::ensureOutputFor(int sourceWidth,
     outputBaseWidth_ = 0;
     outputBaseHeight_ = 0;
 
-    // The source frame as a raw byte buffer: one BGRA pixel per four bytes at
-    // sourceStride per row. Readable as bytes and never converted, so no channel
-    // order is assumed anywhere in this pass.
-    //
-    // Sized from the STRIDE, not from width * 4: a caller may hand a frame whose
-    // rows are padded, and UpdateSubresource would then be writing past a buffer
-    // sized for tight rows.
-    D3D11_BUFFER_DESC sourceDesc{};
-    sourceDesc.ByteWidth = static_cast<UINT>(sourceStride * static_cast<std::size_t>(sourceHeight));
-    sourceDesc.Usage = D3D11_USAGE_DEFAULT;
-    sourceDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-    if (failed(device_->CreateBuffer(&sourceDesc, nullptr, sourceBuffer_.GetAddressOf()),
-               "CreateBuffer(source)")) {
-        return false;
-    }
-    D3D11_SHADER_RESOURCE_VIEW_DESC sourceViewDesc{};
-    sourceViewDesc.Format = DXGI_FORMAT_R32_UINT;
-    sourceViewDesc.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
-    sourceViewDesc.Buffer.FirstElement = 0;
-    sourceViewDesc.Buffer.NumElements = sourceDesc.ByteWidth / 4u;
-    if (failed(device_->CreateShaderResourceView(sourceBuffer_.Get(), &sourceViewDesc,
-                                                 sourceView_.GetAddressOf()),
-               "CreateShaderResourceView(source)")) {
+    if (needSourceBuffer && !ensureSourceBuffer(sourceHeight, sourceStride)) {
         return false;
     }
 
-    // A real DXGI_FORMAT_NV12 resource, so the packer's output IS an NV12 surface
-    // and the in-process encoder hand-off needs no repack.
-    //
-    // Two constraints are load-bearing here. First, an NV12 resource requires
-    // BOTH dimensions even - the debug layer says they "must be multiples of
-    // (Width: 2, Height: 2)" - so an odd base height cannot be the resource
-    // height even though it is the packed frame's height. Rounding up costs one
-    // luma row and one chroma row, which the readback drops, so the frame's byte
-    // count stays packedNv12Bytes() while the RESOURCE is larger. Second, the
-    // planes are addressed by view FORMAT, not by an index: D3D11 has no
-    // PlaneSlice.
     D3D11_TEXTURE2D_DESC outputDesc{};
-    outputDesc.Width = static_cast<UINT>(outputWidth);
+    outputDesc.Width = static_cast<UINT>(resourceWidth);
     outputDesc.Height = static_cast<UINT>(resourceHeight);
     outputDesc.MipLevels = 1;
     outputDesc.ArraySize = 1;
     outputDesc.Format = DXGI_FORMAT_NV12;
     outputDesc.SampleDesc.Count = 1;
     outputDesc.Usage = D3D11_USAGE_DEFAULT;
-    // The UAVs are the only write path a dispatch has. SRV is kept so the surface
-    // is readable by a later consumer; nothing is ever simultaneously an RTV and
-    // a UAV, which is the binding-time rule the earlier render-target-first
-    // instruction got wrong.
     outputDesc.BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE;
     if (failed(device_->CreateTexture2D(&outputDesc, nullptr, outputTexture_.GetAddressOf()),
                "CreateTexture2D(output NV12)")) {
         return false;
     }
-    // R8_UINT/R8G8_UINT rather than UNORM because the shader's UAVs are
-    // RWTexture2D<uint> and RWTexture2D<uint2>: the view's resource return type
-    // has to match, and a mismatch is silent outside the debug layer - the driver
-    // drops every write and the dispatch still returns success.
     D3D11_UNORDERED_ACCESS_VIEW_DESC lumaDesc{};
     lumaDesc.Format = DXGI_FORMAT_R8_UINT;
     lumaDesc.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
@@ -713,10 +857,6 @@ bool GpuAlphaPacker::ensureOutputFor(int sourceWidth,
                "CreateUnorderedAccessView(chroma)")) {
         return false;
     }
-    // The second pooled output and its pair of plane views, identical in every
-    // respect. It exists so a texture-only pack can alternate: the encoder that
-    // was handed one surface may still be reading it while the next dispatch runs,
-    // and a single surface would then be overwritten underneath it.
     if (failed(device_->CreateTexture2D(&outputDesc, nullptr, outputTextureAlt_.GetAddressOf()),
                "CreateTexture2D(output NV12 alt)") ||
         failed(device_->CreateUnorderedAccessView(outputTextureAlt_.Get(), &lumaDesc,
@@ -727,10 +867,6 @@ bool GpuAlphaPacker::ensureOutputFor(int sourceWidth,
                "CreateUnorderedAccessView(chroma alt)")) {
         return false;
     }
-    // The byte-pack surface, outside the hand-off pool. Same description, its own
-    // allocation: a host-byte pack may run in the very frame after a bounded miss,
-    // when the transform can still be reading the surface it was handed, and this is
-    // what keeps that write off it.
     if (failed(device_->CreateTexture2D(&outputDesc, nullptr, outputTextureByte_.GetAddressOf()),
                "CreateTexture2D(output NV12 byte)") ||
         failed(device_->CreateUnorderedAccessView(outputTextureByte_.Get(), &lumaDesc,
@@ -743,29 +879,16 @@ bool GpuAlphaPacker::ensureOutputFor(int sourceWidth,
     }
     activeOutputSlot_ = 0;
 
-    // stagingTexture_ is NOT created here: it is 6.2 MB of VRAM that only the two
-    // host-bytes readers need, and a pure zero-copy run never touches it. Both of
-    // them create it on first use (see readbackOutput), exactly as the LQ readback
-    // staging texture already does.
-
     sourceWidth_ = sourceWidth;
     sourceHeight_ = sourceHeight;
-    // Assigned here, not only on the cache-miss path: the shader reads this from
-    // the constant buffer on every dispatch, and leaving it unassigned gives the
-    // shader a stride of zero - which reads the first row for every row and
-    // produces output that is horizontal detail repeated down the frame.
     sourceStride_ = sourceStride;
     outputBaseWidth_ = outputBaseWidth;
     outputBaseHeight_ = outputBaseHeight;
     outputWidth_ = outputWidth;
     outputHeight_ = outputHeight;
     resourceHeight_ = resourceHeight;
+    outputMode_ = mode;
 
-    // The letterbox rect and the per-axis taps, from the same aspect rule the CPU
-    // path asks (computeAspectFitRect) and the same integer weight quantisation
-    // (buildAxisMap). The identity case is not special-cased: equal extents give
-    // x0 == x1 == column with weight 0, which reproduces the source byte exactly,
-    // and the fit rect covers the frame so the pad branch is unreachable.
     const AspectFitRect fit =
         computeAspectFitRect(sourceWidth, sourceHeight, outputBaseWidth, outputBaseHeight);
     if (fit.width <= 0 || fit.height <= 0) {
@@ -779,15 +902,21 @@ bool GpuAlphaPacker::ensureOutputFor(int sourceWidth,
         !buildAxisMap(sourceHeight, fitH_, yAxisBuffer_, yAxisView_)) {
         return false;
     }
-    // The frame's exact size, which is what the caller receives and what the diag
-    // byte invariant is checked against. For an odd packed height it is SMALLER
-    // than the resource, which carries one extra luma row and one extra chroma
-    // row; those are dropped by the readback.
-    packedBytes_ = packedNv12Bytes(outputBaseWidth, outputBaseHeight);
-    // stagingBytes_ holds the frame's rows before the resource-only trailing rows
-    // are dropped. The frame's own size is the luma plane (H rows of 2W) plus
-    // H/2 chroma rows of 2W, which for an odd height is less than
-    // packedNv12Bytes() by the tail the kernel fills with 128.
+    if (mode == DispatchMode::ScaleNv12) {
+        cFitX_ = fitX_ / 2;
+        cFitY_ = fitY_ / 2;
+        cFitW_ = std::max(1, fitW_ / 2);
+        cFitH_ = std::max(1, fitH_ / 2);
+        if (!buildAxisMap(std::max(1, sourceWidth / 2), cFitW_, cxAxisBuffer_, cxAxisView_) ||
+            !buildAxisMap(std::max(1, sourceHeight / 2), cFitH_, cyAxisBuffer_, cyAxisView_)) {
+            return false;
+        }
+    } else {
+        cFitX_ = cFitY_ = cFitW_ = cFitH_ = 0;
+    }
+    packedBytes_ = mode == DispatchMode::PackedSbs
+        ? packedNv12Bytes(outputBaseWidth, outputBaseHeight)
+        : nv12FrameBytes(outputBaseWidth, outputBaseHeight);
     const std::size_t frameRows =
         static_cast<std::size_t>(outputWidth) * static_cast<std::size_t>(outputHeight);
     stagingBytes_.resize(std::max(packedBytes_, frameRows));
@@ -948,17 +1077,48 @@ bool GpuAlphaPacker::createResidentView(ID3D11Texture2D *source) {
                    "CreateShaderResourceView(resident)");
 }
 
-void GpuAlphaPacker::dispatchPacking(AlphaAssociation association, bool sampleSourceTexture) {
+bool GpuAlphaPacker::createNv12ResidentViews(ID3D11Texture2D *source) {
+    nv12LumaView_.Reset();
+    nv12ChromaView_.Reset();
+    if (!source) {
+        return false;
+    }
+    D3D11_TEXTURE2D_DESC desc{};
+    source->GetDesc(&desc);
+    if (desc.Format != DXGI_FORMAT_NV12) {
+        spdlog::warn("[GpuAlphaPacker] NV12 scaler expects DXGI_FORMAT_NV12, got {}",
+                     static_cast<unsigned>(desc.Format));
+        return false;
+    }
+    D3D11_SHADER_RESOURCE_VIEW_DESC lumaDesc{};
+    lumaDesc.Format = DXGI_FORMAT_R8_UNORM;
+    lumaDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    lumaDesc.Texture2D.MipLevels = 1;
+    if (failed(device_->CreateShaderResourceView(source, &lumaDesc, nv12LumaView_.GetAddressOf()),
+               "CreateShaderResourceView(nv12 luma)")) {
+        return false;
+    }
+    D3D11_SHADER_RESOURCE_VIEW_DESC chromaDesc{};
+    chromaDesc.Format = DXGI_FORMAT_R8G8_UNORM;
+    chromaDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    chromaDesc.Texture2D.MipLevels = 1;
+    if (failed(device_->CreateShaderResourceView(source, &chromaDesc, nv12ChromaView_.GetAddressOf()),
+               "CreateShaderResourceView(nv12 chroma)")) {
+        nv12LumaView_.Reset();
+        return false;
+    }
+    return true;
+}
+
+void GpuAlphaPacker::dispatchPacking(AlphaAssociation association,
+                                     bool sampleSourceTexture,
+                                     DispatchMode mode) {
     D3D11_MAPPED_SUBRESOURCE mapped{};
     if (FAILED(context_->Map(constants_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
         spdlog::warn("[GpuAlphaPacker] could not map the constant buffer");
         return;
     }
     PackConstants pack{};
-    // The OUTPUT base geometry, not the source's: the pack's geometry is what the
-    // encoder is configured for, and the source is reconciled to it by the axis
-    // maps. On every identity path the two are equal, so this is the same number
-    // it always was.
     pack.baseWidth = outputBaseWidth_;
     pack.baseHeight = outputBaseHeight_;
     pack.srcStride = static_cast<int>(sourceStride_);
@@ -972,34 +1132,39 @@ void GpuAlphaPacker::dispatchPacking(AlphaAssociation association, bool sampleSo
     pack.fitY = fitY_;
     pack.fitW = fitW_;
     pack.fitH = fitH_;
+    pack.cFitX = cFitX_;
+    pack.cFitY = cFitY_;
+    pack.cFitW = cFitW_;
+    pack.cFitH = cFitH_;
     std::memcpy(mapped.pData, &pack, sizeof(pack));
     context_->Unmap(constants_.Get(), 0);
 
-    // t0 is the source bytes, t1/t2 the letterbox taps. The taps are bound on the
-    // identity path too, where they describe a one-to-one map, so there is one
-    // read path rather than two. On the resident path t0 is a view over the
-    // source texture and the shader is the SOURCE_TEXTURE build of the same
-    // source: only sourceTexel differs between them.
-    ID3D11ShaderResourceView *views[] = {
-        sampleSourceTexture ? residentView_.Get() : sourceView_.Get(), xAxisView_.Get(),
-        yAxisView_.Get()};
-    // Slot 0 is the luminance plane and slot 1 the chrominance plane, matching
-    // the shader's u0/u1. Both views address the SAME NV12 resource, and which
-    // resource is the active pooled output (see packToPackedTexture).
+    ID3D11ComputeShader *activeShader = nullptr;
+    if (mode == DispatchMode::ScaleNv12) {
+        activeShader = nv12ScaleShader_.Get();
+    } else if (mode == DispatchMode::OpaqueBgra) {
+        activeShader = sampleSourceTexture ? opaqueTextureShader_.Get() : opaqueByteShader_.Get();
+    } else {
+        activeShader = sampleSourceTexture ? textureShader_.Get() : shader_.Get();
+    }
+
     ID3D11UnorderedAccessView *uavs[] = {activeLumaView(), activeChromaView()};
     ID3D11Buffer *buffers[] = {constants_.Get()};
-    context_->CSSetShader(sampleSourceTexture ? textureShader_.Get() : shader_.Get(), nullptr, 0);
-    context_->CSSetShaderResources(0, 3, views);
+    context_->CSSetShader(activeShader, nullptr, 0);
+    if (mode == DispatchMode::ScaleNv12) {
+        ID3D11ShaderResourceView *views[] = {
+            nv12LumaView_.Get(), xAxisView_.Get(), yAxisView_.Get(),
+            nv12ChromaView_.Get(), cxAxisView_.Get(), cyAxisView_.Get()};
+        context_->CSSetShaderResources(0, 6, views);
+    } else {
+        ID3D11ShaderResourceView *views[] = {
+            sampleSourceTexture ? residentView_.Get() : sourceView_.Get(), xAxisView_.Get(),
+            yAxisView_.Get()};
+        context_->CSSetShaderResources(0, 3, views);
+    }
     context_->CSSetConstantBuffers(0, 1, buffers);
     context_->CSSetUnorderedAccessViews(0, 2, uavs, nullptr);
 
-    // Fill BOTH planes with the neutral value BEFORE the dispatch. This is not
-    // tidiness: fuseToPackedNv12 pre-fills its output with 128 and leaves exactly
-    // the positions it does not compute at that value, so a dispatch without the
-    // fill would leave the previous frame's bytes in the 4:2:0 tail and disagree
-    // with the kernel on odd heights.
-    //
-    // The clear value is unsigned 8-bit; D3D11 requires a 4-byte-aligned array.
     union {
         unsigned int words[4];
         uint8_t bytes[16];
@@ -1008,9 +1173,6 @@ void GpuAlphaPacker::dispatchPacking(AlphaAssociation association, bool sampleSo
     clear.bytes[1] = 128;
     clear.bytes[2] = 128;
     clear.bytes[3] = 128;
-    // The luma view is R8, so one word fills four texels; the chroma view is
-    // R8G8, so its two channels are the first two bytes of the word. Every byte
-    // either view exposes gets 0x80, which is the fill the kernel uses.
     context_->ClearUnorderedAccessViewUint(uavs[0], clear.words);
     context_->ClearUnorderedAccessViewUint(uavs[1], clear.words);
 
@@ -1019,6 +1181,11 @@ void GpuAlphaPacker::dispatchPacking(AlphaAssociation association, bool sampleSo
     const UINT groupsY =
         (static_cast<UINT>(outputHeight_) + kGpuPackerGroupY - 1u) / kGpuPackerGroupY;
     context_->Dispatch(groupsX, groupsY, 1);
+
+    ID3D11ShaderResourceView *nullSrvs[6] = {};
+    ID3D11UnorderedAccessView *nullUavs[2] = {};
+    context_->CSSetShaderResources(0, 6, nullSrvs);
+    context_->CSSetUnorderedAccessViews(0, 2, nullUavs, nullptr);
 }
 
 // The staging target the two host-bytes readers map. Created on first use and
@@ -1051,7 +1218,8 @@ Microsoft::WRL::ComPtr<ID3D11Texture2D> createReadbackStaging(ID3D11Device *devi
 
 bool GpuAlphaPacker::readbackOutput() {
     if (!stagingTexture_) {
-        stagingTexture_ = createReadbackStaging(device_.Get(), outputWidth_, resourceHeight_);
+        const int resourceWidth = outputWidth_ + (outputWidth_ & 1);
+        stagingTexture_ = createReadbackStaging(device_.Get(), resourceWidth, resourceHeight_);
         if (!stagingTexture_) {
             spdlog::warn("[GpuAlphaPacker] could not create the readback staging texture");
             return false;
@@ -1145,7 +1313,8 @@ std::vector<uint8_t> GpuAlphaPacker::mapResourceForVerification() {
         return out;
     }
     if (!stagingTexture_) {
-        stagingTexture_ = createReadbackStaging(device_.Get(), outputWidth_, resourceHeight_);
+        const int resourceWidth = outputWidth_ + (outputWidth_ & 1);
+        stagingTexture_ = createReadbackStaging(device_.Get(), resourceWidth, resourceHeight_);
         if (!stagingTexture_) {
             spdlog::warn("[GpuAlphaPacker] could not create the verification staging texture");
             return out;
@@ -1270,41 +1439,32 @@ bool GpuAlphaPacker::packPixels(const uint8_t *bgra,
                                 std::vector<uint8_t> *nv12Out,
                                 int scaleToBaseWidth,
                                 int scaleToBaseHeight,
-                                bool sampleSourceTexture) {
+                                bool sampleSourceTexture,
+                                DispatchMode mode) {
     lastUploadUs_ = 0;
     lastDispatchUs_ = 0;
     lastReadbackUs_ = 0;
     lastBytesOut_ = 0;
     lastPackTextureOnly_ = false;
-    // Cleared with the value it describes, so a pack that returns before the
-    // timing block cannot leave `lastDispatchWasMeasured()` true over a
-    // lastDispatchUs_ of 0 - a zero reported as measured is the one reading this
-    // class must never produce.
     lastGpuSampleResolved_ = false;
 
     if (!ready_) {
         return false;
     }
-    // The immediate context is shared with the capture thread's Spout receive
-    // (see contextMutex()), and every stage below submits on it - the copy, the
-    // dispatch, the readback's copy and both Maps. Held for the whole pack so the
-    // two threads never interleave commands on one context.
     std::lock_guard<std::mutex> contextLock(contextMutex_);
-    if (sourceTexture == nullptr) {
-        // The kernel's readability contract, asked of the same function the
-        // kernel asks, so the two paths accept and refuse exactly the same
-        // frames rather than drifting apart.
+    if (mode == DispatchMode::ScaleNv12) {
+        if (sourceTexture == nullptr || width <= 0 || height <= 0) {
+            return false;
+        }
+        sampleSourceTexture = true;
+    } else if (sourceTexture == nullptr) {
         if (!detail::isReadableBgraBuffer(bgra, srcSize, width, height, srcStride)) {
             return false;
         }
     }
-    // The kernel's geometry ceiling as well, so a frame it refuses is refused
-    // here too instead of overflowing the shader's 32-bit arithmetic.
     if (width > (1 << 23) || height > (1 << 23)) {
         return false;
     }
-    // The output base geometry: the caller's when the scale is in use, and the
-    // source's own when it is not, so every identity path is unchanged.
     const int outputBaseWidth = scaleToBaseWidth > 0 ? scaleToBaseWidth : width;
     const int outputBaseHeight = scaleToBaseHeight > 0 ? scaleToBaseHeight : height;
     if (outputBaseWidth > (1 << 23) || outputBaseHeight > (1 << 23)) {
@@ -1312,55 +1472,37 @@ bool GpuAlphaPacker::packPixels(const uint8_t *bgra,
     }
 
     const int64_t uploadStart = steadyNowUs();
-    // The stride the buffer has to hold is the caller's stride on the frame
-    // overload and the source texture's own row pitch on the texture overload.
-    // It is needed BEFORE the buffer is created, because a buffer sized for
-    // tight rows would be overrun by a padded stride.
-    const std::size_t bufferStride =
-        sourceTexture != nullptr ? textureRowPitch(sourceTexture) : srcStride;
-    if (bufferStride == 0) {
+    std::size_t bufferStride = 0;
+    if (mode == DispatchMode::ScaleNv12) {
+        bufferStride = 0;
+    } else if (sourceTexture != nullptr) {
+        bufferStride = textureRowPitch(sourceTexture);
+        if (bufferStride == 0) {
+            return false;
+        }
+    } else {
+        bufferStride = srcStride;
+    }
+    const bool needSourceBuffer = !sampleSourceTexture;
+    if (!ensureOutputFor(width, height, bufferStride, outputBaseWidth, outputBaseHeight, mode,
+                         needSourceBuffer)) {
         return false;
     }
-    if (!ensureOutputFor(width, height, bufferStride, outputBaseWidth, outputBaseHeight)) {
-        return false;
-    }
-    // Which surface this pack writes, decided before the dispatch because the
-    // dispatch binds the active slot's views.
-    //
-    // A texture-only pack is a hand-off, and consecutive hand-offs alternate between
-    // the pool's two surfaces - the transform may still be reading the one it was
-    // given while the next frame is dispatched. The safety of that reuse is ENFORCED
-    // by the encoder (VideoEncoder::acceptsPackedNv12Texture refuses a hand-off until
-    // the previous submission has produced its packet); the pool only bounds the
-    // window. A host-byte pack never touches either of them: it writes the separate
-    // kBytePackSlot allocation, because the frame after a miss is exactly when the
-    // transform may still be reading a handed-over surface.
-    //
-    // The hand-off toggle is written against the SLOT NUMBER, not as a bit flip.
-    // `^= 1` reads as "the other one of two" only while the slot is 0 or 1; after a
-    // byte pack (slot 2) it walks 2 -> 3 -> 2, and 3 resolves to the PRIMARY hand-off
-    // surface while 2 resolves to the byte surface - so a flip would hand the byte
-    // surface over on every second hand-off and the next host pack would then write
-    // the surface just handed over. Written out, the two invariants are explicit:
-    // a hand-off selects only slot 0 or slot 1, a byte pack selects only slot 2.
     if (nv12Out != nullptr) {
         activeOutputSlot_ = kBytePackSlot;
     } else {
         activeOutputSlot_ = (activeOutputSlot_ == 1) ? 0 : 1;
     }
     const bool timing = timingQueriesReady_;
-    // The upload is a CPU-side copy into the source buffer, timed on the host. On
-    // the resident path there is no upload at all: the dispatch reads the source
-    // texture where it lies, and the only host work before the dispatch is the
-    // view it reads through, which is timed here so lastUploadUs() keeps meaning
-    // "host work before the dispatch".
-    if (sampleSourceTexture) {
+    if (mode == DispatchMode::ScaleNv12) {
+        if (!createNv12ResidentViews(sourceTexture)) {
+            return false;
+        }
+    } else if (sampleSourceTexture) {
         if (!createResidentView(sourceTexture)) {
             return false;
         }
     } else if (sourceTexture != nullptr) {
-        // The staging overload supplies its own bytes, so its stride is the
-        // staging pitch, not the caller's - the caller has no stride to offer.
         if (!uploadTexture(sourceTexture, width, height)) {
             return false;
         }
@@ -1369,34 +1511,14 @@ bool GpuAlphaPacker::packPixels(const uint8_t *bgra,
     }
     lastUploadUs_ = steadyNowUs() - uploadStart;
 
-    // The interval spans the dispatch on the GPU: opened before it and closed
-    // immediately after it is submitted. Its two ends are both GPU timestamps,
-    // so what it reports is the dispatch's execution; an interval opened and
-    // closed around the CPU dispatch CALL alone measures command submission,
-    // which on this class of hardware rounds to zero and reads as "instant"
-    // rather than as "not measured".
-    // lastDispatchUs_ is cleared at the top of every pack; the previous frame's
-    // interval is resolved here, BEFORE this frame's is opened, so the read never
-    // lands between a Begin and its End (D3D11 answers that with
-    // DXGI_ERROR_INVALID_CALL and the query never reports again - measured).
     if (timing) {
         resolvePreviousGpuPhase();
         openGpuPhaseInterval();
     }
-    dispatchPacking(association, sampleSourceTexture);
+    dispatchPacking(association, sampleSourceTexture, mode);
     if (timing) {
         closeGpuPhaseInterval();
     }
-    // The readback is timed on the CPU, which is where its 6.2 MB copy per
-    // 1080p frame actually happens: the copy and the Map are both host-visible
-    // costs and neither is a GPU interval. Its blocking Map is also what
-    // guarantees the interval just closed has executed by the time the next frame
-    // resolves it.
-    //
-    // A texture-only pack has no readback at all: the dispatch's output stays in
-    // the pooled texture and goes straight to the encoder as a surface. The byte
-    // count is still reported, from the geometry, so the caller's size invariant
-    // keeps meaning what it meant.
     if (nv12Out == nullptr) {
         lastBytesOut_ = packedBytes_;
         lastPackTextureOnly_ = true;
@@ -1408,9 +1530,6 @@ bool GpuAlphaPacker::packPixels(const uint8_t *bgra,
     }
     lastReadbackUs_ = steadyNowUs() - readbackStart;
 
-    // The only place the caller's buffer is touched, and only after every stage
-    // has succeeded. A failure above leaves it exactly as the caller left it, so
-    // a fallback to the CPU pass cannot ship a half-filled frame.
     *nv12Out = stagingFrame_;
     return true;
 }
@@ -1506,7 +1625,95 @@ bool GpuAlphaPacker::packToPackedTexture(ID3D11Texture2D *source,
         return false;
     }
     return packPixels(nullptr, 0, sourceWidth, sourceHeight, 0, source, association, nullptr,
-                      dstBaseWidth, dstBaseHeight, /*sampleSourceTexture=*/true);
+                      dstBaseWidth, dstBaseHeight, /*sampleSourceTexture=*/true,
+                      DispatchMode::PackedSbs);
+}
+
+bool GpuAlphaPacker::convertOpaqueToNv12Texture(ID3D11Texture2D *source,
+                                                int sourceWidth,
+                                                int sourceHeight,
+                                                int dstWidth,
+                                                int dstHeight) {
+    if (source == nullptr || sourceWidth <= 0 || sourceHeight <= 0) {
+        return false;
+    }
+    return packPixels(nullptr, 0, sourceWidth, sourceHeight, 0, source, AlphaAssociation::Straight,
+                      nullptr, dstWidth, dstHeight, /*sampleSourceTexture=*/true,
+                      DispatchMode::OpaqueBgra);
+}
+
+bool GpuAlphaPacker::convertOpaqueToNv12(ID3D11Texture2D *source,
+                                         int sourceWidth,
+                                         int sourceHeight,
+                                         int dstWidth,
+                                         int dstHeight,
+                                         std::vector<uint8_t> &nv12Out) {
+    if (source == nullptr || sourceWidth <= 0 || sourceHeight <= 0) {
+        return false;
+    }
+    return packPixels(nullptr, 0, sourceWidth, sourceHeight, 0, source, AlphaAssociation::Straight,
+                      &nv12Out, dstWidth, dstHeight, /*sampleSourceTexture=*/true,
+                      DispatchMode::OpaqueBgra);
+}
+
+bool GpuAlphaPacker::convertOpaqueToNv12(const CapturedFrame &frame,
+                                         int dstWidth,
+                                         int dstHeight,
+                                         std::vector<uint8_t> &nv12Out) {
+    return packPixels(frame.data.empty() ? nullptr : frame.data.data(),
+                      frame.data.size(),
+                      frame.width,
+                      frame.height,
+                      static_cast<std::size_t>(frame.stride),
+                      nullptr,
+                      AlphaAssociation::Straight,
+                      &nv12Out,
+                      dstWidth,
+                      dstHeight,
+                      /*sampleSourceTexture=*/false,
+                      DispatchMode::OpaqueBgra);
+}
+
+bool GpuAlphaPacker::scaleNv12ToTexture(ID3D11Texture2D *source,
+                                        int sourceWidth,
+                                        int sourceHeight,
+                                        int dstWidth,
+                                        int dstHeight) {
+    if (source == nullptr || sourceWidth <= 0 || sourceHeight <= 0) {
+        return false;
+    }
+    return packPixels(nullptr, 0, sourceWidth, sourceHeight, 0, source, AlphaAssociation::Straight,
+                      nullptr, dstWidth, dstHeight, /*sampleSourceTexture=*/true,
+                      DispatchMode::ScaleNv12);
+}
+
+bool GpuAlphaPacker::scaleNv12ToHost(ID3D11Texture2D *source,
+                                     int sourceWidth,
+                                     int sourceHeight,
+                                     int dstWidth,
+                                     int dstHeight,
+                                     std::vector<uint8_t> &nv12Out) {
+    if (source == nullptr || sourceWidth <= 0 || sourceHeight <= 0) {
+        return false;
+    }
+    return packPixels(nullptr, 0, sourceWidth, sourceHeight, 0, source, AlphaAssociation::Straight,
+                      &nv12Out, dstWidth, dstHeight, /*sampleSourceTexture=*/true,
+                      DispatchMode::ScaleNv12);
+}
+
+void GpuAlphaPacker::ensureMultithreadProtected() {
+    if (!ready_ || !device_) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(contextMutex_);
+    if (multithreadProtected_) {
+        return;
+    }
+    Microsoft::WRL::ComPtr<ID3D11Multithread> multithread;
+    if (SUCCEEDED(device_.As(&multithread)) && multithread) {
+        multithread->SetMultithreadProtected(TRUE);
+        multithreadProtected_ = true;
+    }
 }
 
 ID3D11Texture2D *GpuAlphaPacker::outputTexture() const { return activeOutputTexture(); }

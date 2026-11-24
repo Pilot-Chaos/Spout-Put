@@ -558,6 +558,43 @@ bool buildAspectFitAlphaPlane(const video::CapturedFrame &frame,
     return true;
 }
 
+bool convertNv12ToBgra(const uint8_t *nv12,
+                       size_t nv12Bytes,
+                       int width,
+                       int height,
+                       std::vector<uint8_t> &bgraOut) {
+    if (!nv12 || width <= 0 || height <= 0 || (width & 1) != 0 || (height & 1) != 0) {
+        return false;
+    }
+    const size_t yPlaneBytes = static_cast<size_t>(width) * static_cast<size_t>(height);
+    const size_t expectedBytes = yPlaneBytes + yPlaneBytes / 2u;
+    if (nv12Bytes < expectedBytes) {
+        return false;
+    }
+    bgraOut.resize(yPlaneBytes * 4u);
+    const uint8_t *uvPlane = nv12 + yPlaneBytes;
+    for (int y = 0; y < height; ++y) {
+        const uint8_t *yRow = nv12 + static_cast<size_t>(y) * static_cast<size_t>(width);
+        const uint8_t *uvRow = uvPlane + static_cast<size_t>(y / 2) * static_cast<size_t>(width);
+        uint8_t *dstRow = bgraOut.data() + static_cast<size_t>(y) * static_cast<size_t>(width) * 4u;
+        for (int x = 0; x < width; ++x) {
+            const int c = static_cast<int>(yRow[x]) - 16;
+            const int uvIdx = (x & ~1);
+            const int d = static_cast<int>(uvRow[uvIdx]) - 128;
+            const int e = static_cast<int>(uvRow[uvIdx + 1]) - 128;
+            const int r = (298 * c + 409 * e + 128) >> 8;
+            const int g = (298 * c - 100 * d - 208 * e + 128) >> 8;
+            const int b = (298 * c + 516 * d + 128) >> 8;
+            uint8_t *px = dstRow + static_cast<size_t>(x) * 4u;
+            px[0] = static_cast<uint8_t>(std::clamp(b, 0, 255));
+            px[1] = static_cast<uint8_t>(std::clamp(g, 0, 255));
+            px[2] = static_cast<uint8_t>(std::clamp(r, 0, 255));
+            px[3] = 255;
+        }
+    }
+    return true;
+}
+
 bool compositeAlphaBackground(video::CapturedFrame &frame,
                               const video::EncoderConfig &config) {
     // Packing carries alpha as pixels in the frame itself, and the receiver
@@ -952,6 +989,7 @@ bool VersusApp::startCapture(VideoSourceMode mode, const std::string &sourceId) 
         std::lock_guard<std::mutex> lock(lifecycleStateMutex_);
         selectedWindowId_ = sourceId;
         videoSourceMode_ = mode;
+        activeVideoSourceMode_.store(mode, std::memory_order_release);
     }
     resetSourceHealth(mode, sourceId);
     uint32_t selectedWindowProcessId = 0;
@@ -961,6 +999,17 @@ bool VersusApp::startCapture(VideoSourceMode mode, const std::string &sourceId) 
             std::lock_guard<std::mutex> lock(videoSendMutex_);
             captureConfig = videoConfig_;
         }
+        // Share the GPU packer's D3D11 device with WGC so opaque window frames
+        // stay on the GPU (eliminating per-frame 8.3 MB staging readbacks and
+        // page-fault churn). Skipped automatically inside WindowCapture when
+        // preserveAlpha is enabled or compatibility PrintWindow capture is active.
+        windowCapture_.setGpuPacker(
+            gpuPacker_.available() ? &gpuPacker_ : nullptr,
+            [this]() {
+                const video::EncoderConfig cfg = videoStateSnapshot().config;
+                return !video::usesVp9AlphaTrack(cfg) &&
+                    cfg.alphaBackgroundMode == video::AlphaBackgroundMode::None;
+            });
         if (!windowCapture_.startCapture(
                 sourceId,
                 captureConfig.width > 0 ? captureConfig.width : 1920,
@@ -1015,6 +1064,17 @@ bool VersusApp::startCapture(VideoSourceMode mode, const std::string &sourceId) 
             std::lock_guard<std::mutex> lock(videoSendMutex_);
             captureConfig = videoConfig_;
         }
+        // Share the GPU packer's D3D11 device with Media Foundation camera
+        // capture so NV12 webcam frames stay on the GPU (or upload via a single
+        // reusable staging texture) with zero per-frame host allocations.
+        cameraCapture_.setGpuPacker(
+            gpuPacker_.available() ? &gpuPacker_ : nullptr,
+            [this]() {
+                const video::EncoderConfig cfg = videoStateSnapshot().config;
+                return cfg.alphaPacking == video::AlphaPacking::None &&
+                    !video::usesVp9AlphaTrack(cfg) &&
+                    cfg.alphaBackgroundMode == video::AlphaBackgroundMode::None;
+            });
         if (!cameraCapture_.startCapture(
                 sourceId,
                 captureConfig.width > 0 ? captureConfig.width : 1920,
@@ -1051,7 +1111,7 @@ bool VersusApp::startCapture(VideoSourceMode mode, const std::string &sourceId) 
     }
     const video::EncoderConfig requestedConfig = config;
     const bool alphaRequested = usesVp9AlphaTrack(requestedConfig);
-    video::EncoderConfig primaryConfig = primaryVideoEncoderConfig(config);
+    video::EncoderConfig primaryConfig = primaryEncoderConfigForActiveSource(config);
     std::string activeEncoderName;
     bool alphaEncoderOk = false;
     {
@@ -1161,7 +1221,7 @@ bool VersusApp::startCapture(VideoSourceMode mode, const std::string &sourceId) 
             // encoder width matches the doubled width the rest of the pipeline
             // expects in packed mode. `fallbackConfig` itself stays BASE and is
             // what gets stored back into videoConfig_.
-            if (!videoEncoder_.initialize(primaryVideoEncoderConfig(fallbackConfig))) {
+            if (!videoEncoder_.initialize(primaryEncoderConfigForActiveSource(fallbackConfig))) {
                 spdlog::error("[App] H.264 fallback encoder failed to initialize after {} startup failure",
                               videoCodecName(selectedCodec));
                 windowCapture_.stopCapture();
@@ -4500,7 +4560,7 @@ bool VersusApp::applyRuntimeVideoControl(int bitrateKbps,
         (activeEncoder == "FFmpeg h264_qsv" || activeEncoder == "FFmpeg h264_nvenc");
     if (prepareReplacement) {
         const auto revision = videoEncoder_.configurationRevision();
-        const auto nextPrimaryConfig = primaryVideoEncoderConfig(nextConfig);
+        const auto nextPrimaryConfig = primaryEncoderConfigForActiveSource(nextConfig);
         replacement = std::make_unique<video::VideoEncoder>();
         // The replacement takes the packed surface too: the hand-off is a property
         // of the packer this process owns, and the pipeline being replaced on an
@@ -4510,7 +4570,8 @@ bool VersusApp::applyRuntimeVideoControl(int bitrateKbps,
                      nextConfig.width, nextConfig.height, nextConfig.frameRate, nextConfig.bitrate);
         lock.unlock();
         const auto preparationFrame = getCachedVideoFrame();
-        const bool prime = preparationFrame && nextPrimaryConfig.bFrames == 0 && nextPrimaryConfig.ffmpegOptions.empty();
+        const bool prime = preparationFrame && !preparationFrame->data.empty() &&
+            nextPrimaryConfig.bFrames == 0 && nextPrimaryConfig.ffmpegOptions.empty();
         detail::FrameTrace::instance().record("prepare-start", nullptr, 0);
         const bool ready = replacement->initialize(nextPrimaryConfig, prime ? preparationFrame.get() : nullptr);
         detail::FrameTrace::instance().record("prepare-ready", nullptr, ready ? 1 : 0);
@@ -4539,8 +4600,8 @@ bool VersusApp::applyRuntimeVideoControl(int bitrateKbps,
                      nextConfig.frameRate,
                      nextConfig.bitrate);
         videoEncoder_.shutdown();
-        const auto previousPrimaryConfig = primaryVideoEncoderConfig(previousConfig);
-        const auto nextPrimaryConfig = primaryVideoEncoderConfig(nextConfig);
+        const auto previousPrimaryConfig = primaryEncoderConfigForActiveSource(previousConfig);
+        const auto nextPrimaryConfig = primaryEncoderConfigForActiveSource(nextConfig);
         if (!videoEncoder_.initialize(nextPrimaryConfig)) {
             spdlog::error("[App] Failed runtime reconfigure; restoring previous encoder config");
             if (!videoEncoder_.initialize(previousPrimaryConfig)) {
@@ -7086,6 +7147,121 @@ bool VersusApp::packAlphaFrameForHq(const video::CapturedFrame &frame) {
     return true;
 }
 
+video::EncoderConfig VersusApp::primaryEncoderConfigForActiveSource(
+    const video::EncoderConfig &config) const {
+    video::EncoderConfig primary = primaryVideoEncoderConfig(config);
+    const VideoSourceMode mode = activeVideoSourceMode_.load(std::memory_order_acquire);
+    if (gpuPacker_.available() &&
+        config.alphaPacking == video::AlphaPacking::None &&
+        !usesVp9AlphaTrack(config) &&
+        config.alphaBackgroundMode == video::AlphaBackgroundMode::None &&
+        (mode == VideoSourceMode::Window || mode == VideoSourceMode::Camera)) {
+        primary.prefersNv12Frames = true;
+    }
+    return primary;
+}
+
+bool VersusApp::prepareOpaqueTextureFrameForHq(const video::CapturedFrame &frame,
+                                               int dstWidth,
+                                               int dstHeight,
+                                               ID3D11Texture2D *&surfaceOut,
+                                               bool &handoffOut) {
+    surfaceOut = nullptr;
+    handoffOut = false;
+    if (!frame.texture || !gpuPacker_.available() || dstWidth <= 0 || dstHeight <= 0) {
+        return false;
+    }
+
+    const bool textureHandoff = videoEncoder_.acceptsPackedNv12Texture(dstWidth, dstHeight);
+    if (frame.format == video::CapturedFrame::Format::NV12) {
+        if (textureHandoff) {
+            D3D11_TEXTURE2D_DESC desc{};
+            frame.texture->GetDesc(&desc);
+            if (desc.Format == DXGI_FORMAT_NV12 &&
+                desc.Width == static_cast<UINT>(dstWidth) &&
+                desc.Height == static_cast<UINT>(dstHeight)) {
+                // Direct zero-shader hand-off: the camera already produced an
+                // NV12 surface on the shared device at the exact encoder geometry.
+                surfaceOut = frame.texture.get();
+                handoffOut = true;
+                packedFrame_.timestamp = frame.timestamp;
+                return true;
+            }
+            if (gpuPacker_.scaleNv12ToTexture(
+                    frame.texture.get(), frame.width, frame.height, dstWidth, dstHeight)) {
+                ID3D11Texture2D *surface = gpuPacker_.outputTexture();
+                if (surface) {
+                    D3D11_TEXTURE2D_DESC surfaceDesc{};
+                    surface->GetDesc(&surfaceDesc);
+                    if (surfaceDesc.Format == DXGI_FORMAT_NV12 &&
+                        surfaceDesc.Width == static_cast<UINT>(dstWidth) &&
+                        surfaceDesc.Height == static_cast<UINT>(dstHeight)) {
+                        surfaceOut = surface;
+                        handoffOut = true;
+                        packedFrame_.timestamp = frame.timestamp;
+                        return true;
+                    }
+                }
+            }
+        }
+        if (!gpuPacker_.scaleNv12ToHost(
+                frame.texture.get(), frame.width, frame.height, dstWidth, dstHeight,
+                packedFrame_.data)) {
+            spdlog::error(
+                "[VideoPath] GPU NV12 scale/readback failed for {}x{} texture configured {}x{}; dropping frame",
+                frame.width, frame.height, dstWidth, dstHeight);
+            return false;
+        }
+    } else if (frame.format == video::CapturedFrame::Format::BGRA) {
+        if (textureHandoff &&
+            gpuPacker_.convertOpaqueToNv12Texture(
+                frame.texture.get(), frame.width, frame.height, dstWidth, dstHeight)) {
+            ID3D11Texture2D *surface = gpuPacker_.outputTexture();
+            if (surface) {
+                D3D11_TEXTURE2D_DESC surfaceDesc{};
+                surface->GetDesc(&surfaceDesc);
+                if (surfaceDesc.Format == DXGI_FORMAT_NV12 &&
+                    surfaceDesc.Width == static_cast<UINT>(dstWidth) &&
+                    surfaceDesc.Height == static_cast<UINT>(dstHeight)) {
+                    surfaceOut = surface;
+                    handoffOut = true;
+                    packedFrame_.timestamp = frame.timestamp;
+                    return true;
+                }
+            }
+        }
+        if (!gpuPacker_.convertOpaqueToNv12(
+                frame.texture.get(), frame.width, frame.height, dstWidth, dstHeight,
+                packedFrame_.data)) {
+            spdlog::error(
+                "[VideoPath] GPU opaque BGRA->NV12 readback failed for {}x{} texture configured {}x{}; dropping frame",
+                frame.width, frame.height, dstWidth, dstHeight);
+            return false;
+        }
+    } else {
+        spdlog::error(
+            "[VideoPath] Unsupported texture-only frame format {} for non-packed HQ encode; dropping frame",
+            static_cast<int>(frame.format));
+        return false;
+    }
+
+    const size_t expectedBytes = video::nv12FrameBytes(dstWidth, dstHeight);
+    if (packedFrame_.data.size() != expectedBytes) {
+        spdlog::error(
+            "[VideoPath] GPU opaque NV12 pass produced {} bytes for {}x{} (expected {}); dropping frame",
+            packedFrame_.data.size(), dstWidth, dstHeight, expectedBytes);
+        return false;
+    }
+    packedFrame_.width = dstWidth;
+    packedFrame_.height = dstHeight;
+    packedFrame_.stride = dstWidth;
+    packedFrame_.format = video::CapturedFrame::Format::NV12;
+    packedFrame_.timestamp = frame.timestamp;
+    packedFrame_.timestampIsSteadyClock = frame.timestampIsSteadyClock;
+    packedFrame_.captureEntryTimestamp = frame.captureEntryTimestamp;
+    return true;
+}
+
 bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
                                         bool forceKeyframe,
                                         int64_t outputTimestamp,
@@ -7327,7 +7503,7 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
                 return false;
             }
             if (usesVp9AlphaTrack(videoConfig_)) {
-                const video::EncoderConfig recoveryConfig = primaryVideoEncoderConfig(videoConfig_);
+                const video::EncoderConfig recoveryConfig = primaryEncoderConfigForActiveSource(videoConfig_);
                 spdlog::warn("[App] {}. Restarting the {} color encoder while preserving alpha",
                              reason,
                              videoCodecName(videoConfig_.codec));
@@ -7372,7 +7548,7 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
             // Only the config handed to the encoder goes through the packing
             // seam; fallbackConfig stays BASE because it is stored into
             // videoConfig_ below.
-            if (!videoEncoder_.initialize(primaryVideoEncoderConfig(fallbackConfig))) {
+            if (!videoEncoder_.initialize(primaryEncoderConfigForActiveSource(fallbackConfig))) {
                 spdlog::error("[App] {} but H.264 fallback initialization failed", reason);
                 return false;
             }
@@ -7410,19 +7586,29 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
         // conversion left to do. That is why `encodeUs` no longer contains the
         // conversion it used to.
         const video::CapturedFrame *hqInputFrame = &frame;
-        // Set when the pack handed its surface over instead of host bytes, so the
-        // encode below takes the zero-copy entry point rather than a buffer.
+        // Set when a GPU pass (packed SBS or opaque Window/Camera NV12) handed
+        // its surface over instead of host bytes, so the encode below takes the
+        // zero-copy entry point rather than a buffer.
         bool packedHandoff = false;
-        // Recorded for every HQ frame, so the pack cost is known even when
-        // packing is off.
+        ID3D11Texture2D *handoffSurface = nullptr;
+        const bool opaqueTexturePrimaryFrame =
+            !packingPrimaryFrame && frame.texture && frame.data.empty();
+        // Recorded for every HQ frame, so the pack/GPU conversion cost is known
+        // even when packing is off.
         const auto fuseStart = std::chrono::steady_clock::now();
-        const bool packOk = packingPrimaryFrame ? packAlphaFrameForHq(frame) : true;
+        bool packOk = true;
+        if (packingPrimaryFrame) {
+            packOk = packAlphaFrameForHq(frame);
+        } else if (opaqueTexturePrimaryFrame) {
+            packOk = prepareOpaqueTextureFrameForHq(
+                frame, primaryFrameWidth, primaryFrameHeight, handoffSurface, packedHandoff);
+        }
         fuseUs = std::chrono::duration_cast<std::chrono::microseconds>(
                      std::chrono::steady_clock::now() - fuseStart)
                      .count();
-        if (packingPrimaryFrame && packOk) {
-            // The packer's own GPU interval for the pack that just produced this
-            // frame's bytes. It is the PREVIOUS pack's dispatch by construction -
+        if ((packingPrimaryFrame || opaqueTexturePrimaryFrame) && packOk) {
+            // The packer's own GPU interval for the pass that just produced this
+            // frame's bytes/surface. It is the PREVIOUS pass's dispatch by construction -
             // an interval cannot be read in the submission that opens it - which is
             // stated on lastDispatchUs() and is invisible in a 5 s window.
             gpuPackAttempted = gpuPacker_.gpuTimingAvailable();
@@ -7442,6 +7628,15 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
             // the encoder takes the surface instead), and handing the stale buffer
             // to the byte path would ship the previous frame.
             packedHandoff = gpuPacker_.lastPackWroteTextureOnly();
+            if (packedHandoff) {
+                handoffSurface = gpuPacker_.outputTexture();
+            } else {
+                hqInputFrame = &packedFrame_;
+            }
+        } else if (opaqueTexturePrimaryFrame) {
+            if (!packOk) {
+                return false;
+            }
             if (!packedHandoff) {
                 hqInputFrame = &packedFrame_;
             }
@@ -7470,9 +7665,9 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
             ? alphaFrameAdmission.sourceTimestamp
             : frameOutputTimestamp;
         detail::FrameTrace::instance().record("submit", &frame, encoderSourceTimestamp);
-        bool encodeOk = packedHandoff
+        bool encodeOk = (packedHandoff && handoffSurface != nullptr)
             ? videoEncoder_.encodePackedTextureWithSourceTimestamp(
-                  gpuPacker_.outputTexture(),
+                  handoffSurface,
                   primaryWireWidth,
                   primaryWireHeight,
                   packedFrame_.timestamp,
@@ -7504,13 +7699,27 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
                 static std::atomic<int> handoffFallbackLog{0};
                 if (handoffFallbackLog.fetch_add(1, std::memory_order_relaxed) % 100 == 0) {
                     spdlog::warn(
-                        "[VideoPath] The packed-texture hand-off was refused (kind={}); re-packing "
+                        "[VideoPath] The NV12 texture hand-off was refused (kind={}); converting "
                         "this frame to host bytes and encoding it once",
                         static_cast<int>(refusal));
                 }
-                if (packAlphaFrameForHq(frame)) {
-                    packedHandoff = gpuPacker_.lastPackWroteTextureOnly();
-                    if (!packedHandoff) {
+                if (packingPrimaryFrame) {
+                    if (packAlphaFrameForHq(frame)) {
+                        packedHandoff = gpuPacker_.lastPackWroteTextureOnly();
+                        if (!packedHandoff) {
+                            hqInputFrame = &packedFrame_;
+                            encodeOk = videoEncoder_.encodeWithSourceTimestamp(
+                                *hqInputFrame, hqPacket, encoderSourceTimestamp);
+                        }
+                    }
+                } else if (opaqueTexturePrimaryFrame) {
+                    ID3D11Texture2D *retrySurface = nullptr;
+                    bool retryHandoff = false;
+                    if (prepareOpaqueTextureFrameForHq(
+                            frame, primaryFrameWidth, primaryFrameHeight,
+                            retrySurface, retryHandoff) &&
+                        !retryHandoff) {
+                        packedHandoff = false;
                         hqInputFrame = &packedFrame_;
                         encodeOk = videoEncoder_.encodeWithSourceTimestamp(
                             *hqInputFrame, hqPacket, encoderSourceTimestamp);
@@ -7622,7 +7831,7 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
                         selfRecoveryConfig.codec = video::VideoCodec::H264;
                         selfRecoveryConfig.enableAlpha = false;
                         const video::EncoderConfig selfRecoveryEncodedConfig =
-                            primaryVideoEncoderConfig(selfRecoveryConfig);
+                            primaryEncoderConfigForActiveSource(selfRecoveryConfig);
                         if (reinitAndCheck(selfRecoveryEncodedConfig, true, false, "Self-recovery reinit", "current")) {
                             hardwareRecoveryAttemptCount_++;
                             publishRecoveredConfig(selfRecoveryConfig);
@@ -7656,7 +7865,7 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
                             candidateConfig.enableAlpha = false;
                             candidateConfig.forceFfmpegNvenc = false;
                             const video::EncoderConfig candidateEncodedConfig =
-                                primaryVideoEncoderConfig(candidateConfig);
+                                primaryEncoderConfigForActiveSource(candidateConfig);
 
                             if (!reinitAndCheck(candidateEncodedConfig,
                                                 true,
@@ -7688,7 +7897,7 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
                         fallbackConfig.forceFfmpegNvenc = false;
 
                         videoEncoder_.shutdown();
-                        if (videoEncoder_.initialize(primaryVideoEncoderConfig(fallbackConfig))) {
+                        if (videoEncoder_.initialize(primaryEncoderConfigForActiveSource(fallbackConfig))) {
                             publishRecoveredConfig(fallbackConfig);
                             hardwareAutoFallbackTriggered_ = true;
                             hardwareRecoveryAttemptCount_ = 0;
@@ -7884,7 +8093,30 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
                 video::CapturedFrame lqHostFrame;
                 const video::CapturedFrame *lqInput = &frame;
                 if (frame.texture && frame.data.empty()) {
-                    if (gpuPacker_.readbackBgra(
+                    if (frame.format == video::CapturedFrame::Format::NV12) {
+                        std::vector<uint8_t> lqNv12;
+                        if (gpuPacker_.scaleNv12ToHost(
+                                frame.texture.get(), frame.width, frame.height,
+                                kLqWidth, kLqHeight, lqNv12) &&
+                            convertNv12ToBgra(
+                                lqNv12.data(), lqNv12.size(),
+                                kLqWidth, kLqHeight, lqHostFrame.data)) {
+                            lqHostFrame.width = kLqWidth;
+                            lqHostFrame.height = kLqHeight;
+                            lqHostFrame.stride = kLqWidth * 4;
+                            lqHostFrame.format = video::CapturedFrame::Format::BGRA;
+                            lqHostFrame.timestamp = frame.timestamp;
+                            lqHostFrame.timestampIsSteadyClock = frame.timestampIsSteadyClock;
+                            lqInput = &lqHostFrame;
+                        } else {
+                            spdlog::error(
+                                "[VideoPath] Could not read the {}x{} NV12 texture-only frame back for the LQ "
+                                "encoder; the LQ encode is skipped this frame",
+                                frame.width,
+                                frame.height);
+                            lqInput = nullptr;
+                        }
+                    } else if (gpuPacker_.readbackBgra(
                             frame.texture.get(), frame.width, frame.height, lqHostFrame.data)) {
                         lqHostFrame.width = frame.width;
                         lqHostFrame.height = frame.height;
@@ -10936,10 +11168,10 @@ bool VersusApp::fallbackToH264AfterRejectedVideoAnswer(const std::shared_ptr<Pee
         }
         clearAlphaEncodeQueues();
         shutdownLqEncoderLocked();
-        if (!videoEncoder_.initialize(primaryVideoEncoderConfig(fallbackConfig))) {
+        if (!videoEncoder_.initialize(primaryEncoderConfigForActiveSource(fallbackConfig))) {
             spdlog::error("[App] Remote rejected {} video but H.264 fallback initialization failed",
                           videoCodecName(previousCodec));
-            if (videoEncoder_.initialize(primaryVideoEncoderConfig(previousConfig))) {
+            if (videoEncoder_.initialize(primaryEncoderConfigForActiveSource(previousConfig))) {
                 videoConfig_ = previousConfig;
                 updateRoomQualityDecisionForCodecLocked();
                 activeHqWidth_ = std::max(2, previousConfig.width & ~1);

@@ -18,6 +18,8 @@ struct ID3D11Texture2D;
 
 namespace versus::video {
 
+class GpuAlphaPacker;
+
 struct WindowInfo {
     std::string id;
     std::string name;
@@ -90,6 +92,7 @@ class WindowCapture {
   public:
     using FrameCallback = std::function<void(CapturedFrame)>;
     using FrameAdmissionCallback = std::function<bool()>;
+    using TextureRoutePredicate = std::function<bool()>;
 
     WindowCapture();
     ~WindowCapture();
@@ -110,6 +113,11 @@ class WindowCapture {
 
     void setFrameCallback(FrameCallback cb);
     void setFrameAdmissionCallback(FrameAdmissionCallback cb);
+    // Shares `packer`'s D3D11 device so WGC / Desktop Duplication frames stay on
+    // the GPU with zero staging readback or per-frame host allocations while
+    // `useTextureRoute()` returns true. Must be called before startCapture();
+    // `packer` must outlive WindowCapture (or be cleared before destruction).
+    void setGpuPacker(GpuAlphaPacker *packer, TextureRoutePredicate useTextureRoute = {});
     uint64_t framesSkippedBeforeReadback() const;
 
     // Capture a static thumbnail of a window (does not require active capture)

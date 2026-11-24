@@ -165,6 +165,46 @@ class GpuAlphaPacker {
                              int dstBaseHeight,
                              AlphaAssociation association);
 
+    // ---- Unpacked (1W x H) opaque BGRA/RGBA -> NV12 & NV12 -> NV12 ----
+    //
+    // Window capture delivers BGRA textures and hardware Media Foundation
+    // camera capture delivers NV12 textures, both on this device. These entry
+    // points convert/scale them directly into the 1W x H pooled NV12 surface
+    // (or into host NV12 bytes for FFmpeg/software/LQ fallbacks) with the same
+    // aspect-fit integer bilinear arithmetic as convertBGRAtoNV12 and zero
+    // per-frame host allocations on the texture path.
+    bool convertOpaqueToNv12Texture(ID3D11Texture2D *source,
+                                    int sourceWidth,
+                                    int sourceHeight,
+                                    int dstWidth,
+                                    int dstHeight);
+    bool convertOpaqueToNv12(ID3D11Texture2D *source,
+                             int sourceWidth,
+                             int sourceHeight,
+                             int dstWidth,
+                             int dstHeight,
+                             std::vector<uint8_t> &nv12Out);
+    bool convertOpaqueToNv12(const CapturedFrame &frame,
+                             int dstWidth,
+                             int dstHeight,
+                             std::vector<uint8_t> &nv12Out);
+    bool scaleNv12ToTexture(ID3D11Texture2D *source,
+                            int sourceWidth,
+                            int sourceHeight,
+                            int dstWidth,
+                            int dstHeight);
+    bool scaleNv12ToHost(ID3D11Texture2D *source,
+                         int sourceWidth,
+                         int sourceHeight,
+                         int dstWidth,
+                         int dstHeight,
+                         std::vector<uint8_t> &nv12Out);
+
+    // Enables D3D11 multithread protection on `device()` once. Required when
+    // WinRT WGC or Media Foundation's IMFDXGIDeviceManager shares this device
+    // alongside the encode thread.
+    void ensureMultithreadProtected();
+
     // True when the last SUCCESSFUL pack wrote the texture and no host bytes, so a
     // caller knows `outputTexture()` describes this frame rather than an earlier
     // one. False after a host-bytes pack and before the first pack.
@@ -309,8 +349,14 @@ class GpuAlphaPacker {
     std::size_t lastBytesOut() const { return lastBytesOut_; }
 
   private:
-    // The one pack path both public overloads funnel into. `bgra` may be null
-    // only when `srcSize` is 0 and the source is a texture instead. With
+    enum class DispatchMode {
+        PackedSbs,
+        OpaqueBgra,
+        ScaleNv12,
+    };
+
+    // The one pack/convert path all public overloads funnel into. `bgra` may be
+    // null only when `srcSize` is 0 and the source is a texture instead. With
     // `sampleSourceTexture` the texture IS the source and is read through a view
     // on the device; without it the texture (if any) is staged, mapped and
     // uploaded into a byte buffer first.
@@ -324,7 +370,8 @@ class GpuAlphaPacker {
                     std::vector<uint8_t> *nv12Out,
                     int scaleToBaseWidth,
                     int scaleToBaseHeight,
-                    bool sampleSourceTexture = false);
+                    bool sampleSourceTexture = false,
+                    DispatchMode mode = DispatchMode::PackedSbs);
 
     bool createDevice();
     bool createPipeline();
@@ -367,7 +414,10 @@ class GpuAlphaPacker {
                          int sourceHeight,
                          std::size_t sourceStride,
                          int outputBaseWidth,
-                         int outputBaseHeight);
+                         int outputBaseHeight,
+                         DispatchMode mode,
+                         bool needSourceBuffer);
+    bool ensureSourceBuffer(int sourceHeight, std::size_t sourceStride);
     // Builds and uploads the per-column and per-row bilinear taps for a
     // destination extent, with blitBgraAspectFit's own axis arithmetic.
     bool buildAxisMap(int sourceExtent,
@@ -388,7 +438,8 @@ class GpuAlphaPacker {
     // The view the resident-source shader reads t0 through. Recreated per pack,
     // because the texture it views is the receiver's copy for THAT frame.
     bool createResidentView(ID3D11Texture2D *source);
-    void dispatchPacking(AlphaAssociation association, bool sampleSourceTexture);
+    bool createNv12ResidentViews(ID3D11Texture2D *source);
+    void dispatchPacking(AlphaAssociation association, bool sampleSourceTexture, DispatchMode mode);
     bool readbackOutput();
     // Resolves the PREVIOUS frame's query triple with
     // D3D11_ASYNC_GETDATA_DONOTFLUSH and sets lastDispatchUs_ from it. Never
@@ -413,6 +464,9 @@ class GpuAlphaPacker {
     // source is read as a texture and the byte path is untouched. Two shaders
     // from one source rather than two sources: the arithmetic cannot drift.
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> textureShader_;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> opaqueByteShader_;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> opaqueTextureShader_;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> nv12ScaleShader_;
     Microsoft::WRL::ComPtr<ID3D11Buffer> constants_;
     // The source frame, as bytes. Not a texture: a byte buffer has no channel
     // order for a view to reinterpret, which is what makes the BGRA input
@@ -422,12 +476,19 @@ class GpuAlphaPacker {
     // t0 on the resident-source path: a float4 view over the receiver-owned BGRA
     // texture. Overwritten by each resident pack and unused by the byte path.
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> residentView_;
+    // Plane SRVs for NV12 texture sources (R8_UNORM luma at t0, R8G8_UNORM chroma at t3).
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> nv12LumaView_;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> nv12ChromaView_;
     // The letterbox taps, one int4 per output column and one per output row.
     // Always bound: the identity case is a map, not a branch in the shader.
     Microsoft::WRL::ComPtr<ID3D11Buffer> xAxisBuffer_;
     Microsoft::WRL::ComPtr<ID3D11Buffer> yAxisBuffer_;
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> xAxisView_;
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> yAxisView_;
+    Microsoft::WRL::ComPtr<ID3D11Buffer> cxAxisBuffer_;
+    Microsoft::WRL::ComPtr<ID3D11Buffer> cyAxisBuffer_;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> cxAxisView_;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> cyAxisView_;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> outputTexture_;
     // The second pooled output, used only by the zero-copy hand-off: the encoder
     // that was handed a surface may still be reading it while the next frame is
@@ -478,6 +539,12 @@ class GpuAlphaPacker {
     unsigned long long skippedGpuSamples_ = 0;
     int sourceWidth_ = 0;
     int sourceHeight_ = 0;
+    DispatchMode outputMode_ = DispatchMode::PackedSbs;
+    int cFitX_ = 0;
+    int cFitY_ = 0;
+    int cFitW_ = 0;
+    int cFitH_ = 0;
+    bool multithreadProtected_ = false;
     // The OUTPUT base geometry, which equals the source geometry on every
     // identity path and differs only when the letterbox scale is in use.
     int outputBaseWidth_ = 0;

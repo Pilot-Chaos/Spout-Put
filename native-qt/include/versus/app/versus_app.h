@@ -571,7 +571,14 @@ class VersusApp {
         int64_t outputTimestamp = std::numeric_limits<int64_t>::min(),
         versus::diag::FramePhases *phases = nullptr);
     bool adaptHqEncoderToFrameLocked(const versus::video::CapturedFrame &frame, int64_t nowMs);
+    versus::video::EncoderConfig primaryEncoderConfigForActiveSource(
+        const versus::video::EncoderConfig &config) const;
     bool packAlphaFrameForHq(const versus::video::CapturedFrame &frame);
+    bool prepareOpaqueTextureFrameForHq(const versus::video::CapturedFrame &frame,
+                                        int dstWidth,
+                                        int dstHeight,
+                                        ID3D11Texture2D *&surfaceOut,
+                                        bool &handoffOut);
     std::shared_ptr<const versus::video::CapturedFrame> getCachedVideoFrame();
     std::string makePeerKey(const std::string &uuid, const std::string &session) const;
     std::shared_ptr<PeerSession> findPeerSessionForSignalLocked(const std::string &uuid,
@@ -646,6 +653,7 @@ class VersusApp {
     std::string remoteControlToken_;
     std::string selectedWindowId_;
     VideoSourceMode videoSourceMode_ = VideoSourceMode::Window;
+    std::atomic<VideoSourceMode> activeVideoSourceMode_{VideoSourceMode::Window};
     std::atomic<int64_t> audioPts100ns_{0};
     std::atomic<float> audioLevelRms_{0.0f};
     std::atomic<float> audioPeak_{0.0f};

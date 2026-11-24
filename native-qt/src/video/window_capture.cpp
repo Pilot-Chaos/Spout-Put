@@ -3,6 +3,7 @@
 #include "versus/app/frame_trace.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <exception>
 #include <chrono>
@@ -16,6 +17,7 @@
 #include <spdlog/spdlog.h>
 
 #ifdef _WIN32
+#include "versus/video/gpu_alpha_packer.h"
 #include <windows.h>
 #include <appmodel.h>
 #include <dwmapi.h>
@@ -463,30 +465,15 @@ class WindowCapture::Impl {
             featureLevels,
             ARRAYSIZE(featureLevels),
             D3D11_SDK_VERSION,
-            device_.put(),
+            ownedDevice_.put(),
             nullptr,
-            context_.put());
+            ownedContext_.put());
 
         if (FAILED(hr)) {
             spdlog::warn("[Capture::Impl] D3D11CreateDevice failed hr=0x{:08x}", static_cast<unsigned int>(hr));
             return false;
         }
-
-        // Video-processor scaling keeps large window textures on the GPU until
-        // they have been reduced to the configured output size. Capture still
-        // works without these optional interfaces; processFrameUnsafe falls
-        // back to the original full-size readback path in that case.
-        hr = device_->QueryInterface(videoDevice_.put());
-        if (FAILED(hr) || !videoDevice_) {
-            spdlog::warn("[Capture::Impl] ID3D11VideoDevice unavailable; GPU capture scaling disabled hr=0x{:08x}",
-                         static_cast<unsigned int>(hr));
-        }
-        hr = context_->QueryInterface(videoContext_.put());
-        if (FAILED(hr) || !videoContext_) {
-            videoDevice_ = nullptr;
-            spdlog::warn("[Capture::Impl] ID3D11VideoContext unavailable; GPU capture scaling disabled hr=0x{:08x}",
-                         static_cast<unsigned int>(hr));
-        }
+        bindDevice(ownedDevice_.get(), ownedContext_.get(), false);
 
         useGraphicsCapture_ = false;
 #ifdef VERSUS_USE_GRAPHICS_CAPTURE
@@ -506,6 +493,55 @@ class WindowCapture::Impl {
         }
 #endif
         return true;
+    }
+
+    void bindDevice(ID3D11Device *dev, ID3D11DeviceContext *ctx, bool shared) {
+        device_.copy_from(dev);
+        context_.copy_from(ctx);
+        usingSharedDevice_ = shared;
+        videoDevice_ = nullptr;
+        videoContext_ = nullptr;
+        stagingTexture_ = nullptr;
+        stagingWidth_ = 0;
+        stagingHeight_ = 0;
+        scaledTexture_ = nullptr;
+        scaledOutputView_ = nullptr;
+        videoProcessor_ = nullptr;
+        videoProcessorEnumerator_ = nullptr;
+        scalerSourceWidth_ = 0;
+        scalerSourceHeight_ = 0;
+        scalerTargetWidth_ = 0;
+        scalerTargetHeight_ = 0;
+        resetTexturePool();
+        if (!device_ || !context_) {
+            return;
+        }
+        HRESULT hr = device_->QueryInterface(videoDevice_.put());
+        if (FAILED(hr) || !videoDevice_) {
+            spdlog::warn("[Capture::Impl] ID3D11VideoDevice unavailable; GPU capture scaling disabled hr=0x{:08x}",
+                         static_cast<unsigned int>(hr));
+        }
+        hr = context_->QueryInterface(videoContext_.put());
+        if (FAILED(hr) || !videoContext_) {
+            videoDevice_ = nullptr;
+            spdlog::warn("[Capture::Impl] ID3D11VideoContext unavailable; GPU capture scaling disabled hr=0x{:08x}",
+                         static_cast<unsigned int>(hr));
+        }
+    }
+
+    void setGpuPacker(GpuAlphaPacker *packer, TextureRoutePredicate predicate) {
+        std::lock_guard<std::mutex> processLock(processFrameMutex_);
+        gpuPacker_ = packer;
+        textureRoutePredicate_ = std::move(predicate);
+        textureRouteLogged_ = false;
+        if (!capturing_.load(std::memory_order_acquire)) {
+            if (packer && packer->available() && packer->device() && packer->immediateContext()) {
+                packer->ensureMultithreadProtected();
+                bindDevice(packer->device(), packer->immediateContext(), true);
+            } else if (ownedDevice_ && ownedContext_) {
+                bindDevice(ownedDevice_.get(), ownedContext_.get(), false);
+            }
+        }
     }
 
     std::vector<WindowInfo> enumerateWindows() {
@@ -638,6 +674,8 @@ class WindowCapture::Impl {
         scalerTargetHeight_ = 0;
         stagingWidth_ = 0;
         stagingHeight_ = 0;
+        resetTexturePool();
+        textureRouteLogged_ = false;
         if (captureSession_) {
             captureSession_.Close();
             captureSession_ = nullptr;
@@ -1436,6 +1474,72 @@ class WindowCapture::Impl {
         contentWidth = std::max(1, std::min<int>(contentWidth, static_cast<int>(desc.Width) - sourceX));
         contentHeight = std::max(1, std::min<int>(contentHeight, static_cast<int>(desc.Height) - sourceY));
 
+        // Zero-copy GPU route: when sharing GpuAlphaPacker's device and the
+        // downstream pipeline wants a resident texture, copy GPU->GPU into a
+        // pooled SRV texture and emit an empty-data CapturedFrame. This avoids
+        // staging readback, blocking Map(), and the 8.3 MB/frame heap alloc.
+        const bool useTextureRoute =
+            usingSharedDevice_ &&
+            gpuPacker_ != nullptr &&
+            !preserveAlpha_ &&
+            paced &&
+            textureRoutePredicate_ &&
+            textureRoutePredicate_() &&
+            GpuAlphaPacker::acceptsSourceTextureFormat(desc.Format);
+        if (useTextureRoute) {
+            auto dst = acquirePooledTexture(
+                static_cast<UINT>(contentWidth),
+                static_cast<UINT>(contentHeight),
+                desc.Format);
+            if (dst) {
+                {
+                    std::lock_guard<std::mutex> ctxLock(gpuPacker_->contextMutex());
+                    if (sourceX == 0 && sourceY == 0 &&
+                        static_cast<UINT>(contentWidth) == desc.Width &&
+                        static_cast<UINT>(contentHeight) == desc.Height) {
+                        context_->CopyResource(dst.get(), texture);
+                    } else {
+                        D3D11_BOX box{};
+                        box.left = static_cast<UINT>(sourceX);
+                        box.top = static_cast<UINT>(sourceY);
+                        box.front = 0;
+                        box.right = static_cast<UINT>(sourceX + contentWidth);
+                        box.bottom = static_cast<UINT>(sourceY + contentHeight);
+                        box.back = 1;
+                        context_->CopySubresourceRegion(dst.get(), 0, 0, 0, 0, texture, 0, &box);
+                    }
+                }
+                if (!textureRouteLogged_) {
+                    textureRouteLogged_ = true;
+                    spdlog::info("[Capture::Impl] Window capture using zero-copy GPU texture route ({}x{}, format={})",
+                                 contentWidth,
+                                 contentHeight,
+                                 static_cast<unsigned>(desc.Format));
+                }
+                CapturedFrame frame;
+                frame.width = contentWidth;
+                frame.height = contentHeight;
+                frame.stride = contentWidth * 4;
+                frame.timestamp = timestamp;
+                frame.timestampIsSteadyClock = timestamp > 0;
+                frame.format = CapturedFrame::Format::BGRA;
+                frame.texture = std::move(dst);
+                if (frameCallback_) {
+                    frame.captureEntryTimestamp = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                      std::chrono::steady_clock::now().time_since_epoch())
+                                                      .count() /
+                                                  100;
+                    frameCallback_(std::move(frame));
+                }
+                return;
+            }
+        }
+
+        std::unique_lock<std::mutex> sharedCtxLock;
+        if (usingSharedDevice_ && gpuPacker_ != nullptr) {
+            sharedCtxLock = std::unique_lock<std::mutex>(gpuPacker_->contextMutex());
+        }
+
         ID3D11Texture2D *readbackSource = scaleFrameOnGpu(
             texture,
             desc,
@@ -1505,6 +1609,11 @@ class WindowCapture::Impl {
             uint8_t *dstRow = frame.data.data() + static_cast<size_t>(y) * frame.stride;
             std::memcpy(dstRow, srcRow, static_cast<size_t>(frame.stride));
         }
+        context_->Unmap(stagingTexture_.get(), 0);
+        mapped.active = false;
+        if (sharedCtxLock.owns_lock()) {
+            sharedCtxLock.unlock();
+        }
 
         if (!paced) {
             app::detail::FrameTrace::instance().record("capture-rejected-pixels", &frame, timestamp);
@@ -1519,6 +1628,62 @@ class WindowCapture::Impl {
         }
     }
 
+    void resetTexturePool() {
+        for (auto &slot : texturePool_) {
+            slot.reset();
+        }
+        poolWidth_ = 0;
+        poolHeight_ = 0;
+        poolFormat_ = DXGI_FORMAT_UNKNOWN;
+    }
+
+    std::shared_ptr<ID3D11Texture2D> createGpuTexture(UINT width, UINT height, DXGI_FORMAT format) {
+        if (!device_ || width == 0 || height == 0) {
+            return {};
+        }
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = width;
+        desc.Height = height;
+        desc.MipLevels = 1;
+        desc.ArraySize = 1;
+        desc.Format = format;
+        desc.SampleDesc.Count = 1;
+        desc.Usage = D3D11_USAGE_DEFAULT;
+        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        ID3D11Texture2D *raw = nullptr;
+        if (FAILED(device_->CreateTexture2D(&desc, nullptr, &raw)) || !raw) {
+            return {};
+        }
+        return std::shared_ptr<ID3D11Texture2D>(raw, [](ID3D11Texture2D *p) {
+            if (p) {
+                p->Release();
+            }
+        });
+    }
+
+    std::shared_ptr<ID3D11Texture2D> acquirePooledTexture(UINT width, UINT height, DXGI_FORMAT format) {
+        if (poolWidth_ != width || poolHeight_ != height || poolFormat_ != format) {
+            resetTexturePool();
+            poolWidth_ = width;
+            poolHeight_ = height;
+            poolFormat_ = format;
+        }
+        for (auto &slot : texturePool_) {
+            if (!slot) {
+                slot = createGpuTexture(width, height, format);
+                return slot;
+            }
+            if (slot.use_count() == 1) {
+                return slot;
+            }
+        }
+        // All pooled slots are still held downstream (e.g. cached frame + queue).
+        // Allocate an unpooled texture so an in-flight consumer is never mutated.
+        return createGpuTexture(width, height, format);
+    }
+
+    winrt::com_ptr<ID3D11Device> ownedDevice_;
+    winrt::com_ptr<ID3D11DeviceContext> ownedContext_;
     winrt::com_ptr<ID3D11Device> device_;
     winrt::com_ptr<ID3D11DeviceContext> context_;
     winrt::com_ptr<ID3D11VideoDevice> videoDevice_;
@@ -1529,6 +1694,15 @@ class WindowCapture::Impl {
     winrt::com_ptr<ID3D11VideoProcessorOutputView> scaledOutputView_;
     winrt::com_ptr<ID3D11Texture2D> stagingTexture_;
     winrt::com_ptr<IDXGIOutputDuplication> outputDuplication_;
+    GpuAlphaPacker *gpuPacker_ = nullptr;
+    TextureRoutePredicate textureRoutePredicate_;
+    bool usingSharedDevice_ = false;
+    bool textureRouteLogged_ = false;
+    static constexpr size_t kTexturePoolSize = 4;
+    std::array<std::shared_ptr<ID3D11Texture2D>, kTexturePoolSize> texturePool_{};
+    UINT poolWidth_ = 0;
+    UINT poolHeight_ = 0;
+    DXGI_FORMAT poolFormat_ = DXGI_FORMAT_UNKNOWN;
 
     bool useGraphicsCapture_ = false;
 #ifdef VERSUS_USE_GRAPHICS_CAPTURE
@@ -1592,6 +1766,7 @@ class WindowCapture::Impl {
     void stopCapture() {}
     void setFrameCallback(FrameCallback) {}
     void setFrameAdmissionCallback(FrameAdmissionCallback) {}
+    void setGpuPacker(GpuAlphaPacker *, TextureRoutePredicate) {}
     void setFrameRate(int) {}
     uint64_t framesSkippedBeforeReadback() const { return 0; }
     bool isCapturing() const { return false; }
@@ -1674,6 +1849,10 @@ void WindowCapture::setFrameCallback(FrameCallback cb) {
 void WindowCapture::setFrameAdmissionCallback(FrameAdmissionCallback cb) {
     frameAdmissionCallback_ = std::move(cb);
     impl_->setFrameAdmissionCallback(frameAdmissionCallback_);
+}
+
+void WindowCapture::setGpuPacker(GpuAlphaPacker *packer, TextureRoutePredicate useTextureRoute) {
+    impl_->setGpuPacker(packer, std::move(useTextureRoute));
 }
 
 uint64_t WindowCapture::framesSkippedBeforeReadback() const {

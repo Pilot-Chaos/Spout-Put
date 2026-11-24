@@ -244,6 +244,9 @@ class TestGpuAlphaPacker : public QObject {
     void testRgbaSourceTextureStagingOverloadMatchesKernel();
     void testRgbaSourceTextureHandoffMatchesKernel();
     void testPackedTextureHandoffMatchesKernelAndAlternates();
+    void testOpaqueBgraToNv12MatchesOracleByteForByte();
+    void testScaleNv12IdentityAndAspectFit();
+    void testOpaqueTextureHandoffAlternatesPool();
 };
 
 void TestGpuAlphaPacker::testUnavailablePackerReturnsFalse() {
@@ -1487,6 +1490,167 @@ void TestGpuAlphaPacker::testPackedTextureHandoffMatchesKernelAndAlternates() {
     QVERIFY2(!p.lastPackWroteTextureOnly(),
              "a host-bytes pack reported itself as a texture-only hand-off");
     QVERIFY2(!bytes.empty(), "the host-bytes pack produced no bytes");
+}
+
+void TestGpuAlphaPacker::testOpaqueBgraToNv12MatchesOracleByteForByte() {
+    GpuAlphaPacker p;
+    if (!p.available()) {
+        QSKIP("no D3D11 device on this host");
+    }
+
+    struct Case {
+        int srcW;
+        int srcH;
+        int dstW;
+        int dstH;
+    };
+    // Identity (1:1 window capture) and aspect-fit letterboxed scale (non-matching
+    // window aspect ratio -> encoder geometry). Both must match the shipped
+    // VideoEncoder::Impl::convertBGRAtoNV12 byte for byte.
+    const Case cases[] = {
+        {64, 36, 64, 36},
+        {80, 40, 64, 48},
+    };
+
+    for (const Case &c : cases) {
+        const std::vector<uint8_t> bgra = makeAlphaTestPattern(c.srcW, c.srcH);
+        std::vector<uint8_t> oracle(versus::video::nv12FrameBytes(c.dstW, c.dstH), 0);
+        versus::video::testOnlyConvertBGRAtoNV12ForOracle(
+            bgra.data(), c.srcW, c.srcH, static_cast<std::size_t>(c.srcW) * 4u,
+            oracle.data(), c.dstW, c.dstH);
+
+        // 1. Host BGRA -> NV12 shader
+        std::vector<uint8_t> fromHostGpu;
+        QVERIFY(p.convertOpaqueToNv12(
+            frameOf(bgra, c.srcW, c.srcH, c.srcW * 4), c.dstW, c.dstH, fromHostGpu));
+        QVERIFY(!p.lastPackWroteTextureOnly());
+        QCOMPARE(fromHostGpu.size(), oracle.size());
+        QVERIFY2(fromHostGpu == oracle,
+                 "opaque host BGRA->NV12 compute output diverged from shipped convertBGRAtoNV12");
+
+        // 2. Resident BGRA texture -> host NV12 shader
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> bgraTex = makeSourceTexture(
+            p.device(), DXGI_FORMAT_B8G8R8A8_UNORM, bgra, c.srcW, c.srcH);
+        QVERIFY(bgraTex);
+        std::vector<uint8_t> fromTexGpu;
+        QVERIFY(p.convertOpaqueToNv12(bgraTex.Get(), c.srcW, c.srcH, c.dstW, c.dstH, fromTexGpu));
+        QCOMPARE(fromTexGpu.size(), oracle.size());
+        QVERIFY2(fromTexGpu == oracle,
+                 "opaque resident BGRA->NV12 readback diverged from shipped convertBGRAtoNV12");
+
+        // 3. Resident BGRA texture -> zero-copy NV12 output surface
+        QVERIFY(p.convertOpaqueToNv12Texture(bgraTex.Get(), c.srcW, c.srcH, c.dstW, c.dstH));
+        QVERIFY(p.lastPackWroteTextureOnly());
+        QVERIFY(p.outputTexture() != nullptr);
+        D3D11_TEXTURE2D_DESC outDesc{};
+        p.outputTexture()->GetDesc(&outDesc);
+        QCOMPARE(outDesc.Format, DXGI_FORMAT_NV12);
+        QCOMPARE(static_cast<int>(outDesc.Width), c.dstW);
+        QCOMPARE(static_cast<int>(outDesc.Height), c.dstH);
+        const std::vector<uint8_t> surface = p.mapResourceForVerification();
+        QCOMPARE(surface.size(), oracle.size());
+        QVERIFY2(surface == oracle,
+                 "opaque zero-copy NV12 surface diverged from shipped convertBGRAtoNV12");
+    }
+}
+
+void TestGpuAlphaPacker::testScaleNv12IdentityAndAspectFit() {
+    GpuAlphaPacker p;
+    if (!p.available()) {
+        QSKIP("no D3D11 device on this host");
+    }
+
+    constexpr int kSrcW = 64;
+    constexpr int kSrcH = 36;
+    const std::vector<uint8_t> srcBgra = makeAlphaTestPattern(kSrcW, kSrcH);
+    std::vector<uint8_t> srcNv12(versus::video::nv12FrameBytes(kSrcW, kSrcH), 0);
+    versus::video::testOnlyConvertBGRAtoNV12ForOracle(
+        srcBgra.data(), kSrcW, kSrcH, static_cast<std::size_t>(kSrcW) * 4u,
+        srcNv12.data(), kSrcW, kSrcH);
+
+    // Create an NV12 source texture on the packer's device (simulating MF camera capture).
+    D3D11_TEXTURE2D_DESC nv12Desc{};
+    nv12Desc.Width = kSrcW;
+    nv12Desc.Height = kSrcH;
+    nv12Desc.MipLevels = 1;
+    nv12Desc.ArraySize = 1;
+    nv12Desc.Format = DXGI_FORMAT_NV12;
+    nv12Desc.SampleDesc.Count = 1;
+    nv12Desc.Usage = D3D11_USAGE_DEFAULT;
+    nv12Desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    D3D11_SUBRESOURCE_DATA init{};
+    init.pSysMem = srcNv12.data();
+    init.SysMemPitch = kSrcW;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> nv12Tex;
+    QVERIFY(SUCCEEDED(p.device()->CreateTexture2D(&nv12Desc, &init, nv12Tex.GetAddressOf())));
+
+    // 1. Identity NV12 -> NV12 must be bit-exact both on host and on the zero-copy surface.
+    std::vector<uint8_t> identityHost;
+    QVERIFY(p.scaleNv12ToHost(nv12Tex.Get(), kSrcW, kSrcH, kSrcW, kSrcH, identityHost));
+    QVERIFY(!p.lastPackWroteTextureOnly());
+    QCOMPARE(identityHost.size(), srcNv12.size());
+    QVERIFY2(identityHost == srcNv12, "identity NV12 GPU scale altered source bytes");
+
+    QVERIFY(p.scaleNv12ToTexture(nv12Tex.Get(), kSrcW, kSrcH, kSrcW, kSrcH));
+    QVERIFY(p.lastPackWroteTextureOnly());
+    const std::vector<uint8_t> identitySurface = p.mapResourceForVerification();
+    QCOMPARE(identitySurface.size(), srcNv12.size());
+    QVERIFY2(identitySurface == srcNv12, "identity NV12 zero-copy surface altered source bytes");
+
+    // 2. Aspect-fit letterboxed NV12 scale (64x36 -> 64x48 adds 6px black bars top/bottom).
+    constexpr int kDstW = 64;
+    constexpr int kDstH = 48;
+    std::vector<uint8_t> scaledHost;
+    QVERIFY(p.scaleNv12ToHost(nv12Tex.Get(), kSrcW, kSrcH, kDstW, kDstH, scaledHost));
+    QCOMPARE(scaledHost.size(), versus::video::nv12FrameBytes(kDstW, kDstH));
+
+    // Top and bottom letterbox rows must be BT.601 black (Y=16, U=128, V=128).
+    const std::size_t yBytes = static_cast<std::size_t>(kDstW) * kDstH;
+    for (int x = 0; x < kDstW; ++x) {
+        QCOMPARE(scaledHost[static_cast<std::size_t>(x)], static_cast<uint8_t>(16));
+        QCOMPARE(scaledHost[static_cast<std::size_t>(kDstH - 1) * kDstW + x],
+                 static_cast<uint8_t>(16));
+    }
+    for (int x = 0; x < kDstW; ++x) {
+        QCOMPARE(scaledHost[yBytes + static_cast<std::size_t>(x)], static_cast<uint8_t>(128));
+        QCOMPARE(scaledHost[yBytes + static_cast<std::size_t>(kDstH / 2 - 1) * kDstW + x],
+                 static_cast<uint8_t>(128));
+    }
+    // Interior active area must contain non-black video samples.
+    bool sawNonBlackInterior = false;
+    for (int y = 6; y < kDstH - 6; ++y) {
+        for (int x = 0; x < kDstW; ++x) {
+            if (scaledHost[static_cast<std::size_t>(y) * kDstW + x] != 16) {
+                sawNonBlackInterior = true;
+                break;
+            }
+        }
+    }
+    QVERIFY2(sawNonBlackInterior, "scaled NV12 interior was all black");
+}
+
+void TestGpuAlphaPacker::testOpaqueTextureHandoffAlternatesPool() {
+    GpuAlphaPacker p;
+    if (!p.available()) {
+        QSKIP("no D3D11 device on this host");
+    }
+
+    constexpr int kW = 64;
+    constexpr int kH = 36;
+    const std::vector<uint8_t> bgra = makeAlphaTestPattern(kW, kH);
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> bgraTex = makeSourceTexture(
+        p.device(), DXGI_FORMAT_B8G8R8A8_UNORM, bgra, kW, kH);
+    QVERIFY(bgraTex);
+
+    QVERIFY(p.convertOpaqueToNv12Texture(bgraTex.Get(), kW, kH, kW, kH));
+    ID3D11Texture2D *first = p.outputTexture();
+    QVERIFY(first != nullptr);
+
+    QVERIFY(p.convertOpaqueToNv12Texture(bgraTex.Get(), kW, kH, kW, kH));
+    ID3D11Texture2D *second = p.outputTexture();
+    QVERIFY(second != nullptr);
+    QVERIFY2(first != second,
+             "consecutive opaque zero-copy hand-offs reused the same pooled NV12 surface");
 }
 
 QTEST_MAIN(TestGpuAlphaPacker)

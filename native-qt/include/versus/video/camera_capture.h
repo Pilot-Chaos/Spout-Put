@@ -9,9 +9,12 @@
 
 namespace versus::video {
 
+class GpuAlphaPacker;
+
 class CameraCapture {
   public:
     using FrameCallback = std::function<void(CapturedFrame)>;
+    using TextureRoutePredicate = std::function<bool()>;
 
     CameraCapture();
     ~CameraCapture();
@@ -24,6 +27,11 @@ class CameraCapture {
     std::string lastError() const;
 
     void setFrameCallback(FrameCallback cb);
+    // Shares `packer`'s D3D11 device via MF_SOURCE_READER_D3D_MANAGER and
+    // prefers native NV12 output so hardware-decoded frames stay on GPU and
+    // software camera samples upload directly into pooled NV12 textures with
+    // zero per-frame host allocations.
+    void setGpuPacker(GpuAlphaPacker *packer, TextureRoutePredicate useTextureRoute = {});
 
   private:
     struct Impl;

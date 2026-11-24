@@ -1,6 +1,7 @@
 #include "versus/video/camera_capture.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -20,7 +21,9 @@
 #include <spdlog/spdlog.h>
 
 #ifdef _WIN32
+#include "versus/video/gpu_alpha_packer.h"
 #include <windows.h>
+#include <d3d11.h>
 #include <mfapi.h>
 #include <mferror.h>
 #include <mfidl.h>
@@ -234,7 +237,29 @@ class SourceReaderCallback final
     bool cancelled_ = false;
 };
 
-int subtypePenalty(const GUID &subtype) {
+int subtypePenalty(const GUID &subtype, bool preferNv12) {
+    if (preferNv12) {
+        if (IsEqualGUID(subtype, MFVideoFormat_NV12)) {
+            return 0;
+        }
+        if (IsEqualGUID(subtype, MFVideoFormat_YUY2) ||
+            IsEqualGUID(subtype, MFVideoFormat_UYVY)) {
+            return 10;
+        }
+        if (IsEqualGUID(subtype, MFVideoFormat_MJPG)) {
+            return 15;
+        }
+        if (IsEqualGUID(subtype, MFVideoFormat_RGB32) ||
+            IsEqualGUID(subtype, MFVideoFormat_ARGB32)) {
+            return 20;
+        }
+        if (IsEqualGUID(subtype, MFVideoFormat_I420) ||
+            IsEqualGUID(subtype, MFVideoFormat_IYUV) ||
+            IsEqualGUID(subtype, MFVideoFormat_YV12)) {
+            return 30;
+        }
+        return 100;
+    }
     if (IsEqualGUID(subtype, MFVideoFormat_RGB32) ||
         IsEqualGUID(subtype, MFVideoFormat_ARGB32)) {
         return 0;
@@ -264,7 +289,8 @@ int64_t mediaTypeScore(UINT32 width,
                        int requestedWidth,
                        int requestedHeight,
                        int requestedFps,
-                       const GUID &subtype) {
+                       const GUID &subtype,
+                       bool preferNv12) {
     const int safeWidth = std::max(1, requestedWidth);
     const int safeHeight = std::max(1, requestedHeight);
     const double actualFps = fpsDenominator > 0
@@ -291,13 +317,14 @@ int64_t mediaTypeScore(UINT32 width,
            aspectPenalty +
            fpsPenalty +
            belowTargetFpsPenalty +
-           subtypePenalty(subtype);
+           subtypePenalty(subtype, preferNv12);
 }
 
 std::vector<NativeMediaTypeChoice> enumerateNativeTypes(IMFSourceReader *reader,
                                                          int requestedWidth,
                                                          int requestedHeight,
-                                                         int requestedFps) {
+                                                         int requestedFps,
+                                                         bool preferNv12) {
     std::vector<NativeMediaTypeChoice> choices;
     if (!reader) {
         return choices;
@@ -351,7 +378,8 @@ std::vector<NativeMediaTypeChoice> enumerateNativeTypes(IMFSourceReader *reader,
             requestedWidth,
             requestedHeight,
             requestedFps,
-            subtype);
+            subtype,
+            preferNv12);
         choices.push_back(std::move(choice));
     }
 
@@ -361,9 +389,10 @@ std::vector<NativeMediaTypeChoice> enumerateNativeTypes(IMFSourceReader *reader,
     return choices;
 }
 
-HRESULT configureBgraOutput(IMFSourceReader *reader,
-                            const NativeMediaTypeChoice &choice,
-                            ComPtr<IMFMediaType> &actualOutputType) {
+HRESULT configureOutputSubtype(IMFSourceReader *reader,
+                               const NativeMediaTypeChoice &choice,
+                               const GUID &targetSubtype,
+                               ComPtr<IMFMediaType> &actualOutputType) {
     if (!reader || !choice.type) {
         return E_INVALIDARG;
     }
@@ -379,8 +408,9 @@ HRESULT configureBgraOutput(IMFSourceReader *reader,
     if (FAILED(hr)) {
         return hr;
     }
+    const bool isRgb32 = IsEqualGUID(targetSubtype, MFVideoFormat_RGB32);
     if (FAILED(hr = outputType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video)) ||
-        FAILED(hr = outputType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32)) ||
+        FAILED(hr = outputType->SetGUID(MF_MT_SUBTYPE, targetSubtype)) ||
         FAILED(hr = MFSetAttributeSize(
             outputType.Get(), MF_MT_FRAME_SIZE, choice.width, choice.height)) ||
         FAILED(hr = MFSetAttributeRatio(
@@ -393,10 +423,14 @@ HRESULT configureBgraOutput(IMFSourceReader *reader,
         FAILED(hr = outputType->SetUINT32(
             MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive)) ||
         FAILED(hr = outputType->SetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, TRUE)) ||
-        FAILED(hr = outputType->SetUINT32(MF_MT_FIXED_SIZE_SAMPLES, TRUE)) ||
-        FAILED(hr = outputType->SetUINT32(
-            MF_MT_DEFAULT_STRIDE, static_cast<UINT32>(choice.width * 4)))) {
+        FAILED(hr = outputType->SetUINT32(MF_MT_FIXED_SIZE_SAMPLES, TRUE))) {
         return hr;
+    }
+    if (isRgb32) {
+        if (FAILED(hr = outputType->SetUINT32(
+                MF_MT_DEFAULT_STRIDE, static_cast<UINT32>(choice.width * 4)))) {
+            return hr;
+        }
     }
 
     hr = reader->SetCurrentMediaType(
@@ -599,26 +633,420 @@ class CameraCapture::Impl {
         return lastError_;
     }
 
+    void setGpuPacker(GpuAlphaPacker *packer, TextureRoutePredicate predicate) {
+        std::lock_guard<std::mutex> lock(gpuPackerMutex_);
+        gpuPacker_ = packer;
+        textureRoutePredicate_ = std::move(predicate);
+    }
+
   private:
     void setLastError(std::string error) {
         std::lock_guard<std::mutex> lock(errorMutex_);
         lastError_ = std::move(error);
     }
 
+    void resetGpuPools() {
+        for (auto &slot : texturePool_) {
+            slot.reset();
+        }
+        uploadStaging_.Reset();
+        poolWidth_ = 0;
+        poolHeight_ = 0;
+        poolFormat_ = DXGI_FORMAT_UNKNOWN;
+        uploadWidth_ = 0;
+        uploadHeight_ = 0;
+    }
+
+    std::shared_ptr<ID3D11Texture2D> createGpuTexture(ID3D11Device *device,
+                                                      UINT width,
+                                                      UINT height,
+                                                      DXGI_FORMAT format) {
+        if (!device || width == 0 || height == 0) {
+            return {};
+        }
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = width;
+        desc.Height = height;
+        desc.MipLevels = 1;
+        desc.ArraySize = 1;
+        desc.Format = format;
+        desc.SampleDesc.Count = 1;
+        desc.Usage = D3D11_USAGE_DEFAULT;
+        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        ID3D11Texture2D *raw = nullptr;
+        if (FAILED(device->CreateTexture2D(&desc, nullptr, &raw)) || !raw) {
+            return {};
+        }
+        return std::shared_ptr<ID3D11Texture2D>(raw, [](ID3D11Texture2D *p) {
+            if (p) {
+                p->Release();
+            }
+        });
+    }
+
+    std::shared_ptr<ID3D11Texture2D> acquirePooledTexture(ID3D11Device *device,
+                                                          UINT width,
+                                                          UINT height,
+                                                          DXGI_FORMAT format) {
+        if (poolWidth_ != width || poolHeight_ != height || poolFormat_ != format) {
+            for (auto &slot : texturePool_) {
+                slot.reset();
+            }
+            poolWidth_ = width;
+            poolHeight_ = height;
+            poolFormat_ = format;
+        }
+        for (auto &slot : texturePool_) {
+            if (!slot) {
+                slot = createGpuTexture(device, width, height, format);
+                return slot;
+            }
+            if (slot.use_count() == 1) {
+                return slot;
+            }
+        }
+        return createGpuTexture(device, width, height, format);
+    }
+
+    bool ensureNv12UploadStaging(ID3D11Device *device, UINT width, UINT height) {
+        if (!device || width == 0 || height == 0) {
+            return false;
+        }
+        if (uploadStaging_ && uploadWidth_ == width && uploadHeight_ == height) {
+            return true;
+        }
+        uploadStaging_.Reset();
+        uploadWidth_ = 0;
+        uploadHeight_ = 0;
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = width;
+        desc.Height = height;
+        desc.MipLevels = 1;
+        desc.ArraySize = 1;
+        desc.Format = DXGI_FORMAT_NV12;
+        desc.SampleDesc.Count = 1;
+        desc.Usage = D3D11_USAGE_STAGING;
+        desc.BindFlags = 0;
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+        if (FAILED(device->CreateTexture2D(&desc, nullptr, uploadStaging_.GetAddressOf())) ||
+            !uploadStaging_) {
+            return false;
+        }
+        uploadWidth_ = width;
+        uploadHeight_ = height;
+        return true;
+    }
+
+    bool tryCopyDxgiBufferToFrame(IMFSample *sample,
+                                  GpuAlphaPacker *packer,
+                                  int width,
+                                  int height,
+                                  int64_t timestamp,
+                                  CapturedFrame &frame) {
+        if (!sample || !packer || !packer->device() || !packer->immediateContext()) {
+            return false;
+        }
+        ComPtr<IMFMediaBuffer> buffer0;
+        if (FAILED(sample->GetBufferByIndex(0, buffer0.GetAddressOf())) || !buffer0) {
+            return false;
+        }
+        ComPtr<IMFDXGIBuffer> dxgiBuffer;
+        if (FAILED(buffer0.As(&dxgiBuffer)) || !dxgiBuffer) {
+            return false;
+        }
+        ComPtr<ID3D11Texture2D> srcTexture;
+        UINT subresourceIndex = 0;
+        if (FAILED(dxgiBuffer->GetResource(IID_PPV_ARGS(srcTexture.GetAddressOf()))) ||
+            !srcTexture ||
+            FAILED(dxgiBuffer->GetSubresourceIndex(&subresourceIndex))) {
+            return false;
+        }
+        ComPtr<ID3D11Device> srcDevice;
+        srcTexture->GetDevice(srcDevice.GetAddressOf());
+        if (srcDevice.Get() != packer->device()) {
+            return false;
+        }
+        D3D11_TEXTURE2D_DESC srcDesc{};
+        srcTexture->GetDesc(&srcDesc);
+        const bool isNv12 = srcDesc.Format == DXGI_FORMAT_NV12;
+        const bool isBgra = GpuAlphaPacker::acceptsSourceTextureFormat(srcDesc.Format);
+        if (!isNv12 && !isBgra) {
+            return false;
+        }
+        const int outW = isNv12 ? (width & ~1) : width;
+        const int outH = isNv12 ? (height & ~1) : height;
+        if (outW <= 0 || outH <= 0 ||
+            srcDesc.Width < static_cast<UINT>(outW) ||
+            srcDesc.Height < static_cast<UINT>(outH)) {
+            return false;
+        }
+        auto dst = acquirePooledTexture(
+            packer->device(),
+            static_cast<UINT>(outW),
+            static_cast<UINT>(outH),
+            srcDesc.Format);
+        if (!dst) {
+            return false;
+        }
+        {
+            std::lock_guard<std::mutex> ctxLock(packer->contextMutex());
+            if (subresourceIndex == 0 &&
+                srcDesc.Width == static_cast<UINT>(outW) &&
+                srcDesc.Height == static_cast<UINT>(outH)) {
+                packer->immediateContext()->CopyResource(dst.get(), srcTexture.Get());
+            } else {
+                D3D11_BOX box{};
+                box.left = 0;
+                box.top = 0;
+                box.front = 0;
+                box.right = static_cast<UINT>(outW);
+                box.bottom = static_cast<UINT>(outH);
+                box.back = 1;
+                packer->immediateContext()->CopySubresourceRegion(
+                    dst.get(), 0, 0, 0, 0, srcTexture.Get(), subresourceIndex, &box);
+            }
+        }
+        frame = CapturedFrame{};
+        frame.width = outW;
+        frame.height = outH;
+        frame.stride = isNv12 ? outW : outW * 4;
+        frame.timestamp = timestamp > 0 ? timestamp : steadyTimestamp100ns();
+        frame.timestampIsSteadyClock = timestamp <= 0;
+        frame.format = isNv12 ? CapturedFrame::Format::NV12 : CapturedFrame::Format::BGRA;
+        frame.texture = std::move(dst);
+        return true;
+    }
+
+    bool tryUploadCpuNv12ToGpuFrame(IMFMediaBuffer *buffer,
+                                    GpuAlphaPacker *packer,
+                                    int width,
+                                    int height,
+                                    LONG defaultStride,
+                                    int64_t timestamp,
+                                    CapturedFrame &frame) {
+        if (!buffer || !packer || !packer->device() || !packer->immediateContext()) {
+            return false;
+        }
+        const int outW = width & ~1;
+        const int outH = height & ~1;
+        if (outW <= 0 || outH <= 0) {
+            return false;
+        }
+        if (!ensureNv12UploadStaging(
+                packer->device(), static_cast<UINT>(outW), static_cast<UINT>(outH))) {
+            return false;
+        }
+        auto dst = acquirePooledTexture(
+            packer->device(),
+            static_cast<UINT>(outW),
+            static_cast<UINT>(outH),
+            DXGI_FORMAT_NV12);
+        if (!dst) {
+            return false;
+        }
+
+        const BYTE *srcLuma = nullptr;
+        const BYTE *srcChroma = nullptr;
+        LONG srcStride = 0;
+        ComPtr<IMF2DBuffer> buffer2d;
+        bool locked2d = false;
+        bool locked1d = false;
+        if (SUCCEEDED(buffer->QueryInterface(IID_PPV_ARGS(buffer2d.GetAddressOf()))) && buffer2d) {
+            BYTE *topScanline = nullptr;
+            if (SUCCEEDED(buffer2d->Lock2D(&topScanline, &srcStride)) &&
+                topScanline && srcStride >= outW) {
+                locked2d = true;
+                srcLuma = topScanline;
+                srcChroma = topScanline + static_cast<ptrdiff_t>(srcStride) * height;
+            } else if (topScanline) {
+                buffer2d->Unlock2D();
+            }
+        }
+        if (!locked2d) {
+            BYTE *data = nullptr;
+            DWORD maxLen = 0;
+            DWORD curLen = 0;
+            if (FAILED(buffer->Lock(&data, &maxLen, &curLen)) || !data) {
+                return false;
+            }
+            locked1d = true;
+            srcStride = defaultStride > 0 ? defaultStride : width;
+            const size_t required =
+                static_cast<size_t>(srcStride) * static_cast<size_t>(height + outH / 2);
+            if (srcStride < outW || curLen < required) {
+                buffer->Unlock();
+                return false;
+            }
+            srcLuma = data;
+            srcChroma = data + static_cast<size_t>(srcStride) * static_cast<size_t>(height);
+        }
+
+        bool uploaded = false;
+        {
+            std::lock_guard<std::mutex> ctxLock(packer->contextMutex());
+            D3D11_MAPPED_SUBRESOURCE mapped{};
+            if (SUCCEEDED(packer->immediateContext()->Map(
+                    uploadStaging_.Get(), 0, D3D11_MAP_WRITE, 0, &mapped)) &&
+                mapped.pData &&
+                mapped.RowPitch >= static_cast<UINT>(outW)) {
+                auto *dstBytes = static_cast<uint8_t *>(mapped.pData);
+                for (int y = 0; y < outH; ++y) {
+                    std::memcpy(dstBytes + static_cast<size_t>(y) * mapped.RowPitch,
+                                srcLuma + static_cast<ptrdiff_t>(y) * srcStride,
+                                static_cast<size_t>(outW));
+                }
+                auto *dstChroma = dstBytes + static_cast<size_t>(outH) * mapped.RowPitch;
+                for (int y = 0; y < outH / 2; ++y) {
+                    std::memcpy(dstChroma + static_cast<size_t>(y) * mapped.RowPitch,
+                                srcChroma + static_cast<ptrdiff_t>(y) * srcStride,
+                                static_cast<size_t>(outW));
+                }
+                packer->immediateContext()->Unmap(uploadStaging_.Get(), 0);
+                packer->immediateContext()->CopyResource(dst.get(), uploadStaging_.Get());
+                uploaded = true;
+            }
+        }
+
+        if (locked2d) {
+            buffer2d->Unlock2D();
+        } else if (locked1d) {
+            buffer->Unlock();
+        }
+        if (!uploaded) {
+            return false;
+        }
+        frame = CapturedFrame{};
+        frame.width = outW;
+        frame.height = outH;
+        frame.stride = outW;
+        frame.timestamp = timestamp > 0 ? timestamp : steadyTimestamp100ns();
+        frame.timestampIsSteadyClock = timestamp <= 0;
+        frame.format = CapturedFrame::Format::NV12;
+        frame.texture = std::move(dst);
+        return true;
+    }
+
     bool copySampleToFrame(IMFSample *sample,
+                           GpuAlphaPacker *packer,
+                           bool useTextureRoute,
+                           bool activeIsNv12,
                            int width,
                            int height,
                            LONG defaultStride,
                            int64_t timestamp,
-                           CapturedFrame &frame) {
+                           CapturedFrame &frame,
+                           bool &loggedRoute) {
         if (!sample || width <= 0 || height <= 0) {
             return false;
+        }
+
+        if (useTextureRoute && packer) {
+            if (tryCopyDxgiBufferToFrame(sample, packer, width, height, timestamp, frame)) {
+                if (!loggedRoute) {
+                    loggedRoute = true;
+                    spdlog::info("[CameraCapture] Using zero-copy GPU DXGI texture route ({}x{}, format={})",
+                                 frame.width,
+                                 frame.height,
+                                 frame.format == CapturedFrame::Format::NV12 ? "NV12" : "BGRA");
+                }
+                return true;
+            }
         }
 
         ComPtr<IMFMediaBuffer> buffer;
         HRESULT hr = sample->ConvertToContiguousBuffer(buffer.GetAddressOf());
         if (FAILED(hr) || !buffer) {
             return false;
+        }
+
+        if (useTextureRoute && packer && activeIsNv12) {
+            if (tryUploadCpuNv12ToGpuFrame(
+                    buffer.Get(), packer, width, height, defaultStride, timestamp, frame)) {
+                if (!loggedRoute) {
+                    loggedRoute = true;
+                    spdlog::info("[CameraCapture] Using pooled GPU NV12 upload route ({}x{}, zero per-frame host alloc)",
+                                 frame.width,
+                                 frame.height);
+                }
+                return true;
+            }
+        }
+
+        if (activeIsNv12) {
+            const int outW = width & ~1;
+            const int outH = height & ~1;
+            if (outW <= 0 || outH <= 0) {
+                return false;
+            }
+            // Convert host-fallback NV12 samples to BGRA so any downstream
+            // encoder config (regardless of negotiated input subtype or target
+            // resolution) can encode the fallback frame without refusing NV12
+            // passthrough.
+            frame = CapturedFrame{};
+            frame.width = outW;
+            frame.height = outH;
+            frame.stride = outW * 4;
+            frame.timestamp = timestamp > 0 ? timestamp : steadyTimestamp100ns();
+            frame.timestampIsSteadyClock = timestamp <= 0;
+            frame.format = CapturedFrame::Format::BGRA;
+            frame.data.resize(static_cast<size_t>(frame.stride) * static_cast<size_t>(outH));
+
+            auto convertNv12PlanesToBgra = [&](const BYTE *yBase,
+                                               const BYTE *uvBase,
+                                               LONG srcStride) {
+                for (int y = 0; y < outH; ++y) {
+                    const BYTE *yRow = yBase + static_cast<ptrdiff_t>(y) * srcStride;
+                    const BYTE *uvRow = uvBase + static_cast<ptrdiff_t>(y / 2) * srcStride;
+                    uint8_t *dstRow =
+                        frame.data.data() + static_cast<size_t>(y) * static_cast<size_t>(frame.stride);
+                    for (int x = 0; x < outW; ++x) {
+                        const int c = static_cast<int>(yRow[x]) - 16;
+                        const int uvIdx = (x & ~1);
+                        const int d = static_cast<int>(uvRow[uvIdx]) - 128;
+                        const int e = static_cast<int>(uvRow[uvIdx + 1]) - 128;
+                        const int r = (298 * c + 409 * e + 128) >> 8;
+                        const int g = (298 * c - 100 * d - 208 * e + 128) >> 8;
+                        const int b = (298 * c + 516 * d + 128) >> 8;
+                        uint8_t *px = dstRow + static_cast<size_t>(x) * 4u;
+                        px[0] = static_cast<uint8_t>(std::clamp(b, 0, 255));
+                        px[1] = static_cast<uint8_t>(std::clamp(g, 0, 255));
+                        px[2] = static_cast<uint8_t>(std::clamp(r, 0, 255));
+                        px[3] = 255;
+                    }
+                }
+            };
+
+            BYTE *topScanline = nullptr;
+            LONG sourceStride = 0;
+            ComPtr<IMF2DBuffer> buffer2d;
+            if (SUCCEEDED(buffer.As(&buffer2d)) && buffer2d &&
+                SUCCEEDED(buffer2d->Lock2D(&topScanline, &sourceStride))) {
+                const bool valid = topScanline && sourceStride >= outW;
+                if (valid) {
+                    const BYTE *srcUv = topScanline + static_cast<ptrdiff_t>(sourceStride) * height;
+                    convertNv12PlanesToBgra(topScanline, srcUv, sourceStride);
+                }
+                buffer2d->Unlock2D();
+                return valid;
+            }
+
+            BYTE *data = nullptr;
+            DWORD maximumLength = 0;
+            DWORD currentLength = 0;
+            hr = buffer->Lock(&data, &maximumLength, &currentLength);
+            if (FAILED(hr) || !data) {
+                return false;
+            }
+            sourceStride = defaultStride > 0 ? defaultStride : width;
+            const size_t required =
+                static_cast<size_t>(sourceStride) * static_cast<size_t>(height + outH / 2);
+            const bool valid = sourceStride >= outW && currentLength >= required;
+            if (valid) {
+                const BYTE *srcUv = data + static_cast<size_t>(sourceStride) * height;
+                convertNv12PlanesToBgra(data, srcUv, sourceStride);
+            }
+            buffer->Unlock();
+            return valid;
         }
 
         frame = CapturedFrame{};
@@ -768,21 +1196,48 @@ class CameraCapture::Impl {
             return;
         }
 
+        GpuAlphaPacker *packer = nullptr;
+        TextureRoutePredicate texturePredicate;
+        {
+            std::lock_guard<std::mutex> lock(gpuPackerMutex_);
+            packer = gpuPacker_;
+            texturePredicate = textureRoutePredicate_;
+        }
+        const bool wantGpuPath = packer != nullptr && packer->available() &&
+            packer->device() != nullptr && packer->immediateContext() != nullptr &&
+            (!texturePredicate || texturePredicate());
+
+        ComPtr<IMFDXGIDeviceManager> dxgiManager;
+        if (wantGpuPath) {
+            packer->ensureMultithreadProtected();
+            UINT resetToken = 0;
+            if (SUCCEEDED(MFCreateDXGIDeviceManager(&resetToken, dxgiManager.GetAddressOf())) &&
+                dxgiManager) {
+                if (FAILED(dxgiManager->ResetDevice(packer->device(), resetToken))) {
+                    dxgiManager.Reset();
+                }
+            }
+        }
+
+        auto buildReaderAttributes = [&](bool attachD3dManager, ComPtr<IMFAttributes> &out) -> HRESULT {
+            HRESULT attrHr = MFCreateAttributes(out.ReleaseAndGetAddressOf(), attachD3dManager ? 5 : 4);
+            if (SUCCEEDED(attrHr)) {
+                attrHr = out->SetUINT32(MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, TRUE);
+            }
+            if (SUCCEEDED(attrHr)) {
+                attrHr = out->SetUINT32(MF_SOURCE_READER_DISCONNECT_MEDIASOURCE_ON_SHUTDOWN, TRUE);
+            }
+            if (SUCCEEDED(attrHr)) {
+                attrHr = out->SetUnknown(MF_SOURCE_READER_ASYNC_CALLBACK, sampleCallback.Get());
+            }
+            if (SUCCEEDED(attrHr) && attachD3dManager && dxgiManager) {
+                attrHr = out->SetUnknown(MF_SOURCE_READER_D3D_MANAGER, dxgiManager.Get());
+            }
+            return attrHr;
+        };
+
         ComPtr<IMFAttributes> readerAttributes;
-        hr = MFCreateAttributes(readerAttributes.GetAddressOf(), 4);
-        if (SUCCEEDED(hr)) {
-            hr = readerAttributes->SetUINT32(
-                MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, TRUE);
-        }
-        if (SUCCEEDED(hr)) {
-            hr = readerAttributes->SetUINT32(
-                MF_SOURCE_READER_DISCONNECT_MEDIASOURCE_ON_SHUTDOWN, TRUE);
-        }
-        if (SUCCEEDED(hr)) {
-            hr = readerAttributes->SetUnknown(
-                MF_SOURCE_READER_ASYNC_CALLBACK,
-                sampleCallback.Get());
-        }
+        hr = buildReaderAttributes(dxgiManager != nullptr, readerAttributes);
         if (FAILED(hr)) {
             source->Shutdown();
             failInitialization("Camera reader setup failed (" + hresultText(hr) + ")");
@@ -792,6 +1247,15 @@ class CameraCapture::Impl {
         ComPtr<IMFSourceReader> reader;
         hr = MFCreateSourceReaderFromMediaSource(
             source.Get(), readerAttributes.Get(), reader.GetAddressOf());
+        if ((FAILED(hr) || !reader) && dxgiManager != nullptr) {
+            spdlog::warn("[CameraCapture] SourceReader with D3D manager failed ({}); retrying without D3D manager",
+                         hresultText(hr));
+            dxgiManager.Reset();
+            if (SUCCEEDED(buildReaderAttributes(false, readerAttributes))) {
+                hr = MFCreateSourceReaderFromMediaSource(
+                    source.Get(), readerAttributes.Get(), reader.GetAddressOf());
+            }
+        }
         if (FAILED(hr) || !reader) {
             source->Shutdown();
             failInitialization("Could not create a camera reader (" + hresultText(hr) + ")");
@@ -810,7 +1274,8 @@ class CameraCapture::Impl {
             reader.Get(),
             std::max(1, requestedWidth),
             std::max(1, requestedHeight),
-            std::max(1, requestedFps));
+            std::max(1, requestedFps),
+            wantGpuPath);
         if (choices.empty()) {
             source->Shutdown();
             failInitialization("The camera reported no supported video formats");
@@ -820,29 +1285,51 @@ class CameraCapture::Impl {
         ComPtr<IMFMediaType> outputType;
         const NativeMediaTypeChoice *selectedChoice = nullptr;
         HRESULT lastTypeError = MF_E_INVALIDMEDIATYPE;
-        for (const auto &choice : choices) {
-            outputType.Reset();
-            lastTypeError = configureBgraOutput(reader.Get(), choice, outputType);
-            if (SUCCEEDED(lastTypeError) && outputType) {
-                selectedChoice = &choice;
-                break;
+        bool activeIsNv12 = false;
+        if (wantGpuPath) {
+            for (const auto &choice : choices) {
+                outputType.Reset();
+                lastTypeError = configureOutputSubtype(
+                    reader.Get(), choice, MFVideoFormat_NV12, outputType);
+                if (SUCCEEDED(lastTypeError) && outputType) {
+                    selectedChoice = &choice;
+                    activeIsNv12 = true;
+                    break;
+                }
+            }
+        }
+        if (!selectedChoice || !outputType) {
+            for (const auto &choice : choices) {
+                outputType.Reset();
+                lastTypeError = configureOutputSubtype(
+                    reader.Get(), choice, MFVideoFormat_RGB32, outputType);
+                if (SUCCEEDED(lastTypeError) && outputType) {
+                    selectedChoice = &choice;
+                    activeIsNv12 = false;
+                    break;
+                }
             }
         }
         if (!selectedChoice || !outputType) {
             source->Shutdown();
             failInitialization(
-                "The camera could not provide a BGRA video format (" +
+                "The camera could not provide a supported video format (" +
                 hresultText(lastTypeError) + ")");
             return;
         }
 
+        GUID activeSubtype = GUID_NULL;
+        if (SUCCEEDED(outputType->GetGUID(MF_MT_SUBTYPE, &activeSubtype))) {
+            activeIsNv12 = IsEqualGUID(activeSubtype, MFVideoFormat_NV12);
+        }
         UINT32 activeWidth = selectedChoice->width;
         UINT32 activeHeight = selectedChoice->height;
         MFGetAttributeSize(
             outputType.Get(), MF_MT_FRAME_SIZE, &activeWidth, &activeHeight);
-        UINT32 storedStride = activeWidth * 4;
+        UINT32 storedStride = activeIsNv12 ? activeWidth : activeWidth * 4;
         outputType->GetUINT32(MF_MT_DEFAULT_STRIDE, &storedStride);
         LONG activeStride = static_cast<LONG>(storedStride);
+        bool loggedRoute = false;
 
         {
             std::lock_guard<std::mutex> lock(activeSourceMutex_);
@@ -928,22 +1415,32 @@ class CameraCapture::Impl {
                         MF_SOURCE_READER_FIRST_VIDEO_STREAM,
                         changedType.GetAddressOf())) &&
                     changedType) {
+                    GUID changedSubtype = GUID_NULL;
+                    if (SUCCEEDED(changedType->GetGUID(MF_MT_SUBTYPE, &changedSubtype))) {
+                        activeIsNv12 = IsEqualGUID(changedSubtype, MFVideoFormat_NV12);
+                    }
                     MFGetAttributeSize(
                         changedType.Get(), MF_MT_FRAME_SIZE, &activeWidth, &activeHeight);
-                    storedStride = activeWidth * 4;
+                    storedStride = activeIsNv12 ? activeWidth : activeWidth * 4;
                     changedType->GetUINT32(MF_MT_DEFAULT_STRIDE, &storedStride);
                     activeStride = static_cast<LONG>(storedStride);
                 }
             }
             if (event.sample) {
+                const bool useTextureRoute =
+                    wantGpuPath && (!texturePredicate || texturePredicate());
                 CapturedFrame frame;
                 if (!copySampleToFrame(
                         event.sample.Get(),
+                        packer,
+                        useTextureRoute,
+                        activeIsNv12,
                         static_cast<int>(activeWidth),
                         static_cast<int>(activeHeight),
                         activeStride,
                         event.timestamp,
-                        frame)) {
+                        frame,
+                        loggedRoute)) {
                     spdlog::warn("[CameraCapture] Could not copy a camera frame");
                 } else {
                     if (!initializationReported) {
@@ -1001,6 +1498,7 @@ class CameraCapture::Impl {
         sampleCallback->cancel();
         reader->Flush(MF_SOURCE_READER_FIRST_VIDEO_STREAM);
         source->Shutdown();
+        resetGpuPools();
         {
             std::lock_guard<std::mutex> lock(activeSourceMutex_);
             activeReader_.Reset();
@@ -1018,6 +1516,17 @@ class CameraCapture::Impl {
     ComPtr<SourceReaderCallback> activeCallback_;
     mutable std::mutex errorMutex_;
     std::string lastError_;
+    std::mutex gpuPackerMutex_;
+    GpuAlphaPacker *gpuPacker_ = nullptr;
+    TextureRoutePredicate textureRoutePredicate_;
+    static constexpr size_t kTexturePoolSize = 4;
+    std::array<std::shared_ptr<ID3D11Texture2D>, kTexturePoolSize> texturePool_{};
+    UINT poolWidth_ = 0;
+    UINT poolHeight_ = 0;
+    DXGI_FORMAT poolFormat_ = DXGI_FORMAT_UNKNOWN;
+    ComPtr<ID3D11Texture2D> uploadStaging_;
+    UINT uploadWidth_ = 0;
+    UINT uploadHeight_ = 0;
 };
 
 #else
@@ -1029,6 +1538,7 @@ class CameraCapture::Impl {
     void stopCapture() {}
     bool isCapturing() const { return false; }
     std::string lastError() const { return "Camera capture is only available on Windows"; }
+    void setGpuPacker(GpuAlphaPacker *, TextureRoutePredicate) {}
 };
 
 #endif
@@ -1062,6 +1572,10 @@ std::string CameraCapture::lastError() const {
 
 void CameraCapture::setFrameCallback(FrameCallback cb) {
     frameCallback_ = std::move(cb);
+}
+
+void CameraCapture::setGpuPacker(GpuAlphaPacker *packer, TextureRoutePredicate useTextureRoute) {
+    impl_->setGpuPacker(packer, std::move(useTextureRoute));
 }
 
 }  // namespace versus::video
