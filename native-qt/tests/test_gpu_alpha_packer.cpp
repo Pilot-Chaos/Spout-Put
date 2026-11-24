@@ -12,7 +12,10 @@
 #include <vector>
 
 #include <d3d11.h>
+#include <mfapi.h>
+#include <mfidl.h>
 #include <wrl/client.h>
+#pragma comment(lib, "mfplat.lib")
 
 // Gate: the D3D11 compute packer against the CPU kernel it is a twin of.
 //
@@ -216,6 +219,181 @@ std::string describeMismatch(const std::vector<uint8_t> &gpu,
     return text;
 }
 
+Microsoft::WRL::ComPtr<ID3D11Texture2D> makeNv12Texture(ID3D11Device *device,
+                                                        const std::vector<uint8_t> &nv12,
+                                                        int width,
+                                                        int height) {
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
+    if (device == nullptr || nv12.empty()) {
+        return texture;
+    }
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = static_cast<UINT>(width);
+    desc.Height = static_cast<UINT>(height);
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    desc.Format = DXGI_FORMAT_NV12;
+    desc.SampleDesc.Count = 1;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    D3D11_SUBRESOURCE_DATA init{};
+    init.pSysMem = nv12.data();
+    init.SysMemPitch = static_cast<UINT>(width);
+    if (FAILED(device->CreateTexture2D(&desc, &init, texture.GetAddressOf()))) {
+        return {};
+    }
+    return texture;
+}
+
+// One bilinear tap, written from buildAxisMap's stated arithmetic: centre-of-
+// pixel source position, floor, clamp to the last source sample and
+// lround(frac * 256). Deliberately a second implementation in the test, not a
+// call into the packer: an oracle that shares the code under test proves
+// nothing about that code.
+struct AxisTap {
+    int lo = 0;
+    int hi = 0;
+    int weight = 0;
+};
+
+AxisTap axisTap(int srcExtent, int targetExtent, int index) {
+    const double scale = static_cast<double>(srcExtent) / std::max(1, targetExtent);
+    const int maxCoord = srcExtent - 1;
+    double srcPos = ((static_cast<double>(index) + 0.5) * scale) - 0.5;
+    int low = static_cast<int>(std::floor(srcPos));
+    double frac = srcPos - low;
+    if (low < 0) {
+        low = 0;
+        frac = 0.0;
+    } else if (low >= maxCoord) {
+        low = maxCoord;
+        frac = 0.0;
+    }
+    const int high = std::min(low + 1, maxCoord);
+    return {low, high, std::clamp(static_cast<int>(std::lround(frac * 256.0)), 0, 256)};
+}
+
+int bilinearByte(int p00, int p01, int p10, int p11, int wx, int wy) {
+    const int iwx = 256 - wx;
+    const int iwy = 256 - wy;
+    const int top = p00 * iwx + p01 * wx;
+    const int bottom = p10 * iwx + p11 * wx;
+    return (top * iwy + bottom * wy + 32768) >> 16;
+}
+
+// Independent CPU model of the NV12 -> NV12 scaler: aspect-fit letterbox with
+// BT.601 black (Y=16, UV=128), luma bilinear on the full plane, chroma bilinear
+// on half-extent planes with the same /2 crop the shader uses. Covers odd
+// letterbox offsets, which is where a half-pixel chroma mapping would show up.
+std::vector<uint8_t> scaleNv12CpuOracle(const std::vector<uint8_t> &src,
+                                        int sw,
+                                        int sh,
+                                        int dw,
+                                        int dh) {
+    std::vector<uint8_t> out(versus::video::nv12FrameBytes(dw, dh), 0);
+    const auto fit = versus::video::computeAspectFitRect(sw, sh, dw, dh);
+    const std::size_t lumaBytes = static_cast<std::size_t>(dw) * static_cast<std::size_t>(dh);
+    std::fill(out.begin(), out.begin() + static_cast<std::ptrdiff_t>(lumaBytes), uint8_t{16});
+    std::fill(out.begin() + static_cast<std::ptrdiff_t>(lumaBytes), out.end(), uint8_t{128});
+    const auto lumaAt = [&](int x, int y) {
+        return static_cast<int>(src[static_cast<std::size_t>(y) * static_cast<std::size_t>(sw) +
+                                     static_cast<std::size_t>(x)]);
+    };
+    for (int y = 0; y < dh; ++y) {
+        for (int x = 0; x < dw; ++x) {
+            if (x < fit.x || x >= fit.x + fit.width || y < fit.y || y >= fit.y + fit.height) {
+                continue;
+            }
+            const AxisTap ax = axisTap(sw, fit.width, x - fit.x);
+            const AxisTap ay = axisTap(sh, fit.height, y - fit.y);
+            out[static_cast<std::size_t>(y) * static_cast<std::size_t>(dw) +
+                static_cast<std::size_t>(x)] = static_cast<uint8_t>(bilinearByte(
+                lumaAt(ax.lo, ay.lo),
+                lumaAt(ax.hi, ay.lo),
+                lumaAt(ax.lo, ay.hi),
+                lumaAt(ax.hi, ay.hi),
+                ax.weight,
+                ay.weight));
+        }
+    }
+    const int scw = std::max(1, sw / 2);
+    const int sch = std::max(1, sh / 2);
+    const int cfx = fit.x / 2;
+    const int cfy = fit.y / 2;
+    const int cfw = std::max(1, fit.width / 2);
+    const int cfh = std::max(1, fit.height / 2);
+    // The SOURCE chroma plane starts after the source's luma extent, which is not
+    // the destination's (a scaled case has dw != sw and dh != sh).
+    const std::size_t srcChromaBase = static_cast<std::size_t>(sw) * static_cast<std::size_t>(sh);
+    const auto chromaAt = [&](int x, int y, int byte) {
+        return static_cast<int>(src[srcChromaBase +
+                                     static_cast<std::size_t>(y) * static_cast<std::size_t>(sw) +
+                                     static_cast<std::size_t>(x) * 2u +
+                                     static_cast<std::size_t>(byte)]);
+    };
+    for (int cy = 0; cy < dh / 2; ++cy) {
+        for (int cx = 0; cx < dw / 2; ++cx) {
+            const std::size_t offset =
+                lumaBytes + static_cast<std::size_t>(cy) * static_cast<std::size_t>(dw) +
+                static_cast<std::size_t>(cx) * 2u;
+            if (cx < cfx || cx >= cfx + cfw || cy < cfy || cy >= cfy + cfh) {
+                out[offset] = 128;
+                out[offset + 1] = 128;
+                continue;
+            }
+            const AxisTap ax = axisTap(scw, cfw, cx - cfx);
+            const AxisTap ay = axisTap(sch, cfh, cy - cfy);
+            for (int byte = 0; byte < 2; ++byte) {
+                out[offset + static_cast<std::size_t>(byte)] = static_cast<uint8_t>(bilinearByte(
+                    chromaAt(ax.lo, ay.lo, byte),
+                    chromaAt(ax.hi, ay.lo, byte),
+                    chromaAt(ax.lo, ay.hi, byte),
+                    chromaAt(ax.hi, ay.hi, byte),
+                    ax.weight,
+                    ay.weight));
+            }
+        }
+    }
+    return out;
+}
+
+// The same bilinear + aspect fit as the packed shader's sourcePixel, but on a
+// BGRA buffer: used to model the interpolated alpha the mask clamp acts on after
+// the scale. Outside the fitted rect the bytes stay zero and callers compare only
+// the inside area (the GPU's packed pad is transparent, not the opaque pad a
+// CPU two-pass would write).
+std::vector<uint8_t> scaleBgraCpuOracle(const std::vector<uint8_t> &src,
+                                        int sw,
+                                        int sh,
+                                        int dw,
+                                        int dh) {
+    std::vector<uint8_t> out(static_cast<std::size_t>(dw) * dh * 4u, 0);
+    const auto fit = versus::video::computeAspectFitRect(sw, sh, dw, dh);
+    const auto sourceAt = [&](int x, int y, int channel) {
+        return static_cast<int>(
+            src[(static_cast<std::size_t>(y) * sw + static_cast<std::size_t>(x)) * 4u +
+                static_cast<std::size_t>(channel)]);
+    };
+    for (int y = fit.y; y < fit.y + fit.height; ++y) {
+        for (int x = fit.x; x < fit.x + fit.width; ++x) {
+            const AxisTap ax = axisTap(sw, fit.width, x - fit.x);
+            const AxisTap ay = axisTap(sh, fit.height, y - fit.y);
+            std::size_t offset =
+                (static_cast<std::size_t>(y) * dw + static_cast<std::size_t>(x)) * 4u;
+            for (int channel = 0; channel < 4; ++channel) {
+                out[offset + static_cast<std::size_t>(channel)] = static_cast<uint8_t>(
+                    bilinearByte(sourceAt(ax.lo, ay.lo, channel),
+                                 sourceAt(ax.hi, ay.lo, channel),
+                                 sourceAt(ax.lo, ay.hi, channel),
+                                 sourceAt(ax.hi, ay.hi, channel),
+                                 ax.weight,
+                                 ay.weight));
+            }
+        }
+    }
+    return out;
+}
+
 }  // namespace
 
 class TestGpuAlphaPacker : public QObject {
@@ -248,6 +426,13 @@ class TestGpuAlphaPacker : public QObject {
     void testScaleNv12IdentityAndAspectFit();
     void testOpaqueTextureHandoffAlternatesPool();
     void testMaskOpaqueCeilingMatchesCpuKernelByteForByte();
+    void testScaleNv12MatchesCpuOracle();
+    void testOpaqueRejectsSmallerTexture();
+    void testOpaqueRejectsOddNv12Dimensions();
+    void testRemapMaskAlphaCpuTable();
+    void testMaskOpaqueCeilingOddAndPremultiplied();
+    void testMaskOpaqueCeilingScaledMatchesCpuOracle();
+    void testPackerDeviceAcceptsMfDeviceManager();
 };
 
 void TestGpuAlphaPacker::testUnavailablePackerReturnsFalse() {
@@ -1639,6 +1824,9 @@ void TestGpuAlphaPacker::testOpaqueTextureHandoffAlternatesPool() {
     constexpr int kW = 64;
     constexpr int kH = 36;
     const std::vector<uint8_t> bgra = makeAlphaTestPattern(kW, kH);
+    std::vector<uint8_t> oracle(versus::video::nv12FrameBytes(kW, kH), 0);
+    versus::video::testOnlyConvertBGRAtoNV12ForOracle(
+        bgra.data(), kW, kH, static_cast<std::size_t>(kW) * 4u, oracle.data(), kW, kH);
     Microsoft::WRL::ComPtr<ID3D11Texture2D> bgraTex = makeSourceTexture(
         p.device(), DXGI_FORMAT_B8G8R8A8_UNORM, bgra, kW, kH);
     QVERIFY(bgraTex);
@@ -1646,12 +1834,29 @@ void TestGpuAlphaPacker::testOpaqueTextureHandoffAlternatesPool() {
     QVERIFY(p.convertOpaqueToNv12Texture(bgraTex.Get(), kW, kH, kW, kH));
     ID3D11Texture2D *first = p.outputTexture();
     QVERIFY(first != nullptr);
+    QVERIFY2(p.mapResourceForVerification() == oracle,
+             "first pooled NV12 surface did not match the shipped CPU conversion");
 
     QVERIFY(p.convertOpaqueToNv12Texture(bgraTex.Get(), kW, kH, kW, kH));
     ID3D11Texture2D *second = p.outputTexture();
     QVERIFY(second != nullptr);
     QVERIFY2(first != second,
              "consecutive opaque zero-copy hand-offs reused the same pooled NV12 surface");
+    // Both slots must carry the frame, not just alternate pointers: a pool that
+    // leaked the previous dispatch into the second slot would pass a pointer check.
+    QVERIFY2(p.mapResourceForVerification() == oracle,
+             "second pooled NV12 surface did not match the shipped CPU conversion");
+
+    // A host-byte pack uses its own third surface. It must not disturb either
+    // hand-off slot, and the next texture pack must return to the pool.
+    std::vector<uint8_t> hostBytes;
+    QVERIFY(p.convertOpaqueToNv12(frameOf(bgra, kW, kH, kW * 4), kW, kH, hostBytes));
+    QVERIFY(hostBytes == oracle);
+    QVERIFY(p.convertOpaqueToNv12Texture(bgraTex.Get(), kW, kH, kW, kH));
+    ID3D11Texture2D *third = p.outputTexture();
+    QVERIFY2(third == first || third == second,
+             "a host-byte pack moved the zero-copy pool off its two surfaces");
+    QVERIFY(p.mapResourceForVerification() == oracle);
 }
 
 void TestGpuAlphaPacker::testMaskOpaqueCeilingMatchesCpuKernelByteForByte() {
@@ -1711,6 +1916,211 @@ void TestGpuAlphaPacker::testMaskOpaqueCeilingMatchesCpuKernelByteForByte() {
         AlphaAssociation::Straight, defaultCpu));
     QVERIFY(p.packToNv12(frameOf(bgra, kW, kH, kW * 4), AlphaAssociation::Straight, defaultGpu));
     QVERIFY2(defaultGpu == defaultCpu, "resetting maskOpaqueCeiling to 255 did not restore identity");
+}
+
+void TestGpuAlphaPacker::testScaleNv12MatchesCpuOracle() {
+    GpuAlphaPacker p;
+    if (!p.available()) {
+        QSKIP("no D3D11 device on this host");
+    }
+
+    struct Case {
+        int sw;
+        int sh;
+        int dw;
+        int dh;
+    };
+    // Identity, even letterbox, odd horizontal offset (fitX = 13) and odd
+    // vertical offset (fitY = 3). The odd offsets are the half-pixel chroma
+    // mapping the shader's /2 crop could get wrong.
+    const Case cases[] = {
+        {64, 36, 64, 36},
+        {64, 36, 64, 48},
+        {40, 30, 80, 40},
+        {30, 40, 40, 60},
+    };
+    for (const Case &c : cases) {
+        const auto bgra = makeAlphaTestPattern(c.sw, c.sh);
+        std::vector<uint8_t> srcNv12(versus::video::nv12FrameBytes(c.sw, c.sh), 0);
+        versus::video::testOnlyConvertBGRAtoNV12ForOracle(
+            bgra.data(), c.sw, c.sh, static_cast<std::size_t>(c.sw) * 4u, srcNv12.data(),
+            c.sw, c.sh);
+        auto tex = makeNv12Texture(p.device(), srcNv12, c.sw, c.sh);
+        QVERIFY2(tex.Get() != nullptr, "could not create the NV12 source texture");
+
+        const std::vector<uint8_t> oracle = scaleNv12CpuOracle(srcNv12, c.sw, c.sh, c.dw, c.dh);
+        std::vector<uint8_t> gpuHost;
+        QVERIFY2(p.scaleNv12ToHost(tex.Get(), c.sw, c.sh, c.dw, c.dh, gpuHost),
+                 qPrintable(QString("scaleNv12ToHost failed for %1x%2 -> %3x%4")
+                                .arg(c.sw).arg(c.sh).arg(c.dw).arg(c.dh)));
+        QVERIFY2(gpuHost == oracle,
+                 qPrintable(QString("NV12 host scale diverged from the CPU oracle for %1x%2 -> %3x%4")
+                                .arg(c.sw).arg(c.sh).arg(c.dw).arg(c.dh)));
+        QVERIFY(p.scaleNv12ToTexture(tex.Get(), c.sw, c.sh, c.dw, c.dh));
+        QVERIFY2(p.mapResourceForVerification() == oracle,
+                 qPrintable(QString("NV12 surface scale diverged from the CPU oracle for %1x%2 -> %3x%4")
+                                .arg(c.sw).arg(c.sh).arg(c.dw).arg(c.dh)));
+    }
+}
+
+void TestGpuAlphaPacker::testOpaqueRejectsSmallerTexture() {
+    GpuAlphaPacker p;
+    if (!p.available()) {
+        QSKIP("no D3D11 device on this host");
+    }
+    const auto bgra = makeAlphaTestPattern(64, 36);
+    auto tex = makeSourceTexture(p.device(), DXGI_FORMAT_B8G8R8A8_UNORM, bgra, 64, 36);
+    QVERIFY(tex.Get() != nullptr);
+    std::vector<uint8_t> host;
+    QVERIFY(!p.convertOpaqueToNv12Texture(tex.Get(), 80, 44, 80, 44));
+    QVERIFY(!p.convertOpaqueToNv12(tex.Get(), 80, 44, 80, 44, host));
+}
+
+void TestGpuAlphaPacker::testOpaqueRejectsOddNv12Dimensions() {
+    GpuAlphaPacker p;
+    if (!p.available()) {
+        QSKIP("no D3D11 device on this host");
+    }
+    const auto bgra = makeAlphaTestPattern(64, 36);
+    const CapturedFrame frame = frameOf(bgra, 64, 36, 64 * 4);
+    std::vector<uint8_t> out;
+    // NV12 is a 2x2-subsampled format and the shipped CPU converter only defines
+    // complete blocks; the opaque route refuses a half-defined frame.
+    QVERIFY(!p.convertOpaqueToNv12(frame, 65, 36, out));
+    QVERIFY(!p.convertOpaqueToNv12(frame, 64, 37, out));
+}
+
+void TestGpuAlphaPacker::testRemapMaskAlphaCpuTable() {
+    // Every alpha at every interesting ceiling, including the disable branches.
+    // These are CPU-only branches the GPU byte gate does not reach.
+    const int ceilings[] = {-1, 0, 1, 188, 254, 255};
+    for (const int ceiling : ceilings) {
+        int previous = -1;
+        for (int alpha = 0; alpha <= 255; ++alpha) {
+            const int mapped = versus::video::nv12_kernel_detail::remapMaskAlpha(alpha, ceiling);
+            QVERIFY(mapped >= 0 && mapped <= 255);
+            QVERIFY(mapped >= previous);
+            if (ceiling <= 0 || ceiling >= 255) {
+                QCOMPARE(mapped, alpha);
+            } else if (alpha <= 0) {
+                QCOMPARE(mapped, 0);
+            } else if (alpha >= ceiling) {
+                QCOMPARE(mapped, 255);
+            } else {
+                QCOMPARE(mapped, (alpha * 510 + ceiling) / (2 * ceiling));
+            }
+            previous = mapped;
+        }
+    }
+}
+
+void TestGpuAlphaPacker::testMaskOpaqueCeilingOddAndPremultiplied() {
+    GpuAlphaPacker p;
+    if (!p.available()) {
+        QSKIP("no D3D11 device on this host");
+    }
+    constexpr int kW = 64;
+    constexpr int kH = 36;
+    const auto bgra = makeAlphaTestPattern(kW, kH);
+
+    // Odd ceilings exercise the exact half-up formula the old comment described
+    // as truncating; 254 exercises the ceiling just below the disable value.
+    for (const int ceiling : {187, 254}) {
+        std::vector<uint8_t> cpu;
+        QVERIFY(versus::video::fuseToPackedNv12(
+            bgra.data(), bgra.size(), kW, kH, static_cast<std::size_t>(kW) * 4u,
+            AlphaAssociation::Straight, cpu, ceiling));
+        p.setMaskOpaqueCeiling(ceiling);
+        std::vector<uint8_t> gpu;
+        QVERIFY(p.packToNv12(frameOf(bgra, kW, kH, kW * 4), AlphaAssociation::Straight, gpu));
+        QCOMPARE(gpu, cpu);
+    }
+
+    // The premultiplied arm uses the same clamp over the unpremultiplied colour;
+    // it must not drift from the CPU kernel.
+    constexpr int kCeiling = versus::video::nv12_kernel_detail::kDefaultMaskOpaqueCeiling;
+    std::vector<uint8_t> cpu;
+    QVERIFY(versus::video::fuseToPackedNv12(
+        bgra.data(), bgra.size(), kW, kH, static_cast<std::size_t>(kW) * 4u,
+        AlphaAssociation::Premultiplied, cpu, kCeiling));
+    p.setMaskOpaqueCeiling(kCeiling);
+    std::vector<uint8_t> gpu;
+    QVERIFY(p.packToNv12(frameOf(bgra, kW, kH, kW * 4), AlphaAssociation::Premultiplied, gpu));
+    QCOMPARE(gpu, cpu);
+}
+
+// The clamp acts on the alpha the shader has already interpolated, so a scaled
+// pack is a different code path from the identity gate. The CPU model scales the
+// BGRA with the same taps, then applies remap + luma; only the inside of the
+// fitted rect is compared because the GPU's packed pad is transparent.
+void TestGpuAlphaPacker::testMaskOpaqueCeilingScaledMatchesCpuOracle() {
+    GpuAlphaPacker p;
+    if (!p.available()) {
+        QSKIP("no D3D11 device on this host");
+    }
+    constexpr int kSrcW = 40;
+    constexpr int kSrcH = 30;
+    constexpr int kDstW = 80;
+    constexpr int kDstH = 40;
+    const auto bgra = makeAlphaTestPattern(kSrcW, kSrcH);
+    const auto scaled = scaleBgraCpuOracle(bgra, kSrcW, kSrcH, kDstW, kDstH);
+    const auto fit = versus::video::computeAspectFitRect(kSrcW, kSrcH, kDstW, kDstH);
+    // 40x30 into 80x40 letterboxes horizontally, and the offset is odd, which is
+    // where a half-pixel chroma/axis mistake would show up.
+    QVERIFY(fit.x > 0);
+
+    constexpr int kCeiling = versus::video::nv12_kernel_detail::kDefaultMaskOpaqueCeiling;
+    p.setMaskOpaqueCeiling(kCeiling);
+    std::vector<uint8_t> gpu;
+    QVERIFY(p.packScaledToNv12(frameOf(bgra, kSrcW, kSrcH, kSrcW * 4), kDstW, kDstH,
+                               AlphaAssociation::Straight, gpu));
+    QCOMPARE(gpu.size(), versus::video::packedNv12Bytes(kDstW, kDstH));
+
+    const int packedWidth = kDstW * 2;
+    for (int y = fit.y; y < fit.y + fit.height; ++y) {
+        for (int x = fit.x; x < fit.x + fit.width; ++x) {
+            const int alpha = scaled[(static_cast<std::size_t>(y) * kDstW + x) * 4u + 3u];
+            const int remapped =
+                versus::video::nv12_kernel_detail::remapMaskAlpha(alpha, kCeiling);
+            const int expected =
+                ((66 * remapped + 129 * remapped + 25 * remapped + 128) >> 8) + 16;
+            const int actual = gpu[static_cast<std::size_t>(y) * packedWidth + kDstW + x];
+            QVERIFY2(actual == expected,
+                     qPrintable(QString("scaled mask luma differs at %1,%2: got %3 expected %4 "
+                                        "(interpolated alpha %5)")
+                                    .arg(x)
+                                    .arg(y)
+                                    .arg(actual)
+                                    .arg(expected)
+                                    .arg(alpha)));
+        }
+    }
+}
+
+// The camera reader and the in-process encoder share this device through an MF
+// DXGI device manager. If the device was not created with
+// D3D11_CREATE_DEVICE_VIDEO_SUPPORT, ResetDevice is the call that refuses it and
+// the whole camera zero-copy route silently degrades to host copies.
+void TestGpuAlphaPacker::testPackerDeviceAcceptsMfDeviceManager() {
+    GpuAlphaPacker p;
+    if (!p.available()) {
+        QSKIP("no D3D11 device on this host");
+    }
+    QVERIFY(p.device() != nullptr);
+    QVERIFY2(SUCCEEDED(MFStartup(MF_VERSION)), "MFStartup failed");
+    Microsoft::WRL::ComPtr<IMFDXGIDeviceManager> manager;
+    UINT resetToken = 0;
+    const HRESULT created = MFCreateDXGIDeviceManager(&resetToken, manager.GetAddressOf());
+    QVERIFY2(SUCCEEDED(created) && manager,
+             qPrintable(QString("MFCreateDXGIDeviceManager failed hr=0x%1")
+                            .arg(static_cast<uint>(created), 8, 16, QChar('0'))));
+    const HRESULT reset = manager->ResetDevice(p.device(), resetToken);
+    manager.Reset();
+    MFShutdown();
+    QVERIFY2(SUCCEEDED(reset),
+             qPrintable(QString("ResetDevice on the packer's device failed hr=0x%1; camera and "
+                                "encoder cannot share it")
+                            .arg(static_cast<uint>(reset), 8, 16, QChar('0'))));
 }
 
 QTEST_MAIN(TestGpuAlphaPacker)

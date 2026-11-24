@@ -89,6 +89,12 @@ inline bool isReadableBgraBuffer(const uint8_t *src,
 //     |                           | A = 255                   |
 //     +---------------------------+---------------------------+
 //
+// The mask half carries the source alpha. The fused publisher path can
+// optionally remap that alpha to a shoulder ceiling (see
+// nv12_kernel.h remapMaskAlpha) to counter Unity/Warudo single-layer alpha
+// erosion; this primitive itself never remaps, so A here is exactly the source
+// alpha unless the caller remapped it first.
+//
 // This primitive is association-agnostic: it copies the colour bytes it is
 // handed. The wire format requires those bytes to be STRAIGHT (unassociated)
 // alpha, so normalising them is the publisher's job and belongs before this

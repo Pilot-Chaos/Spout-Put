@@ -193,9 +193,15 @@ namespace nv12_kernel_detail {
 // Single-equation `Blend SrcAlpha OneMinusSrcAlpha` in Unity/Warudo particle
 // shaders computes A_out = a^2 + (1 - a) * 1.0 over opaque geometry, which has
 // a mathematical minimum of 0.75 (191/255) at a = 0.5. Remapping [0, 188] ->
-// [0, 255] restores full opacity across the entire [191, 255] eroded range
-// (with 3 codes of 8-bit rounding margin) while keeping A == 0 strictly zero
-// and scaling lower semi-transparent values monotonically with no hard jump.
+// [0, 255] restores full opacity across the [191, 255] range one particle layer
+// erodes (with 3 codes of 8-bit rounding margin) while keeping A == 0 strictly
+// zero and scaling lower semi-transparent values monotonically with no hard jump.
+//
+// Limits, stated with the feature: this restores ONE layer. Two 50 % layers
+// compose to A ~= 159 and repeated layers converge near 128, so a stack stays
+// dim. And every legitimate alpha >= 188 is forced opaque, so genuinely
+// translucent content (glasses, fabric) brightens. That is why it is opt-in and
+// off by default.
 inline constexpr int kDefaultMaskOpaqueCeiling = 188;
 
 inline int remapMaskAlpha(int alpha, int opaqueCeiling) {
@@ -205,12 +211,16 @@ inline int remapMaskAlpha(int alpha, int opaqueCeiling) {
     if (alpha >= opaqueCeiling) {
         return 255;
     }
-    return (alpha * 255 + opaqueCeiling / 2) / opaqueCeiling;
+    // Exact half-up for any ceiling, even or odd: floor((510*a + c) / (2*c)).
+    // The GPU shader uses the same expression; the byte-parity gate is what
+    // keeps the two from drifting.
+    return (alpha * 510 + opaqueCeiling) / (2 * opaqueCeiling);
 }
 
 // The packed BGRA colour quad the packer would have written for one source
 // pixel. The mask half is not this function's business: all three of its
-// channels ARE the source alpha, so `fuseToPackedNv12` writes it directly.
+// channels ARE the source alpha (optionally remapped by `fuseToPackedNv12`'s
+// mask ceiling), so `fuseToPackedNv12` writes it directly.
 //
 // The A == 0 rule is packStraightAlphaSideBySideBgra()'s, via
 // detail::straightAlphaColourOf(): a fully transparent pixel is forced to black

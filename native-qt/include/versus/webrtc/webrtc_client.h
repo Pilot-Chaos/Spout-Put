@@ -303,6 +303,18 @@ class WebRtcClient {
     // And for the alpha chain, which is VP9 by construction and so must never
     // carry one either.
     bool alphaChainContainsPacerForTesting() const;
+    // What configureAudioFromDescription resolved for the current transport's
+    // accepted audio m-line. The flags and the retargeted payload live in Impl,
+    // which webrtc_client.cpp does not expose, so this is the only way a test can
+    // observe whether a multiopus answer won or fell back to ordinary Opus.
+    struct AudioNegotiation {
+        bool negotiated = false;
+        bool multichannel = false;
+        // The payload type the audio RTP config was retargeted to, or 0 when the
+        // transport carries no audio config to read.
+        int payloadType = 0;
+    };
+    AudioNegotiation audioNegotiationForTesting() const;
     // Stops the pacing thread so a test can assert queue depth without racing a
     // tick. Only a test calls it, from the thread that would otherwise drive the
     // scheduler's start/stop.

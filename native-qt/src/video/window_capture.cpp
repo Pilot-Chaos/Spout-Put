@@ -645,9 +645,17 @@ class WindowCapture::Impl {
 
     void stopCapture() {
         capturing_.store(false, std::memory_order_release);
+        // The compatibility worker's own wait is sliced at 20 ms and
+        // requestCompatibilityFrame never blocks on a foreign message loop, so
+        // this join is bounded even when PrintWindow itself is hung; the GDI
+        // task is detached and owns its resources.
         if (captureThread_.joinable()) {
             captureThread_.join();
         }
+        // The worker can leave through an early return as well as its normal
+        // exit; clear the backend flag after the join so usingCompatibilityCapture()
+        // never reports a backend that is no longer running.
+        compatibilityCapture_.store(false, std::memory_order_release);
         // Drain resource access before Close() or releasing D3D textures.
         // The guard also outlives Impl when a queued WinRT callback arrives
         // late. Do not hold its mutex during Close(): queued callbacks must be
@@ -790,6 +798,7 @@ class WindowCapture::Impl {
                     setLastError("Compatibility capture failed while rendering the selected window.");
                 }
                 spdlog::warn("[Capture::Impl] {}", lastError());
+                compatibilityCapture_.store(false, std::memory_order_release);
                 capturing_.store(false, std::memory_order_release);
             });
             spdlog::warn("[Capture::Impl] Using PrintWindow compatibility capture after Windows Graphics Capture rejected the window; selected window only, maximum 30 FPS");

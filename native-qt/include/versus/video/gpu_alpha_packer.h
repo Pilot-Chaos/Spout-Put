@@ -16,7 +16,10 @@
 // The shader is held byte for byte to versus::video::fuseToPackedNv12
 // (nv12_kernel.h), which was itself proven against VideoEncoder's shipped
 // convertBGRAtoNV12 through a real oracle hook. A tolerance here would be a
-// defect: the encoded bitrate depends on these exact bytes.
+// defect: the encoded bitrate depends on these exact bytes. The optional mask
+// shoulder clamp is the one value that is packer state here and an argument on
+// the CPU side, so a caller comparing the two paths must pass the same ceiling
+// to fuseToPackedNv12 that setMaskOpaqueCeiling() set here.
 
 #include <array>
 #include <atomic>
@@ -451,7 +454,10 @@ class GpuAlphaPacker {
     // because the texture it views is the receiver's copy for THAT frame.
     bool createResidentView(ID3D11Texture2D *source);
     bool createNv12ResidentViews(ID3D11Texture2D *source);
-    void dispatchPacking(AlphaAssociation association, bool sampleSourceTexture, DispatchMode mode);
+    // False when the constant buffer could not be filled. A dispatch that never
+    // recorded its constants must not leave lastPackTextureOnly() set: the caller
+    // would hand the previous (or cleared) surface to the encoder as this frame.
+    bool dispatchPacking(AlphaAssociation association, bool sampleSourceTexture, DispatchMode mode);
     bool readbackOutput();
     // Resolves the PREVIOUS frame's query triple with
     // D3D11_ASYNC_GETDATA_DONOTFLUSH and sets lastDispatchUs_ from it. Never

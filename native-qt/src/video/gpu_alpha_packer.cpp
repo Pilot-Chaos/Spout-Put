@@ -222,7 +222,10 @@ int remapMaskAlpha(int alpha) {
     if (alpha >= maskOpaqueCeiling) {
         return 255;
     }
-    return (alpha * 255 + maskOpaqueCeiling / 2) / maskOpaqueCeiling;
+    // Exact half-up for any ceiling, even or odd: floor((2*255*a + c) / (2*c)).
+    // The simpler (255*a + c/2)/c truncates c/2 for an odd ceiling; no shipped
+    // ceiling is odd, but the CPU and GPU must stay on one formula either way.
+    return (alpha * 510 + maskOpaqueCeiling) / (2 * maskOpaqueCeiling);
 }
 #endif
 
@@ -360,7 +363,7 @@ cbuffer PackConstants : register(b0) {
     int cFitY;
     int cFitW;
     int cFitH;
-    int maskOpaqueCeiling;
+    int maskOpaqueCeiling; // layout-only for this shader: the NV12 scaler has no mask half
     int pad1;
     int pad2;
 };
@@ -453,6 +456,8 @@ struct PackConstants {
     int cFitY;
     int cFitW;
     int cFitH;
+    // Read only by PackNv12's mask half. ScaleNv12 and the opaque shader share
+    // the layout (one constant-buffer shape for every dispatch) but ignore it.
     int maskOpaqueCeiling;
     int pad1;
     int pad2;
@@ -538,16 +543,36 @@ bool GpuAlphaPacker::createDevice() {
     };
     D3D_FEATURE_LEVEL created = D3D_FEATURE_LEVEL_11_0;
 
-    HRESULT hr = D3D11CreateDevice(nullptr,
-                                   D3D_DRIVER_TYPE_HARDWARE,
-                                   nullptr,
-                                   D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                                   featureLevels,
-                                   ARRAYSIZE(featureLevels),
-                                   D3D11_SDK_VERSION,
-                                   device_.ReleaseAndGetAddressOf(),
-                                   &created,
-                                   context_.ReleaseAndGetAddressOf());
+    // D3D11_CREATE_DEVICE_VIDEO_SUPPORT is what lets a Media Foundation video
+    // transform and its DXGI device manager use this device: the camera reader
+    // attaches one (`MF_SOURCE_READER_D3D_MANAGER`) and the in-process encoder
+    // adopts the device. It is additive for every compute path here, so ask for
+    // it. A host whose adapter refuses the flag still gets the shader routes by
+    // retrying without it; what is lost there is the GPU camera/MFT sharing, not
+    // the packer itself.
+    auto createDeviceWithFlags = [&](UINT flags) {
+        return D3D11CreateDevice(nullptr,
+                                 D3D_DRIVER_TYPE_HARDWARE,
+                                 nullptr,
+                                 flags,
+                                 featureLevels,
+                                 ARRAYSIZE(featureLevels),
+                                 D3D11_SDK_VERSION,
+                                 device_.ReleaseAndGetAddressOf(),
+                                 &created,
+                                 context_.ReleaseAndGetAddressOf());
+    };
+    HRESULT hr = createDeviceWithFlags(D3D11_CREATE_DEVICE_BGRA_SUPPORT |
+                                       D3D11_CREATE_DEVICE_VIDEO_SUPPORT);
+    if (FAILED(hr)) {
+        spdlog::warn("[GpuAlphaPacker] D3D11CreateDevice with VIDEO_SUPPORT failed hr=0x{:08x}; "
+                     "retrying without it (camera/MFT device sharing will be unavailable)",
+                     static_cast<unsigned>(hr));
+        device_.Reset();
+        context_.Reset();
+        created = D3D_FEATURE_LEVEL_11_0;
+        hr = createDeviceWithFlags(D3D11_CREATE_DEVICE_BGRA_SUPPORT);
+    }
     // NO WARP RETRY, deliberately. WARP reports feature level 11.0, so a software
     // fallback here would pass the guard below, report `available() == true`, and
     // leave a host whose hardware D3D11 failed silently running a software
@@ -1122,13 +1147,13 @@ bool GpuAlphaPacker::createNv12ResidentViews(ID3D11Texture2D *source) {
     return true;
 }
 
-void GpuAlphaPacker::dispatchPacking(AlphaAssociation association,
+bool GpuAlphaPacker::dispatchPacking(AlphaAssociation association,
                                      bool sampleSourceTexture,
                                      DispatchMode mode) {
     D3D11_MAPPED_SUBRESOURCE mapped{};
     if (FAILED(context_->Map(constants_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
-        spdlog::warn("[GpuAlphaPacker] could not map the constant buffer");
-        return;
+        spdlog::warn("[GpuAlphaPacker] could not map the constant buffer; refusing the pack");
+        return false;
     }
     PackConstants pack{};
     pack.baseWidth = outputBaseWidth_;
@@ -1199,6 +1224,7 @@ void GpuAlphaPacker::dispatchPacking(AlphaAssociation association,
     ID3D11UnorderedAccessView *nullUavs[2] = {};
     context_->CSSetShaderResources(0, 6, nullSrvs);
     context_->CSSetUnorderedAccessViews(0, 2, nullUavs, nullptr);
+    return true;
 }
 
 // The staging target the two host-bytes readers map. Created on first use and
@@ -1478,9 +1504,44 @@ bool GpuAlphaPacker::packPixels(const uint8_t *bgra,
     if (width > (1 << 23) || height > (1 << 23)) {
         return false;
     }
+    if (sourceTexture != nullptr) {
+        D3D11_TEXTURE2D_DESC sourceDesc{};
+        sourceTexture->GetDesc(&sourceDesc);
+        // The caller's width/height are the sample extent the axis maps were
+        // built from. A texture smaller than that would read clamped samples and
+        // still report success, so refuse it here instead.
+        if (sourceDesc.Width < static_cast<UINT>(width) ||
+            sourceDesc.Height < static_cast<UINT>(height)) {
+            spdlog::warn("[GpuAlphaPacker] source texture is {}x{}, smaller than the declared {}x{}; "
+                         "refusing the pack",
+                         sourceDesc.Width,
+                         sourceDesc.Height,
+                         width,
+                         height);
+            return false;
+        }
+        if (sampleSourceTexture && mode != DispatchMode::ScaleNv12 &&
+            !acceptsSourceTextureFormat(sourceDesc.Format)) {
+            spdlog::warn("[GpuAlphaPacker] source texture format {} is not a 32-bit RGBA/BGRA order; "
+                         "refusing the pack",
+                         static_cast<unsigned>(sourceDesc.Format));
+            return false;
+        }
+    }
     const int outputBaseWidth = scaleToBaseWidth > 0 ? scaleToBaseWidth : width;
     const int outputBaseHeight = scaleToBaseHeight > 0 ? scaleToBaseHeight : height;
     if (outputBaseWidth > (1 << 23) || outputBaseHeight > (1 << 23)) {
+        return false;
+    }
+    if (mode != DispatchMode::PackedSbs &&
+        ((outputBaseWidth & 1) != 0 || (outputBaseHeight & 1) != 0)) {
+        // The opaque and NV12-scale paths are held to convertBGRAtoNV12's bytes,
+        // and that reference only ever writes complete 2x2 chroma blocks; DXGI
+        // NV12 also wants even dimensions. Refuse the odd case rather than emit
+        // a frame no CPU reference defines.
+        spdlog::warn("[GpuAlphaPacker] NV12 output must be even, got {}x{}; refusing the pack",
+                     outputBaseWidth,
+                     outputBaseHeight);
         return false;
     }
 
@@ -1528,7 +1589,9 @@ bool GpuAlphaPacker::packPixels(const uint8_t *bgra,
         resolvePreviousGpuPhase();
         openGpuPhaseInterval();
     }
-    dispatchPacking(association, sampleSourceTexture, mode);
+    if (!dispatchPacking(association, sampleSourceTexture, mode)) {
+        return false;
+    }
     if (timing) {
         closeGpuPhaseInterval();
     }

@@ -395,6 +395,7 @@ private slots:
     void testAlphaWorkflowMessaging();
     void testAlphaPackingDefaultsSbsAndRoundTrips();
     void testPackedBitrateAutoScaleAppliesAndClamps();
+    void testPackedAlphaShoulderClampControl();
     void testAlphaPackingForcesNoBackgroundCompositing();
     void testSendPacingCheckboxExistsAndDefaultsOff();
     void testSendPacingQueueBoundControlExistsAndDefaultsToTodaysValue();
@@ -2769,6 +2770,56 @@ void TestMainWindow::testPackedBitrateAutoScaleAppliesAndClamps() {
     QCOMPARE(versus::ui::MainWindowTestAccess::selectedBitrateKbps(*window_),
              customBitrate->maximum());
     QCOMPARE(customBitrate->value(), 40000);
+}
+
+void TestMainWindow::testPackedAlphaShoulderClampControl() {
+    using Access = versus::ui::MainWindowTestAccess;
+    auto *clamp = window_->findChild<QCheckBox *>(QStringLiteral("packedAlphaShoulderClampCheck"));
+    QVERIFY2(clamp != nullptr, "The Mask Shoulder control needs a stable object name");
+    auto *packing = Access::alphaPackingSelect(*window_);
+    QVERIFY(packing != nullptr);
+
+    // Opt-in: the repair is off on a fresh install, and packing is on by
+    // default, so the box is offered rather than greyed out.
+    QVERIFY2(!clamp->isChecked(), "The mask shoulder repair ships off");
+    QCOMPARE(packing->currentData().toString(), QStringLiteral("side-by-side-horizontal"));
+    QVERIFY2(clamp->isEnabled(), "Packing is on by default, so the live clamp must be reachable");
+
+    // The tooltip must not promise more than one particle layer, and must name
+    // the global lift that brightens legitimate translucent alpha.
+    const QString tooltip = clamp->toolTip();
+    QVERIFY2(tooltip.contains(QStringLiteral("one"), Qt::CaseInsensitive),
+             qPrintable(QStringLiteral("The tooltip must say single-layer: %1").arg(tooltip)));
+    QVERIFY2(tooltip.contains(QStringLiteral("stacked"), Qt::CaseInsensitive),
+             qPrintable(QStringLiteral("The tooltip must say stacked layers still erode: %1")
+                            .arg(tooltip)));
+    QVERIFY2(tooltip.contains(QStringLiteral("188")),
+             qPrintable(QStringLiteral("The tooltip must name the alpha ceiling: %1").arg(tooltip)));
+
+    // The control follows packing: it only changes the packed mask.
+    packing->setCurrentIndex(packing->findData(QStringLiteral("none")));
+    QVERIFY2(!clamp->isEnabled(), "Without packing there is no packed mask to repair");
+    packing->setCurrentIndex(packing->findData(QStringLiteral("side-by-side-horizontal")));
+    QVERIFY(clamp->isEnabled());
+
+    // The choice reaches the persisted key, and a relaunch restores it.
+    QSettings settings = presets::uiSettings();
+    clamp->setChecked(true);
+    QCoreApplication::processEvents();
+    settings.sync();
+    QCOMPARE(settings.value(QStringLiteral("video/packedAlphaShoulderClamp")).toBool(), true);
+
+    delete window_;
+    window_ = new versus::ui::MainWindow(nullptr);
+    clamp = window_->findChild<QCheckBox *>(QStringLiteral("packedAlphaShoulderClampCheck"));
+    QVERIFY(clamp != nullptr);
+    QVERIFY2(clamp->isChecked(), "A saved mask shoulder choice must survive a relaunch");
+
+    // Reset returns the control and the saved key to the opt-in default.
+    QVERIFY(Access::resetPersistedSettingsToDefaults(*window_));
+    QVERIFY2(!clamp->isChecked(), "Reset must clear the mask shoulder repair");
+    settings.sync();
+    QCOMPARE(settings.value(QStringLiteral("video/packedAlphaShoulderClamp")).toBool(), false);
 }
 
 void TestMainWindow::testAlphaPackingForcesNoBackgroundCompositing() {

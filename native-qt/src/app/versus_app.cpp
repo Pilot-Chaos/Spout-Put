@@ -64,6 +64,15 @@ using versus::video::primaryVideoEncoderConfig;
 using versus::video::supportsVp9AlphaTrack;
 using versus::video::usesVp9AlphaTrack;
 
+// The concurrent stereo fallback a six-channel stream carries for receivers that
+// cannot take multiopus. It is a second encoded stream, so it must not be given
+// the full target bitrate as well: that would silently double the uplink. The
+// quarter share is bounded so a low target still gets an intelligible fallback
+// and a high one does not spend more than 96 kbps on a fallback nobody may use.
+int stereoFallbackBitrateKbps(int sixChannelKbps) {
+    return std::clamp(sixChannelKbps / 4, 32, 96);
+}
+
 #ifndef APP_VERSION
 #define APP_VERSION "dev"
 #endif
@@ -1312,6 +1321,10 @@ bool VersusApp::startCapture(VideoSourceMode mode, const std::string &sourceId) 
         if (audioConfig.channels == 6) {
             auto fallbackConfig = audioConfig;
             fallbackConfig.channels = fallbackConfig.outputChannels = 2;
+            // The fallback exists only for receivers that cannot take multiopus.
+            // Giving it the full six-channel budget would double the uplink for
+            // every 6ch stream; it gets a smaller share instead.
+            fallbackConfig.bitrate = stereoFallbackBitrateKbps(audioConfig.bitrate);
             if (!stereoFallbackEncoder_.initialize(fallbackConfig)) {
                 opusEncoder_.shutdown();
                 return false;
@@ -1341,6 +1354,7 @@ void VersusApp::stopCapture() {
         }
         clearAlphaEncodeQueues();
         shutdownLqEncoderLocked();
+        handedSourceTexture_.reset();
         activeHqWidth_ = 0;
         activeHqHeight_ = 0;
         lastCaptureWidth_ = 0;
@@ -2618,6 +2632,11 @@ std::string VersusApp::buildDiagnosticsJson() const {
         {"configured_width", videoState.config.width},
         {"alpha_packing", alphaPackingName(videoState.config.alphaPacking)},
         {"packed_alpha_shoulder_clamp", packedAlphaShoulderClampEnabled()},
+        // The stored preference, above, is not what the stream applies: the remap
+        // only exists on a side-by-side packed frame, so a report needs both.
+        {"packed_alpha_shoulder_clamp_effective",
+         packedAlphaShoulderClampEnabled() &&
+             videoState.config.alphaPacking == video::AlphaPacking::SideBySideHorizontal},
         {"encode_width", video::packedWidth(videoState.config.width, videoState.config.alphaPacking)},
         // Whether the packed stream's sender colour is premultiplied, cached for
         // the stream. null until the first packed frame has been classified.
@@ -4703,7 +4722,10 @@ bool VersusApp::applyRuntimeAudioControl(int bitrateKbps) {
     if (!opusEncoder_.setBitrate(targetKbps)) {
         return false;
     }
-    if (audioOutputChannels_.load() == 6 && !stereoFallbackEncoder_.setBitrate(targetKbps)) return false;
+    if (audioOutputChannels_.load() == 6 &&
+        !stereoFallbackEncoder_.setBitrate(stereoFallbackBitrateKbps(targetKbps))) {
+        return false;
+    }
 
     audioEncoderBitrateKbps_.store(targetKbps, std::memory_order_relaxed);
     spdlog::info("[App] Applying runtime audio bitrate update: {} kbps", targetKbps);
@@ -7174,7 +7196,11 @@ video::EncoderConfig VersusApp::primaryEncoderConfigForActiveSource(
         config.alphaPacking == video::AlphaPacking::None &&
         !usesVp9AlphaTrack(config) &&
         config.alphaBackgroundMode == video::AlphaBackgroundMode::None &&
-        (mode == VideoSourceMode::Window || mode == VideoSourceMode::Camera)) {
+        (mode == VideoSourceMode::Window || mode == VideoSourceMode::Camera) &&
+        // PrintWindow compatibility capture delivers host BGRA, not a resident
+        // texture. Preferring NV12 there would only force convertBGRAtoNV12 on
+        // every frame; the RGB32 path consumes the BGRA host bytes directly.
+        !(mode == VideoSourceMode::Window && windowCapture_.usingCompatibilityCapture())) {
         primary.prefersNv12Frames = true;
     }
     return primary;
@@ -7192,6 +7218,11 @@ bool VersusApp::prepareOpaqueTextureFrameForHq(const video::CapturedFrame &frame
     }
 
     const bool textureHandoff = videoEncoder_.acceptsPackedNv12Texture(dstWidth, dstHeight);
+    if (textureHandoff && handedSourceTexture_) {
+        // The encoder has confirmed the previous hand-off's sample is gone, so the
+        // capture slot it pinned may be reused now.
+        handedSourceTexture_.reset();
+    }
     if (frame.format == video::CapturedFrame::Format::NV12) {
         if (textureHandoff) {
             D3D11_TEXTURE2D_DESC desc{};
@@ -7201,8 +7232,11 @@ bool VersusApp::prepareOpaqueTextureFrameForHq(const video::CapturedFrame &frame
                 desc.Height == static_cast<UINT>(dstHeight)) {
                 // Direct zero-shader hand-off: the camera already produced an
                 // NV12 surface on the shared device at the exact encoder geometry.
+                // Pin the capture-owned shared_ptr until the encoder confirms the
+                // sample is released (see handedSourceTexture_).
                 surfaceOut = frame.texture.get();
                 handoffOut = true;
+                handedSourceTexture_ = frame.texture;
                 packedFrame_.timestamp = frame.timestamp;
                 return true;
             }

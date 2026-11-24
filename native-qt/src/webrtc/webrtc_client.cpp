@@ -2292,6 +2292,17 @@ bool WebRtcClient::alphaChainContainsPacerForTesting() const {
     return sendPacerCountInChain(track) != 0;
 }
 
+WebRtcClient::AudioNegotiation WebRtcClient::audioNegotiationForTesting() const {
+    AudioNegotiation result;
+    auto target = impl_->transportSnapshot();
+    if (!target || !impl_->isCurrentTransport(target)) return result;
+    std::lock_guard<std::mutex> lock(target->audioSendMutex);
+    result.negotiated = target->audioNegotiated;
+    result.multichannel = target->useMultichannel;
+    if (target->audioRtpConfig) result.payloadType = target->audioRtpConfig->payloadType;
+    return result;
+}
+
 void WebRtcClient::pauseSendPacingForTesting() {
     std::lock_guard<std::recursive_mutex> operationLock(impl_->operationMutex);
     impl_->stopPacingScheduler();

@@ -1439,13 +1439,10 @@ void MainWindow::connectPersistedSettingSignals() {
         connect(packedBitrateAutoScaleCheck_, &QCheckBox::toggled, this, saveNow);
     }
     if (packedAlphaShoulderClampCheck_) {
-        connect(packedAlphaShoulderClampCheck_, &QCheckBox::toggled, this,
-                [this, saveNow](bool checked) {
-                    if (core_) {
-                        core_->setPackedAlphaShoulderClampEnabled(checked);
-                    }
-                    saveNow();
-                });
+        // Save only. The core update is connected unconditionally in setupUI so
+        // the checkbox stays live when persisted settings are disabled; pushing
+        // from here as well would apply the same value twice.
+        connect(packedAlphaShoulderClampCheck_, &QCheckBox::toggled, this, saveNow);
     }
     if (sendPacingCheck_) {
         connect(sendPacingCheck_, &QCheckBox::toggled, this, [this, saveNow](bool checked) {
@@ -2050,7 +2047,9 @@ void MainWindow::setupUI() {
     audioChannelsSelect_->setToolTip(
         "Stereo preserves left/right separation. Mono combines both channels. "
         "Six-channel mode preserves the first six device channels; missing channels are silent. "
-        "Compatible viewers receive six channels; other viewers receive a stereo mix. Changes apply on the next stream.");
+        "Over WebRTC a compatible viewer receives six channels and a concurrent stereo fallback is "
+        "also sent; AAC outputs carry one six-channel track and the receiver downmixes. "
+        "Changes apply on the next stream.");
     installComboWheelGuard(audioChannelsSelect_);
     audioEncodingForm->addRow("Channels", audioChannelsSelect_);
     audioRedCheck_ = new QCheckBox("Packet-loss protection (RED, experimental)", this);
@@ -2199,16 +2198,30 @@ void MainWindow::setupUI() {
     encodingForm_->addRow("Packed Bitrate", packedBitrateAutoScaleCheck_);
 
     packedAlphaShoulderClampCheck_ = new QCheckBox(
-        "Repair translucent-over-opaque mask dimming (Warudo/Unity)", this);
+        "Repair packed mask shoulder dimming (single particle layer)", this);
     packedAlphaShoulderClampCheck_->setObjectName("packedAlphaShoulderClampCheck");
     packedAlphaShoulderClampCheck_->setChecked(false);
     packedAlphaShoulderClampCheck_->setEnabled(false);
+    // Honest about the limit rather than the pitch: the remap restores full
+    // opacity for exactly one translucent particle layer. Stacked layers still
+    // erode, and the lift is global, so legitimate translucent alpha >= 188 is
+    // forced opaque and genuinely see-through content brightens.
     packedAlphaShoulderClampCheck_->setToolTip(
-        "Remaps packed alpha mask values [0, 188] -> [0, 255] (clamping >= 74% to fully opaque) "
-        "to counteract destination-alpha erosion caused by single-equation Blend SrcAlpha "
-        "OneMinusSrcAlpha particle shaders in Warudo/Unity when translucent effects pass in front "
-        "of an opaque avatar. Keeps fully transparent pixels at 0 and takes effect live.");
+        "Restores full opacity for ONE translucent particle layer drawn over an opaque avatar by "
+        "remapping packed alpha mask values [0, 188] -> [0, 255]. Stacked translucent layers still "
+        "erode, and every legitimate alpha of 188 or more is forced fully opaque, so genuinely "
+        "translucent content (glasses, fabric) brightens. Opt-in and off by default; takes effect "
+        "live while packing is on.");
     encodingForm_->addRow("Mask Shoulder", packedAlphaShoulderClampCheck_);
+    // The core push is wired here, not from connectPersistedSettingSignals: with
+    // persisted settings disabled that connection is never made, and the box then
+    // renders enabled while doing nothing. This lambda is the only thing that
+    // pushes the toggle; the persisted handler only saves it.
+    connect(packedAlphaShoulderClampCheck_, &QCheckBox::toggled, this, [this](bool checked) {
+        if (core_) {
+            core_->setPackedAlphaShoulderClampEnabled(checked);
+        }
+    });
 
 
     alphaBackgroundModeSelect_ = new QComboBox(this);
@@ -3976,7 +3989,7 @@ void MainWindow::updateAudioEncodingControls() {
     const bool mono = audioChannelsSelect_->currentData().toInt() == 1;
     audioEncodingNote_->setText(multichannel
         ? QString(aac ? "Six-channel AAC. Check that your destination accepts six channels."
-                      : "Six-channel Opus with stereo fallback. Try 384 kbps for music. PCM and RED are unavailable in this mode.")
+                      : "Six-channel Opus keeps the selected bitrate and adds a second, lower-bitrate stereo fallback stream (target/4, clamped to 32-96 kbps), so the two streams add up on the wire. PCM and RED are unavailable in this mode.")
         : aac ? QString("48 kHz AAC. Default: 128 kbps stereo. Changes apply on the next stream.") : pcm
         ? (mono ? "16-bit PCM: 48 kHz mono, 768 kbps before network overhead. "
                 : "16-bit PCM: 32 kHz stereo, 1,024 kbps before network overhead. ") +

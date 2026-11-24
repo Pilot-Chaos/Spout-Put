@@ -108,6 +108,19 @@ class WebRtcClientTestAccess {
         return client.alphaChainContainsPacerForTesting();
     }
 
+    // Audio negotiation. configureAudioFromDescription is the parser
+    // setRemoteDescription runs over an accepted answer; driving it directly keeps
+    // the multiopus-versus-ordinary-Opus decision observable without standing up a
+    // media path, and the result is read back through the seam because Impl owns it.
+    static void configureAudioFromDescription(WebRtcClient &client,
+                                              const std::string &sdp) {
+        client.configureAudioFromDescription(sdp);
+    }
+
+    static WebRtcClient::AudioNegotiation audioNegotiation(const WebRtcClient &client) {
+        return client.audioNegotiationForTesting();
+    }
+
     // The live pacer object itself, so a test can still observe it after a transport
     // reset. The client's stats accessors deliberately stop reporting a retired
     // transport's pacer the moment it is retired, and the teardown-ordering case
@@ -985,6 +998,8 @@ class TestWebRtcClient : public QObject {
     void testH264CodedDimensionsSelectLevel();
     void testInitialOfferCompletesPromptlyAfterBootstrapTracks();
     void testAudioSectionIsAdvertisedOnlyWithALocalAudioSource();
+    void testMultiOpusAnswerSelectsSixChannelAudio_data();
+    void testMultiOpusAnswerSelectsSixChannelAudio();
     void testSenderReportClockIgnoresEncoderDelay();
     void testWhipRepairNegotiationAndRtx();
     void testWhipRepairBoundsAndMalformedFeedback();
@@ -1137,6 +1152,18 @@ versus::webrtc::PeerConfig pacingPeerConfig(bool enableSendPacing, int kbps = 15
     config.enableSendPacing = enableSendPacing;
     config.sendPacingKbps = kbps;
     return config;
+}
+
+// The accepted audio section of a captured multiopus answer, shaped the way
+// libdatachannel hands it to WebRtcClient::setRemoteDescription. The parser reads
+// only the accepted audio section -- it stops at the next m-line -- so this is the
+// whole input it sees.
+std::string answerAudioSection(const std::string &formats,
+                               const std::string &attributes) {
+    return "m=audio 9 UDP/TLS/RTP/SAVPF " + formats + "\r\n" +
+           "c=IN IP4 0.0.0.0\r\n" +
+           "a=mid:audio\r\n" +
+           "a=sendrecv\r\n" + attributes;
 }
 
 // Annex-B start code plus one IDR NAL header, padded out. The H264 packetizer
@@ -1478,6 +1505,113 @@ void TestWebRtcClient::testAudioSectionIsAdvertisedOnlyWithALocalAudioSource() {
     QVERIFY2(config.initialAudio, "A microphone-only configuration must advertise audio");
 
     app.shutdown();
+}
+
+void TestWebRtcClient::testMultiOpusAnswerSelectsSixChannelAudio_data() {
+    QTest::addColumn<QString>("formats");
+    QTest::addColumn<QString>("attributes");
+    QTest::addColumn<bool>("multichannel");
+    QTest::addColumn<int>("payloadType");
+
+    const QString multiOpus = QStringLiteral("a=rtpmap:112 multiopus/48000/6\r\n");
+    const QString stereoOpus = QStringLiteral("a=rtpmap:111 opus/48000/2\r\n");
+    const QString mappingFmtp = QStringLiteral(
+        "minptime=10;num_streams=4;coupled_streams=2;channel_mapping=0,4,1,2,3,5");
+
+    QTest::newRow("valid-multiopus-pt112")
+        << QStringLiteral("112 111")
+        << multiOpus + "a=fmtp:112 " + mappingFmtp + "\r\n" + stereoOpus
+        << true << 112;
+    // The fmtp whitespace the parser has to join before it can match the mapping.
+    QTest::newRow("fmtp-parameters-space-separated")
+        << QStringLiteral("112 111")
+        << multiOpus +
+               QStringLiteral("a=fmtp:112 minptime=10; num_streams=4; coupled_streams=2; "
+                              "channel_mapping=0,4,1,2,3,5\r\n") +
+               stereoOpus
+        << true << 112;
+    // VDO.Ninja stereo=4 rewrites ordinary Opus at PT 111 into multiopus.
+    QTest::newRow("vdo-ninja-rewrite-onto-pt111")
+        << QStringLiteral("111")
+        << QStringLiteral("a=rtpmap:111 multiopus/48000/6\r\n") + "a=fmtp:111 " + mappingFmtp + "\r\n"
+        << true << 111;
+    QTest::newRow("missing-channel-mapping")
+        << QStringLiteral("112 111")
+        << multiOpus +
+               QStringLiteral("a=fmtp:112 minptime=10;num_streams=4;coupled_streams=2\r\n") +
+               stereoOpus
+        << false << 111;
+    QTest::newRow("channel-mapping-order-changed")
+        << QStringLiteral("112 111")
+        << multiOpus +
+               QStringLiteral("a=fmtp:112 "
+                              "minptime=10;num_streams=4;coupled_streams=2;"
+                              "channel_mapping=0,1,2,3,4,5\r\n") +
+               stereoOpus
+        << false << 111;
+    QTest::newRow("missing-num-streams")
+        << QStringLiteral("112 111")
+        << multiOpus +
+               QStringLiteral("a=fmtp:112 "
+                              "minptime=10;coupled_streams=2;channel_mapping=0,4,1,2,3,5\r\n") +
+               stereoOpus
+        << false << 111;
+    QTest::newRow("num-streams-3")
+        << QStringLiteral("112 111")
+        << multiOpus +
+               QStringLiteral("a=fmtp:112 "
+                              "minptime=10;num_streams=3;coupled_streams=2;"
+                              "channel_mapping=0,4,1,2,3,5\r\n") +
+               stereoOpus
+        << false << 111;
+    // No fmtp at all: the mapping matches, the stream counts do not.
+    QTest::newRow("no-fmtp-line")
+        << QStringLiteral("112 111") << multiOpus + stereoOpus
+        << false << 111;
+}
+
+void TestWebRtcClient::testMultiOpusAnswerSelectsSixChannelAudio() {
+    QFETCH(QString, formats);
+    QFETCH(QString, attributes);
+    QFETCH(bool, multichannel);
+    QFETCH(int, payloadType);
+
+    using namespace versus::webrtc;
+    WebRtcClient client;
+    PeerConfig config;
+    config.enableDataChannel = false;
+    config.iceMode = IceMode::HostOnly;
+    config.initialAudio = true;
+    config.audioChannels = 6;
+    QVERIFY(client.initialize(config));
+    QVERIFY2(client.hasConfiguredAudioTrack(),
+             "A six-channel transport has no audio track to negotiate");
+
+    // The offer half of the same negotiation: PT 112 and the exact mapping the
+    // answer has to echo back.
+    const auto offer = QString::fromStdString(client.createOffer());
+    QVERIFY2(offer.contains(QStringLiteral("a=rtpmap:112 multiopus/48000/6")),
+             qPrintable(offer));
+    QVERIFY2(offer.contains(QStringLiteral("minptime=10;num_streams=4;coupled_streams=2;channel_mapping=0,4,1,2,3,5")),
+             qPrintable(offer));
+
+    // The answer half: drive the parser setRemoteDescription runs, then read the
+    // decision it wrote into the transport.
+    WebRtcClientTestAccess::configureAudioFromDescription(
+        client, answerAudioSection(formats.toStdString(), attributes.toStdString()));
+    const auto negotiated = WebRtcClientTestAccess::audioNegotiation(client);
+
+    QVERIFY2(negotiated.negotiated,
+             qPrintable(QStringLiteral("No audio negotiated from [%1]").arg(attributes)));
+    QVERIFY2(negotiated.multichannel == multichannel,
+             qPrintable(QStringLiteral("multiopus selected=%1 expected=%2 from [%3]")
+                            .arg(negotiated.multichannel ? QStringLiteral("true")
+                                                         : QStringLiteral("false"))
+                            .arg(multichannel ? QStringLiteral("true") : QStringLiteral("false"))
+                            .arg(attributes)));
+    QCOMPARE(negotiated.payloadType, payloadType);
+
+    client.shutdown();
 }
 
 void TestWebRtcClient::testSenderReportClockIgnoresEncoderDelay() {

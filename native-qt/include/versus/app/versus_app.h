@@ -1067,6 +1067,12 @@ class VersusApp {
     // per-frame allocation packing must not make. The packer resizes `data` only
     // when the packed dimensions change.
     versus::video::CapturedFrame packedFrame_;
+    // The capture-owned texture the last zero-copy Window/Camera hand-off gave the
+    // encoder. It is held only until the encoder confirms that sample has been
+    // released, because the capture pool's shared_ptr use_count() cannot see the
+    // COM reference Media Foundation takes: without this pin the pool can rewrite
+    // a slot the transform is still reading.
+    std::shared_ptr<ID3D11Texture2D> handedSourceTexture_;
     // Whether the packed stream's sender emits associated (premultiplied)
     // colour. One state for the whole class because it is decided once, from the
     // first frame that can be classified, and then cached for the stream's
