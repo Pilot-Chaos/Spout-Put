@@ -3997,6 +3997,8 @@ void VersusApp::setupSignalingCallbacks() {
         // pick an H.264 level that cannot carry the macroblock count of a
         // doubled frame.
         peerConfig.videoWidth = std::max(1, packedFrameWidth(videoState.config, videoState.hqWidth));
+        peerConfig.packedAlpha =
+            videoState.config.alphaPacking == video::AlphaPacking::SideBySideHorizontal;
         peerConfig.videoHeight = std::max(1, packedFrameHeight(videoState.config, videoState.hqHeight));
         peerConfig.videoFps = std::max(1, videoState.config.frameRate);
         // A peer that arrives while pacing is on must inherit it: its client is

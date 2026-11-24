@@ -134,14 +134,44 @@ std::size_t sendPacerCountInChain(const std::shared_ptr<rtc::Track> &track) {
     return count;
 }
 
-std::string selectH264ProfileLevelId(int width, int height, int fps) {
+std::string selectH264ProfileLevelId(int width, int height, int fps, bool packedAlpha) {
     const int safeWidth = std::max(1, width);
     const int safeHeight = std::max(1, height);
     const int safeFps = std::max(1, fps);
-    const long long pixels = static_cast<long long>(safeWidth) * static_cast<long long>(safeHeight);
-    if (safeFps > 30 || pixels > (1280LL * 720LL)) return "42e02a";
-    if (pixels > (640LL * 480LL)) return "42e01f";
-    return "42e01e";
+    if (!packedAlpha) {
+        // Keep ordinary publishing's existing SDP behavior unchanged.
+        const int64_t pixels = static_cast<int64_t>(safeWidth) * static_cast<int64_t>(safeHeight);
+        if (safeFps > 30 || pixels > (1280LL * 720LL)) return "42e02a";
+        if (pixels > (640LL * 480LL)) return "42e01f";
+        return "42e01e";
+    }
+    const int64_t columns = (static_cast<int64_t>(safeWidth) + 15) / 16;
+    const int64_t rows = (static_cast<int64_t>(safeHeight) + 15) / 16;
+    // H.264 Annex A, Table A-1. Keep Level 4.2 (42e02a) as the floor for packed
+    // SBS streams so 720p30 SBS never drops below the legacy ceiling, and only
+    // escalate when doubled coded dimensions exceed Level 4.2 (e.g. 3840x1080).
+    static constexpr struct {
+        int64_t maxFrameMbs;
+        int64_t maxMbsPerSecond;
+        const char *profileLevelId;
+    } levels[] = {
+        {8704, 522240, "42e02a"},
+        {22080, 589824, "42e032"},
+        {36864, 983040, "42e033"},
+        {36864, 2073600, "42e034"},
+        {139264, 4177920, "42e03c"},
+        {139264, 8355840, "42e03d"},
+        {139264, 16711680, "42e03e"}
+    };
+    for (const auto &level : levels) {
+        if (columns * rows <= level.maxFrameMbs &&
+            columns * rows <= level.maxMbsPerSecond / safeFps &&
+            columns * columns <= 8 * level.maxFrameMbs &&
+            rows * rows <= 8 * level.maxFrameMbs) {
+            return level.profileLevelId;
+        }
+    }
+    return "42e03e";
 }
 
 }  // namespace
@@ -188,6 +218,7 @@ struct WebRtcClient::Impl : std::enable_shared_from_this<WebRtcClient::Impl> {
         bool hasAudioSection = false;
         bool hasAlphaSection = false;
         int videoWidth = 1920;
+        bool packedAlpha = false;
         int videoHeight = 1080;
         int videoFps = 60;
 
@@ -363,6 +394,7 @@ struct WebRtcClient::Impl : std::enable_shared_from_this<WebRtcClient::Impl> {
     bool audioSectionNegotiated = false;
     bool alphaSectionNegotiated = false;
     int configuredVideoWidth = 1920;
+    bool configuredPackedAlpha = false;
     int configuredVideoHeight = 1080;
     int configuredVideoFps = 60;
     int configuredAudioChannels = 2;
@@ -809,7 +841,7 @@ struct WebRtcClient::Impl : std::enable_shared_from_this<WebRtcClient::Impl> {
             case PeerConfig::VideoCodec::H264:
             default: {
                 const std::string levelId = selectH264ProfileLevelId(
-                    target->videoWidth, target->videoHeight, target->videoFps);
+                    target->videoWidth, target->videoHeight, target->videoFps, target->packedAlpha);
                 video.addH264Codec(kVideoPayloadType,
                     "profile-level-id=" + levelId + ";packetization-mode=1;level-asymmetry-allowed=1");
                 break;
@@ -1137,6 +1169,7 @@ struct WebRtcClient::Impl : std::enable_shared_from_this<WebRtcClient::Impl> {
         target->videoCodec = configuredVideoCodec;
         target->dataChannelEnabled = enableDataChannel;
         target->videoWidth = configuredVideoWidth;
+        target->packedAlpha = configuredPackedAlpha;
         target->videoHeight = configuredVideoHeight;
         target->videoFps = configuredVideoFps;
 
@@ -1234,6 +1267,7 @@ bool WebRtcClient::initialize(const PeerConfig &config) {
         impl_->audioSectionNegotiated = false;
         impl_->alphaSectionNegotiated = false;
         impl_->configuredVideoWidth = std::max(1, config.videoWidth);
+        impl_->configuredPackedAlpha = config.packedAlpha;
         impl_->configuredVideoHeight = std::max(1, config.videoHeight);
         impl_->configuredVideoFps = std::max(1, config.videoFps);
         impl_->configuredAudioChannels = config.audioChannels == 6 ? 6 : config.audioChannels == 1 ? 1 : 2;

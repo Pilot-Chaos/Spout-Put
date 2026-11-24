@@ -57,6 +57,10 @@ struct PeerConfig {
     bool initialAlpha = false;
     // Keep an inactive alpha m-line before data until the receiver opts in.
     bool reserveAlphaTrack = false;
+    // True when the video frame carries horizontal side-by-side alpha (2W x H),
+    // so H.264 SDP level selection escalates past Level 4.2 when the doubled
+    // coded width requires Annex-A Level 5.0+ (while keeping 4.2 as a floor).
+    bool packedAlpha = false;
     int videoWidth = 1920;
     int videoHeight = 1080;
     int videoFps = 60;
