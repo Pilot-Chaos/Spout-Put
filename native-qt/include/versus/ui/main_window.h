@@ -197,6 +197,7 @@ class MainWindow : public QMainWindow {
     QCheckBox *alphaWorkflowCheck_ = nullptr;
     QComboBox *alphaPackingSelect_ = nullptr;
     QCheckBox *packedBitrateAutoScaleCheck_ = nullptr;
+    QCheckBox *packedAlphaShoulderClampCheck_ = nullptr;
     QCheckBox *sendPacingCheck_ = nullptr;
     // The latency bound, in milliseconds, for the queue the pacing toggle above
     // controls: the operator's trade of added delay for smoothness.

@@ -1107,6 +1107,14 @@ void MainWindow::loadPersistedSettings() {
         packedBitrateAutoScaleCheck_->setChecked(
             settings.value("video/packedBitrateAutoScale", false).toBool());
     }
+    if (packedAlphaShoulderClampCheck_) {
+        const bool clampEnabled =
+            settings.value("video/packedAlphaShoulderClamp", false).toBool();
+        packedAlphaShoulderClampCheck_->setChecked(clampEnabled);
+        if (core_) {
+            core_->setPackedAlphaShoulderClampEnabled(clampEnabled);
+        }
+    }
     sendPacingPreference_ = settings.value("video/sendPacing", false).toBool();
     sendPacingQueueMsPreference_ = settings
         .value("video/sendPacingQueueMs",
@@ -1200,6 +1208,7 @@ void MainWindow::savePersistedSettings() {
     settings.setValue("video/alphaBackgroundMode", alphaBackgroundModeSelect_ ? alphaBackgroundModeSelect_->currentData().toString() : QString("none"));
     settings.setValue("video/alphaPacking", alphaPackingSelect_ ? alphaPackingSelect_->currentData().toString() : QString("none"));
     settings.setValue("video/packedBitrateAutoScale", packedBitrateAutoScaleCheck_ ? packedBitrateAutoScaleCheck_->isChecked() : false);
+    settings.setValue("video/packedAlphaShoulderClamp", packedAlphaShoulderClampCheck_ ? packedAlphaShoulderClampCheck_->isChecked() : false);
     // The stored intent, not the checkbox: on a codec that cannot pace the
     // checkbox reads off, and writing that would silently discard the choice.
     settings.setValue("video/sendPacing", sendPacingPreference_);
@@ -1428,6 +1437,15 @@ void MainWindow::connectPersistedSettingSignals() {
     }
     if (packedBitrateAutoScaleCheck_) {
         connect(packedBitrateAutoScaleCheck_, &QCheckBox::toggled, this, saveNow);
+    }
+    if (packedAlphaShoulderClampCheck_) {
+        connect(packedAlphaShoulderClampCheck_, &QCheckBox::toggled, this,
+                [this, saveNow](bool checked) {
+                    if (core_) {
+                        core_->setPackedAlphaShoulderClampEnabled(checked);
+                    }
+                    saveNow();
+                });
     }
     if (sendPacingCheck_) {
         connect(sendPacingCheck_, &QCheckBox::toggled, this, [this, saveNow](bool checked) {
@@ -2179,6 +2197,18 @@ void MainWindow::setupUI() {
     packedBitrateAutoScaleCheck_->setEnabled(false);
     packedBitrateAutoScaleCheck_->setToolTip(packedBitrateAutoScaleTooltip());
     encodingForm_->addRow("Packed Bitrate", packedBitrateAutoScaleCheck_);
+
+    packedAlphaShoulderClampCheck_ = new QCheckBox(
+        "Repair translucent-over-opaque mask dimming (Warudo/Unity)", this);
+    packedAlphaShoulderClampCheck_->setObjectName("packedAlphaShoulderClampCheck");
+    packedAlphaShoulderClampCheck_->setChecked(false);
+    packedAlphaShoulderClampCheck_->setEnabled(false);
+    packedAlphaShoulderClampCheck_->setToolTip(
+        "Remaps packed alpha mask values [0, 188] -> [0, 255] (clamping >= 74% to fully opaque) "
+        "to counteract destination-alpha erosion caused by single-equation Blend SrcAlpha "
+        "OneMinusSrcAlpha particle shaders in Warudo/Unity when translucent effects pass in front "
+        "of an opaque avatar. Keeps fully transparent pixels at 0 and takes effect live.");
+    encodingForm_->addRow("Mask Shoulder", packedAlphaShoulderClampCheck_);
 
 
     alphaBackgroundModeSelect_ = new QComboBox(this);
@@ -4012,6 +4042,12 @@ void MainWindow::syncCodecUiState() {
     }
     if (packedBitrateAutoScaleCheck_) {
         packedBitrateAutoScaleCheck_->setEnabled(configControlsEnabled_ && packingSelected);
+    }
+    if (packedAlphaShoulderClampCheck_) {
+        // Deliberately exempt from configControlsEnabled_: it only updates a
+        // constant-buffer integer in GpuAlphaPacker, so operators can A/B test
+        // it live while streaming in packed mode.
+        packedAlphaShoulderClampCheck_->setEnabled(packingSelected);
     }
     if (sendPacingCheck_) {
         // The codec rule comes from the pacing layer, not from a second copy here:

@@ -189,6 +189,25 @@ inline bool declarePackedFrameGeometry(CapturedFrame &frame,
 
 namespace nv12_kernel_detail {
 
+// Default alpha ceiling for the optional packed-mask shoulder clamp.
+// Single-equation `Blend SrcAlpha OneMinusSrcAlpha` in Unity/Warudo particle
+// shaders computes A_out = a^2 + (1 - a) * 1.0 over opaque geometry, which has
+// a mathematical minimum of 0.75 (191/255) at a = 0.5. Remapping [0, 188] ->
+// [0, 255] restores full opacity across the entire [191, 255] eroded range
+// (with 3 codes of 8-bit rounding margin) while keeping A == 0 strictly zero
+// and scaling lower semi-transparent values monotonically with no hard jump.
+inline constexpr int kDefaultMaskOpaqueCeiling = 188;
+
+inline int remapMaskAlpha(int alpha, int opaqueCeiling) {
+    if (opaqueCeiling <= 0 || opaqueCeiling >= 255 || alpha <= 0) {
+        return alpha;
+    }
+    if (alpha >= opaqueCeiling) {
+        return 255;
+    }
+    return (alpha * 255 + opaqueCeiling / 2) / opaqueCeiling;
+}
+
 // The packed BGRA colour quad the packer would have written for one source
 // pixel. The mask half is not this function's business: all three of its
 // channels ARE the source alpha, so `fuseToPackedNv12` writes it directly.
@@ -266,7 +285,8 @@ inline bool fuseToPackedNv12(const uint8_t *bgra,
                              int height,
                              std::size_t srcStride,
                              AlphaAssociation association,
-                             std::vector<uint8_t> &nv12Out) {
+                             std::vector<uint8_t> &nv12Out,
+                             int maskOpaqueCeiling = 255) {
     if (!detail::isReadableBgraBuffer(bgra, srcSize, width, height, srcStride)) {
         return false;
     }
@@ -328,7 +348,8 @@ inline bool fuseToPackedNv12(const uint8_t *bgra,
             // The mask is neutral in chroma on purpose, which is what lets it
             // survive 4:2:0 subsampling, and its luma is a function of the alpha
             // alone because all three channels carry that alpha.
-            const uint8_t alpha = source[3];
+            const uint8_t alpha = static_cast<uint8_t>(
+                nv12_kernel_detail::remapMaskAlpha(static_cast<int>(source[3]), maskOpaqueCeiling));
             mask[0] = alpha;
             mask[1] = alpha;
             mask[2] = alpha;

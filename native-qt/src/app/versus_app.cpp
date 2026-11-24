@@ -2457,6 +2457,16 @@ int VersusApp::sendPacingMaxQueueMs() const {
     return sendPacingMaxQueueMs_.load(std::memory_order_relaxed);
 }
 
+void VersusApp::setPackedAlphaShoulderClampEnabled(bool enabled) {
+    packedAlphaShoulderClampEnabled_.store(enabled, std::memory_order_relaxed);
+    gpuPacker_.setMaskOpaqueCeiling(
+        enabled ? video::nv12_kernel_detail::kDefaultMaskOpaqueCeiling : 255);
+}
+
+bool VersusApp::packedAlphaShoulderClampEnabled() const {
+    return packedAlphaShoulderClampEnabled_.load(std::memory_order_relaxed);
+}
+
 std::string VersusApp::buildDiagnosticsJson() const {
     nlohmann::json root;
     root["schema"] = "game-capture-diagnostics-v1";
@@ -2607,6 +2617,7 @@ std::string VersusApp::buildDiagnosticsJson() const {
     root["video"] = {
         {"configured_width", videoState.config.width},
         {"alpha_packing", alphaPackingName(videoState.config.alphaPacking)},
+        {"packed_alpha_shoulder_clamp", packedAlphaShoulderClampEnabled()},
         {"encode_width", video::packedWidth(videoState.config.width, videoState.config.alphaPacking)},
         // Whether the packed stream's sender colour is premultiplied, cached for
         // the stream. null until the first packed frame has been classified.
@@ -7026,6 +7037,9 @@ bool VersusApp::packAlphaFrameForHq(const video::CapturedFrame &frame) {
         if (gpuPacker_.available()) {
             packed = gpuPacker_.packToNv12(scaled, association, packedFrame_.data);
         }
+        const int maskCeiling = packedAlphaShoulderClampEnabled()
+            ? video::nv12_kernel_detail::kDefaultMaskOpaqueCeiling
+            : 255;
         if (!packed) {
             packed = video::fuseToPackedNv12(scaled.data.data(),
                                              scaled.data.size(),
@@ -7033,7 +7047,8 @@ bool VersusApp::packAlphaFrameForHq(const video::CapturedFrame &frame) {
                                              outputBaseHeight,
                                              static_cast<std::size_t>(scaled.stride),
                                              association,
-                                             packedFrame_.data);
+                                             packedFrame_.data,
+                                             maskCeiling);
         }
         scaledBase.swap(scaled.data);
         if (!packed) {
@@ -7048,6 +7063,9 @@ bool VersusApp::packAlphaFrameForHq(const video::CapturedFrame &frame) {
         }
     }
     if (!packed && !packedToTexture) {
+        const int maskCeiling = packedAlphaShoulderClampEnabled()
+            ? video::nv12_kernel_detail::kDefaultMaskOpaqueCeiling
+            : 255;
         packed = video::fuseToPackedNv12(
             frame.data.data(),
             frame.data.size(),
@@ -7055,7 +7073,8 @@ bool VersusApp::packAlphaFrameForHq(const video::CapturedFrame &frame) {
             frame.height,
             static_cast<std::size_t>(frame.stride),
             association,
-            packedFrame_.data);
+            packedFrame_.data,
+            maskCeiling);
     }
     if (!packed && !packedToTexture) {
         spdlog::error(

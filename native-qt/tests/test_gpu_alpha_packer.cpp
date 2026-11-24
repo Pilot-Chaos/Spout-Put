@@ -247,6 +247,7 @@ class TestGpuAlphaPacker : public QObject {
     void testOpaqueBgraToNv12MatchesOracleByteForByte();
     void testScaleNv12IdentityAndAspectFit();
     void testOpaqueTextureHandoffAlternatesPool();
+    void testMaskOpaqueCeilingMatchesCpuKernelByteForByte();
 };
 
 void TestGpuAlphaPacker::testUnavailablePackerReturnsFalse() {
@@ -1651,6 +1652,65 @@ void TestGpuAlphaPacker::testOpaqueTextureHandoffAlternatesPool() {
     QVERIFY(second != nullptr);
     QVERIFY2(first != second,
              "consecutive opaque zero-copy hand-offs reused the same pooled NV12 surface");
+}
+
+void TestGpuAlphaPacker::testMaskOpaqueCeilingMatchesCpuKernelByteForByte() {
+    GpuAlphaPacker p;
+    if (!p.available()) {
+        QSKIP("no D3D11 device on this host");
+    }
+
+    constexpr int kW = 64;
+    constexpr int kH = 36;
+    constexpr int kCeiling = versus::video::nv12_kernel_detail::kDefaultMaskOpaqueCeiling;
+    // Build a pattern with explicit alpha values spanning 0, 128, 188, 191 (Warudo
+    // SrcAlpha OneMinusSrcAlpha floor over opaque avatar), and 255.
+    std::vector<uint8_t> bgra = makeAlphaTestPattern(kW, kH);
+    for (int x = 0; x < kW; ++x) {
+        bgra[static_cast<std::size_t>(x) * 4u + 3u] = 0;
+        bgra[(static_cast<std::size_t>(kW) + x) * 4u + 3u] = 128;
+        bgra[(static_cast<std::size_t>(2 * kW) + x) * 4u + 3u] = static_cast<uint8_t>(kCeiling);
+        bgra[(static_cast<std::size_t>(3 * kW) + x) * 4u + 3u] = 191;
+        bgra[(static_cast<std::size_t>(4 * kW) + x) * 4u + 3u] = 255;
+    }
+
+    p.setMaskOpaqueCeiling(kCeiling);
+    QCOMPARE(p.maskOpaqueCeiling(), kCeiling);
+
+    std::vector<uint8_t> fromCpu;
+    QVERIFY(versus::video::fuseToPackedNv12(
+        bgra.data(), bgra.size(), kW, kH, static_cast<std::size_t>(kW) * 4u,
+        AlphaAssociation::Straight, fromCpu, kCeiling));
+
+    std::vector<uint8_t> fromGpu;
+    QVERIFY(p.packToNv12(frameOf(bgra, kW, kH, kW * 4), AlphaAssociation::Straight, fromGpu));
+    QCOMPARE(fromGpu.size(), fromCpu.size());
+    QVERIFY2(fromGpu == fromCpu,
+             "GPU mask shoulder clamp diverged from CPU fuseToPackedNv12");
+
+    // Verify key mask luma codes on the right half: A=0 -> 16, A=188 -> 235, A=191 -> 235.
+    const std::size_t packedW = static_cast<std::size_t>(kW) * 2u;
+    QCOMPARE(fromGpu[0u * packedW + kW], static_cast<uint8_t>(16));
+    QCOMPARE(fromGpu[2u * packedW + kW], static_cast<uint8_t>(235));
+    QCOMPARE(fromGpu[3u * packedW + kW], static_cast<uint8_t>(235));
+    QCOMPARE(fromGpu[4u * packedW + kW], static_cast<uint8_t>(235));
+
+    // Zero-copy surface must match byte for byte too.
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> tex = makeSourceTexture(
+        p.device(), DXGI_FORMAT_B8G8R8A8_UNORM, bgra, kW, kH);
+    QVERIFY(tex);
+    QVERIFY(p.packToPackedTexture(tex.Get(), kW, kH, 0, 0, AlphaAssociation::Straight));
+    QCOMPARE(p.mapResourceForVerification(), fromCpu);
+
+    // Resetting ceiling to 255 restores exact 1:1 passthrough.
+    p.setMaskOpaqueCeiling(255);
+    std::vector<uint8_t> defaultCpu;
+    std::vector<uint8_t> defaultGpu;
+    QVERIFY(versus::video::fuseToPackedNv12(
+        bgra.data(), bgra.size(), kW, kH, static_cast<std::size_t>(kW) * 4u,
+        AlphaAssociation::Straight, defaultCpu));
+    QVERIFY(p.packToNv12(frameOf(bgra, kW, kH, kW * 4), AlphaAssociation::Straight, defaultGpu));
+    QVERIFY2(defaultGpu == defaultCpu, "resetting maskOpaqueCeiling to 255 did not restore identity");
 }
 
 QTEST_MAIN(TestGpuAlphaPacker)

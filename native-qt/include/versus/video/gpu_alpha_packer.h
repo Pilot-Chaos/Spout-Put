@@ -19,6 +19,7 @@
 // defect: the encoded bitrate depends on these exact bytes.
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
@@ -199,6 +200,17 @@ class GpuAlphaPacker {
                          int dstWidth,
                          int dstHeight,
                          std::vector<uint8_t> &nv12Out);
+
+    // Optional packed-mask shoulder clamp ceiling in [1, 254]. Values <= 0 or
+    // >= 255 disable the remap (exact 1:1 alpha passthrough, the default).
+    // Thread-safe: takes effect on the next packed dispatch with no pipeline
+    // rebuild.
+    void setMaskOpaqueCeiling(int ceiling) {
+        maskOpaqueCeiling_.store(ceiling, std::memory_order_relaxed);
+    }
+    int maskOpaqueCeiling() const {
+        return maskOpaqueCeiling_.load(std::memory_order_relaxed);
+    }
 
     // Enables D3D11 multithread protection on `device()` once. Required when
     // WinRT WGC or Media Foundation's IMFDXGIDeviceManager shares this device
@@ -544,6 +556,7 @@ class GpuAlphaPacker {
     int cFitY_ = 0;
     int cFitW_ = 0;
     int cFitH_ = 0;
+    std::atomic<int> maskOpaqueCeiling_{255};
     bool multithreadProtected_ = false;
     // The OUTPUT base geometry, which equals the source geometry on every
     // identity path and differs only when the letterbox scale is in use.

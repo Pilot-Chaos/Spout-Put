@@ -275,6 +275,13 @@ class VersusApp {
     // live pacers are running at; the diagnostics report the effective figure.
     int sendPacingMaxQueueMs() const;
 
+    // Optional packed-mask shoulder clamp (remaps [0, 188] -> [0, 255] on the
+    // SBS alpha mask half to counteract Unity/Warudo SrcAlpha OneMinusSrcAlpha
+    // destination-alpha erosion when translucent particles pass in front of
+    // opaque geometry). Takes effect live on the next packed frame.
+    void setPackedAlphaShoulderClampEnabled(bool enabled);
+    bool packedAlphaShoulderClampEnabled() const;
+
     void setVideoConfig(const versus::video::EncoderConfig &config);
     void setAudioSourceMode(AudioSourceMode mode);
     void setIncludeMicrophone(bool enabled);
@@ -691,6 +698,7 @@ class VersusApp {
     // The requested send-pacing state. Stored before it is pushed anywhere so a
     // peer created later inherits it from its PeerConfig rather than from a walk.
     std::atomic<bool> sendPacingEnabled_{false};
+    std::atomic<bool> packedAlphaShoulderClampEnabled_{false};
     // The queue's latency bound in milliseconds. Stored beside the toggle it
     // belongs to, so a peer created later inherits both together.
     std::atomic<int> sendPacingMaxQueueMs_{

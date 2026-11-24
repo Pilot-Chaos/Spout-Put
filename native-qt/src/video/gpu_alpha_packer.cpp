@@ -74,7 +74,7 @@ cbuffer PackConstants : register(b0) {
     int cFitY;
     int cFitW;
     int cFitH;
-    int pad0;
+    int maskOpaqueCeiling;
     int pad1;
     int pad2;
 };
@@ -214,6 +214,18 @@ int3 packedColourOf(int column, int row) {
 #endif
 }
 
+#ifndef OPAQUE_UNPACKED
+int remapMaskAlpha(int alpha) {
+    if (maskOpaqueCeiling <= 0 || maskOpaqueCeiling >= 255 || alpha <= 0) {
+        return alpha;
+    }
+    if (alpha >= maskOpaqueCeiling) {
+        return 255;
+    }
+    return (alpha * 255 + maskOpaqueCeiling / 2) / maskOpaqueCeiling;
+}
+#endif
+
 [numthreads(16, 8, 1)]
 void PackNv12(uint3 id : SV_DispatchThreadID) {
     const int x = (int)id.x;
@@ -249,7 +261,7 @@ void PackNv12(uint3 id : SV_DispatchThreadID) {
         } else {
             // The mask half is R = G = B = alpha, so its luma is a function of
             // the alpha alone.
-            const int alpha = (int)sourcePixel(x - baseWidth, y).w;
+            const int alpha = remapMaskAlpha((int)sourcePixel(x - baseWidth, y).w);
             const int luma = ((66 * alpha + 129 * alpha + 25 * alpha + 128) >> 8) + 16;
             lumaPlane[int2(x, y)] = (uint)clamp(luma, 0, 255);
         }
@@ -310,7 +322,7 @@ void PackNv12(uint3 id : SV_DispatchThreadID) {
                 triple[i] = packedColourOf(column, row);
             } else {
                 // The mask half's colour is R = G = B = alpha on all four.
-                const int sampleAlpha = (int)sourcePixel(column - baseWidth, row).w;
+                const int sampleAlpha = remapMaskAlpha((int)sourcePixel(column - baseWidth, row).w);
                 triple[i] = int3(sampleAlpha, sampleAlpha, sampleAlpha);
             }
         }
@@ -348,7 +360,7 @@ cbuffer PackConstants : register(b0) {
     int cFitY;
     int cFitW;
     int cFitH;
-    int pad0;
+    int maskOpaqueCeiling;
     int pad1;
     int pad2;
 };
@@ -441,7 +453,7 @@ struct PackConstants {
     int cFitY;
     int cFitW;
     int cFitH;
-    int pad0;
+    int maskOpaqueCeiling;
     int pad1;
     int pad2;
 };
@@ -1136,6 +1148,7 @@ void GpuAlphaPacker::dispatchPacking(AlphaAssociation association,
     pack.cFitY = cFitY_;
     pack.cFitW = cFitW_;
     pack.cFitH = cFitH_;
+    pack.maskOpaqueCeiling = maskOpaqueCeiling_.load(std::memory_order_relaxed);
     std::memcpy(mapped.pData, &pack, sizeof(pack));
     context_->Unmap(constants_.Get(), 0);
 
