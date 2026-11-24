@@ -84,6 +84,7 @@ struct StreamMetrics {
     // two cases apart.
     std::optional<int> roundTripTimeMs;
     uint64_t audioPacketsSent = 0;
+    uint64_t audioBytesSent = 0;
     uint64_t videoEncodeFailures = 0;
     uint64_t videoEncodeTimeouts = 0;
     uint64_t videoEncodeHardFailures = 0;
@@ -1004,6 +1005,7 @@ class VersusApp {
     int softwareExternalEncodeFailCount_ = 0;
     int64_t softwareExternalFailWindowStartMs_ = 0;
     std::atomic<bool> lqEncoderInitialized_{false};
+    int64_t lastLqFrameSlot_ = std::numeric_limits<int64_t>::min(); // videoSendMutex_
     struct RoomQualityState {
         uint64_t generation = 0;
         std::string activeRoom;
@@ -1072,6 +1074,7 @@ class VersusApp {
     versus::audio::AudioResamplerState additionalAudioResampler_;
     versus::audio::WindowAudioCaptureCore microphoneAudioCapture_;
     versus::audio::OpusEncoder opusEncoder_;
+    versus::audio::OpusEncoder stereoFallbackEncoder_;
     versus::audio::PcmEncoder pcmEncoder_;
     versus::signaling::VdoSignaling signaling_;
 };

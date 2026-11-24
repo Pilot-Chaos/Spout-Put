@@ -927,6 +927,7 @@ bool VersusApp::startCapture(VideoSourceMode mode, const std::string &sourceId) 
             std::memory_order_relaxed);
         packedGeometryLogged_.store(false, std::memory_order_relaxed);
         lqEncoderInitialized_.store(false, std::memory_order_relaxed);
+        lastLqFrameSlot_ = std::numeric_limits<int64_t>::min();
         publishVideoStateSnapshotLocked();
     }
     {
@@ -967,7 +968,12 @@ bool VersusApp::startCapture(VideoSourceMode mode, const std::string &sourceId) 
                 captureConfig.frameRate > 0 ? captureConfig.frameRate : 60,
                 captureConfig.enableAlpha ||
                     captureConfig.alphaBackgroundMode != video::AlphaBackgroundMode::None)) {
+            std::lock_guard<std::mutex> errorLock(captureErrorMutex_);
+            lastCaptureError_ = windowCapture_.lastError();
             return false;
+        }
+        if (windowCapture_.usingCompatibilityCapture()) {
+            emitRuntimeEvent("Using compatibility window capture (up to 30 FPS). If the video is blank, try a different video renderer in the player.", false);
         }
         auto windows = windowCapture_.getWindows();
         for (const auto &info : windows) {
@@ -1235,12 +1241,21 @@ bool VersusApp::startCapture(VideoSourceMode mode, const std::string &sourceId) 
         audio::AudioEncoderConfig audioConfig;
         audioConfig.bitrate = configuredAudioBitrateKbps_.load(std::memory_order_relaxed);
         audioConfig.outputChannels = audioOutputChannels_.load(std::memory_order_relaxed);
+        audioConfig.channels = audioConfig.outputChannels == 6 ? 6 : 2;
         // Keep both RED copies below the MTU even at the highest Opus bitrate.
         audioConfig.packetDurationMs = audioRed_.load(std::memory_order_relaxed) ? 5 : 10;
-        pcmEncoder_.reset(audioConfig.outputChannels);
+        pcmEncoder_.reset(audioConfig.outputChannels == 1 ? 1 : 2);
         if (!opusEncoder_.initialize(audioConfig)) {
             spdlog::error("[App] Failed to initialize audio encoder");
             return false;
+        }
+        if (audioConfig.channels == 6) {
+            auto fallbackConfig = audioConfig;
+            fallbackConfig.channels = fallbackConfig.outputChannels = 2;
+            if (!stereoFallbackEncoder_.initialize(fallbackConfig)) {
+                opusEncoder_.shutdown();
+                return false;
+            }
         }
         audioEncoderBitrateKbps_.store(audioConfig.bitrate, std::memory_order_relaxed);
         capturing_ = true;
@@ -1295,6 +1310,7 @@ void VersusApp::stopCapture() {
     {
         std::lock_guard<std::mutex> encodeLock(audioEncodeMutex_);
         opusEncoder_.shutdown();
+        stereoFallbackEncoder_.shutdown();
         capturing_ = false;
         audioEncoderBitrateKbps_.store(
             configuredAudioBitrateKbps_.load(std::memory_order_relaxed), std::memory_order_relaxed);
@@ -1412,14 +1428,15 @@ void VersusApp::setAudioMixConfig(float primaryGain, float additionalGain, bool 
 
 bool VersusApp::setAudioEncodingConfig(int bitrateKbps, int channels, bool pcm, bool red) {
     std::lock_guard<std::mutex> encodeLock(audioEncodeMutex_);
-    if (capturing_ || bitrateKbps < 6 || bitrateKbps > 510 || (channels != 1 && channels != 2)) {
+    if (capturing_ || bitrateKbps < 6 || bitrateKbps > 510 ||
+        (channels != 1 && channels != 2 && channels != 6) || (channels == 6 && pcm)) {
         return false;
     }
     configuredAudioBitrateKbps_.store(bitrateKbps, std::memory_order_relaxed);
     audioEncoderBitrateKbps_.store(bitrateKbps, std::memory_order_relaxed);
     audioOutputChannels_.store(channels, std::memory_order_relaxed);
     pcmAudio_.store(pcm, std::memory_order_relaxed);
-    audioRed_.store(red && !pcm, std::memory_order_relaxed);
+    audioRed_.store(red && !pcm && channels != 6, std::memory_order_relaxed);
     return true;
 }
 
@@ -1665,7 +1682,14 @@ void VersusApp::stopLive() {
     pendingGlobalKeyframe_.store(false);
     stopSignalingRecoveryThread();
     stopVideoMaintenanceThread();
-    if (external) external->stop();
+    if (external) {
+        external->stop();
+        if (!external->usesPcmInput()) {
+            const auto status = external->status();
+            audioBytesSent_.store(status.audioBytes, std::memory_order_relaxed);
+            audioPacketsSent_.store(status.audioPackets, std::memory_order_relaxed);
+        }
+    }
     if (wasLive && !external) {
         std::lock_guard<std::mutex> lock(signalingOpsMutex_);
         signaling_.unpublish();
@@ -1685,7 +1709,8 @@ std::string VersusApp::getShareLink() const {
         // the publisher remains responsible for the actual selected bitrate.
         url += audioOutputChannels_.load(std::memory_order_relaxed) == 1
             ? "&stereo=0&ab=510"
-            : "&stereo=1&ab=510";
+            : audioOutputChannels_.load(std::memory_order_relaxed) == 6
+                ? "&stereo=4&ab=510" : "&stereo=1&ab=510";
         if (pcmAudio_.load(std::memory_order_relaxed)) url += "&audiocodec=pcm";
         else if (audioRed_.load(std::memory_order_relaxed)) url += "&audiocodec=red";
     }
@@ -1802,7 +1827,16 @@ StreamMetrics VersusApp::buildStreamMetricsSnapshot(
     const int64_t startedMs = metricsStartMs_.load(std::memory_order_relaxed);
     const int64_t elapsedMs = startedMs > 0 ? std::max<int64_t>(1, nowMs - startedMs) : 1;
     const uint64_t videoBytes = videoBytesSent_.load(std::memory_order_relaxed);
-    const uint64_t audioBytes = audioBytesSent_.load(std::memory_order_relaxed);
+    uint64_t audioBytes = audioBytesSent_.load(std::memory_order_relaxed);
+    uint64_t audioPackets = audioPacketsSent_.load(std::memory_order_relaxed);
+    const auto external = externalOutput_.load();
+    const auto outputStatus = external ? external->status() : output::Status{};
+    if (external && !external->usesPcmInput()) {
+        // WHIP can queue both multiopus and stereo fallback; only the worker
+        // knows which packets were negotiated and actually sent.
+        audioBytes = outputStatus.audioBytes;
+        audioPackets = outputStatus.audioPackets;
+    }
     const uint64_t videoFrames = videoFramesSent_.load(std::memory_order_relaxed);
     // Both discard mechanisms are frame loss as the operator experiences it, so
     // the reported total and rate carry their sum; the expiry share is reported
@@ -1911,8 +1945,8 @@ StreamMetrics VersusApp::buildStreamMetricsSnapshot(
     metrics.lqPeerCount = counts.lq;
     metrics.activeVideoPeers = counts.activeVideo;
     metrics.activeAudioPeers = counts.activeAudio;
-    if (auto external = externalOutput_.load()) {
-        const bool connected = external->status().state == output::State::Live;
+    if (external) {
+        const bool connected = outputStatus.state == output::State::Live;
         metrics.peerCount = metrics.hqPeerCount = metrics.activeVideoPeers = connected ? 1 : 0;
         metrics.activeAudioPeers = connected && external->wantsAudio() ? 1 : 0;
     }
@@ -1921,7 +1955,8 @@ StreamMetrics VersusApp::buildStreamMetricsSnapshot(
     metrics.videoFramesDropped = droppedFrames;
     metrics.videoFramesDroppedExpiredSlot = expiredSlotDroppedFrames;
     metrics.roundTripTimeMs = worstPeerRoundTripTimeMs();
-    metrics.audioPacketsSent = audioPacketsSent_.load(std::memory_order_relaxed);
+    metrics.audioPacketsSent = audioPackets;
+    metrics.audioBytesSent = audioBytes;
     metrics.videoEncodeFailures = videoEncodeFailures_.load(std::memory_order_relaxed);
     metrics.videoEncodeTimeouts = videoEncodeTimeouts_.load(std::memory_order_relaxed);
     metrics.videoEncodeHardFailures = videoEncodeHardFailures_.load(std::memory_order_relaxed);
@@ -2634,7 +2669,7 @@ std::string VersusApp::buildDiagnosticsJson() const {
         {"active_video_peers", metrics.activeVideoPeers},
         {"active_audio_peers", metrics.activeAudioPeers},
         {"video_bytes_sent", videoBytesSent_.load(std::memory_order_relaxed)},
-        {"audio_bytes_sent", audioBytesSent_.load(std::memory_order_relaxed)},
+        {"audio_bytes_sent", metrics.audioBytesSent},
         {"video_frames_captured", metrics.videoFramesCaptured},
         {"video_frames_sent", metrics.videoFramesSent},
         {"video_frames_dropped", metrics.videoFramesDropped},
@@ -3009,10 +3044,12 @@ void VersusApp::startAudioCapture(uint32_t selectedWindowProcessId) {
         if (!capture.success) {
             return;
         }
-        if (capture.sampleRate != 48000 || capture.channels != 2) {
+        const int mixChannels = audioOutputChannels_.load() == 6 ? 6 : 2;
+        if (capture.sampleRate != 48000 || capture.channels != mixChannels) {
             const std::string message =
                 "Audio source " + source + " is " + std::to_string(capture.sampleRate) + " Hz/" +
-                std::to_string(capture.channels) + " channel(s); converting to 48 kHz for mixing and Opus encoding.";
+                std::to_string(capture.channels) + " channel(s); converting to 48 kHz/" +
+                std::to_string(mixChannels) + " channels for mixing and encoding.";
             spdlog::warn("[Audio] {}", message);
             if (capture.sampleRate > 96000 || capture.channels > 2) {
                 emitRuntimeEvent(message, false);
@@ -3116,7 +3153,11 @@ void VersusApp::startAudioCapture(uint32_t selectedWindowProcessId) {
                 }
                 return;
             }
-            result = audioCapture_.StartStreamCapture(selectedWindowProcessId, primaryCallback);
+            result = audioCapture_.StartStreamCapture(selectedWindowProcessId, primaryCallback,
+                audioOutputChannels_.load() == 6 ? 6 : 2);
+            if (result.success && audioOutputChannels_.load() == 6 && result.channels == 2) {
+                emitRuntimeEvent("Windows rejected six-channel window audio; capturing stereo instead. Surround channels from this source are unavailable.", false);
+            }
             break;
     }
 
@@ -3148,7 +3189,8 @@ void VersusApp::handleAdditionalAudioChunk(versus::audio::StreamChunk &&chunk) {
         return;
     }
 
-    std::vector<float> normalizedSamples = audio::normalizeAudioForOpus(chunk, &additionalAudioResampler_);
+    const uint32_t channels = audioOutputChannels_.load() == 6 ? 6 : 2;
+    std::vector<float> normalizedSamples = audio::normalizeAudioForOpus(chunk, &additionalAudioResampler_, channels);
     if (normalizedSamples.empty()) {
         return;
     }
@@ -3164,18 +3206,18 @@ void VersusApp::handleAdditionalAudioChunk(versus::audio::StreamChunk &&chunk) {
     {
         std::lock_guard<std::mutex> lock(additionalAudioMutex_);
         additionalAudioSampleRate_ = 48000;
-        additionalAudioChannels_ = 2;
+        additionalAudioChannels_ = channels;
         for (float sample : normalizedSamples) {
             additionalAudioBuffer_.push_back(sample);
         }
-        constexpr size_t kMaxAdditionalAudioSamples = 48000 * 2 / 4;
+        const size_t kMaxAdditionalAudioSamples = 48000 * channels / 4;
         while (additionalAudioBuffer_.size() > kMaxAdditionalAudioSamples) {
             additionalAudioBuffer_.pop_front();
         }
 
         if (!primaryAudioActive) {
             size_t take = std::min(normalizedSamples.size(), additionalAudioBuffer_.size());
-            take -= take % 2;
+            take -= take % channels;
             standaloneSamples.reserve(take);
             for (size_t i = 0; i < take; ++i) {
                 standaloneSamples.push_back(additionalAudioBuffer_.front());
@@ -3190,12 +3232,12 @@ void VersusApp::handleAdditionalAudioChunk(versus::audio::StreamChunk &&chunk) {
 }
 
 void VersusApp::mixAdditionalAudioInto(std::vector<float> &samples, uint32_t sampleRate, uint32_t channels) {
-    if (samples.empty() || sampleRate != 48000 || channels != 2) {
+    if (samples.empty() || sampleRate != 48000 || (channels != 2 && channels != 6)) {
         return;
     }
 
     std::lock_guard<std::mutex> lock(additionalAudioMutex_);
-    if (additionalAudioBuffer_.empty() || additionalAudioSampleRate_ != 48000 || additionalAudioChannels_ != 2) {
+    if (additionalAudioBuffer_.empty() || additionalAudioSampleRate_ != 48000 || additionalAudioChannels_ != channels) {
         return;
     }
 
@@ -3210,14 +3252,15 @@ void VersusApp::handlePrimaryAudioChunk(versus::audio::StreamChunk &&chunk) {
     if (!live_) {
         return;
     }
-    std::vector<float> normalizedSamples = audio::normalizeAudioForOpus(chunk, &primaryAudioResampler_);
+    const uint32_t channels = audioOutputChannels_.load() == 6 ? 6 : 2;
+    std::vector<float> normalizedSamples = audio::normalizeAudioForOpus(chunk, &primaryAudioResampler_, channels);
     if (normalizedSamples.empty()) {
         return;
     }
     applyAudioGain(normalizedSamples, primaryAudioGain_.load(std::memory_order_relaxed));
     updateAudioLevelMeters(normalizedSamples, primaryAudioLevelRms_, primaryAudioPeak_);
     lastPrimaryAudioChunkMs_.store(steadyNowMs(), std::memory_order_relaxed);
-    mixAdditionalAudioInto(normalizedSamples, 48000, 2);
+    mixAdditionalAudioInto(normalizedSamples, 48000, channels);
 
     encodeNormalizedAudio(normalizedSamples, chunk.captureTime100ns);
 }
@@ -3303,7 +3346,7 @@ void VersusApp::encodeNormalizedAudio(std::vector<float> &normalizedSamples, int
     lastMixedAudioChunkMs_.store(steadyNowMs(), std::memory_order_relaxed);
 
     constexpr uint32_t kOpusSampleRate = 48000;
-    constexpr uint32_t kOpusChannels = 2;
+    const uint32_t kOpusChannels = audioOutputChannels_.load() == 6 ? 6 : 2;
     const size_t frames = normalizedSamples.size() / kOpusChannels;
     const int64_t chunkDuration100ns =
         static_cast<int64_t>(frames) * 10000000LL / static_cast<int64_t>(kOpusSampleRate);
@@ -3329,6 +3372,19 @@ void VersusApp::encodeNormalizedAudio(std::vector<float> &normalizedSamples, int
                         static_cast<int>(kOpusSampleRate),
                         static_cast<int>(kOpusChannels),
                         pts);
+    if (kOpusChannels == 6) {
+        // Windows channel slots: L/R/C/LFE/back L/back R. Keep stereo sources
+        // at unity when the other four slots are silent, and include every input.
+        std::vector<float> fallback(frames * 2);
+        for (size_t frame = 0; frame < frames; ++frame) {
+            const auto *in = normalizedSamples.data() + frame * 6;
+            const float center = .70710678f * in[2] + .5f * in[3];
+            fallback[frame * 2] = in[0] + center + .70710678f * in[4];
+            fallback[frame * 2 + 1] = in[1] + center + .70710678f * in[5];
+        }
+        applyAudioLimiter(fallback);
+        stereoFallbackEncoder_.encode(fallback, 48000, 2, pts);
+    }
     if (pcmAudio_.load(std::memory_order_relaxed)) {
         pcmEncoder_.encode(normalizedSamples, pts, [this](const audio::EncodedAudioPacket &packet) {
             webrtc::EncodedAudioPacket out;
@@ -3343,14 +3399,16 @@ void VersusApp::encodeNormalizedAudio(std::vector<float> &normalizedSamples, int
 }
 
 void VersusApp::setupCallbacks() {
-    opusEncoder_.setPacketCallback([this](const versus::audio::EncodedAudioPacket &packet) {
+    auto sendOpus = [this](const versus::audio::EncodedAudioPacket &packet) {
         webrtc::EncodedAudioPacket out;
         out.data = packet.data;
         out.pts = packet.pts;
         out.sampleRate = packet.sampleRate;
         out.channels = static_cast<uint16_t>(packet.channels);
         sendAudioPacketToPeers(out);
-    });
+    };
+    opusEncoder_.setPacketCallback(sendOpus);
+    stereoFallbackEncoder_.setPacketCallback(sendOpus);
 }
 
 bool VersusApp::enqueuePeerCallbackOperation(
@@ -4571,6 +4629,7 @@ bool VersusApp::applyRuntimeAudioControl(int bitrateKbps) {
     if (!opusEncoder_.setBitrate(targetKbps)) {
         return false;
     }
+    if (audioOutputChannels_.load() == 6 && !stereoFallbackEncoder_.setBitrate(targetKbps)) return false;
 
     audioEncoderBitrateKbps_.store(targetKbps, std::memory_order_relaxed);
     spdlog::info("[App] Applying runtime audio bitrate update: {} kbps", targetKbps);
@@ -4970,6 +5029,7 @@ bool VersusApp::ensureLqEncoderInitializedLocked() {
     }
 
     lqEncoderInitialized_.store(true, std::memory_order_relaxed);
+    lastLqFrameSlot_ = std::numeric_limits<int64_t>::min();
     publishVideoStateSnapshotLocked();
     spdlog::info("[App] LQ encoder active: {} ({}x{}@{} {}kbps)",
                  videoEncoderLq_.activeEncoderName(),
@@ -4981,6 +5041,7 @@ bool VersusApp::ensureLqEncoderInitializedLocked() {
 }
 
 void VersusApp::shutdownLqEncoderLocked() {
+    lastLqFrameSlot_ = std::numeric_limits<int64_t>::min();
     if (!lqEncoderInitialized_.load(std::memory_order_relaxed)) {
         return;
     }
@@ -7784,90 +7845,100 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
         return false;
     }
 
+    bool lqFrameSkipped = false;
     if (!lqPeers.empty()) {
         if (ensureLqEncoderInitializedLocked()) {
             if (requestKeyframe) {
                 videoEncoderLq_.requestKeyframe();
             }
-            // LQ is an H.264 stream without alpha, so it never packs: it is handed
-            // the original BASE-width frame. The guarantee is the binding below,
-            // not a runtime check - lqInputFrame is bound to `frame`, or to a host
-            // readback OF `frame` when the receiver delivered it as a texture, and
-            // never to the packed buffer, so the LQ encoder cannot be handed the
-            // packed frame by construction. lqVideoEncoderConfig also clears
-            // alphaPacking, so the LQ encoder has no packed geometry to ask for.
-            //
-            // Removed 2026-10-08: a guard here compared lqInputFrame against
-            // `frame`, which is the same object, so the comparison was false by
-            // construction and its body was unreachable in all three forms the
-            // check has taken. Its comment also claimed the check "keeps working
-            // if that argument is ever changed", which was untrue: the argument
-            // was the binding. Nothing is lost by deleting it, because the binding
-            // is what actually keeps the packed frame out of the LQ path.
-            // A texture-only frame - the Spout GPU receive - has no host bytes,
-            // and this is the one consumer that genuinely needs them: it is an
-            // H.264 stream with no texture input. The readback happens here, on
-            // the encode thread, and only while an LQ peer is connected, so the
-            // packed HQ path never pays for it.
-            video::CapturedFrame lqHostFrame;
-            const video::CapturedFrame *lqInput = &frame;
-            if (frame.texture && frame.data.empty()) {
-                if (gpuPacker_.readbackBgra(
-                        frame.texture.get(), frame.width, frame.height, lqHostFrame.data)) {
-                    lqHostFrame.width = frame.width;
-                    lqHostFrame.height = frame.height;
-                    lqHostFrame.stride = frame.width * 4;
-                    lqHostFrame.format = video::CapturedFrame::Format::BGRA;
-                    lqHostFrame.timestamp = frame.timestamp;
-                    lqHostFrame.timestampIsSteadyClock = frame.timestampIsSteadyClock;
-                    lqInput = &lqHostFrame;
-                } else {
-                    spdlog::error(
-                        "[VideoPath] Could not read the {}x{} texture-only frame back for the LQ "
-                        "encoder; the LQ encode is skipped this frame",
-                        frame.width,
-                        frame.height);
-                    lqInput = nullptr;
+            // The encoder's frame-rate setting does not throttle its input.
+            // Admit one frame per LQ slot while retaining the original timestamp,
+            // before paying for any texture readback.
+            const int64_t slot = frameOutputTimestamp / (10000000LL / kLqFps);
+            if (slot == lastLqFrameSlot_) {
+                lqFrameSkipped = true;
+            } else {
+                lastLqFrameSlot_ = slot;
+                // LQ is an H.264 stream without alpha, so it never packs: it is handed
+                // the original BASE-width frame. The guarantee is the binding below,
+                // not a runtime check - lqInputFrame is bound to `frame`, or to a host
+                // readback OF `frame` when the receiver delivered it as a texture, and
+                // never to the packed buffer, so the LQ encoder cannot be handed the
+                // packed frame by construction. lqVideoEncoderConfig also clears
+                // alphaPacking, so the LQ encoder has no packed geometry to ask for.
+                //
+                // Removed 2026-10-08: a guard here compared lqInputFrame against
+                // `frame`, which is the same object, so the comparison was false by
+                // construction and its body was unreachable in all three forms the
+                // check has taken. Its comment also claimed the check "keeps working
+                // if that argument is ever changed", which was untrue: the argument
+                // was the binding. Nothing is lost by deleting it, because the binding
+                // is what actually keeps the packed frame out of the LQ path.
+                // A texture-only frame - the Spout GPU receive - has no host bytes,
+                // and this is the one consumer that genuinely needs them: it is an
+                // H.264 stream with no texture input. The readback happens here, on
+                // the encode thread, and only while an LQ peer is connected, so the
+                // packed HQ path never pays for it.
+                video::CapturedFrame lqHostFrame;
+                const video::CapturedFrame *lqInput = &frame;
+                if (frame.texture && frame.data.empty()) {
+                    if (gpuPacker_.readbackBgra(
+                            frame.texture.get(), frame.width, frame.height, lqHostFrame.data)) {
+                        lqHostFrame.width = frame.width;
+                        lqHostFrame.height = frame.height;
+                        lqHostFrame.stride = frame.width * 4;
+                        lqHostFrame.format = video::CapturedFrame::Format::BGRA;
+                        lqHostFrame.timestamp = frame.timestamp;
+                        lqHostFrame.timestampIsSteadyClock = frame.timestampIsSteadyClock;
+                        lqInput = &lqHostFrame;
+                    } else {
+                        spdlog::error(
+                            "[VideoPath] Could not read the {}x{} texture-only frame back for the LQ "
+                            "encoder; the LQ encode is skipped this frame",
+                            frame.width,
+                            frame.height);
+                        lqInput = nullptr;
+                    }
                 }
-            }
-            if (lqInput) {
-                const video::CapturedFrame &lqInputFrame = *lqInput;
-                const auto lqEncodeStart = std::chrono::steady_clock::now();
-                if (videoEncoderLq_.encodeWithSourceTimestamp(
-                        lqInputFrame,
-                        lqPacket,
-                        frameOutputTimestamp)) {
-                    lqEncodeElapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                            std::chrono::steady_clock::now() - lqEncodeStart)
-                                            .count();
-                    haveLqPacket =
-                        lqPacket.sourceTimestamp != std::numeric_limits<int64_t>::min();
-                    if (!haveLqPacket) {
-                        videoEncodeFailures_.fetch_add(1, std::memory_order_relaxed);
-                        pendingGlobalKeyframe_.store(true, std::memory_order_relaxed);
-                        static uint64_t missingLqSourceTimestampCount = 0;
-                        if (++missingLqSourceTimestampCount <= 5 ||
-                            (missingLqSourceTimestampCount % 300) == 0) {
-                            spdlog::error(
-                                "[VideoPath] Dropping encoded LQ packet without a trusted source timestamp (count={})",
-                                missingLqSourceTimestampCount);
+                if (lqInput) {
+                    const video::CapturedFrame &lqInputFrame = *lqInput;
+                    const auto lqEncodeStart = std::chrono::steady_clock::now();
+                    if (videoEncoderLq_.encodeWithSourceTimestamp(
+                            lqInputFrame,
+                            lqPacket,
+                            frameOutputTimestamp)) {
+                        lqEncodeElapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                std::chrono::steady_clock::now() - lqEncodeStart)
+                                                .count();
+                        haveLqPacket =
+                            lqPacket.sourceTimestamp != std::numeric_limits<int64_t>::min();
+                        if (!haveLqPacket) {
+                            videoEncodeFailures_.fetch_add(1, std::memory_order_relaxed);
+                            pendingGlobalKeyframe_.store(true, std::memory_order_relaxed);
+                            static uint64_t missingLqSourceTimestampCount = 0;
+                            if (++missingLqSourceTimestampCount <= 5 ||
+                                (missingLqSourceTimestampCount % 300) == 0) {
+                                spdlog::error(
+                                    "[VideoPath] Dropping encoded LQ packet without a trusted source timestamp (count={})",
+                                    missingLqSourceTimestampCount);
+                            }
+                        } else if (requestKeyframe && !lqPacket.isKeyframe) {
+                            pendingGlobalKeyframe_.store(true, std::memory_order_relaxed);
                         }
-                    } else if (requestKeyframe && !lqPacket.isKeyframe) {
-                        pendingGlobalKeyframe_.store(true, std::memory_order_relaxed);
+                    } else {
+                        lqEncodeElapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                std::chrono::steady_clock::now() - lqEncodeStart)
+                                                .count();
+                        videoEncodeFailures_.fetch_add(1, std::memory_order_relaxed);
+                        if (requestKeyframe) {
+                            pendingGlobalKeyframe_.store(true, std::memory_order_relaxed);
+                        }
                     }
                 } else {
-                    lqEncodeElapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                            std::chrono::steady_clock::now() - lqEncodeStart)
-                                            .count();
                     videoEncodeFailures_.fetch_add(1, std::memory_order_relaxed);
                     if (requestKeyframe) {
                         pendingGlobalKeyframe_.store(true, std::memory_order_relaxed);
                     }
-                }
-            } else {
-                videoEncodeFailures_.fetch_add(1, std::memory_order_relaxed);
-                if (requestKeyframe) {
-                    pendingGlobalKeyframe_.store(true, std::memory_order_relaxed);
                 }
             }
         }
@@ -7886,7 +7957,7 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
     }
 
     if (hqPacketsToSend.empty() && !haveLqPacket && completedAlphaPairs.empty()) {
-        return false;
+        return lqFrameSkipped && hqPeers.empty();
     }
 
     bool sentAny = false;
@@ -8549,8 +8620,10 @@ void VersusApp::startVideoMaintenanceThread() {
                             break;
                         case VideoSourceMode::Window:
                         default:
-                            message =
-                                "Window capture stopped. Select a valid window and start streaming again.";
+                            message = windowCapture_.lastError();
+                            if (message.empty()) {
+                                message = "Window capture stopped. Select a valid window and start streaming again.";
+                            }
                             break;
                     }
                     spdlog::warn("[App] {}", message);
@@ -9402,10 +9475,7 @@ VersusApp::LifecycleStateSnapshot VersusApp::lifecycleStateSnapshot() const {
 void VersusApp::sendAudioPacketToPeers(const versus::webrtc::EncodedAudioPacket &packet) {
     if (auto external = externalOutput_.load()) {
         if (!external->usesPcmInput() && external->wantsAudio()) {
-            if (external->sendOpus(packet)) {
-                audioBytesSent_.fetch_add(packet.data.size(), std::memory_order_relaxed);
-                audioPacketsSent_.fetch_add(1, std::memory_order_relaxed);
-            } else audioSendFailures_.fetch_add(1, std::memory_order_relaxed);
+            if (!external->sendOpus(packet)) audioSendFailures_.fetch_add(1, std::memory_order_relaxed);
         }
         return;
     }

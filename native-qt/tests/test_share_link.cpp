@@ -89,6 +89,13 @@ void TestShareLink::viewerUrlAddsRedAndPcmSuffix()
 
     red.pcm = true;
     QVERIFY(share::viewerUrlFor(link, red).endsWith(QStringLiteral("&audiocodec=pcm")));
+
+    share::AudioParams sixCh;
+    sixCh.channels = 6;
+    sixCh.red = true;
+    sixCh.pcm = true;
+    QCOMPARE(share::viewerUrlFor(link, sixCh),
+             QStringLiteral("https://vdo.ninja/?view=abc&stereo=4&ab=510"));
 }
 
 void TestShareLink::pushUrlReusesRoomAndPassword()

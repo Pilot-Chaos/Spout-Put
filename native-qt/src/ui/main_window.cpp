@@ -49,6 +49,7 @@
 #include <QSignalBlocker>
 #include <QSpinBox>
 #include <QSplitter>
+#include <QStandardItemModel>
 #include <QStandardPaths>
 #include <QStyle>
 #include <QStringList>
@@ -2027,9 +2028,11 @@ void MainWindow::setupUI() {
     audioChannelsSelect_->setObjectName("audioChannelsSelect");
     audioChannelsSelect_->addItem("Stereo (2 channels)", 2);
     audioChannelsSelect_->addItem("Mono (1 channel)", 1);
+    audioChannelsSelect_->addItem("6 channels (experimental)", 6);
     audioChannelsSelect_->setToolTip(
         "Stereo preserves left/right separation. Mono combines both channels. "
-        "Applies to the mixed audio sent to all viewers on the next stream.");
+        "Six-channel mode preserves the first six device channels; missing channels are silent. "
+        "Compatible viewers receive six channels; other viewers receive a stereo mix. Changes apply on the next stream.");
     installComboWheelGuard(audioChannelsSelect_);
     audioEncodingForm->addRow("Channels", audioChannelsSelect_);
     audioRedCheck_ = new QCheckBox("Packet-loss protection (RED, experimental)", this);
@@ -3436,7 +3439,9 @@ void MainWindow::onGoLiveClicked() {
                     core->setAudioMixConfig(primaryAudioGain, microphoneAudioGain, audioLimiterEnabled);
 
                     if (!core->setAudioEncodingConfig(audioBitrateKbps, audioChannels, pcmAudio, audioRed)) {
-                        failureStatus = "Failed to apply audio encoding settings";
+                        failureStatus = audioChannels == 6 && pcmAudio
+                            ? "Six-channel audio requires Opus. Select Opus to start."
+                            : "Failed to apply audio encoding settings";
                     } else if (!core->startCapture(sourceMode, selectedWindowId)) {
                         const std::string detail = core->lastCaptureError();
                         failureStatus = detail.empty()
@@ -3918,6 +3923,18 @@ void MainWindow::updateAudioEncodingControls() {
     if (!audioCodecSelect_ || !audioRedCheck_) return;
     const auto protocol = outputSelect_ ? outputSelect_->currentData().toString() : QString("vdo");
     const bool vdo = protocol == "vdo", aac = protocol == "srt" || protocol == "udp" || protocol == "rist" || protocol == "rtmp" || protocol.startsWith("rtsp");
+    const bool multichannel = audioChannelsSelect_->currentData().toInt() == 6;
+    // Six-channel mode is Opus only: grey out PCM like RED, and fall back to Opus
+    // if PCM was selected. The index change re-enters this slot with the new state.
+    if (auto *codecModel = qobject_cast<QStandardItemModel *>(audioCodecSelect_->model())) {
+        if (auto *pcmItem = codecModel->item(audioCodecSelect_->findData("pcm"))) {
+            pcmItem->setEnabled(!multichannel);
+        }
+    }
+    if (multichannel && audioCodecSelect_->currentData().toString() == "pcm") {
+        audioCodecSelect_->setCurrentIndex(std::max(0, audioCodecSelect_->findData("opus")));
+        return;
+    }
     const bool pcm = vdo && audioCodecSelect_->currentData().toString() == "pcm";
     setFormRowVisible(audioEncodingForm_, audioCodecSelect_, vdo);
     setFormRowVisible(audioEncodingForm_, audioRedCheck_, vdo);
@@ -3925,9 +3942,12 @@ void MainWindow::updateAudioEncodingControls() {
     setFormRowVisible(audioEncodingForm_, aacBitrateSpin_, aac);
     const bool enabled = audioCodecSelect_->isEnabled();
     audioBitrateSpin_->setEnabled(enabled && !pcm);
-    audioRedCheck_->setEnabled(enabled && !pcm);
+    audioRedCheck_->setEnabled(enabled && !pcm && !multichannel);
     const bool mono = audioChannelsSelect_->currentData().toInt() == 1;
-    audioEncodingNote_->setText(aac ? QString("48 kHz AAC. Default: 128 kbps stereo. Changes apply on the next stream.") : pcm
+    audioEncodingNote_->setText(multichannel
+        ? QString(aac ? "Six-channel AAC. Check that your destination accepts six channels."
+                      : "Six-channel Opus with stereo fallback. Try 384 kbps for music. PCM and RED are unavailable in this mode.")
+        : aac ? QString("48 kHz AAC. Default: 128 kbps stereo. Changes apply on the next stream.") : pcm
         ? (mono ? "16-bit PCM: 48 kHz mono, 768 kbps before network overhead. "
                 : "16-bit PCM: 32 kHz stereo, 1,024 kbps before network overhead. ") +
             QString("Use the generated viewer link in Chrome. Other viewers may use Opus instead. RED is available with Opus.")
@@ -5533,10 +5553,10 @@ QString MainWindow::candidateShareLink() const
 
     share::AudioParams audio;
     audio.channels = audioChannelsSelect_ ? audioChannelsSelect_->currentData().toInt() : 2;
-    if (audio.channels != 1 && audio.channels != 2) audio.channels = 2;
-    audio.pcm = audioCodecSelect_ &&
+    if (audio.channels != 1 && audio.channels != 2 && audio.channels != 6) audio.channels = 2;
+    audio.pcm = audio.channels != 6 && audioCodecSelect_ &&
                 audioCodecSelect_->currentData().toString() == QStringLiteral("pcm");
-    audio.red = audioRedCheck_ && audioRedCheck_->isChecked();
+    audio.red = audio.channels != 6 && !audio.pcm && audioRedCheck_ && audioRedCheck_->isChecked();
     return share::viewerUrlFor(link, audio);
 }
 

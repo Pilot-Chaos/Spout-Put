@@ -345,8 +345,10 @@ int main(int argc, char *argv[]) {
                 audioChannels = 1;
             } else if (value == "stereo" || value == "2") {
                 audioChannels = 2;
+            } else if (value == "6") {
+                audioChannels = 6;
             } else {
-                spdlog::error("--audio-channels must be mono|stereo|1|2");
+                spdlog::error("--audio-channels must be mono|stereo|1|2|6");
                 return 2;
             }
         } else if (arg.find("--audio-source=") == 0) {
@@ -862,6 +864,14 @@ int main(int argc, char *argv[]) {
     if (!audioRedSpecified && !pcmAudio &&
         outputConfig.protocol == versus::output::Protocol::VdoNinja) {
         audioRed = true;
+    }
+    if (audioChannels == 6 && pcmAudio) {
+        spdlog::error("--audio-channels=6 requires Opus; --audio-codec=pcm supports mono and stereo only");
+        return 2;
+    }
+    if (audioChannels == 6 && audioRedSpecified && audioRed) {
+        spdlog::error("--audio-red is not available with --audio-channels=6; six-channel Opus is sent without RED");
+        return 2;
     }
     if (pcmAudio && audioRed) {
         spdlog::error("--audio-red currently supports Opus only; PCM RED is not negotiated by the viewer");

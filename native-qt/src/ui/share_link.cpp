@@ -70,12 +70,16 @@ QString viewerUrlFor(const Link &link, const AudioParams &audio)
         url += QStringLiteral("&password=") + encode(link.password);
     }
 
-    url += audio.channels == 1 ? QStringLiteral("&stereo=0") : QStringLiteral("&stereo=1");
+    url += audio.channels == 1
+        ? QStringLiteral("&stereo=0")
+        : audio.channels == 6 ? QStringLiteral("&stereo=4") : QStringLiteral("&stereo=1");
     url += QStringLiteral("&ab=510");
-    if (audio.pcm) {
-        url += QStringLiteral("&audiocodec=pcm");
-    } else if (audio.red) {
-        url += QStringLiteral("&audiocodec=red");
+    if (audio.channels != 6) {
+        if (audio.pcm) {
+            url += QStringLiteral("&audiocodec=pcm");
+        } else if (audio.red) {
+            url += QStringLiteral("&audiocodec=red");
+        }
     }
     return url;
 }

@@ -10,6 +10,7 @@
 #include <QLineEdit>
 #include <QComboBox>
 #include <QSpinBox>
+#include <QStandardItemModel>
 #include <QCheckBox>
 #include <QClipboard>
 #include <QGuiApplication>
@@ -362,6 +363,7 @@ private slots:
     void testAudioSourceOptions();
     void testAudioMixControls();
     void testAudioEncodingPersistenceAndReset();
+    void testSixChannelModeRequiresOpus();
     void testRoomModeQualityToggle();
     void testRoomQualityAvailabilityExplanationInitialState();
     void testRoomQualityUnavailableUi_data();
@@ -1135,6 +1137,55 @@ void TestMainWindow::testAudioEncodingPersistenceAndReset() {
     QCOMPARE(channels->currentData().toInt(), 2);
     QCOMPARE(codec->currentData().toString(), QString("opus"));
     QVERIFY(red->isChecked());
+}
+
+void TestMainWindow::testSixChannelModeRequiresOpus() {
+    auto *bitrate = window_->findChild<QSpinBox *>("audioBitrateSpin");
+    auto *channels = window_->findChild<QComboBox *>("audioChannelsSelect");
+    auto *codec = window_->findChild<QComboBox *>("audioCodecSelect");
+    auto *red = window_->findChild<QCheckBox *>("audioRedCheck");
+    QVERIFY(bitrate && channels && codec && red);
+    QVERIFY(channels->findData(6) >= 0);
+    auto *codecModel = qobject_cast<QStandardItemModel *>(codec->model());
+    QVERIFY(codecModel);
+    auto *pcmItem = codecModel->item(codec->findData("pcm"));
+    QVERIFY(pcmItem && pcmItem->isEnabled());
+
+    // Stereo PCM is a valid saved state; six channels must fall back to Opus.
+    codec->setCurrentIndex(codec->findData("pcm"));
+    QVERIFY(!bitrate->isEnabled() && !red->isEnabled());
+    channels->setCurrentIndex(channels->findData(6));
+    QCOMPARE(codec->currentData().toString(), QString("opus"));
+    QVERIFY(!pcmItem->isEnabled());
+    QVERIFY(bitrate->isEnabled());
+    QVERIFY(!red->isEnabled());
+
+    // Selecting PCM again is not possible while six channels are active.
+    codec->setCurrentIndex(codec->findData("pcm"));
+    QCOMPARE(codec->currentData().toString(), QString("opus"));
+
+    // Six-channel Opus survives a restart with PCM still unavailable.
+    delete window_;
+    window_ = new versus::ui::MainWindow(nullptr);
+    bitrate = window_->findChild<QSpinBox *>("audioBitrateSpin");
+    channels = window_->findChild<QComboBox *>("audioChannelsSelect");
+    codec = window_->findChild<QComboBox *>("audioCodecSelect");
+    red = window_->findChild<QCheckBox *>("audioRedCheck");
+    QVERIFY(bitrate && channels && codec && red);
+    QCOMPARE(channels->currentData().toInt(), 6);
+    QCOMPARE(codec->currentData().toString(), QString("opus"));
+    codecModel = qobject_cast<QStandardItemModel *>(codec->model());
+    QVERIFY(codecModel);
+    pcmItem = codecModel->item(codec->findData("pcm"));
+    QVERIFY(pcmItem && !pcmItem->isEnabled());
+    QVERIFY(!red->isEnabled());
+
+    // Returning to stereo restores PCM and RED.
+    channels->setCurrentIndex(channels->findData(2));
+    QVERIFY(pcmItem->isEnabled());
+    QVERIFY(red->isEnabled());
+    codec->setCurrentIndex(codec->findData("pcm"));
+    QCOMPARE(codec->currentData().toString(), QString("pcm"));
 }
 
 void TestMainWindow::testAudioMixControls() {
