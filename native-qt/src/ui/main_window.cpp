@@ -27,7 +27,9 @@
 #include <QGuiApplication>
 #include <QGridLayout>
 #include <QHBoxLayout>
+#include <QHelpEvent>
 #include <QIcon>
+#include <QToolTip>
 #include <QImage>
 #include <QInputDialog>
 #include <QJsonArray>
@@ -736,6 +738,10 @@ MainWindow::MainWindow(
     setupMenuBar();
     applyDarkTheme();
     setupUI();
+    // Confine long hover text to a readable box. The filter is installed once
+    // per window and removed in the destructor; Qt's default single-line
+    // tooltip runs off-screen for the longer descriptions.
+    qApp->installEventFilter(this);
     if (runtimeOptions_.persistedSettingsEnabled) {
         loadPersistedSettings();
         connectPersistedSettingSignals();
@@ -817,6 +823,8 @@ MainWindow::MainWindow(
                     requestStop();
                 }
                 isLive_ = false;
+                refreshMuteButtons();
+                refreshLiveTweaks();
                 if (statsTimer_) {
                     statsTimer_->stop();
                 }
@@ -911,6 +919,9 @@ void MainWindow::showFirewallWarningIfNeeded() {
 }
 
 MainWindow::~MainWindow() {
+    if (qApp) {
+        qApp->removeEventFilter(this);
+    }
     if (core_) {
         core_->onRuntimeEvent(nullptr);
     }
@@ -920,6 +931,25 @@ MainWindow::~MainWindow() {
     if (!forceQuitRequested_ && stopFuture_.isValid()) {
         stopFuture_.waitForFinished();
     }
+}
+
+bool MainWindow::eventFilter(QObject *watched, QEvent *event) {
+    if (event->type() == QEvent::ToolTip) {
+        auto *help = static_cast<QHelpEvent *>(event);
+        auto *widget = qobject_cast<QWidget *>(watched);
+        if (help && widget) {
+            const QString tip = widget->toolTip();
+            // Short tooltips fit the default; rich text is left to its author.
+            if (tip.size() > 90 && !tip.contains(QLatin1Char('<'))) {
+                const QString wrapped = QStringLiteral(
+                    "<div style=\"width: 420px; white-space: pre-wrap;\">%1</div>")
+                    .arg(tip.toHtmlEscaped());
+                QToolTip::showText(help->globalPos(), wrapped, widget, widget->rect());
+                return true;
+            }
+        }
+    }
+    return QMainWindow::eventFilter(watched, event);
 }
 
 bool MainWindow::hasPendingAsyncOperation() const {
@@ -1042,10 +1072,10 @@ void MainWindow::loadPersistedSettings() {
     if (audioEncodingToggle_) audioEncodingToggle_->setChecked(false);
     updateAudioEncodingControls();
 
-    const auto savedResolution = canonicalResolution(settings.value("video/resolution", "1280x720").toString());
-    restoreComboByData(resolutionSelect_, savedResolution.isEmpty() ? QString("1280x720") : savedResolution);
+    const auto savedResolution = canonicalResolution(settings.value("video/resolution", "1920x1080").toString());
+    restoreComboByData(resolutionSelect_, savedResolution.isEmpty() ? QString("1920x1080") : savedResolution);
     if (resolutionSelect_)
-        resolutionSelect_->setEditText(savedResolution.isEmpty() ? QString("1280x720") : savedResolution);
+        resolutionSelect_->setEditText(savedResolution.isEmpty() ? QString("1920x1080") : savedResolution);
     restoreComboByData(fpsSelect_, settings.value("video/fps", versus::defaults::VideoFps));
     restoreComboByData(
         cameraResolutionSelect_,
@@ -1090,6 +1120,9 @@ void MainWindow::loadPersistedSettings() {
     refreshMicrophoneDevices(microphoneSelected ? settings.value("audio/microphoneDeviceId", "").toString() : QString("none"));
     microphoneMuteButton_->setChecked(settings.value("audio/microphoneMuted", false).toBool());
     microphoneMuteButton_->setEnabled(microphoneDeviceSelect_->currentData().toString() != "none");
+    if (primaryMuteButton_) {
+        primaryMuteButton_->setChecked(settings.value("audio/primaryMuted", false).toBool());
+    }
 
     if (remoteControlCheck_) {
         remoteControlCheck_->setChecked(settings.value("control/enabled", false).toBool());
@@ -1175,6 +1208,8 @@ void MainWindow::loadPersistedSettings() {
     updateShareLinkState();
     loadingPersistedSettings_ = false;
     resetOperatorHealthUi();
+    refreshMuteButtons();
+    refreshLiveTweaks();
 }
 
 void MainWindow::savePersistedSettings() {
@@ -1220,6 +1255,7 @@ void MainWindow::savePersistedSettings() {
     settings.setValue("audio/source", audioSourceSelect_ ? audioSourceSelect_->currentData().toString() : QString("selected-window"));
     settings.setValue("audio/windowSource", preferredWindowAudioSource_);
     settings.setValue("audio/microphoneMuted", microphoneMuteButton_ && microphoneMuteButton_->isChecked());
+    settings.setValue("audio/primaryMuted", primaryMuteButton_ && primaryMuteButton_->isChecked());
     settings.setValue("audio/includeMicrophone", includeMicrophoneCheck_ ? includeMicrophoneCheck_->isChecked() : false);
     settings.setValue("audio/microphoneDeviceId", microphoneDeviceSelect_ ? microphoneDeviceSelect_->currentData().toString() : QString());
     settings.setValue("audio/primaryGainPercent", primaryAudioGainSpin_ ? primaryAudioGainSpin_->value() : 100);
@@ -1271,7 +1307,7 @@ bool MainWindow::resetPersistedSettingsToDefaults() {
     loadPersistedSettings();
     if (roomSection_) roomSection_->setOpen(true);
     if (audioSection_) audioSection_->setOpen(false);
-    if (encodingSection_) encodingSection_->setOpen(false);
+    if (encodingSection_) encodingSection_->setOpen(true);
     if (advancedSection_) advancedSection_->setOpen(false);
     selectedWindowId_.clear();
     if (windowListWidget_) {
@@ -1392,7 +1428,10 @@ void MainWindow::connectPersistedSettingSignals() {
             });
     }
     if (includeMicrophoneCheck_) {
-        connect(includeMicrophoneCheck_, &QCheckBox::toggled, this, saveNow);
+        connect(includeMicrophoneCheck_, &QCheckBox::toggled, this, [this, saveNow](bool) {
+            saveNow();
+            refreshMuteButtons();
+        });
     }
     if (microphoneDeviceSelect_) {
         connect(microphoneDeviceSelect_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, saveNow);
@@ -1566,8 +1605,14 @@ void MainWindow::setupUI() {
     layout->setSpacing(12);
     layout->setContentsMargins(16, 16, 16, 16);
 
+    auto *sourceTitle = new QLabel("Source", this);
+    sourceTitle->setObjectName("sourceSectionTitle");
+    sourceTitle->setStyleSheet(
+        QString("color: %1; font-size: 18px; font-weight: 700;").arg(COLOR_TEXT));
+    layout->addWidget(sourceTitle);
+
     auto *sourceLayout = new QHBoxLayout();
-    auto *sourceLabel = new QLabel("Video Source", this);
+    auto *sourceLabel = new QLabel("Type", this);
     sourceLabel->setStyleSheet(QString("color: %1; font-weight: 600;").arg(COLOR_TEXT_DIM));
     sourceModeSelect_ = new QComboBox(this);
     sourceModeSelect_->setObjectName("sourceModeSelect");
@@ -1688,7 +1733,7 @@ void MainWindow::setupUI() {
     microphoneDeviceSelect_->setObjectName("microphoneDeviceSelect");
     microphoneDeviceSelect_->setAccessibleName("Microphone or input device");
     microphoneDeviceSelect_->setToolTip(
-        "No microphone is captured by default. Select an input to add it to your audio; mute it live with the adjacent button.");
+        "No microphone is captured by default. Select an input to add it to your audio; mute it live from the Mute column beside the audio levels.");
     refreshMicrophoneDevices();
     installComboWheelGuard(microphoneDeviceSelect_);
     microphoneLabel->setBuddy(microphoneDeviceSelect_);
@@ -1699,13 +1744,27 @@ void MainWindow::setupUI() {
     microphoneMuteButton_->setAccessibleName("Mute microphone");
     microphoneMuteButton_->setCheckable(true);
     microphoneMuteButton_->setEnabled(false);
+    microphoneMuteButton_->setFixedWidth(78);
     microphoneMuteButton_->setToolTip("Mute or unmute only the microphone while live. Game/app audio continues.");
-    microphoneLayout->addWidget(microphoneMuteButton_);
+    // Added to the audio meter grid below, not this row: the live mute belongs
+    // beside the level it controls.
     connect(microphoneMuteButton_, &QPushButton::toggled, this, [this](bool muted) {
-        microphoneMuteButton_->setText(muted ? "Unmute" : "Mute");
-        microphoneMuteButton_->setAccessibleName(muted ? "Unmute microphone" : "Mute microphone");
         if (core_) core_->setMicrophoneMuted(muted);
         savePersistedSettings();
+        refreshMuteButtons();
+    });
+    primaryMuteButton_ = new QPushButton("Mute", this);
+    primaryMuteButton_->setObjectName("primaryMuteButton");
+    primaryMuteButton_->setAccessibleName("Mute primary audio");
+    primaryMuteButton_->setCheckable(true);
+    primaryMuteButton_->setFixedWidth(78);
+    primaryMuteButton_->setToolTip(
+        "Mute or unmute only the game/app audio while live. The microphone continues.");
+    primaryMuteButton_->hide();
+    connect(primaryMuteButton_, &QPushButton::toggled, this, [this](bool muted) {
+        if (core_) core_->setPrimaryAudioMuted(muted);
+        savePersistedSettings();
+        refreshMuteButtons();
     });
     layout->addLayout(microphoneLayout);
 
@@ -1752,11 +1811,13 @@ void MainWindow::setupUI() {
     sep1->setStyleSheet("background-color: #333;");
     layout->addWidget(sep1);
 
-    auto *heroTitle = new QLabel("Spout Put Live", this);
+    auto *heroTitle = new QLabel("Presets", this);
+    heroTitle->setObjectName("presetsTitle");
     heroTitle->setStyleSheet(QString("color: %1; font-size: 18px; font-weight: 700;").arg(COLOR_TEXT));
     layout->addWidget(heroTitle);
 
-    auto *heroSubTitle = heroSubtitle_ = new QLabel("Select a video source, paste a Stream ID or VDO URL, then go live.", this);
+    auto *heroSubTitle = heroSubtitle_ = new QLabel("Right click on an existing preset to rename/overwrite", this);
+    heroSubtitle_->setObjectName("presetsHint");
     heroSubTitle->setStyleSheet(QString("color: %1;").arg(COLOR_TEXT_DIM));
     heroSubTitle->setWordWrap(true);
     layout->addWidget(heroSubTitle);
@@ -1822,7 +1883,7 @@ void MainWindow::setupUI() {
     encodingForm_ = new QFormLayout(encodingContent);
     encodingForm_->setSpacing(8);
     encodingSection_ = new CollapsibleSection(QStringLiteral("encoding"),
-                                              QStringLiteral("Encoding"), encodingContent, false,
+                                              QStringLiteral("Encoding"), encodingContent, true,
                                               this);
     layout->addWidget(encodingSection_);
     buildQualityChipRow(encodingContent, encodingForm_);
@@ -1834,6 +1895,17 @@ void MainWindow::setupUI() {
                                               QStringLiteral("Advanced"), advancedContent, false,
                                               this);
     layout->addWidget(advancedSection_);
+
+    // Live Tweaks: the controls that keep working during a stream. The section
+    // itself is exempt from setConfigControlsEnabled(), because the whole point
+    // is that these settings stay reachable after Go Live.
+    auto *liveTweaksContent = new QWidget(this);
+    liveTweaksForm_ = new QFormLayout(liveTweaksContent);
+    liveTweaksForm_->setSpacing(8);
+    liveTweaksSection_ = new CollapsibleSection(QStringLiteral("liveTweaks"),
+                                                QStringLiteral("Live Tweaks"), liveTweaksContent,
+                                                true, this);
+    layout->addWidget(liveTweaksSection_);
     outputSelect_ = new QComboBox(this);
     outputSelect_->setObjectName("outputSelect");
     outputSelect_->setAccessibleName("Output destination");
@@ -1902,7 +1974,7 @@ void MainWindow::setupUI() {
     resolutionSelect_->addItem("960x540", QVariant("960x540"));
     resolutionSelect_->addItem("1080x1920", QVariant("1080x1920"));
     resolutionSelect_->addItem("720x1280", QVariant("720x1280"));
-    resolutionSelect_->setCurrentIndex(resolutionSelect_->findData("1280x720"));
+    resolutionSelect_->setCurrentIndex(resolutionSelect_->findData("1920x1080"));
     installComboWheelGuard(resolutionSelect_);
     encodingForm_->addRow("Resolution", resolutionSelect_);
 
@@ -1927,7 +1999,7 @@ void MainWindow::setupUI() {
     installComboWheelGuard(bitrateSelect_);
     connect(bitrateSelect_, QOverload<int>::of(&QComboBox::currentIndexChanged),
             this, &MainWindow::onBitratePresetChanged);
-    encodingForm_->addRow("Bitrate Preset", bitrateSelect_);
+    encodingForm_->addRow("Bitrate", bitrateSelect_);
 
     customBitrateSpin_ = new QSpinBox(this);
     customBitrateSpin_->setObjectName("customBitrateSpin");
@@ -1936,7 +2008,10 @@ void MainWindow::setupUI() {
     customBitrateSpin_->setSuffix(" kbps");
     customBitrateSpin_->setEnabled(false);
     installSpinWheelGuard(customBitrateSpin_);
-    encodingForm_->addRow("Custom Bitrate", customBitrateSpin_);
+    encodingForm_->addRow("Custom", customBitrateSpin_);
+    // The custom value is only meaningful when the preset is Custom; hiding it is
+    // the same rule onBitratePresetChanged() applies when the preset changes.
+    setFormRowVisible(encodingForm_, customBitrateSpin_, false);
 
     viewerLimitSpin_ = new QSpinBox(this);
     viewerLimitSpin_->setObjectName("viewerLimitSpin");
@@ -2074,6 +2149,7 @@ void MainWindow::setupUI() {
         if (!enabled && audioSourceSelect_->currentData().toString() == "default-microphone")
             audioSourceSelect_->setCurrentIndex(audioSourceSelect_->findData("none"));
         microphoneMuteButton_->setEnabled(enabled);
+        refreshMuteButtons();
         refreshSelectedWindowPreview();
         savePersistedSettings();
     });
@@ -2081,6 +2157,7 @@ void MainWindow::setupUI() {
         if (audioSourceSelect_->currentData().toString() == "default-microphone" &&
             microphoneDeviceSelect_->currentData().toString() == "none")
             microphoneDeviceSelect_->setCurrentIndex(microphoneDeviceSelect_->findData(QString()));
+        refreshMuteButtons();
     });
 
     primaryAudioGainSpin_ = new QSpinBox(this);
@@ -2212,7 +2289,7 @@ void MainWindow::setupUI() {
         "erode, and every legitimate alpha of 188 or more is forced fully opaque, so genuinely "
         "translucent content (glasses, fabric) brightens. Opt-in and off by default; takes effect "
         "live while packing is on.");
-    encodingForm_->addRow("Mask Shoulder", packedAlphaShoulderClampCheck_);
+    liveTweaksForm_->addRow("Mask Shoulder", packedAlphaShoulderClampCheck_);
     // The core push is wired here, not from connectPersistedSettingSignals: with
     // persisted settings disabled that connection is never made, and the box then
     // renders enabled while doing nothing. This lambda is the only thing that
@@ -2296,17 +2373,14 @@ void MainWindow::setupUI() {
     encoderStatusLabel_->setStyleSheet(QString("color: %1; font-size: 11px;").arg(COLOR_TEXT_DIM));
     layout->addWidget(encoderStatusLabel_);
 
-    // The send-pacing toggle lives in the main form next to GO LIVE, not in the
-    // advanced panel: that panel is collapsed by default and its expand control
-    // is disabled for the whole live session, so a toggle parked in there is
-    // unreachable during a stream -- exactly when pacing needs switching on.
+    // Live Tweaks is exempt from the live config lock; the controls here are the
+    // ones an operator may need to change while streaming. The queue bound sits
+    // with the toggle it belongs to.
     sendPacingCheck_ = new QCheckBox("Pace outgoing video (smooths bursts on long-haul links)", this);
     sendPacingCheck_->setObjectName("sendPacingCheck");
     sendPacingCheck_->setChecked(false);
     sendPacingCheck_->setToolTip(sendPacingTooltip());
-    layout->addWidget(sendPacingCheck_);
-    // The latency bound sits with the toggle it belongs to, in the same
-    // always-visible row: the trade only makes sense next to the thing it trades.
+    liveTweaksForm_->addRow(sendPacingCheck_);
     auto *pacingQueueLayout = new QHBoxLayout();
     pacingQueueLayout->setContentsMargins(0, 0, 0, 0);
     pacingQueueLayout->addSpacing(20);
@@ -2324,7 +2398,27 @@ void MainWindow::setupUI() {
     installSpinWheelGuard(sendPacingQueueSpin_);
     pacingQueueLayout->addWidget(sendPacingQueueSpin_);
     pacingQueueLayout->addStretch();
-    layout->addLayout(pacingQueueLayout);
+    liveTweaksForm_->addRow(pacingQueueLayout);
+
+    liveBitrateSpin_ = new QSpinBox(this);
+    liveBitrateSpin_->setObjectName("liveBitrateSpin");
+    liveBitrateSpin_->setRange(500, 50000);
+    liveBitrateSpin_->setSuffix(" kbps");
+    liveBitrateSpin_->setEnabled(false);
+    liveBitrateSpin_->setToolTip(
+        "Applies a new bitrate to the running encoder. The in-process Media Foundation "
+        "encoder takes it immediately; the external FFmpeg child has no live bitrate control "
+        "and may ignore it.");
+    installSpinWheelGuard(liveBitrateSpin_);
+    liveTweaksForm_->addRow("Live video bitrate", liveBitrateSpin_);
+    connect(liveBitrateSpin_, QOverload<int>::of(&QSpinBox::valueChanged), this, [this](int kbps) {
+        if (!isLive_ || !core_) {
+            return;
+        }
+        if (!core_->setRuntimeVideoBitrate(kbps)) {
+            updateStatus("Live bitrate change was rejected by the encoder.", "error");
+        }
+    });
     goLiveWidget_ = new QWidget(this);
     goLiveWidget_->setObjectName("goLiveSection");
     auto *goLiveAreaLayout = new QVBoxLayout(goLiveWidget_);
@@ -2401,6 +2495,14 @@ void MainWindow::setupUI() {
     audioTitle->setStyleSheet(QString("color: %1; font-weight: 600;").arg(COLOR_TEXT));
     audioGrid->addWidget(audioTitle, 0, 0, 1, 3);
 
+    muteHeaderLabel_ = new QLabel("Mute", this);
+    muteHeaderLabel_->setObjectName("audioMuteHeader");
+    muteHeaderLabel_->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    muteHeaderLabel_->setStyleSheet(
+        QString("color: %1; font-weight: 600;").arg(COLOR_TEXT_DIM));
+    muteHeaderLabel_->hide();
+    audioGrid->addWidget(muteHeaderLabel_, 0, 3);
+
     auto makeAudioMeter = [this](const QString &objectName) {
         auto *meter = new QProgressBar(this);
         meter->setObjectName(objectName);
@@ -2457,6 +2559,7 @@ void MainWindow::setupUI() {
 
     primaryAudioLevelLabel_ = makeLevelLabel("primaryAudioLevelLabel");
     audioGrid->addWidget(primaryAudioLevelLabel_, 2, 2);
+    audioGrid->addWidget(primaryMuteButton_, 2, 3);
 
     microphoneAudioSourceLabel_ = new QLabel("Mic/input: Off", this);
     microphoneAudioSourceLabel_->setObjectName("microphoneAudioSourceLabel");
@@ -2468,6 +2571,7 @@ void MainWindow::setupUI() {
 
     microphoneAudioLevelLabel_ = makeLevelLabel("microphoneAudioLevelLabel");
     audioGrid->addWidget(microphoneAudioLevelLabel_, 3, 2);
+    audioGrid->addWidget(microphoneMuteButton_, 3, 3);
 
     audioGrid->setColumnStretch(1, 1);
     audioSourcesWidget_ = new QWidget(this);
@@ -2505,7 +2609,7 @@ void MainWindow::setupUI() {
             copyShareLinkAction_->trigger();
         }
     });
-    shareActionsLayout->addWidget(copyShareLinkButton_);
+    buttonLayout->addWidget(copyShareLinkButton_);
 
     openShareLinkButton_ = new QPushButton("Open Link", this);
     openShareLinkButton_->setObjectName("shareOpenButton");
@@ -2518,9 +2622,7 @@ void MainWindow::setupUI() {
             openShareLinkAction_->trigger();
         }
     });
-    shareActionsLayout->addWidget(openShareLinkButton_);
-    shareActionsLayout->addStretch();
-    shareSectionLayout->addLayout(shareActionsLayout);
+    buttonLayout->addWidget(openShareLinkButton_);
 
     shareStaleWarning_ = new QLabel(this);
     shareStaleWarning_->setObjectName("shareStaleWarning");
@@ -2538,8 +2640,8 @@ void MainWindow::setupUI() {
     shareLinkNotice_->hide();
     shareSectionLayout->addWidget(shareLinkNotice_);
 
-    layout->addWidget(audioSourcesWidget_);
     layout->addWidget(goLiveWidget_);
+    layout->addWidget(audioSourcesWidget_);
     layout->addWidget(shareSection_);
 
     shareLiveHint_ = new QLabel(
@@ -3864,6 +3966,7 @@ void MainWindow::onStatsTimer() {
 void MainWindow::onBitratePresetChanged(int) {
     const bool custom = bitrateSelect_->currentData().toInt() <= 0;
     customBitrateSpin_->setEnabled(custom);
+    setFormRowVisible(encodingForm_, customBitrateSpin_, custom);
     // Keep the effective bitrate visible at the moment the preset changes: a
     // value that is scaled on the way to the encoder but never reported is how
     // an upload cap gets overshot without anyone noticing.
@@ -3929,9 +4032,8 @@ void MainWindow::updateOutputControls() {
     setFormRowVisible(advancedForm_, outputPanel_, !vdo);
     outputSummaryLabel_->setVisible(!vdo);
     outputSummaryLabel_->setText(QString::fromStdString(output::destinationLabel(outputConfigFromUi())));
-    if (heroSubtitle_) heroSubtitle_->setText(vdo
-        ? "Share a game or app window with VDO.Ninja."
-        : "Send a game or app window to your streaming server.");
+    // The "Presets" subtitle stays the preset instruction; the destination is
+    // already named by outputSummaryLabel_ and the output controls.
     for (QWidget *field : std::initializer_list<QWidget *>{roomInput_, labelInput_, viewerLimitSpin_, roomModeLqCheck_,
              remoteControlCheck_, remoteControlTokenInput_, codecSelect_, alphaWorkflowCheck_})
         setFormRowVisible(advancedForm_, field, vdo);
@@ -4411,6 +4513,55 @@ void MainWindow::updateAudioMeter(QProgressBar *meter, QLabel *label, float rms,
         "QProgressBar::chunk { background-color: %1; border-radius: 3px; }").arg(meterColor));
 }
 
+void MainWindow::refreshMuteButtons() {
+    if (!primaryMuteButton_ || !microphoneMuteButton_) {
+        return;
+    }
+    const QString primaryMode =
+        audioSourceSelect_ ? audioSourceSelect_->currentData().toString() : QStringLiteral("none");
+    const bool primaryActive = primaryMode != QStringLiteral("none") &&
+        primaryMode != QStringLiteral("default-microphone");
+    const bool micActive = microphoneDeviceSelect_ &&
+        microphoneDeviceSelect_->currentData().toString() != QStringLiteral("none");
+    const bool show = isLive_;
+
+    const QString liveStyle = QStringLiteral(
+        "QPushButton { background-color: %1; color: %2; border: none; border-radius: 4px; "
+        "padding: 3px 8px; font-weight: 600; }").arg(COLOR_ACCENT, COLOR_ACCENT_TEXT);
+    const QString mutedStyle = QStringLiteral(
+        "QPushButton { background-color: %1; color: %2; border: none; border-radius: 4px; "
+        "padding: 3px 8px; font-weight: 600; }").arg(COLOR_RED, COLOR_TEXT);
+
+    const bool primaryMuted = primaryMuteButton_->isChecked();
+    primaryMuteButton_->setVisible(show && primaryActive);
+    primaryMuteButton_->setEnabled(show && primaryActive);
+    primaryMuteButton_->setText(primaryMuted ? QStringLiteral("Unmute") : QStringLiteral("Mute"));
+    primaryMuteButton_->setStyleSheet(primaryMuted ? mutedStyle : liveStyle);
+    primaryMuteButton_->setAccessibleName(primaryMuted ? QStringLiteral("Unmute primary audio")
+                                                       : QStringLiteral("Mute primary audio"));
+
+    const bool micMuted = microphoneMuteButton_->isChecked();
+    microphoneMuteButton_->setVisible(show && micActive);
+    microphoneMuteButton_->setEnabled(show && micActive);
+    microphoneMuteButton_->setText(micMuted ? QStringLiteral("Unmute") : QStringLiteral("Mute"));
+    microphoneMuteButton_->setStyleSheet(micMuted ? mutedStyle : liveStyle);
+    microphoneMuteButton_->setAccessibleName(micMuted ? QStringLiteral("Unmute microphone")
+                                                      : QStringLiteral("Mute microphone"));
+
+    if (muteHeaderLabel_) muteHeaderLabel_->setVisible(show && (primaryActive || micActive));
+}
+
+void MainWindow::refreshLiveTweaks() {
+    if (!liveBitrateSpin_) {
+        return;
+    }
+    liveBitrateSpin_->setEnabled(isLive_);
+    if (isLive_) {
+        const QSignalBlocker blocker(liveBitrateSpin_);
+        liveBitrateSpin_->setValue(selectedBitrateKbps());
+    }
+}
+
 void MainWindow::resetOperatorHealthUi() {
     if (connectionHealthLabel_) {
         connectionHealthLabel_->setText(outputSelect_ && outputSelect_->currentData().toString() != "vdo"
@@ -4666,6 +4817,8 @@ void MainWindow::setConfigControlsEnabled(bool enabled) {
     if (enabled) {
         onBitratePresetChanged(bitrateSelect_ ? bitrateSelect_->currentIndex() : 0);
     }
+    refreshMuteButtons();
+    refreshLiveTweaks();
     syncCodecUiState();
 }
 

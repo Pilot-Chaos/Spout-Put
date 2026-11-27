@@ -146,6 +146,7 @@ class MainWindow : public QMainWindow {
     int chooseSaveSlot(presets::StoreKind kind);
     void openClipboardCollabLink();
     void closeEvent(QCloseEvent *event) override;
+    bool eventFilter(QObject *watched, QEvent *event) override;
 
     versus::app::VersusApp *core_ = nullptr;
     RuntimeOptions runtimeOptions_;
@@ -199,6 +200,9 @@ class MainWindow : public QMainWindow {
     QCheckBox *packedBitrateAutoScaleCheck_ = nullptr;
     QCheckBox *packedAlphaShoulderClampCheck_ = nullptr;
     QCheckBox *sendPacingCheck_ = nullptr;
+    QSpinBox *liveBitrateSpin_ = nullptr;
+    CollapsibleSection *liveTweaksSection_ = nullptr;
+    QFormLayout *liveTweaksForm_ = nullptr;
     // The latency bound, in milliseconds, for the queue the pacing toggle above
     // controls: the operator's trade of added delay for smoothness.
     QSpinBox *sendPacingQueueSpin_ = nullptr;
@@ -217,6 +221,8 @@ class MainWindow : public QMainWindow {
     // rejects the offer and the app falls back to H.264. Measured, not assumed.
     QLabel *codecNote_ = nullptr;
     void updateAudioEncodingControls();
+    void refreshMuteButtons();
+    void refreshLiveTweaks();
     output::Config outputConfigFromUi() const;
     void switchOutputProtocol();
     void updateOutputControls();
@@ -265,6 +271,8 @@ class MainWindow : public QMainWindow {
     QLabel *primaryAudioSourceLabel_ = nullptr;
     QProgressBar *primaryAudioMeter_ = nullptr;
     QLabel *primaryAudioLevelLabel_ = nullptr;
+    QPushButton *primaryMuteButton_ = nullptr;
+    QLabel *muteHeaderLabel_ = nullptr;
     QLabel *microphoneAudioSourceLabel_ = nullptr;
     QProgressBar *microphoneAudioMeter_ = nullptr;
     QLabel *microphoneAudioLevelLabel_ = nullptr;

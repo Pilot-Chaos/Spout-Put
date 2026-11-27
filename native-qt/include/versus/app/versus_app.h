@@ -286,8 +286,14 @@ class VersusApp {
     void setAudioSourceMode(AudioSourceMode mode);
     void setIncludeMicrophone(bool enabled);
     void setMicrophoneMuted(bool muted);
+    // Mute only the primary (game/app) audio before it is mixed with the mic.
+    void setPrimaryAudioMuted(bool muted);
     void setMicrophoneDeviceId(const std::string &deviceId);
     void setAudioMixConfig(float primaryGain, float additionalGain, bool limiterEnabled);
+    // Apply a new video bitrate to the running encoder. The in-process Media
+    // Foundation encoder takes it live; the external FFmpeg child has no bitrate
+    // control and leaves the value unchanged.
+    bool setRuntimeVideoBitrate(int kbps);
     // Configure the next capture session. Remote overrides never replace this baseline.
     bool setAudioEncodingConfig(int bitrateKbps, int channels, bool pcm = false, bool red = false);
     std::string getVideoEncoderName() const;
@@ -669,6 +675,7 @@ class VersusApp {
     std::atomic<float> additionalAudioLevelRms_{0.0f};
     std::atomic<float> additionalAudioPeak_{0.0f};
     std::atomic<bool> microphoneMuted_{false};
+    std::atomic<bool> primaryAudioMuted_{false};
     std::atomic<float> primaryAudioGain_{1.0f};
     std::atomic<float> additionalAudioGain_{1.0f};
     std::atomic<bool> audioLimiterEnabled_{true};

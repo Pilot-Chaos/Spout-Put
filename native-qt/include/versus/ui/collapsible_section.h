@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QString>
 #include <QWidget>
 
 class QCheckBox;
@@ -26,6 +27,7 @@ class CollapsibleSection : public QWidget {
     void applyOpen(bool open, bool persist);
 
     QString id_;
+    QString title_;
     QCheckBox *toggle_ = nullptr;
     QWidget *content_ = nullptr;
 };

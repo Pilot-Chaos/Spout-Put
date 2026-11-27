@@ -1485,6 +1485,19 @@ void VersusApp::setMicrophoneMuted(bool muted) {
     }
 }
 
+void VersusApp::setPrimaryAudioMuted(bool muted) {
+    primaryAudioMuted_.store(muted, std::memory_order_relaxed);
+}
+
+bool VersusApp::setRuntimeVideoBitrate(int kbps) {
+    if (kbps <= 0) {
+        return false;
+    }
+    int width = 0;
+    int height = 0;
+    return applyRuntimeVideoControl(kbps, width, height, 0);
+}
+
 void VersusApp::setMicrophoneDeviceId(const std::string &deviceId) {
     std::lock_guard<std::mutex> lock(lifecycleStateMutex_);
     microphoneDeviceId_ = deviceId == "none" ? std::string() : deviceId;
@@ -2714,6 +2727,7 @@ std::string VersusApp::buildDiagnosticsJson() const {
         {"source_mode", audioSourceModeName(diagnosticsAudioSourceMode)},
         {"include_microphone", diagnosticsIncludeMicrophone},
         {"microphone_muted", microphoneMuted_.load(std::memory_order_relaxed)},
+        {"primary_muted", primaryAudioMuted_.load(std::memory_order_relaxed)},
         {"active_microphone_source", diagnosticsMicrophoneSource},
         {"configured_opus_bitrate_kbps", audioEncoderBitrateKbps_.load(std::memory_order_relaxed)},
         {"preferred_opus_bitrate_kbps", configuredAudioBitrateKbps_.load(std::memory_order_relaxed)},
@@ -3348,6 +3362,11 @@ void VersusApp::handlePrimaryAudioChunk(versus::audio::StreamChunk &&chunk) {
         return;
     }
     applyAudioGain(normalizedSamples, primaryAudioGain_.load(std::memory_order_relaxed));
+    if (primaryAudioMuted_.load(std::memory_order_relaxed)) {
+        // Mute the primary source before the mic is mixed in and before the
+        // mixed/primary meters, so the control reads as the source's own mute.
+        std::fill(normalizedSamples.begin(), normalizedSamples.end(), 0.0f);
+    }
     updateAudioLevelMeters(normalizedSamples, primaryAudioLevelRms_, primaryAudioPeak_);
     lastPrimaryAudioChunkMs_.store(steadyNowMs(), std::memory_order_relaxed);
     mixAdditionalAudioInto(normalizedSamples, 48000, channels);

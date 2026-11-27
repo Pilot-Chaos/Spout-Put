@@ -19,6 +19,7 @@ class TestCollapsibleSection : public QObject {
     void emitsOnChange();
     void hidesContentWhenClosed();
     void objectNamesFollowContract();
+    void arrowTextTracksState();
 
   private:
     QTemporaryDir settingsDir_;
@@ -80,8 +81,19 @@ void TestCollapsibleSection::objectNamesFollowContract()
                                false);
     auto *toggle = section.findChild<QCheckBox *>(QStringLiteral("sectionToggleAdvanced"));
     QVERIFY2(toggle != nullptr, "toggle must expose sectionToggle<Id>");
-    QCOMPARE(toggle->text(), QStringLiteral("Advanced"));
+    QCOMPARE(toggle->text(), QStringLiteral("\u25B6  Advanced"));
     QCOMPARE(section.contentWidget()->objectName(), QStringLiteral("sectionContentAdvanced"));
+}
+
+void TestCollapsibleSection::arrowTextTracksState()
+{
+    CollapsibleSection section(QStringLiteral("room"), QStringLiteral("Room settings"),
+                               new QWidget, false);
+    auto *toggle = section.findChild<QCheckBox *>(QStringLiteral("sectionToggleRoom"));
+    QVERIFY(toggle != nullptr);
+    QCOMPARE(toggle->text(), QStringLiteral("\u25B6  Room settings"));
+    section.setOpen(true);
+    QCOMPARE(toggle->text(), QStringLiteral("\u25BC  Room settings"));
 }
 
 QTEST_MAIN(TestCollapsibleSection)

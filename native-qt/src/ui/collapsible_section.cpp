@@ -19,7 +19,7 @@ QString capitalized(const QString &id)
 
 CollapsibleSection::CollapsibleSection(const QString &id, const QString &title, QWidget *content,
                                        bool defaultOpen, QWidget *parent)
-    : QWidget(parent), id_(id), content_(content)
+    : QWidget(parent), id_(id), title_(title), content_(content)
 {
     auto *layout = new QVBoxLayout(this);
     layout->setContentsMargins(0, 0, 0, 0);
@@ -28,6 +28,13 @@ CollapsibleSection::CollapsibleSection(const QString &id, const QString &title, 
     const QString suffix = capitalized(id);
     toggle_ = new QCheckBox(title, this);
     toggle_->setObjectName(QStringLiteral("sectionToggle") + suffix);
+    // The control is still a checkable label (keyboard, accessibility and the
+    // existing test contract), but the indicator is hidden and the arrow is the
+    // visible affordance. 18px matches the page headings.
+    toggle_->setStyleSheet(QStringLiteral(
+        "QCheckBox { font-size: 18px; font-weight: 700; padding: 4px 0; }"
+        "QCheckBox::indicator { width: 0px; height: 0px; }"));
+    toggle_->setCursor(Qt::PointingHandCursor);
     layout->addWidget(toggle_);
 
     if (content_) {
@@ -49,6 +56,8 @@ void CollapsibleSection::applyOpen(bool open, bool persist)
 {
     QSignalBlocker blocker(toggle_);
     toggle_->setChecked(open);
+    toggle_->setText((open ? QStringLiteral("\u25BC") : QStringLiteral("\u25B6")) +
+                     QStringLiteral("  ") + title_);
     if (content_) content_->setVisible(open);
     if (persist) {
         QSettings settings = presets::uiSettings();

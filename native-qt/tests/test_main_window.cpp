@@ -126,6 +126,8 @@ class MainWindowTestAccess {
 
     static void setLive(MainWindow &window, bool live) {
         window.isLive_ = live;
+        window.refreshMuteButtons();
+        window.refreshLiveTweaks();
     }
 
     static void applyConnectionPreset(MainWindow &window, int slot) {
@@ -147,6 +149,13 @@ class MainWindowTestAccess {
         MainWindow &window,
         const QString &objectName) {
         if (objectName == QStringLiteral("customBitrateSpin")) {
+            // The custom field is hidden unless the preset is Custom; select it
+            // so the wheel contract can position a visible target.
+            if (auto *combo = window.findChild<QComboBox *>(QStringLiteral("bitrateSelect"))) {
+                const int custom = combo->findData(-1);
+                if (custom >= 0) combo->setCurrentIndex(custom);
+                QCoreApplication::processEvents();
+            }
             return window.customBitrateSpin_;
         }
         return window.findChild<QSpinBox *>(objectName);
@@ -341,7 +350,7 @@ private slots:
     void testSavePrefersEmptySlot();
     void testSaveGrowsWhenAllConnectionSlotsFilled();
     void testQualitySlotsGrow();
-    void testAudioAboveGoLiveAndLinksBelowIt();
+    void testAudioBelowGoLiveAndLinksInline();
     void testShareLinksHiddenWhileLive();
     void testMicPrimarySourceDecision();
     void testRemoteControlControls();
@@ -384,6 +393,11 @@ private slots:
     void testStreamingDefaultsAndSavedChoices();
     void testCustomBitrateControl();
     void testAudioMeterExists();
+    void testSourceAndPresetsHeaders();
+    void testEncodingSectionOpenByDefault();
+    void testCustomBitrateRowVisibility();
+    void testLiveTweaksSectionHoldsLiveControls();
+    void testMuteButtonsAreLiveOnly();
     void testAudioSourceMetersExist();
     void testConnectionHealthPanelExists();
     void testEncoderStatusLabelExists();
@@ -468,7 +482,7 @@ void TestMainWindow::testCustomResolutionPersistence() {
     auto *resolution = window_->findChild<QComboBox *>("resolutionSelect");
     QVERIFY(resolution && resolution->isEditable());
     QVERIFY(resolution->findData("3840x2160") >= 0);
-    QCOMPARE(resolution->currentText(), QString("1280x720"));
+    QCOMPARE(resolution->currentText(), QString("1920x1080"));
     resolution->setEditText(" 3440 X 1440 ");
     QSettings settings(QSettings::IniFormat, QSettings::UserScope, "Spout Put", "Spout Put");
     QCOMPARE(settings.value("video/resolution").toString(), QString("3440x1440"));
@@ -480,7 +494,7 @@ void TestMainWindow::testCustomResolutionPersistence() {
     resolution = window_->findChild<QComboBox *>("resolutionSelect");
     QCOMPARE(resolution->currentText(), QString("3440x1440"));
     QVERIFY(versus::ui::MainWindowTestAccess::resetPersistedSettingsToDefaults(*window_));
-    QCOMPARE(resolution->currentText(), QString("1280x720"));
+    QCOMPARE(resolution->currentText(), QString("1920x1080"));
 }
 
 void TestMainWindow::testDarkThemeApplied() {
@@ -616,7 +630,7 @@ void TestMainWindow::testResetDefaultsRestoresFreshInstallState() {
     QVERIFY(!advancedToggle->isChecked());
     QCOMPARE(codec->currentData().toString(), QString("av1"));
     QCOMPARE(encoder->currentData().toString(), QString("auto"));
-    QCOMPARE(resolution->currentData().toString(), QString("1280x720"));
+    QCOMPARE(resolution->currentData().toString(), QString("1920x1080"));
     QCOMPARE(fps->currentData().toInt(), 60);
     QCOMPARE(viewerLimit->value(), 10);
     QVERIFY(!remoteControl->isChecked());
@@ -1092,12 +1106,14 @@ void TestMainWindow::testAudioSourceOptions() {
     QVERIFY(mute && !mute->isEnabled());
     microphoneCombo->setCurrentIndex(microphoneCombo->findData(QString()));
     QVERIFY(includeMicCheck->isChecked());
+    versus::ui::MainWindowTestAccess::setLive(*window_, true);
     QVERIFY(mute->isEnabled());
     mute->click();
     QVERIFY(mute->isChecked());
     microphoneCombo->setCurrentIndex(0);
     QVERIFY(!includeMicCheck->isChecked());
     QVERIFY(!mute->isEnabled());
+    versus::ui::MainWindowTestAccess::setLive(*window_, false);
 }
 
 void TestMainWindow::testAudioEncodingPersistenceAndReset() {
@@ -2375,7 +2391,7 @@ void TestMainWindow::testSectionsExistAndPersist() {
     QVERIFY(room && audio && encoding && advanced);
     QVERIFY(room->isChecked());
     QVERIFY(!audio->isChecked());
-    QVERIFY(!encoding->isChecked());
+    QVERIFY2(encoding->isChecked(), "Encoding is expanded on a fresh install");
     QVERIFY(!advanced->isChecked());
 
     advanced->setChecked(true);
@@ -3850,13 +3866,15 @@ void TestMainWindow::testQualitySlotsGrow()
     QCOMPARE(visible, presets::kQualitySlots + presets::kQualitySlotGrowth);
 }
 
-void TestMainWindow::testAudioAboveGoLiveAndLinksBelowIt()
+void TestMainWindow::testAudioBelowGoLiveAndLinksInline()
 {
     auto *audio = window_->findChild<QWidget *>(QStringLiteral("audioSourcesSection"));
     auto *goLive = window_->findChild<QWidget *>(QStringLiteral("goLiveSection"));
     auto *share = window_->findChild<QWidget *>(QStringLiteral("shareLinkSection"));
     auto *health = window_->findChild<QLabel *>(QStringLiteral("connectionHealthLabel"));
-    QVERIFY(audio && goLive && share && health);
+    auto *copyButton = window_->findChild<QPushButton *>(QStringLiteral("shareCopyButton"));
+    auto *openButton = window_->findChild<QPushButton *>(QStringLiteral("shareOpenButton"));
+    QVERIFY(audio && goLive && share && health && copyButton && openButton);
 
     auto *contentLayout = audio->parentWidget()->layout();
     QVERIFY(contentLayout != nullptr);
@@ -3875,9 +3893,11 @@ void TestMainWindow::testAudioAboveGoLiveAndLinksBelowIt()
     }
     QVERIFY(healthIndex >= 0);
 
-    QVERIFY2(audioIndex < goLiveIndex, "Audio Sources must sit above GO LIVE");
-    QVERIFY2(goLiveIndex < shareIndex, "Link buttons must sit below GO LIVE");
-    QVERIFY2(shareIndex < healthIndex, "Link buttons must sit above Connection Health");
+    QVERIFY2(goLiveIndex < audioIndex, "Audio Sources must sit below GO LIVE");
+    QVERIFY2(audioIndex < shareIndex, "The share label must sit below the audio meters");
+    QVERIFY2(shareIndex < healthIndex, "The share label must sit above Connection Health");
+    QVERIFY2(goLive->isAncestorOf(copyButton) && goLive->isAncestorOf(openButton),
+             "Copy/Open must sit inline with GO LIVE");
 }
 
 void TestMainWindow::testShareLinksHiddenWhileLive()
@@ -3907,6 +3927,71 @@ void TestMainWindow::testMicPrimarySourceDecision()
     QVERIFY(Access::micFeedsPrimarySource(QStringLiteral("none"), true));
     QVERIFY(!Access::micFeedsPrimarySource(QStringLiteral("none"), false));
     QVERIFY(!Access::micFeedsPrimarySource(QStringLiteral("selected-window"), true));
+}
+
+void TestMainWindow::testSourceAndPresetsHeaders() {
+    auto *source = window_->findChild<QLabel *>("sourceSectionTitle");
+    auto *presets = window_->findChild<QLabel *>("presetsTitle");
+    auto *hint = window_->findChild<QLabel *>("presetsHint");
+    QVERIFY(source && presets && hint);
+    QCOMPARE(source->text(), QString("Source"));
+    QCOMPARE(presets->text(), QString("Presets"));
+    QVERIFY(hint->text().contains("Right click"));
+}
+
+void TestMainWindow::testEncodingSectionOpenByDefault() {
+    auto *toggle = window_->findChild<QCheckBox *>("sectionToggleEncoding");
+    QVERIFY(toggle != nullptr);
+    QVERIFY2(toggle->isChecked(), "Encoding must be expanded on a fresh install");
+}
+
+void TestMainWindow::testCustomBitrateRowVisibility() {
+    auto *bitrate = window_->findChild<QComboBox *>("bitrateSelect");
+    auto *custom = window_->findChild<QSpinBox *>("customBitrateSpin");
+    QVERIFY(bitrate && custom);
+    QVERIFY2(custom->isHidden(), "Custom kbps is hidden for a preset bitrate");
+    bitrate->setCurrentIndex(bitrate->findData(-1));
+    QCoreApplication::processEvents();
+    QVERIFY2(!custom->isHidden(), "Custom kbps is shown when Custom is selected");
+    bitrate->setCurrentIndex(bitrate->findData(12000));
+    QCoreApplication::processEvents();
+    QVERIFY2(custom->isHidden(), "Custom kbps is hidden again for a preset bitrate");
+}
+
+void TestMainWindow::testLiveTweaksSectionHoldsLiveControls() {
+    auto *content = window_->findChild<QWidget *>("sectionContentLiveTweaks");
+    QVERIFY(content != nullptr);
+    QVERIFY(content->findChild<QCheckBox *>("sendPacingCheck") != nullptr);
+    QVERIFY(content->findChild<QCheckBox *>("packedAlphaShoulderClampCheck") != nullptr);
+    auto *liveBitrate = content->findChild<QSpinBox *>("liveBitrateSpin");
+    QVERIFY(liveBitrate != nullptr);
+    QVERIFY(!liveBitrate->isEnabled());
+    auto *toggle = window_->findChild<QCheckBox *>("sectionToggleLiveTweaks");
+    QVERIFY(toggle != nullptr);
+    QVERIFY(toggle->isChecked());
+}
+
+void TestMainWindow::testMuteButtonsAreLiveOnly() {
+    auto *primary = window_->findChild<QPushButton *>("primaryMuteButton");
+    auto *mic = window_->findChild<QPushButton *>("microphoneMuteButton");
+    QVERIFY(primary && mic);
+    QVERIFY(primary->isHidden());
+    QVERIFY(mic->isHidden());
+
+    versus::ui::MainWindowTestAccess::setLive(*window_, true);
+    // Default primary source is the selected window; no microphone is configured.
+    QVERIFY(!primary->isHidden());
+    QVERIFY(primary->isEnabled());
+    QVERIFY2(primary->styleSheet().contains("#00c2ff"), "live mute is blue");
+    QCOMPARE(primary->text(), QString("Mute"));
+    primary->click();
+    QVERIFY(primary->isChecked());
+    QVERIFY2(primary->styleSheet().contains("#ff4d5a"), "muted mute is red");
+    QCOMPARE(primary->text(), QString("Unmute"));
+    QVERIFY(mic->isHidden());
+
+    versus::ui::MainWindowTestAccess::setLive(*window_, false);
+    QVERIFY(primary->isHidden());
 }
 
 QTEST_MAIN(TestMainWindow)
