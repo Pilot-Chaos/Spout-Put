@@ -1902,6 +1902,7 @@ void MainWindow::setupUI() {
     auto *liveTweaksContent = new QWidget(this);
     liveTweaksForm_ = new QFormLayout(liveTweaksContent);
     liveTweaksForm_->setSpacing(8);
+    liveTweaksForm_->setFieldGrowthPolicy(QFormLayout::FieldsStayAtSizeHint);
     liveTweaksSection_ = new CollapsibleSection(QStringLiteral("liveTweaks"),
                                                 QStringLiteral("Live Tweaks"), liveTweaksContent,
                                                 true, this);
@@ -2376,16 +2377,11 @@ void MainWindow::setupUI() {
     // Live Tweaks is exempt from the live config lock; the controls here are the
     // ones an operator may need to change while streaming. The send buffer length
     // sits with the toggle it belongs to.
-    sendPacingCheck_ = new QCheckBox("Pace outgoing video (smooths bursts on long-haul links)", this);
+    sendPacingCheck_ = new QCheckBox("Smooth bursts on long-haul links", this);
     sendPacingCheck_->setObjectName("sendPacingCheck");
     sendPacingCheck_->setChecked(false);
     sendPacingCheck_->setToolTip(sendPacingTooltip());
-    liveTweaksForm_->addRow(sendPacingCheck_);
-    auto *pacingQueueLayout = new QHBoxLayout();
-    pacingQueueLayout->setContentsMargins(0, 0, 0, 0);
-    pacingQueueLayout->addSpacing(20);
-    auto *pacingQueueLabel = new QLabel("Send buffer length:", this);
-    pacingQueueLayout->addWidget(pacingQueueLabel);
+    liveTweaksForm_->addRow("Pace outgoing", sendPacingCheck_);
     sendPacingQueueSpin_ = new QSpinBox(this);
     sendPacingQueueSpin_->setObjectName("sendPacingQueueSpin");
     sendPacingQueueSpin_->setRange(
@@ -2393,18 +2389,17 @@ void MainWindow::setupUI() {
     sendPacingQueueSpin_->setValue(
         static_cast<int>(versus::webrtc::kSendPacingMaxQueueSeconds * 1000.0));
     sendPacingQueueSpin_->setSuffix(" ms");
+    sendPacingQueueSpin_->setMaximumWidth(140);
     sendPacingQueueSpin_->setToolTip(sendPacingQueueTooltip());
     sendPacingQueueSpin_->setAccessibleName("Send buffer length");
     installSpinWheelGuard(sendPacingQueueSpin_);
-    pacingQueueLayout->addWidget(sendPacingQueueSpin_);
-    pacingQueueLayout->addStretch();
-    liveTweaksForm_->addRow(pacingQueueLayout);
+    liveTweaksForm_->addRow("Send buffer length", sendPacingQueueSpin_);
 
-    liveBitrateCurrentLabel_ = new QLabel("Current Bitrate: -", this);
+    liveBitrateCurrentLabel_ = new QLabel("-", this);
     liveBitrateCurrentLabel_->setObjectName("liveBitrateCurrentLabel");
     liveBitrateCurrentLabel_->setStyleSheet(
         QString("color: %1; font-weight: 600;").arg(COLOR_TEXT));
-    liveTweaksForm_->addRow(liveBitrateCurrentLabel_);
+    liveTweaksForm_->addRow("Current Bitrate", liveBitrateCurrentLabel_);
 
     liveBitrateSpin_ = new QSpinBox(this);
     liveBitrateSpin_->setObjectName("liveBitrateSpin");
@@ -4590,7 +4585,7 @@ void MainWindow::refreshLiveTweaks() {
         liveBitrateSpin_->setValue(current);
     }
     liveBitrateCurrentLabel_->setText(
-        QStringLiteral("Current Bitrate: %1 kbps").arg(current));
+        QStringLiteral("%1 kbps").arg(current));
 }
 
 void MainWindow::applyLiveBitrate(int kbps) {
@@ -4603,7 +4598,7 @@ void MainWindow::applyLiveBitrate(int kbps) {
     }
     if (liveBitrateCurrentLabel_) {
         liveBitrateCurrentLabel_->setText(
-            QStringLiteral("Current Bitrate: %1 kbps").arg(kbps));
+            QStringLiteral("%1 kbps").arg(kbps));
     }
     updateStatus(QStringLiteral("Video bitrate set to %1 kbps").arg(kbps), "ready");
 }

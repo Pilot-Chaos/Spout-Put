@@ -3977,7 +3977,7 @@ void TestMainWindow::testLiveTweaksSectionHoldsLiveControls() {
     auto *apply = content->findChild<QPushButton *>("liveBitrateApplyButton");
     QVERIFY(liveBitrate && current && apply);
     QVERIFY2(liveBitrate->maximumWidth() <= 120, "the bitrate input must not fill the row");
-    QVERIFY(current->text().contains("Current Bitrate"));
+    QVERIFY(current->text().contains("12000"));
     QVERIFY(!apply->isEnabled());
     QVERIFY(!liveBitrate->isEnabled());
     auto *toggle = window_->findChild<QToolButton *>("sectionToggleLiveTweaks");
