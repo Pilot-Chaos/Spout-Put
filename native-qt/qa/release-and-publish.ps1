@@ -6,7 +6,7 @@ param(
     [Parameter(Mandatory = $true)]
     [ValidateNotNullOrEmpty()]
     [string]$FirefoxPath,
-    [string]$Repo = "steveseguin/game-capture",
+    [string]$Repo = "Pilot-Chaos/Spout-Put",
     [string]$FfmpegBundleRoot = "",
     [switch]$SkipVirusTotal = $false,
     [Parameter(Mandatory = $true)]

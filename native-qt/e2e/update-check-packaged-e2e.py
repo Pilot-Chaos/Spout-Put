@@ -30,8 +30,8 @@ spec.loader.exec_module(desktop)
 snapshot, restore, setting = desktop.snapshot, desktop.restore, desktop.setting
 SETTINGS_KEY, OBSERVER, wait_for = desktop.SETTINGS_KEY, desktop.OBSERVER, desktop.wait_for
 
-API = 'https://api.github.com/repos/steveseguin/game-capture/releases/latest'
-RELEASES = 'https://github.com/steveseguin/game-capture/releases'
+API = 'https://api.github.com/repos/Pilot-Chaos/Spout-Put/releases/latest'
+RELEASES = 'https://github.com/Pilot-Chaos/Spout-Put/releases'
 UP_TO_DATE = 'You\u2019re up to date'
 UNAVAILABLE = 'Update check unavailable'
 
