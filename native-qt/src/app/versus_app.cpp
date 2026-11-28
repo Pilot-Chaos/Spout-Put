@@ -1148,19 +1148,13 @@ bool VersusApp::startCapture(VideoSourceMode mode, const std::string &sourceId) 
                 cameraCapture_.stopCapture();
                 return false;
             }
-            // Auto is vendor-neutral by contract: it tries the other hardware
-            // encoders and then software, so a width only the preferred
-            // hardware cannot take is not a reason to refuse to start. It is a
-            // downgrade rather than a failure, so surface it: the cascade ends
-            // at software H.264, which is very unlikely to hold real time at
-            // this width, and a log line alone would leave the operator with a
-            // stream that stutters for no visible reason.
-            //
-            // F105: this is a claim about the REQUESTED size, made before any
-            // capture geometry exists, and it can only be too strict - the output
-            // is clamped to the capture, which can only be smaller. Said as a
-            // verdict it would stand against a configuration that works, so it
-            // names its own basis and the capture-time check re-evaluates it.
+            // Auto is vendor-neutral: it tries other hardware then software, so a
+            // width the preferred hardware cannot take is a downgrade, not a refusal.
+            // Surface it because the cascade ends at software H.264, unlikely to hold
+            // real time at this width. F105: this checks the REQUESTED size before
+            // capture geometry exists and can only be too strict (output is clamped to
+            // the capture), so it names its basis and the capture-time check
+            // re-evaluates.
             spdlog::warn("[App] {} (checked against the requested size; if the capture is smaller the "
                          "output is scaled down to it and this limit may not apply)",
                          geometryError);
@@ -1173,20 +1167,13 @@ bool VersusApp::startCapture(VideoSourceMode mode, const std::string &sourceId) 
         // line, so the measured bytes the encoder is handed appear beside the
         // wire geometry's prediction in the same 5s window.
         videoEncoder_.setPipelineDiag(&pipelineDiag_);
-        // The packed texture hand-off runs the in-process encoder on the GPU
-        // packer's device, because a DXGI surface buffer is only usable by the
-        // device its manager holds. Given once here and kept by the encoder across
-        // every re-initialisation it performs itself; anything that ends up on the
-        // external FFmpeg child or in software ignores it and takes host bytes.
-        //
-        // What this costs, stated exactly: adopting the device is also what enables
-        // D3D11 multithread protection on it (a lock around every immediate-context
-        // call for the process). That is paid ONCE, here, at startup - not per frame
-        // - and it is paid on runs that turn out not to hand anything over as well
-        // (an AV1 run on the external child, a software fallback), because the device
-        // is adopted before the encoder has decided what it will be. The alternative,
-        // asking the config first, would leave the hand-off unavailable after a
-        // runtime switch to H.264, which is a worse trade for a startup cost.
+        // Adopt the GPU packer's device: a DXGI surface buffer is only usable by
+        // the device its manager holds. Given once; the encoder keeps it across its
+        // re-initialisations, and external/software routes ignore it. This also
+        // enables D3D11 multithread protection (a lock on every immediate-context
+        // call), paid once at startup even on runs that never hand off. Asking the
+        // config first would leave the hand-off unavailable after a runtime switch to
+        // H.264, a worse trade.
         videoEncoder_.adoptD3D11Device(gpuPacker_.available() ? gpuPacker_.device() : nullptr);
         if (!videoEncoder_.initialize(primaryConfig)) {
             const std::string requestedEncoder = videoEncoder_.requestedEncoderMode();
@@ -6840,29 +6827,14 @@ void VersusApp::handlePeerDataMessage(const std::shared_ptr<PeerSession> &peer, 
     }
 }
 
-// Packs one captured frame into the reusable side-by-side alpha frame that the
-// HQ encoder is handed: 2W x H, colour on the left, greyscale alpha mask on the
-// right, colour half in the straight (unassociated) alpha wire format.
-//
-// The output is NV12, not packed BGRA. The pack and the encoder's BGRA-to-NV12
-// conversion are fused into one pass, so the 2W x H BGRA intermediate - 16.6 MB
-// per 1080p frame, written and read straight back - is never materialised. The
-// D3D11 compute pass does it when a device is available; the CPU fused kernel is
-// the fallback when it is not, and the oracle the shader is held to.
-//
-// Both paths produce the same downstream shape, which is why the format is set
-// here rather than by each caller: 2W x H NV12, `stride == width` (an NV12
-// frame's rows are exactly its width, unlike the 4-byte BGRA case), so
-// `packedFrame_.data.size() == nv12FrameBytes(width, height)`.
-//
-// The sender's association is decided once - from the first frame that can be
-// classified, not necessarily the first frame captured - and then cached for the
-// stream, so no single ambiguous frame can flip the convention mid-recording.
-//
-// Returns false, having logged, when the frame cannot be packed. The caller
-// must then drop the frame: a malformed buffer would still be accepted by the
-// encoder, which sizes its sample from its own config and would ship a wrong
-// picture rather than failing.
+// Pack one captured frame into the reusable SBS alpha frame handed to the HQ
+// encoder: 2W x H NV12, colour left / greyscale alpha right, colour in straight
+// alpha. One fused pass (GPU compute when available, CPU kernel otherwise) avoids
+// the 16.6 MB packed BGRA intermediate. `stride == width`; the data size equals
+// nv12FrameBytes(). Association is decided once from the first classifiable frame
+// and cached. Returns false (after logging) when the frame cannot be packed; the
+// caller drops it, because the encoder would accept a malformed buffer and ship a
+// wrong picture rather than fail.
 bool VersusApp::packAlphaFrameForHq(const video::CapturedFrame &frame) {
     if (frame.format != video::CapturedFrame::Format::BGRA) {
         spdlog::error("[AlphaPack] Cannot pack a non-BGRA frame (format={}); dropping the frame",
@@ -7040,15 +7012,11 @@ bool VersusApp::packAlphaFrameForHq(const video::CapturedFrame &frame) {
         // silently, which is how a chroma defect survived a green gate here.
         //
         // This is NOT a borrowed buffer, which is why nothing here can dangle:
-        // std::vector::swap TRANSFERS ownership, so at every instant exactly one
-        // of the two vectors owns the storage, and both owners are locals - the
-        // thread_local scratch and `scaled`, whose lifetime is this block. No
-        // path retains the scaled frame: packToNv12 copies the bytes out through
-        // UpdateSubresource (gpu_alpha_packer.cpp:694) before returning, and
-        // fuseToPackedNv12 is a pure function over the pointers it is handed. The
-        // second swap hands the storage back for the next frame; an early return
-        // that skipped it would leave the scratch empty and the storage freed
-        // with `scaled` - a reallocation next frame, never a stale read.
+        // std::vector::swap transfers ownership, so exactly one vector owns the
+        // storage at each instant and both are locals. packToNv12 copies the bytes
+        // out before returning, so no path retains the scaled frame. The second swap
+        // returns storage; an early return would only force a reallocation next
+        // frame, never a stale read.
         static thread_local std::vector<uint8_t> scaledBase;
         scaledBase.resize(static_cast<std::size_t>(outputBaseWidth) *
                           static_cast<std::size_t>(outputBaseHeight) * 4u);
@@ -7127,26 +7095,13 @@ bool VersusApp::packAlphaFrameForHq(const video::CapturedFrame &frame) {
         return false;
     }
 
-    // The one place a wrongly sized packed buffer can be caught before the
-    // encoder is handed it, checked BEFORE the association is cached: a failed
-    // pack must not latch the convention the next attempt would otherwise
-    // classify for itself.
-    //
-    // Declaration AND size check together, from the geometry this pass PRODUCED.
-    // Declaring the frame from the capture instead - which is what this line did
-    // until F146 - describes a buffer the frame does not carry whenever the pack
-    // scales (1920x1080 into a 1280x720 base), and both ingest paths size the
-    // buffer from these two fields, so every such frame was refused far from here.
-    //
-    // The zero-copy hand-off has no buffer to declare, so the same invariant is
-    // asked of the SURFACE the packer produced - its own description's extent, read
-    // from the resource, against the wire geometry this frame owes.
-    //
-    // Deliberately not `lastBytesOut() == packedNv12Bytes(these same two numbers)`:
-    // the packer computes that byte count FROM the geometry, so such a comparison
-    // could never fail and would read as a gate without being one. A resource whose
-    // extent disagrees with the geometry is a real refusal, and the encoder refuses
-    // it again on its own desc check - this one just says so next to the pack.
+    // Catch a wrongly sized packed buffer before the encoder, BEFORE caching the
+    // association: a failed pack must not latch the convention. Declare from the
+    // geometry this pass PRODUCED; declaring from the capture (before F146)
+    // misdescribed scaled packs and both ingest paths refused them far from here.
+    // For the zero-copy route, check the produced surface's extent instead. Not
+    // lastBytesOut() == packedNv12Bytes(same numbers): that is true by construction
+    // and would be a gate that can never fail.
     if (packedToTexture) {
         ID3D11Texture2D *surface = gpuPacker_.outputTexture();
         D3D11_TEXTURE2D_DESC surfaceDesc{};
@@ -8142,26 +8097,13 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
                 lqFrameSkipped = true;
             } else {
                 lastLqFrameSlot_ = slot;
-                // LQ is an H.264 stream without alpha, so it never packs: it is handed
-                // the original BASE-width frame. The guarantee is the binding below,
-                // not a runtime check - lqInputFrame is bound to `frame`, or to a host
-                // readback OF `frame` when the receiver delivered it as a texture, and
-                // never to the packed buffer, so the LQ encoder cannot be handed the
-                // packed frame by construction. lqVideoEncoderConfig also clears
-                // alphaPacking, so the LQ encoder has no packed geometry to ask for.
-                //
-                // Removed 2026-10-08: a guard here compared lqInputFrame against
-                // `frame`, which is the same object, so the comparison was false by
-                // construction and its body was unreachable in all three forms the
-                // check has taken. Its comment also claimed the check "keeps working
-                // if that argument is ever changed", which was untrue: the argument
-                // was the binding. Nothing is lost by deleting it, because the binding
-                // is what actually keeps the packed frame out of the LQ path.
-                // A texture-only frame - the Spout GPU receive - has no host bytes,
-                // and this is the one consumer that genuinely needs them: it is an
-                // H.264 stream with no texture input. The readback happens here, on
-                // the encode thread, and only while an LQ peer is connected, so the
-                // packed HQ path never pays for it.
+                // LQ is H.264 without alpha, so it is handed the BASE-width frame,
+                // never the packed buffer: lqInputFrame binds to `frame` (or a host
+                // readback of it), not to packedFrame_, so the guarantee is
+                // structural. The old guard compared the same object and was
+                // unreachable; removed 2026-10-08 because the binding is what keeps
+                // the packed frame out. A texture-only Spout frame needs a readback
+                // here, on the encode thread and only while an LQ peer is connected.
                 video::CapturedFrame lqHostFrame;
                 const video::CapturedFrame *lqInput = &frame;
                 if (frame.texture && frame.data.empty()) {
@@ -9449,23 +9391,16 @@ void VersusApp::startEncodeThread() {
                 }
                 encodeFrameReady_ = !pendingVideoFrames_.empty();
             }
-            // Both frame-age figures are taken at the hand-off above, where the
-            // consumed frame and the clock are both in hand. captureEntryTimestamp
-            // is a steady-clock callback-entry stamp in 100 ns units, so the lag
-            // is a duration. `timestamp` is a duration from steady now only for a
-            // source that says so AND a non-zero stamp: a camera's Media
-            // Foundation sample time is another epoch, and a desktop-duplication
-            // zero means the desktop image did not update, so subtracting either
-            // would report an epoch difference or the machine's uptime as an age.
-            // Unmeasured is left at 0 rather than filled with a plausible wrong
-            // number. The producer-side flag is set in each capture backend;
-            // frameAgeMeasurable() is the contract those stamps have to satisfy.
+            // Both frame-age figures are taken at the hand-off. captureEntryTimestamp
+            // is a steady 100 ns stamp, so the lag is a duration. `timestamp` is only
+            // an age for a source that says so AND a non-zero stamp: a camera sample
+            // time is another epoch, and a desktop-duplication zero means no desktop
+            // update. Unmeasured stays 0.
             //
-            // shortcut: /10 assumes a 100 ns stamp, which holds for WGC's
-            // TimeSpan but only matches desktop duplication's raw QPC ticks on a
-            // 10 MHz QPC (this machine's, measured). On other QPC frequencies
-            // this divide is wrong by frequency/10MHz; upgrade by deriving the
-            // divisor from the counter's frequency.
+            // shortcut: /10 assumes a 100 ns stamp; holds for WGC's TimeSpan, but for
+            // desktop duplication's raw QPC ticks only on a 10 MHz QPC (measured).
+            // Other QPC frequencies are wrong by frequency/10MHz; upgrade by deriving
+            // the divisor from the counter frequency.
             const int64_t consumeNowUs = std::chrono::duration_cast<std::chrono::microseconds>(
                                              Clock::now().time_since_epoch())
                                              .count();
