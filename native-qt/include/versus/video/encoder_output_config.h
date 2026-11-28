@@ -11,18 +11,13 @@
 
 namespace versus::video {
 
-// Derivation of the concrete EncoderConfig handed to a VideoEncoder, kept as a
-// free function so the rules below can be gated by tests rather than reasoned
-// about inside versus_app.cpp.
+// Derivation of the concrete EncoderConfig handed to a VideoEncoder, kept free so
+// the rules are testable rather than reasoned about in versus_app.cpp.
 //
 // This is the ONE boundary where alpha packing is applied. Callers keep BASE
-// (unpacked) dimensions in their own state - videoConfig_.width/height and
-// activeHqWidth_/activeHqHeight_ are always base - and only the returned
-// primaryVideoEncoderConfig carries the doubled width. Every other site that
-// needs on-the-wire geometry (peer reporting, receiver geometry) asks
-// packedFrameWidth() for the width and packedFrameHeight() for the height -
-// never packedWidth(), whose one int argument it doubles unconditionally and
-// which therefore cannot be handed a height at all.
+// dimensions; only the returned primary config carries the doubled width. Other
+// wire-geometry sites ask packedFrameWidth()/packedFrameHeight(), never
+// packedWidth() (which doubles any int, including a height).
 
 // Reports whether `codec` is a codec the dual-track alpha path can carry alpha
 // for. VP8, H265 and AV1 have no alpha track here.
@@ -30,36 +25,15 @@ inline bool supportsVp9AlphaTrack(VideoCodec codec) {
     return codec == VideoCodec::H264 || codec == VideoCodec::VP9;
 }
 
-// The on-the-wire width of the primary frame for `config` when the effective
-// (pre-pack) width is `effectiveWidth`.
-//
-// The effective width is a separate argument on purpose. Callers hold BASE
-// dimensions in their own state, so a signature that read config.width would
-// answer the wrong number after a runtime resolution change - and its shape
-// would invite a caller to pass a base width where an on-the-wire width is
-// meant. Only packing is applied here; the height is not affected by
-// SideBySideHorizontal, so that axis is answered by packedFrameHeight().
+// On-the-wire width for `config` when the effective (pre-pack) width is given.
+// Separate argument because callers hold base dimensions, and a runtime
+// resolution change makes config.width stale.
 inline int packedFrameWidth(const EncoderConfig &config, int effectiveWidth) {
     return packedWidth(effectiveWidth, config.alphaPacking);
 }
 
-// The on-the-wire HEIGHT of the primary frame for `config` when the effective
-// (pre-pack) height is `effectiveHeight`.
-//
-// This exists so the width-only asymmetry has a name and a home instead of
-// living in a comment. SideBySideHorizontal packs along X alone - the encoded
-// frame is 2W x H - but packedWidth() doubles ANY positive int it is given, so
-// a caller holding a height had no honest way to ask "what is the wire height?"
-// except by calling the one function that would answer 2H. That is not
-// hypothetical: every height site in versus_app.cpp did exactly that. This
-// entry point cannot.
-//
-// The effective height is a separate argument for the same reason it is on
-// packedFrameWidth: callers hold BASE dimensions in their own state, so a
-// signature that read config.height would answer the wrong number after a
-// runtime resolution change. `config` is taken - rather than dropped - so both
-// axes have the same shape and a future vertical packing mode has the field it
-// would branch on.
+// On-the-wire height. SideBySideHorizontal packs along X only; packedWidth()
+// doubles any int, so a height site using it would wrongly get 2H.
 inline int packedFrameHeight(const EncoderConfig &config, int effectiveHeight) {
     (void)config;
     return effectiveHeight;
@@ -116,31 +90,13 @@ inline std::pair<int, int> alphaTrackDimensions(const EncoderConfig &config,
     return {width, height};
 }
 
-// Whether the Media Foundation backend should ask the encoder for an ARGB32
-// input type rather than NV12.
-//
-// The historical answer was "yes for any Intel- or NVIDIA-named encoder": it
-// saved the CPU BGRA-to-NV12 conversion `prepareInputBuffer` would otherwise run
-// on the hot path, and it was correct while every frame handed to the encoder
-// was BGRA.
-//
-// It is wrong once the frames ARE NV12, and that is not a preference: a terminal
-// branch in `prepareInputBuffer` refuses every non-BGRA frame when the
-// negotiated packing is RGB32, so the encoder returns false for every frame of
-// the run, the UI reports an unstable encoder, and the bitstream is empty. That
-// was measured at 13 318 refusals and 0 bitrate on H.264 - the codec that always
-// resolves to the Media Foundation path, since `Impl::initialize` routes every
-// non-H.264 codec through FFmpeg.
-//
-// So the vendor rule holds only while the frames are BGRA. `framesArePackedNv12`
-// is the caller's statement that they will not be, and it comes from the same
-// place the packing is applied, because the encoder cannot inspect a frame at
-// initialisation: no frame exists yet.
-//
-// Deliberately NOT decided from the doubled width. `primaryVideoEncoderConfig`
-// doubles it exactly when packing is on, so that is a usable signal today, but it
-// is a silent assumption about a number nobody re-reads, and any other reason a
-// width ends up above the base geometry would flip this rule with it.
+// Whether MF should ask for RGB32 rather than NV12. The vendor rule (Intel/NVIDIA)
+// avoided a CPU BGRA->NV12 conversion and was correct while frames were BGRA. It is
+// wrong once frames are NV12: prepareInputBuffer refuses every non-BGRA frame when
+// packing is RGB32, giving 0 bitrate (measured 13,318 refusals on H.264). So the
+// rule applies only while frames are BGRA; framesArePackedNv12 comes from where
+// packing is applied because no frame exists at initialisation. Not inferred from
+// the doubled width.
 inline bool mfInputPrefersRgb32(bool hardwareEncoderActive,
                                const std::string &encoderName,
                                bool framesArePackedNv12) {
@@ -172,29 +128,18 @@ inline bool mfInputPrefersRgb32(bool hardwareEncoderActive,
     return !framesArePackedNv12;
 }
 
-// The config for the primary (colour) encoder.
-//
-// Packing is applied HERE and only here, and the request is then cleared, so
-// running this function twice can never produce a 4W-wide frame. The returned
-// config is what the encoder sees; it is the only config that carries the
-// doubled width.
-//
-// `prefersNv12Frames` is derived here rather than left for the encoder to infer,
-// for the same reason the width is: this is the one function that knows packing
-// was requested, and it is about to clear the evidence. It states the INPUT
-// FORMAT the encoder will be handed, which is a different fact from the width it
-// will emit, and the Media Foundation input-type choice needs it before any frame
-// exists.
+// The primary (colour) config. Packing is applied here and only here, then the
+// request is cleared, so running this twice cannot produce a 4W frame. It is the
+// only config carrying the doubled width. prefersNv12Frames is derived here (the
+// one place that knows packing was requested) because the MF input-type choice
+// needs the frame format before a frame exists.
 inline EncoderConfig primaryVideoEncoderConfig(EncoderConfig config) {
     config.prefersNv12Frames = config.alphaPacking != AlphaPacking::None;
     config.width = packedWidth(config.width, config.alphaPacking);
     config.alphaPacking = AlphaPacking::None;
 
-    // The codecs whose in-process MF encoder was measured against the FFmpeg
-    // child on the same frames (docs/mf-quality-ab-2026-11-01.md): equal or better
-    // quality at equal delivered bitrate, and bit-exact zero-copy hand-off
-    // (docs/mft-av1-hevc-probe-2026-11-01.md). Auto keeps the child as the
-    // fallback when no such MFT exists, so a driver without one loses nothing.
+    // In-process MF measured equal or better than the FFmpeg child on the same
+    // frames, with a bit-exact zero-copy hand-off. Auto keeps the child fallback.
     config.preferInProcessMf =
         config.codec == VideoCodec::AV1 || config.codec == VideoCodec::H265;
 
@@ -207,13 +152,9 @@ inline EncoderConfig primaryVideoEncoderConfig(EncoderConfig config) {
     return config;
 }
 
-// The config for the dedicated VP9 alpha-track encoder.
-//
-// The alpha track is never packed: it IS the transparency channel, so packing
-// it would be meaningless. It is always VP9 (the only codec here whose every
-// packet the receiver can decode independently), always software (hardware VP9
-// alpha is not reliably available), and always every-frame-keyframe so that
-// startup and recovery never depend on a packet the viewer missed.
+// Alpha-track config. Never packed (it IS transparency), always VP9 (packets
+// independently decodable), software (hardware VP9 alpha unreliable), and
+// every-frame-keyframe so startup/recovery never depends on a missed packet.
 inline EncoderConfig alphaVideoEncoderConfig(EncoderConfig config) {
     const auto [alphaWidth, alphaHeight] = alphaTrackDimensions(config, config.width, config.height);
     config.codec = VideoCodec::VP9;
@@ -225,28 +166,17 @@ inline EncoderConfig alphaVideoEncoderConfig(EncoderConfig config) {
     config.minBitrate = std::max(250, config.bitrate / 2);
     config.maxBitrate = std::max(config.bitrate + 1000, (config.bitrate * 3) / 2);
     config.preferredHardware = HardwareEncoder::None;
-    // Never inherited. The alpha track is fed Gray whatever the primary stream
-    // does, and `prefersNv12Frames` is derived state, so a base config that has
-    // already been through primaryVideoEncoderConfig would otherwise tell this
-    // encoder's Media Foundation input-type choice that its frames are packed NV12.
-    // The gate caught the leak; both constructors that build a second stream need
-    // the line, for the same reason they clear alphaPacking.
+    // Derived flags never inherited: the alpha track is fed Gray, and a base
+    // config from primaryVideoEncoderConfig would claim packed NV12 / an
+    // in-process MFT this stream does not have.
     config.prefersNv12Frames = false;
-    // The alpha track is always VP9 software in the child; an in-process
-    // preference inherited from an AV1/H265 base would send this encoder to an MFT
-    // it does not have.
     config.preferInProcessMf = false;
     return config;
 }
 
-// The config for the low-quality room-quality tier.
-//
-// Every field the old inline construction left alone is inherited from
-// `baseConfig` unchanged; only the fields below are overridden. LQ is a
-// separate H.264 stream, so it neither packs nor carries alpha: enableAlpha is
-// cleared deliberately rather than inherited, because an LQ stream must never
-// be asked to carry transparency it cannot encode and the alpha workflow is a
-// property of the HQ stream alone.
+// LQ config: H.264, no packing, no alpha. Only the fields below are overridden;
+// the rest is inherited. enableAlpha is cleared deliberately: the alpha workflow
+// belongs to the HQ stream alone.
 inline EncoderConfig lqVideoEncoderConfig(const EncoderConfig &baseConfig,
                                           int lqWidth,
                                           int lqHeight,
@@ -269,16 +199,9 @@ inline EncoderConfig lqVideoEncoderConfig(const EncoderConfig &baseConfig,
     config.lowLatency = true;
     config.alphaPacking = AlphaPacking::None;
     config.enableAlpha = false;
-    // Cleared for the same reason alphaPacking and enableAlpha are, and it is not
-    // cosmetic: `prefersNv12Frames` is derived state, so inheriting it from a base
-    // config that has already been through primaryVideoEncoderConfig would tell the
-    // LQ encoder's Media Foundation input-type choice that its frames are packed
-    // NV12 when they are BGRA frames at their own geometry - the same wrong-subtype
-    // mistake this flag exists to prevent, on a second stream. The new gate caught
-    // the leak; without this line the LQ config inherits `true`.
+    // Derived flags cleared: inheriting packed NV12 or an in-process route would
+    // misdescribe this BGRA H.264 stream.
     config.prefersNv12Frames = false;
-    // LQ is H.264 by construction; the field is cleared so a base config that
-    // carries it cannot make this config claim an in-process route it will not use.
     config.preferInProcessMf = false;
     return config;
 }

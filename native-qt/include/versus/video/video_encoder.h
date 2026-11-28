@@ -89,25 +89,12 @@ struct EncoderConfig {
     // dimensions, and packing is applied exactly once - by
     // primaryVideoEncoderConfig and at the peer-reporting sites - never twice.
     AlphaPacking alphaPacking = AlphaPacking::None;
-    // Whether the frames this encoder will be handed are packed NV12 rather than
-    // BGRA. A statement about the INPUT, so it is set by
-    // primaryVideoEncoderConfig (the one place that knows packing was requested,
-    // and is about to clear alphaPacking) and read by the Media Foundation
-    // input-type choice, which runs at initialisation where no frame exists to
-    // inspect.
-    //
-    // It is NOT derivable from width: the doubled width is a consequence of
-    // packing rather than the fact itself, and a config whose width happens to be
-    // widened for another reason would otherwise claim to carry NV12. Default
-    // false, so every existing construction keeps the BGRA behaviour.
-    //
-    // Trap, because this field is DERIVED rather than user-set and the struct's
-    // operator== is defaulted (below), so it participates in equality: comparing a
-    // config that has been through primaryVideoEncoderConfig against one that has
-    // not reports a difference that is derivation rather than intent. Nothing does
-    // that today - the only config-vs-config comparison compares two app-level
-    // configs, where the field is false on both sides - but a future one would see
-    // a spurious change.
+    // True when the frames this encoder receives are packed NV12, not BGRA. Set
+    // by primaryVideoEncoderConfig (the only place that knows packing was
+    // requested) and read by the Media Foundation input-type choice. Not derivable
+    // from width. Derived, and participates in the defaulted operator==: a config
+    // that has been through primaryVideoEncoderConfig compares unequal to one that
+    // has not.
     bool prefersNv12Frames = false;
     int width = defaults::VideoWidth;
     int height = defaults::VideoHeight;
@@ -258,46 +245,31 @@ class VideoEncoder {
 
     // ---- Zero-copy packed-texture hand-off ----
     //
-    // The packed 2W x H NV12 frame normally reaches the encoder as host bytes: the
-    // packer maps the surface back to the CPU and this class copies those bytes
-    // into an MF memory buffer, two host copies of 6.2 MB per 1080p frame with a
-    // ~1.9 ms blocking Map in front of them. An in-process hardware Media
-    // Foundation encoder can instead take the packer's surface directly as a DXGI
-    // surface buffer, and these three calls are that path: adopt the device the
-    // surface lives on, ask whether it can be taken, hand it over.
+    // Instead of mapping the packed NV12 surface back to host bytes (two 6.2 MB
+    // copies per 1080p frame and a ~1.9 ms blocking Map), an in-process hardware
+    // Media Foundation encoder can take the packer's surface directly as a DXGI
+    // surface buffer. Transport only; packed bytes, layout and geometry rules are
+    // unchanged.
     //
-    // `device` is the GPU packer's device (GpuAlphaPacker::device()) and must be
-    // given before initialize(): the DXGI device manager is reset onto a device
-    // once, at initialisation. It is not owned; the caller keeps it alive for the
-    // encoder's lifetime.
-    //
-    // Nothing about the packed bytes, layout, geometry rules or codec
-    // configuration changes here - this is transport only.
+    // `device` is GpuAlphaPacker::device(), non-owning, and must be adopted before
+    // initialize(): the DXGI device manager is reset onto it once.
     void adoptD3D11Device(ID3D11Device *device);
-    // True while this encoder can consume a packed NV12 texture OF THIS WIRE
-    // GEOMETRY right now: an in-process hardware Media Foundation transform with an
-    // NV12 input type, on the adopted device, with nothing outstanding.
-    //
-    // "Right now" is the load-bearing half. The transform is async, so it may still
-    // hold the sample of the previous hand-off; until that sample has no references
-    // left, handing over the next frame would let the packer write a surface that
-    // sample still points at. This answers false in that case and the caller packs
-    // to host bytes for the frame - so the pooled surfaces' safety is ENFORCED here,
-    // not assumed from the pool's size. A geometry mismatch also answers false,
-    // which keeps the refusal off the frame path. The external FFmpeg child and a
-    // software MFT answer false always: both need host bytes.
+
+    // True while this encoder can consume a packed NV12 texture OF THIS GEOMETRY
+    // right now. "Right now" is load-bearing: the transform is async and may still
+    // hold the previous sample; handing over the next frame would let the packer
+    // rewrite that surface. False means the caller packs to host bytes. A geometry
+    // mismatch also answers false. External FFmpeg and software MFTs always false.
     bool acceptsPackedNv12Texture(int wireWidth, int wireHeight) const;
-    // True while this encoder's packed frames can use the surface hand-off at all:
-    // packed input was requested, the route is in-process, and the transform is
-    // capable (hardware, D3D11-aware, on the adopted device, NV12). Capability, not
-    // the transient ownership answer of acceptsPackedNv12Texture, so status/health
-    // readers do not flicker while a hand-off is unconfirmed.
+
+    // Capability, not transient ownership: packed input requested, in-process
+    // route, capable transform on the adopted device. Status/health readers use
+    // this so they do not flicker while a hand-off is unconfirmed.
     bool zeroCopyActive() const;
-    // Submits `packedNv12` - the packer's output surface, `wireWidth` x
-    // `wireHeight` NV12, created on the adopted device - as this frame's input.
-    // `timestamp` is the capture timestamp in the same 100 ns units a
-    // CapturedFrame carries (zero means "none"). Returns false without submitting
-    // when the texture cannot be taken, in which case the caller must fall back to
+
+    // Submit `packedNv12` (wireWidth x wireHeight NV12 on the adopted device) as
+    // this frame's input. `timestamp` uses CapturedFrame's 100 ns units (zero =
+    // none). False means the texture cannot be taken; fall back to
     // encodeWithSourceTimestamp with host bytes.
     bool encodePackedTextureWithSourceTimestamp(ID3D11Texture2D *packedNv12,
                                                 int wireWidth,
@@ -305,16 +277,15 @@ class VideoEncoder {
                                                 int64_t timestamp,
                                                 EncodedPacket &packet,
                                                 int64_t sourceTimestamp);
-    // Hand-offs that reached the transform, and hand-offs refused because the host
-    // or the previous sample would not allow one. The second is not a failure
-    // counter for the stream (the frame goes to the host path); it is what shows
-    // whether the ownership check is ever load-bearing on this machine.
+
+    // Hand-offs that reached the transform, and refusals because the host or the
+    // previous sample would not allow one. A refusal is not a stream failure (the
+    // frame goes to the host path); it shows whether the ownership check is
+    // load-bearing.
     unsigned long long packedTextureHandoffs() const;
     unsigned long long packedTextureHandoffRefusals() const;
-    // True while a hand-off is unconfirmed: the transform has not produced output
-    // since it was handed a surface, so nothing more may be handed over (see the
-    // ownership rule in video_encoder.cpp). The bench and the gate read it to show
-    // that the rule was exercised rather than merely compiled.
+    // True until the transform produces output for a hand-off, so nothing more may
+    // be handed over while true.
     bool packedTextureHandoffUnconfirmed() const;
     // Test-only seams for the ownership rule, same shape as the other testOnly*
     // hooks in this header and unreachable from any shipped call site.
@@ -342,18 +313,11 @@ class VideoEncoder {
                                                     bool deviceManager,
                                                     bool attachFailed,
                                                     bool nv12Input);
-    // The external FFmpeg path parses packets in submission order and labels
-    // each one at parse time, but only one identity is answerable per call: on
-    // IVF it is the submitted frame's, on Annex-B it is the previously submitted
-    // frame's, because the frame this call submitted is what closes that access
-    // unit. A packet that is not the answer is NOT thrown away and NOT returned
-    // in place of it: the call holds it here and waits, inside its budget, for
-    // the packet it can be answered with. Delivery is therefore batched - the
-    // caller must drain these before sending the packet the encode call
-    // returned, or the stream starves (see the batch-return brief, dead end 2).
-    // In steady state this list is empty and the batch is one packet; it is
-    // non-empty at a stream start and after a stall, bounded by
-    // kMaxHeldExternalPackets.
+    // External FFmpeg packets that were parsed but not answerable by the last
+    // encode call: IVF answers the submitted frame, Annex-B the previously
+    // submitted one. They are held (never dropped) until answerable, inside the
+    // call's budget. Drain this before sending the returned packet or the stream
+    // starves. Steady state empty; start/stall bounded by kMaxHeldExternalPackets.
     std::vector<EncodedPacket> takePendingPackets();
     void setBitrate(int kbps);
     void requestKeyframe();
@@ -376,17 +340,12 @@ class VideoEncoder {
     using PacketCallback = std::function<void(const EncodedPacket &)>;
     void setPacketCallback(PacketCallback cb) { packetCallback_ = std::move(cb); }
 
-    // Where the encoder-ingest counters are recorded: backpressure, queue
-    // high-water, the measured buffer size the encoder is handed, and the pipe's
-    // own write throughput. The app owns the instance and hands it in once;
-    // leaving it unset records nothing and costs one null check per site. Not
-    // owned, and it must outlive this object.
+    // Encoder-ingest counters sink (backpressure, queue high-water, ingest bytes,
+    // pipe throughput). Owned by the app; unset records nothing. Must outlive this.
     void setPipelineDiag(versus::diag::PipelineDiag *diag);
 
-    // Test-only bridge to Impl::convertBGRAtoNV12, for the fused kernel's
-    // parity oracle. Reached only by the test-only free function declared in
-    // tests/test_nv12_kernel.cpp and defined in video_encoder.cpp; it exists
-    // because Impl is private, so a free function cannot construct it directly.
+    // Test-only bridge to Impl::convertBGRAtoNV12 for the fused kernel oracle;
+    // Impl is private, so the test's free function cannot construct it.
     static void testOnlyConvertBGRAtoNV12(const uint8_t *bgra,
                                           int srcW,
                                           int srcH,
@@ -395,41 +354,22 @@ class VideoEncoder {
                                           int dstW,
                                           int dstH);
 
-    // Test-only bridge to Impl::prepareExternalInputFrame, for the ingest gate in
-    // tests/test_nv12_passthrough.cpp. Same shape and same reason as the oracle
-    // above: Impl is private, and the predicate tests can pin the decision the
-    // NV12 branch makes but not that the branch makes it. `encoderWidth`/
-    // `encoderHeight` are the geometry the encoder is configured with, which is
-    // what the geometry guard compares the frame against. Reached only by the
-    // test-only free function in that test file.
+    // Test-only bridge to Impl::prepareExternalInputFrame for the ingest gate.
+    // encoderWidth/Height is the configured geometry the guard compares against.
     static bool testOnlyPrepareExternalInput(const CapturedFrame &input,
                                              int encoderWidth,
                                              int encoderHeight,
                                              std::vector<uint8_t> &out,
                                              std::size_t &ingestBytes);
 
-    // Test-only bridge to Impl::shouldPreferRgbInput, for the Media Foundation
-    // input-preference gate. The pure rule is gated directly; this pins that the
-    // CALL SITE reads the frame-format signal, which is where the defect lived.
-    // `encoderName` and `hardware` stand in for the activated encoder, and
-    // `framesArePackedNv12` is the config flag. No encoder is built.
+    // Test-only: pins the Media Foundation input-preference call site.
     static bool testOnlyPrefersRgbInput(const std::string &encoderName,
                                         bool hardware,
                                         bool framesArePackedNv12);
 
-    // Test-only bridge to Impl::testOnlyWarmupProbeFrame, i.e. to the format the
-    // warm-up probe will hand the encoder. The probe's format is the mandatory half
-    // of the NV12 input-preference fix and is otherwise uncovered - a mutation
-    // restoring the unconditional BGRA probe leaves every other assertion green.
-    //
-    // `framesArePackedNv12` and `externalInputIsGray` are the two inputs that
-    // decide the shape; the bridge sets them on the Impl, because the real probe
-    // reads them from the encoder's own state.
+    // Test-only: the format the warm-up probe hands the encoder.
     struct ProbeFrameShape {
-        // A CapturedFrame::Format value, as an int because that enum lives in
-        // window_capture.h, which this header does not include. The gate compares
-        // it against CapturedFrame::Format.
-        int format = 0;
+        int format = 0;  // CapturedFrame::Format, as int (header not included)
         int stride = 0;
         std::size_t bytes = 0;
     };
@@ -438,20 +378,9 @@ class VideoEncoder {
                                                     bool framesArePackedNv12,
                                                     bool externalInputIsGray);
 
-    // Test-only bridge to Impl's GAME_CAPTURE_MF_INPUT PARSER. Exists so the gate
-    // can pin what the override means: it is the operator's escape hatch and the
-    // only way to reproduce the original diagnosis, and nothing else fails if its
-    // values are changed.
-    //
-    // Takes the raw value rather than reading the environment, because the test
-    // binary's static CRT and Qt's dynamic one do not share an environment block on
-    // this build - measured: the gate read Auto after qputenv. Pinning the parser is
-    // the part that can be gated; the precedence (override before the rule) is
-    // structural in chooseInputType.
-    //
-    // Returns an `int` matching Impl's private MfInputPreference (Auto=0, NV12=1,
-    // RGB32=2) rather than exposing that enum in this header; the test declares a
-    // matching local enum by name so the assertions read as states.
+    // Test-only: parses the GAME_CAPTURE_MF_INPUT value. The test binary and Qt
+    // do not share an environment block on this build, so the value is passed in.
+    // Returns Impl's int form (Auto=0, NV12=1, RGB32=2).
     static int testOnlyMfInputPreference(const char *rawValue);
 
   private:
@@ -464,14 +393,9 @@ class VideoEncoder {
     uint64_t configurationRevision_ = 0;
     std::string fallbackReason_;
     std::atomic<bool> protectedPacketContractHealthy_{false};
-    // The app's ingest sink, forwarded into impl_ wherever impl_ is (re)created
-    // or swapped. Held here rather than in Impl because swapPipeline moves Impl
-    // to the other object, and the sink belongs to this caller's lifetime.
+    // App ingest sink, re-applied to every rebuilt Impl.
     versus::diag::PipelineDiag *pipelineDiag_ = nullptr;
-    // The device adopted by adoptD3D11Device(), non-owning, re-applied to Impl on
-    // every initialisation. Held here for the same reason as the sink: an Impl is
-    // rebuilt across a reconfigure, and the packed-texture hand-off has to survive
-    // that.
+    // Device adopted by adoptD3D11Device(), non-owning, re-applied on reconfigure.
     ID3D11Device *adoptedD3dDevice_ = nullptr;
 };
 
