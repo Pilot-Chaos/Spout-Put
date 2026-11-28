@@ -38,7 +38,7 @@ At any fixed bitrate, **60 fps splits the same bit budget across twice as many f
 
 ## Mask Shoulder Clamp (Single Particle Layer)
 
-Under **Encoding**, Spout Put includes an opt-in checkbox labeled **`Mask Shoulder: Repair packed mask shoulder dimming (single particle layer)`** (off by default, toggles **live** even while streaming).
+Under **Live Tweaks**, Spout Put includes an opt-in checkbox labeled **`Mask Shoulder: Repair packed mask shoulder dimming (single particle layer)`** (off by default, toggles **live** even while streaming).
 
 * **What it solves:** Video compression and 4:2:0/limited-range mask rounding can slightly attenuate semi-transparent particle or glow layers rendered over an opaque avatar, causing a subtle "dimmed shoulder" halo around opaque regions.
 * **How it works:** It remaps packed alpha mask values from **`[0, 188]` → `[0, 255]`**.
@@ -49,13 +49,14 @@ Under **Encoding**, Spout Put includes an opt-in checkbox labeled **`Mask Should
 
 ---
 
-## Long-Haul Send Pacing (`Advanced`)
+## Long-Haul Send Pacing & Live Bitrate (`Live Tweaks`)
 
-Under **Advanced**, Spout Put provides **`Pace outgoing video (smooths bursts on long-haul links)`** with a **`Pacing queue bound`** slider (`50–250 ms`).
+Under **Live Tweaks** (which stays unlocked while streaming), Spout Put provides **`Pace outgoing`** (**`Smooth bursts on long-haul links`**) with a **`Send buffer length`** control (recommended `50–250 ms`), plus live bitrate controls:
 
-* **Leave OFF by default** for local or low-jitter regional collabs where lowest latency is best.
+* **Leave `Pace outgoing` OFF by default** for local or low-jitter regional collabs where lowest latency is best.
 * **Turn ON** if a partner across the country or overseas sees periodic micro-stuttering even though CPU/GPU load and average bandwidth look fine.
-* **How to tune:** Start at **`50 ms`** and step up toward **`150–250 ms`** only if bursts persist. Pacing trades a small, controlled buffer delay for steadier frame delivery.
+* **How to tune `Send buffer length`:** Start at **`50 ms`** and step up toward **`150–250 ms`** only if bursts persist. Pacing trades a small, controlled buffer delay for steadier frame delivery.
+* **Live Bitrate (`Current Bitrate` / `Set Bitrate` + `Apply`):** Adjusts video bitrate between `500–50,000 kbps` mid-stream without restarting. Takes effect immediately on the in-process Media Foundation hardware encoder (external FFmpeg child encoders do not support live bitrate changes).
 
 ---
 

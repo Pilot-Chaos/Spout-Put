@@ -13,7 +13,7 @@ This page covers installing Spout Put and the required OBS shader plugin, naviga
 
 ### Extract the release kit into a permanent folder
 
-Right-click the downloaded Spout Put release `.zip` and extract it to a permanent location you will not clean up later (for example `Documents\SpoutPut\` or `C:\SpoutPut\`).
+Right-click the downloaded [latest Spout Put release kit](https://github.com/Pilot-Chaos/Spout-Put/releases/latest) `.zip` and extract it to a permanent location you will not clean up later (for example `Documents\SpoutPut\` or `C:\SpoutPut\`).
 
 ![Extracting the Spout Put release kit into a permanent folder](../.gitbook/assets/01-extract-and-install.png)
 
@@ -55,7 +55,7 @@ If you are receiving transparent VTuber avatars in OBS Studio, install Exeldro's
 
 ## Part 2: Navigating the Spout Put UI
 
-Spout Put splits controls between an **always-visible live area** and **four collapsible sections** (`Room settings`, `Audio`, `Encoding`, `Advanced`) whose open/closed states persist across launches.
+Spout Put splits controls between an **always-visible live area** and **five collapsible sections** (`Room settings`, `Audio`, `Encoding`, `Advanced`, `Live Tweaks`) whose open/closed states persist across launches.
 
 ### Always-Visible Controls
 
@@ -65,7 +65,7 @@ Spout Put splits controls between an **always-visible live area** and **four col
 * **GO LIVE & Link Controls:** `GO LIVE`, `Copy Link`, `Open Link`, live audio meters, and the **Connection Health** footer.
 
 {% hint style="info" %}
-**Controls lock while streaming.** Capture, resolution, codec, and bitrate controls intentionally lock once you click `GO LIVE` to prevent UI/encoder drift. Stop the stream first to change encoding settings. (Microphone `Mute`, `Mask Shoulder`, and live status remain responsive.)
+**Controls lock while streaming.** Capture, resolution, codec, and startup bitrate controls intentionally lock once you click `GO LIVE` to prevent UI/encoder drift. Stop the stream first to change those settings. Everything inside **`Live Tweaks`** (`Mask Shoulder`, `Pace outgoing` / `Send buffer length`, and live `Set Bitrate`), plus Microphone `Mute` and live status, stays responsive while live.
 {% endhint %}
 
 ### Collapsible Sections
@@ -74,8 +74,9 @@ Spout Put splits controls between an **always-visible live area** and **four col
 | --- | --- | --- |
 | **Room settings** | Open | `Room`, `Label`, `Max Viewers`, `Room Quality` (`640x360` low-res room option for H.264), and `ICE Mode` (`Auto with TURN fallback` recommended). |
 | **Audio** | Closed | `Audio Source` (`Selected window/app audio`, `Default output mix`, `Communications output (VOIP)`, `Selected microphone/input`, `No audio`), gains, limiter, and nested **Audio encoding** (Opus 48 kHz stereo / RED / experimental PCM). |
-| **Encoding** | Closed | Quality override chips, `Resolution`, `FPS`, `Bitrate Preset`, `Custom Bitrate`, `Encoder`, `Video Codec`, `Alpha`, `Alpha Packing`, `Packed Bitrate`, `Mask Shoulder`, `Alpha Background`, and FFmpeg overrides. |
-| **Advanced** | Closed | `Pace outgoing video (smooths bursts on long-haul links)` + `Pacing queue bound`, external output protocols (`WHIP`, `SRT`, `RTMP`, `UDP`, `RIST`, `RTSP`), and Remote Control API settings. |
+| **Encoding** | Open | Quality override chips, `Resolution`, `FPS`, `Bitrate Preset`, `Custom Bitrate`, `Encoder`, `Video Codec`, `Alpha`, `Alpha Packing`, `Packed Bitrate`, `Alpha Background`, and FFmpeg overrides. |
+| **Advanced** | Closed | External output protocols (`WHIP`, `SRT`, `RTMP`, `UDP`, `RIST`, `RTSP`) and Remote Control API settings. |
+| **Live Tweaks** | Open | Controls that stay active while live: `Mask Shoulder`, `Pace outgoing` + `Send buffer length`, `Current Bitrate`, and `Set Bitrate` + `Apply` (for live bitrate updates on the in-process Media Foundation encoder). |
 
 ## Part 3: Connection Presets & Quality Chips
 

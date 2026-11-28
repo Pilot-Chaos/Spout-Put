@@ -89,13 +89,13 @@ Expand **Encoding** and either click a quality chip (`Full-screen collab`, `Bala
 **Keep the `Alpha` checkbox UNCHECKED.** The `Alpha (Enable alpha-preserving encode)` checkbox is for the legacy dual-track VP9 path and does **not** work in OBS Browser Sources. Keep **Alpha Packing** set to **`Side-by-side horizontal (2x width, unpack at receiver)`** instead.
 {% endhint %}
 
-Optional tuning in **Encoding** and **Advanced**:
+Optional tuning in **Encoding** and **Live Tweaks**:
 
 ![Spout Put sender configuration — bottom half, pacing, and Copy Link](../.gitbook/assets/03-spout-put-sender-bottom.png)
 
-- **Packed Bitrate:** Optional `1.5x` auto-scale for the double-wide SBS frame.
-- **Mask Shoulder:** Leave unchecked by default. Enable `Repair packed mask shoulder dimming` only if single-layer translucent particle effects over an opaque avatar look eroded or cause a transparent hole in a model (see [Mask Shoulder tuning](../encoding-and-planning/codecs-bitrate-and-tuning.md#mask-shoulder-clamp-single-particle-layer)).
-- **Pace outgoing video (under `Advanced`):** Leave off by default. If an overseas/long-haul partner sees micro-stuttering, enable it starting at `50 ms` (up to `250 ms`).
+- **Packed Bitrate (in `Encoding`):** Optional `1.5x` auto-scale for the double-wide SBS frame.
+- **Mask Shoulder (in `Live Tweaks`):** Leave unchecked by default. Enable `Repair packed mask shoulder dimming` only if single-layer translucent particle effects over an opaque avatar look eroded or cause a transparent hole in a model (adjustable live while streaming; see [Mask Shoulder tuning](../encoding-and-planning/codecs-bitrate-and-tuning.md#mask-shoulder-clamp-single-particle-layer)).
+- **Pace outgoing (in `Live Tweaks`):** Leave off by default. If an overseas/long-haul partner sees micro-stuttering, enable **`Pace outgoing`** and adjust **`Send buffer length`** starting at `50 ms` (up to `250 ms`).
 
 {% endstep %}
 

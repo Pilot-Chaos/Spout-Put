@@ -64,7 +64,7 @@ Use this workflow to share Clip Studio Paint, Photoshop, Blender, a browser, or 
 
 ### Optional pacing, `Copy Link`, and `GO LIVE`
 
-1. Leave **Advanced → Pace outgoing video** off unless distant partners notice choppy cursor motion (`50 ms` starting point).
+1. Leave **Live Tweaks → Pace outgoing** off unless distant partners notice choppy cursor motion (`50 ms` **Send buffer length** starting point).
 2. Click **`Copy Link`**, share it with your partners, and click **`GO LIVE`**.
 3. Use **`File → Copy Share Link`** if you need the URL again while live.
 

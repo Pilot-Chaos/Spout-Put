@@ -210,5 +210,5 @@ Because the Central Broadcaster's outgoing program rebroadcast uses **`Alpha Pac
 * **30 guests @ `1080p30` (`4,500 kbps`):** **`135 Mbps`** total upload
 
 {% hint style="tip" %}
-**Scaling to 30–50+ re-streamers (or non-fiber venues):** Use Spout Put's **`Advanced → Output`** (`WHIP`, `SRT`, or `RTMP`) to push the assembled program **once** (`~6 Mbps`) to a relay/media server so guests pull from the relay instead of the producer's upload pipe. For international guests on direct P2P, enable **`Advanced → Pace outgoing video`** starting at `50 ms` (up to `250 ms`) to smooth long-haul bursts.
+**Scaling to 30–50+ re-streamers (or non-fiber venues):** Use Spout Put's **`Advanced → Output`** (`WHIP`, `SRT`, or `RTMP`) to push the assembled program **once** (`~6 Mbps`) to a relay/media server so guests pull from the relay instead of the producer's upload pipe. For international guests on direct P2P, enable **`Live Tweaks → Pace outgoing`** and set **`Send buffer length`** starting at `50 ms` (up to `250 ms`) to smooth long-haul bursts.
 {% endhint %}

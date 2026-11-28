@@ -72,7 +72,7 @@ Hide or delete any leftover **`SELFTEST`** source before streaming, and verify *
 {% step %}
 ### Extract & install in a permanent folder
 
-Unzip the release kit into a permanent directory such as `C:\SpoutPut\` (never `Downloads`), keep `setup-spout-put.lua` and `sbs-alpha-unpack.shader` together, run `spout-put-setup.exe`, and install **obs-shaderfilter** on receiving OBS PCs.
+Download the [latest release kit](https://github.com/Pilot-Chaos/Spout-Put/releases/latest), unzip it into a permanent directory such as `C:\SpoutPut\` (never `Downloads`), keep `setup-spout-put.lua` and `sbs-alpha-unpack.shader` together, run `spout-put-setup.exe`, and install **obs-shaderfilter** on receiving OBS PCs.
 {% endstep %}
 
 {% step %}
@@ -106,7 +106,7 @@ flowchart LR
 ```
 
 {% hint style="info" %}
-**Zero Server Fees — Upload Multiplies per Partner:** VDO.Ninja only coordinates the initial WebRTC handshake (falling back to TURN automatically on strict NATs), so video flows directly PC-to-PC. Sending at **6,000 kbps** to **3 partners** uses **18 Mbps** of upload on top of your Twitch/YouTube stream—use the companion calculators in [`docs/calculators/`](https://github.com/Pilot-Chaos/Spout-Put/tree/main/docs/calculators) ([bandwidth calculator](https://github.com/Pilot-Chaos/Spout-Put/blob/main/docs/calculators/bandwidth-calculator.html) and [collab planner](https://github.com/Pilot-Chaos/Spout-Put/blob/main/docs/calculators/collab-planner.html)) to check your group before going live.
+**Zero Server Fees — Upload Multiplies per Partner:** VDO.Ninja only coordinates the initial WebRTC handshake (falling back to TURN automatically on strict NATs), so video flows directly PC-to-PC. Sending at **6,000 kbps** to **3 partners** uses **18 Mbps** of upload on top of your Twitch/YouTube stream—use the [Interactive Collab Calculators](https://pilot-chaos.github.io/Spout-Put/) ([Simple Bandwidth Calculator](https://pilot-chaos.github.io/Spout-Put/bandwidth-calculator.html) and [Advanced Collab Planner](https://pilot-chaos.github.io/Spout-Put/collab-planner.html)) in your browser to check your group before going live.
 {% endhint %}
 
 ## Platform, Lineage & Open Source

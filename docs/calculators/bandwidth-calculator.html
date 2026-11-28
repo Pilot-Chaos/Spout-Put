@@ -69,8 +69,42 @@
     }
 
     /* ==========================================================================
-       Header & Action Toolbar
+       Top Navigation & Header Toolbar
        ========================================================================== */
+    .top-nav {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.75rem;
+      font-size: 0.84rem;
+      color: var(--text-secondary);
+      padding: 0 0.25rem;
+    }
+
+    .top-nav-group {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.5rem 1rem;
+    }
+
+    .top-nav a {
+      color: var(--text-secondary);
+      text-decoration: none;
+      font-weight: 500;
+      transition: color var(--transition-fast);
+    }
+
+    .top-nav a:hover {
+      color: var(--text-primary);
+      text-decoration: underline;
+    }
+
+    .top-nav a.is-accent {
+      color: #8ea1ff;
+    }
+
     .app-header {
       display: flex;
       flex-wrap: wrap;
@@ -665,6 +699,16 @@
 </head>
 <body>
   <div class="app-container">
+    <nav class="top-nav" aria-label="Calculator navigation">
+      <div class="top-nav-group">
+        <a href="./">&larr; All Calculators</a>
+        <a href="./collab-planner.html" class="is-accent">Switch to Advanced Collab Planner</a>
+      </div>
+      <div class="top-nav-group">
+        <a href="https://spout-put.gitbook.io/spout-put-docs/docs/encoding-and-capacity-planning/hardware-capacity-and-calculators" target="_blank" rel="noopener noreferrer">Spout Put Docs &#8599;</a>
+      </div>
+    </nav>
+
     <!-- ======================================================================
          Header & Actions
          ====================================================================== -->
@@ -680,7 +724,7 @@
         </div>
         <div>
           <h1>Stream &amp; Collaboration Bandwidth Calculator</h1>
-          <p>QA &amp; Testing Team Overhead Validator (Mbps / kbps)</p>
+          <p>Spout Put Upload &amp; Download Overhead Validator (Mbps / kbps)</p>
         </div>
       </div>
 

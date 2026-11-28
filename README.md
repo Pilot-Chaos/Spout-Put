@@ -48,7 +48,7 @@ flowchart LR
 | --- | --- |
 | **Sending** | Windows 10 or 11 (64-bit) |
 | **Receiving** | OBS Studio 31+ (`33+` for HEVC) on Windows, macOS, or Linux<br>[obs-shaderfilter](https://obsproject.com/forum/resources/obs-shaderfilter.1736/) *(required only for transparent avatars)* |
-| **Upload Bandwidth** | Scales per watching partner (e.g. `6,000 kbps × 3 partners = 18 Mbps` on top of your Twitch/YouTube stream). Plan ahead with the [Interactive Collab Calculators](https://github.com/Pilot-Chaos/Spout-Put/blob/main/docs/calculators/index.html) and [GPU Capacity Matrix](https://spout-put.gitbook.io/spout-put-docs/docs/encoding-and-capacity-planning/hardware-capacity-and-calculators). |
+| **Upload Bandwidth** | Scales per watching partner (e.g. `6,000 kbps × 3 partners = 18 Mbps` on top of your Twitch/YouTube stream). Plan ahead with the [Interactive Collab Calculators](https://pilot-chaos.github.io/Spout-Put/) and [GPU Capacity Matrix](https://spout-put.gitbook.io/spout-put-docs/docs/encoding-and-capacity-planning/hardware-capacity-and-calculators). |
 
 ---
 
@@ -57,7 +57,7 @@ flowchart LR
 > [!WARNING]
 > **Unsigned Windows Releases:** Spout Put is an independent open-source project and does not currently have a paid code-signing certificate. Because `spout-put-setup.exe` and portable builds are **unsigned**, Windows SmartScreen (*"Windows protected your PC"*) may warn you on first launch. If you downloaded the release directly from this repository's Releases page, click **More info → Run anyway**—or you are always welcome to inspect the code and [build from source](#building-from-source--developer-docs).
 
-1. **Download & Extract:** Unzip the release kit into a **permanent folder** (like `C:\SpoutPut\`—not `Downloads`, since OBS links to the shader file inside).
+1. **Download & Extract:** Grab the latest release from the [Releases page](https://github.com/Pilot-Chaos/Spout-Put/releases/latest) and unzip the release kit into a **permanent folder** (like `C:\SpoutPut\`—not `Downloads`, since OBS links to the shader file inside).
 2. **Install:** Run `spout-put-setup.exe`. On receiving OBS PCs, install [obs-shaderfilter](https://obsproject.com/forum/resources/obs-shaderfilter.1736/) and restart OBS.
 3. **Go Live:**
    - Pick `Spout2 (avatar apps)` with **Alpha Packing** set to **`Side-by-side horizontal`** (or `Camera / Webcam` / `Window` with **Alpha Packing** set to **`Off`**). Keep the legacy **Alpha** checkbox **unchecked**.
@@ -81,7 +81,7 @@ flowchart LR
 | **External Output Destinations** | Streaming to WHIP, SRT, RTMP/RTMPS, RTSP, UDP/MPEG-TS, and RIST | [External Outputs](https://spout-put.gitbook.io/spout-put-docs/docs/setup-guides/external-outputs) |
 | **OBS Shader & Receiver Kit** | Manual OBS setup, shader options & receiver files | [Shader Reference](https://spout-put.gitbook.io/spout-put-docs/docs/obs-receiver-and-shader/shader-and-manual-setup) · [shader](receiver/sbs-alpha-unpack.shader) · [Lua script](receiver/obs/setup-spout-put.lua) |
 | **Codecs, Defaults & Tuning** | AV1 / H.264 / HEVC tradeoffs, 30 vs. 60 fps, Mask Shoulder & long-haul pacing | [Codecs & Tuning](https://spout-put.gitbook.io/spout-put-docs/docs/encoding-and-capacity-planning/codecs-bitrate-and-tuning) |
-| **GPU Matrix & Calculators** | Stream limits by GPU, VRAM budgets & standalone HTML collab planners | [GPU Matrix](https://spout-put.gitbook.io/spout-put-docs/docs/encoding-and-capacity-planning/hardware-capacity-and-calculators) · [Calculators](https://github.com/Pilot-Chaos/Spout-Put/blob/main/docs/calculators/index.html) |
+| **GPU Matrix & Calculators** | Stream limits by GPU, VRAM budgets & interactive browser collab planners | [GPU Matrix](https://spout-put.gitbook.io/spout-put-docs/docs/encoding-and-capacity-planning/hardware-capacity-and-calculators) · [Calculators](https://pilot-chaos.github.io/Spout-Put/) ([Bandwidth](https://pilot-chaos.github.io/Spout-Put/bandwidth-calculator.html) · [Collab Planner](https://pilot-chaos.github.io/Spout-Put/collab-planner.html)) |
 | **Headless & CLI Operations** | Unattended `--headless` streaming, CLI flags & multi-instance scripts | [Headless & CLI](https://spout-put.gitbook.io/spout-put-docs/docs/automation-and-cli/headless-and-cli) |
 | **Troubleshooting** | Quick fixes and 30-second Pre-Collab Checklist | [Troubleshooting](https://spout-put.gitbook.io/spout-put-docs/docs/troubleshooting/troubleshooting-and-checklist) |
 

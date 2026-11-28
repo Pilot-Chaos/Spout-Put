@@ -76,7 +76,7 @@ Because a standard webcam sends half the pixels of a side-by-side VTuber frame, 
 
 ### Optional long-haul pacing, `Copy Link`, and `GO LIVE`
 
-1. Leave **Advanced → Pace outgoing video** off unless a distant partner reports micro-stuttering (start at `50 ms`, up to `250 ms`).
+1. Leave **Live Tweaks → Pace outgoing** off unless a distant partner reports micro-stuttering (adjust **Send buffer length** starting at `50 ms`, up to `250 ms`).
 2. Click **`Copy Link`** and send the viewer URL to your partners, then click **`GO LIVE`**.
 3. While live, the link hides automatically for stream privacy; copy it again anytime via **`File → Copy Share Link`**.
 
