@@ -32,7 +32,7 @@ flowchart LR
 
 - **No More Green Screens:** Hair wisps, soft glows, glasses, and blue or green outfits stay completely clean—no color spill, no halo edges, and no tweaking chroma-key sliders every time someone changes outfits.
 - **Barely Touches Your PC:** Built to run on your GPU so your game, tracking app, and OBS stay smooth—typically using **under 2% CPU** and **200 MB RAM**.
-- **Easy on Everyone's GPU & VRAM:** Partners only decode a video feed instead of rendering multiple heavy Live2D or 3D models on their own PC. *(See [Spout Put vs. Game Capture & VTS Collab](docs/gitbook/getting-started/why-spout-put.md) for a full comparison.)*
+- **Easy on Everyone's GPU & VRAM:** Partners only decode a video feed instead of rendering multiple heavy Live2D or 3D models on their own PC. *(See [Spout Put vs. Game Capture & VTS Collab](https://spout-put.gitbook.io/spout-put-docs/docs/getting-started/why-spout-put) for a full comparison.)*
 - **Full Quality, Zero Paywalls:** Pick your own resolution, FPS, and bitrate (AV1, H.264, or HEVC)—no Nitro limits or sudden quality drops mid-collab.
 - **Built for Fast Collab Setup:**
   - **One-Click Presets:** Save your favorite collab groups and switch quality presets without overwriting anyone's room info.
@@ -48,7 +48,7 @@ flowchart LR
 | --- | --- |
 | **Sending** | Windows 10 or 11 (64-bit) |
 | **Receiving** | OBS Studio 31+ (`33+` for HEVC) on Windows, macOS, or Linux<br>[obs-shaderfilter](https://obsproject.com/forum/resources/obs-shaderfilter.1736/) *(required only for transparent avatars)* |
-| **Upload Bandwidth** | Scales per watching partner (e.g. `6,000 kbps × 3 partners = 18 Mbps` on top of your Twitch/YouTube stream). Plan ahead with the [Interactive Collab Calculators](docs/calculators/index.html) and [GPU Capacity Matrix](docs/gitbook/encoding-and-planning/hardware-capacity-and-calculators.md). |
+| **Upload Bandwidth** | Scales per watching partner (e.g. `6,000 kbps × 3 partners = 18 Mbps` on top of your Twitch/YouTube stream). Plan ahead with the [Interactive Collab Calculators](https://github.com/Pilot-Chaos/Spout-Put/blob/main/docs/calculators/index.html) and [GPU Capacity Matrix](https://spout-put.gitbook.io/spout-put-docs/docs/encoding-and-planning/hardware-capacity-and-calculators). |
 
 ---
 
@@ -73,17 +73,17 @@ flowchart LR
 
 | Guide / Tool | What It Covers | Location |
 | --- | --- | --- |
-| **Full User Documentation** | Complete streamer & VTuber manual (GitBook source) | [docs/gitbook/README.md](docs/gitbook/README.md) · [Contents](docs/gitbook/SUMMARY.md) |
-| **Installation, UI & Presets** | Setup, collapsible UI sections, saved presets & quality chips | [installation-and-ui.md](docs/gitbook/getting-started/installation-and-ui.md) |
-| **Why Spout Put?** | Detailed comparison vs. upstream `game-capture` & VTube Studio VNet Collab | [why-spout-put.md](docs/gitbook/getting-started/why-spout-put.md) |
-| **Transparent Avatar Guide** | Spout2 (`VTube Studio`, `Warudo`, `VSeeFace`, `VNyan`) + OBS Lua script | [transparent-avatar.md](docs/gitbook/setup-guides/transparent-avatar.md) |
-| **Webcam & Screenshare Guides** | Non-transparent setup and multi-instance co-working shares | [Webcam](docs/gitbook/setup-guides/webcam.md) · [Screenshare](docs/gitbook/setup-guides/program-screenshare.md) |
-| **External Output Destinations** | Streaming to WHIP, SRT, RTMP/RTMPS, RTSP, UDP/MPEG-TS, and RIST | [external-outputs.md](docs/gitbook/setup-guides/external-outputs.md) |
-| **OBS Shader & Receiver Kit** | Manual OBS setup, shader options & receiver files | [Shader Reference](docs/gitbook/obs-receiver/shader-and-manual-setup.md) · [shader](receiver/sbs-alpha-unpack.shader) · [Lua script](receiver/obs/setup-spout-put.lua) |
-| **Codecs, Defaults & Tuning** | AV1 / H.264 / HEVC tradeoffs, 30 vs. 60 fps, Mask Shoulder & long-haul pacing | [codecs-bitrate-and-tuning.md](docs/gitbook/encoding-and-planning/codecs-bitrate-and-tuning.md) |
-| **GPU Matrix & Calculators** | Stream limits by GPU, VRAM budgets & standalone HTML collab planners | [GPU Matrix](docs/gitbook/encoding-and-planning/hardware-capacity-and-calculators.md) · [Calculators](docs/calculators/index.html) |
-| **Headless & CLI Operations** | Unattended `--headless` streaming, CLI flags & multi-instance scripts | [headless-and-cli.md](docs/gitbook/automation-and-cli/headless-and-cli.md) |
-| **Troubleshooting** | Quick fixes and 30-second Pre-Collab Checklist | [troubleshooting-and-checklist.md](docs/gitbook/troubleshooting/troubleshooting-and-checklist.md) |
+| **Full User Documentation** | Complete streamer & VTuber manual | [Public GitBook](https://spout-put.gitbook.io/spout-put-docs/docs) |
+| **Installation, UI & Presets** | Setup, collapsible UI sections, saved presets & quality chips | [Installation, UI & Presets](https://spout-put.gitbook.io/spout-put-docs/docs/getting-started/installation-and-ui) |
+| **Why Spout Put?** | Detailed comparison vs. upstream `game-capture` & VTube Studio VNet Collab | [Why Spout Put?](https://spout-put.gitbook.io/spout-put-docs/docs/getting-started/why-spout-put) |
+| **Transparent Avatar Guide** | Spout2 (`VTube Studio`, `Warudo`, `VSeeFace`, `VNyan`) + OBS Lua script | [Transparent Avatar](https://spout-put.gitbook.io/spout-put-docs/docs/setup-guides/transparent-avatar) |
+| **Webcam & Screenshare Guides** | Non-transparent setup and multi-instance co-working shares | [Webcam](https://spout-put.gitbook.io/spout-put-docs/docs/setup-guides/webcam) · [Screenshare](https://spout-put.gitbook.io/spout-put-docs/docs/setup-guides/program-screenshare) |
+| **External Output Destinations** | Streaming to WHIP, SRT, RTMP/RTMPS, RTSP, UDP/MPEG-TS, and RIST | [External Outputs](https://spout-put.gitbook.io/spout-put-docs/docs/setup-guides/external-outputs) |
+| **OBS Shader & Receiver Kit** | Manual OBS setup, shader options & receiver files | [Shader Reference](https://spout-put.gitbook.io/spout-put-docs/docs/obs-receiver/shader-and-manual-setup) · [shader](receiver/sbs-alpha-unpack.shader) · [Lua script](receiver/obs/setup-spout-put.lua) |
+| **Codecs, Defaults & Tuning** | AV1 / H.264 / HEVC tradeoffs, 30 vs. 60 fps, Mask Shoulder & long-haul pacing | [Codecs & Tuning](https://spout-put.gitbook.io/spout-put-docs/docs/encoding-and-planning/codecs-bitrate-and-tuning) |
+| **GPU Matrix & Calculators** | Stream limits by GPU, VRAM budgets & standalone HTML collab planners | [GPU Matrix](https://spout-put.gitbook.io/spout-put-docs/docs/encoding-and-planning/hardware-capacity-and-calculators) · [Calculators](https://github.com/Pilot-Chaos/Spout-Put/blob/main/docs/calculators/index.html) |
+| **Headless & CLI Operations** | Unattended `--headless` streaming, CLI flags & multi-instance scripts | [Headless & CLI](https://spout-put.gitbook.io/spout-put-docs/docs/automation-and-cli/headless-and-cli) |
+| **Troubleshooting** | Quick fixes and 30-second Pre-Collab Checklist | [Troubleshooting](https://spout-put.gitbook.io/spout-put-docs/docs/troubleshooting/troubleshooting-and-checklist) |
 
 ---
 

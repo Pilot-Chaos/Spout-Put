@@ -10,15 +10,15 @@ Receiving multiple packed `3840×1080` or `2560×720` streams inside OBS Browser
 
 ## Companion Interactive Calculators
 
-Because GitBook strips inline custom JavaScript for security, the two interactive Spout Put calculators live alongside this documentation in the repository's `docs/calculators/` directory (designed to be hosted on GitHub Pages alongside your fork):
+Because GitBook strips inline custom JavaScript for security, the two interactive Spout Put calculators live in the repository at [`docs/calculators/`](https://github.com/Pilot-Chaos/Spout-Put/tree/main/docs/calculators). Download or clone the repository and open them locally; GitBook cannot execute them inline.
 
 | Calculator | File in Repository | What It Checks |
 | --- | --- | --- |
-| **Simple Bandwidth Calculator** | `docs/calculators/bandwidth-calculator.html` | 1-minute upload/download sanity check factoring in partner count, P2P multiplication, and your Twitch/YouTube multistream bitrate. |
-| **Advanced Collab & Hardware Planner** | `docs/calculators/collab-planner.html` | Full lobby planner: enter each streamer's GPU, VRAM, OBS version (`33+` vs `31–32`), and internet speeds to assign per-streamer AV1, HEVC, or H.264 presets and export/share a lobby config. |
+| **Simple Bandwidth Calculator** | [bandwidth-calculator.html](https://github.com/Pilot-Chaos/Spout-Put/blob/main/docs/calculators/bandwidth-calculator.html) | 1-minute upload/download sanity check factoring in partner count, P2P multiplication, and your Twitch/YouTube multistream bitrate. |
+| **Advanced Collab & Hardware Planner** | [collab-planner.html](https://github.com/Pilot-Chaos/Spout-Put/blob/main/docs/calculators/collab-planner.html) | Full lobby planner: enter each streamer's GPU, VRAM, OBS version (`33+` vs `31–32`), and internet speeds to assign per-streamer AV1, HEVC, or H.264 presets and export/share a lobby config. |
 
 {% hint style="tip" %}
-**Using the calculators right now:** Open `docs/calculators/index.html` locally in any browser (or visit your published GitHub Pages `/calculators/` URL once your repo is live) to run either tool offline or share lobby presets with your collab group.
+**Using the calculators right now:** From the repository's [`docs/calculators/`](https://github.com/Pilot-Chaos/Spout-Put/tree/main/docs/calculators) folder, download the files and open `index.html` in a browser. The same folder holds both calculator pages and the shared index.
 {% endhint %}
 
 ---

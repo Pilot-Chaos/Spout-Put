@@ -4,7 +4,7 @@ description: "Side-by-side (SBS) wire format, manual OBS Browser Source + sbs-al
 
 # OBS Shader & Manual Setup Reference
 
-Spout Put delivers transparent avatars through an **ordinary OBS Browser Source**—no custom VDO.Ninja receiver plugin is required. Transparency works because the publisher packs color and alpha into one double-wide video frame, and `sbs-alpha-unpack.shader` (via Exeldro's `obs-shaderfilter` plugin) restores the alpha channel inside OBS.
+Spout Put delivers transparent avatars through an **ordinary OBS Browser Source**—no custom VDO.Ninja receiver plugin is required. Transparency works because the publisher packs color and alpha into one double-wide video frame, and [`sbs-alpha-unpack.shader`](https://github.com/Pilot-Chaos/Spout-Put/blob/main/receiver/sbs-alpha-unpack.shader) (via Exeldro's `obs-shaderfilter` plugin) restores the alpha channel inside OBS.
 
 ## How the Side-by-Side (SBS) Wire Format Works
 
@@ -34,7 +34,7 @@ Most streamers should use `setup-spout-put.lua`. Use the manual method only if y
 {% tab title="Automated (setup-spout-put.lua)" %}
 
 1. Make sure [obs-shaderfilter](https://obsproject.com/forum/resources/obs-shaderfilter.1736/) is installed and **OBS has been restarted**.
-2. Keep `setup-spout-put.lua` and `sbs-alpha-unpack.shader` in the same permanent folder.
+2. Download [`setup-spout-put.lua`](https://github.com/Pilot-Chaos/Spout-Put/blob/main/receiver/obs/setup-spout-put.lua) and [`sbs-alpha-unpack.shader`](https://github.com/Pilot-Chaos/Spout-Put/blob/main/receiver/sbs-alpha-unpack.shader), and keep them in the same permanent folder.
 3. In OBS, open **`Tools → Scripts`**, click **`+`**, and load `setup-spout-put.lua`.
 4. Paste the partner's `https://vdo.ninja/?view=...` URL, enter an **Input name**, and click **`Add sources`**.
 5. OBS creates `<name>1080` (3840×1080, visible) and `<name>720` (2560×720, hidden) inside the **`Spout-Put`** scene, already configured with `SBS Alpha Unpack`, right-half cropping, and `Shutdown source when not visible`.
@@ -53,7 +53,7 @@ Filter order matters: **`Browser Source → SBS Alpha Unpack → Crop right half
    * For a 720p sender: `2560 × 720`.
 3. **Match FPS** (`Use custom frame rate`) to the sender (`30` or `60`) and check **`Shutdown source when not visible`**.
 4. **Add the shader filter:** Right-click the Browser Source → **`Filters` → `+` (Effect Filters) → `User-defined shader`** (name it `SBS Alpha Unpack`).
-5. Enable **Load shader text from file** and point it to `sbs-alpha-unpack.shader` (or paste the shader contents into the text box).
+5. Enable **Load shader text from file** and point it to [`sbs-alpha-unpack.shader`](https://github.com/Pilot-Chaos/Spout-Put/blob/main/receiver/sbs-alpha-unpack.shader) (or paste the shader contents into the text box).
 6. **Leave `Use Effect File (.effect)` DISABLED (unchecked).** `sbs-alpha-unpack.shader` is a pixel shader only; `obs-shaderfilter` supplies the vertex shader and uniforms. Enabling `.effect` mode will fail to compile and render nothing.
 7. **Crop off the right half:** A shader filter cannot resize a source, so crop the right 50% in OBS (hold **`Alt`** and drag the right edge to the center, use **Transform → Edit Transform → Crop Right**, or add a **Crop/Pad** filter *after* the shader).
 
