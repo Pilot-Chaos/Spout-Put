@@ -1,55 +1,19 @@
 #pragma once
 
-// The fused side-by-side alpha packing arithmetic, CPU side.
+// Fused side-by-side alpha packing arithmetic, CPU side.
 //
-// One definition of "BGRA frame in, packed NV12 frame out", used by the CPU
-// fallback for a host where D3D11 initialisation fails and, in Task 4, as the
-// oracle the D3D11 compute shader is held to. That is why the bytes matter more
-// than the speed here: the shader is the thing that unblocks 1080p60, and a
-// shader proved against a CPU twin that disagrees with the shipped conversion
-// would prove nothing.
+// Byte-exact CPU oracle for the D3D11 compute shader and the fallback when
+// D3D11 initialisation fails. Parity target: the shipped two-pass path,
+// packStraightAlphaSideBySideBgra() then the encoder's convertBGRAtoNV12().
+// Fusion only removes the 2W x H packed BGRA intermediate (16.6 MB per 1080p
+// frame).
 //
-// The contract is byte-for-byte parity with the two-pass path the application
-// ships today:
+// Geometry invariant: the caller must pass a frame whose base dimensions equal
+// the encoder's configured packed geometry divided by the packing factor. This
+// kernel never scales or pads; a mismatch is a logged refusal, checked by
+// nv12PassthroughGeometryMatches() on the passthrough branch.
 //
-//     packStraightAlphaSideBySideBgra(bgra, W, H, stride, association, packed);
-//     testOnlyConvertBGRAtoNV12ForOracle(packed, 2W, H, 2W * 4, nv12, 2W, H);
-//
-// The first call is the publisher's wire-format packing; the second is
-// VideoEncoder::Impl::convertBGRAtoNV12, the encoder's own BGRA-to-NV12
-// conversion, reached through a test-only hook so the comparison is against the
-// shipped arithmetic rather than a second copy of this file's.
-//
-// What fusion removes is the 2W x H packed BGRA buffer, 16.6 MB per 1080p
-// frame, which the two-pass path writes to memory and reads straight back.
-//
-// Geometry: the invariant a caller owes, and how a violation is handled.
-//
-// convertBGRAtoNV12 begins with blitBgraAspectFit (native-qt/src/video/
-// video_encoder.cpp:1097), which SCALES its source into its destination and
-// pads what is left over. That is what previously hid a divergence between the
-// frame and the encoder's configured geometry: commit 5334ff1's predecessors fed
-// it a source of one size and a destination of another and got a resampled
-// picture rather than an error. This kernel cannot do that. It has no scale and
-// no pad, and its output geometry is derived from its input width and height
-// rather than passed in.
-//
-// **The invariant, stated as an obligation rather than a claim: a caller must
-// pass a frame whose BASE dimensions equal the encoder's configured packed
-// geometry divided by the packing factor - i.e. the frame this kernel produces
-// must be exactly the frame that geometry describes.** The parity tests compare
-// against the shipped conversion at THAT geometry only. They are an identity-
-// geometry gate: they establish nothing about a resample, because there is no
-// resample here to establish anything about.
-//
-// The obligation is not left to a comment. `nv12PassthroughGeometryMatches()`
-// below is the check, `VideoEncoder::Impl::prepareInputBuffer` calls it on the
-// NV12 passthrough branch, and a mismatch is a logged refusal rather than a
-// buffer of the wrong size. The kernel's own refusal for a frame it cannot read
-// is unchanged and separate.
-//
-// The mapping it does perform: base column c becomes packed column c (the
-// colour half) and packed column c + W (the mask half).
+// Mapping: base column c becomes packed column c (colour) and c + W (mask).
 
 #include <algorithm>
 #include <cstddef>
@@ -89,35 +53,13 @@ inline std::size_t nv12FrameBytes(int width, int height) {
     return static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 3u / 2u;
 }
 
-// Whether `input` can be passed through to an encoder negotiating a packed
-// NV12 subtype, rather than converted.
+// Whether `input` can be passed through to an encoder negotiating packed NV12.
 //
-// This is the decision `VideoEncoder::Impl::prepareInputBuffer`'s NV12 branch
-// makes, extracted so it is decidable without a Media Foundation transform or an
-// FFmpeg child process. The branch is the ONLY place a fused packed frame can
-// reach an encoder, so a defect here is a defect in the whole feature.
-//
-// The buffer must be at least the frame's own NV12 size - `nv12FrameBytes` of
-// the frame's declared width and height, which is NOT `packedNv12Bytes` of them,
-// since `input.width` is already the packed width - because the passthrough
-// copies exactly that many leading bytes. An oversized buffer is accepted: a
-// capture backend that pads its rows is legitimate and rejecting it would refuse
-// working frames, while the copy is still bounded by the frame's size.
-//
-// `stride` must EQUAL `width`, not merely reach it. Both consumers handle the
-// buffer as a contiguous NV12 image - the FFmpeg branch copies `dstW * dstH *
-// 1.5` bytes straight out of it and the MF branch forwards the whole vector - so
-// a source with real row padding would ship a silently sheared picture that
-// passed every other check here. NV12's contiguous layout has no separate row
-// pitch for these consumers to honour, and the one producer of a fused packed
-// frame (`packAlphaFrameForHq`) sets `stride == width`. Accepting `stride >
-// width` looks generous and reads like the BGRA idiom (`stride >= width * 4`),
-// where the tolerance IS real because the conversion below walks rows by the
-// stride; there is no such walk on the passthrough.
-//
-// A REFUSAL HERE IS NOT A FALLBACK. There is no second conversion behind this
-// predicate on the fused path: a frame it refuses is dropped by the caller, so
-// the conditions below are the difference between an encoded frame and none.
+// `input.width` is already the packed width, so size the buffer with
+// nv12FrameBytes(), not packedNv12Bytes(). Oversized buffers are accepted; the
+// copy is bounded by the frame size. `stride` must EQUAL `width`: both consumers
+// treat the buffer as contiguous NV12, and real row padding would ship a sheared
+// picture. A refusal is not a fallback: the fused path drops the frame.
 inline bool isNv12PassthroughInput(const CapturedFrame &input, bool packingIsNv12) {
     if (!packingIsNv12 || input.format != CapturedFrame::Format::NV12) {
         return false;
@@ -155,27 +97,10 @@ inline bool nv12PassthroughGeometryMatches(const CapturedFrame &frame,
     return frame.width == encoderWidth && frame.height == encoderHeight;
 }
 
-// Declare the packed frame's OWN geometry - the geometry the pack produced, not
-// the geometry it consumed - and answer whether the buffer owes exactly that many
-// bytes. Both in one function, because the live failure of 2026-10-10 was the two
-// disagreeing: `packAlphaFrameForHq` packed at the encoder's base geometry while
-// declaring `sourceFrame.width * 2 x sourceFrame.height`, which differ whenever
-// the pack SCALES (a 1920x1080 capture into a 1280x720 base described a buffer
-// 2.25x larger than it carried).
-//
-// `isNv12PassthroughInput` sizes the buffer from the frame's own fields, so the
-// mis-declared frames were refused on BOTH ingest paths - Media Foundation logged
-// `Unsupported input conversion path frameFormat=1 subtype=NV12` 2 919 times and
-// FFmpeg fell past the passthrough to its BGRA-only guard and logged
-// `Unsupported input pixel format 1` 7 919 times, against zero of either whenever
-// the capture and base geometries were equal. The refusal surfaced at the encoder,
-// a long way from the arithmetic that caused it.
-//
-// `packedBaseWidth`/`packedBaseHeight` are the BASE geometry the pass packed - the
-// same pair `packedNv12Bytes` describes, one half of the wire geometry. A false
-// answer leaves the corrected geometry written so the caller's message can name
-// it, and the caller must drop the frame: a wrong pair here is a loud producer
-// refusal rather than a frame that lies about its own size.
+// Write the packed frame's OWN geometry and verify the buffer owes exactly that
+// many bytes. packedBaseWidth/Height are the base geometry the pass packed. A
+// false result leaves the corrected geometry written for the caller's message;
+// the caller must drop the frame.
 inline bool declarePackedFrameGeometry(CapturedFrame &frame,
                                        int packedBaseWidth,
                                        int packedBaseHeight) {
@@ -189,19 +114,11 @@ inline bool declarePackedFrameGeometry(CapturedFrame &frame,
 
 namespace nv12_kernel_detail {
 
-// Default alpha ceiling for the optional packed-mask shoulder clamp.
-// Single-equation `Blend SrcAlpha OneMinusSrcAlpha` in Unity/Warudo particle
-// shaders computes A_out = a^2 + (1 - a) * 1.0 over opaque geometry, which has
-// a mathematical minimum of 0.75 (191/255) at a = 0.5. Remapping [0, 188] ->
-// [0, 255] restores full opacity across the [191, 255] range one particle layer
-// erodes (with 3 codes of 8-bit rounding margin) while keeping A == 0 strictly
-// zero and scaling lower semi-transparent values monotonically with no hard jump.
-//
-// Limits, stated with the feature: this restores ONE layer. Two 50 % layers
-// compose to A ~= 159 and repeated layers converge near 128, so a stack stays
-// dim. And every legitimate alpha >= 188 is forced opaque, so genuinely
-// translucent content (glasses, fabric) brightens. That is why it is opt-in and
-// off by default.
+// Default alpha ceiling for the optional mask shoulder clamp. Single-layer
+// SrcAlpha blending bottoms out at 0.75 (191/255); remapping [0, 188] -> [0, 255]
+// restores opaque coverage for one eroded layer while keeping A == 0 strictly
+// zero. Restores one layer only, and forces legitimate alpha >= 188 opaque, so
+// the feature is opt-in and off by default.
 inline constexpr int kDefaultMaskOpaqueCeiling = 188;
 
 inline int remapMaskAlpha(int alpha, int opaqueCeiling) {
@@ -267,28 +184,12 @@ inline uint8_t lumaOf(const uint8_t *pixel) {
 
 }  // namespace nv12_kernel_detail
 
-// Fuses the side-by-side pack and the BGRA-to-NV12 conversion into one pass
-// that never materialises the 2W x H packed BGRA frame.
-//
-// `bgra` is a BASE-geometry BGRA frame of `width` x `height`; the output is the
-// packed frame of `2 * width` x `height`, NV12, byte for byte what the shipped
-// two-pass path produces for the same input and association: left half straight
-// colour, right half `R = G = B = alpha`, `A = 255` on both halves, then the
-// encoder's BT.601 limited-range luma and its 2x2 chroma box filter with `+ 2`
-// rounding.
-//
-// `association` is the sender's convention, decided once by
-// detectAlphaAssociation() and cached for the stream. Straight colour is copied;
-// premultiplied colour is divided by its alpha, truncating, and `A == 0` is left
-// undivided and forced to black. The undecided case resolves to premultiplied,
-// matching the shipped detector's one-sided rule (sbs_alpha_pack.h:294-296).
-//
-// Returns false and leaves `nv12Out` untouched for input that cannot be read:
-// a null buffer, a non-positive geometry, a stride too small for a row, or a
-// buffer too short for the rows.
-//
-// This is the CPU fallback. Correctness dominates speed here, because Task 4
-// holds the GPU shader to these bytes.
+// Fuse the Side-by-Side pack and BGRA -> NV12 conversion without materialising
+// the packed BGRA frame. `bgra` is BASE geometry width x height; output is
+// 2W x H NV12, byte-identical to the two-pass path (BT.601 limited range, 2x2
+// chroma box, +2 rounding). Straight colour is copied; premultiplied is divided
+// by alpha, truncating, with A == 0 forced black; undecided resolves to
+// premultiplied. Returns false and leaves `nv12Out` untouched for unreadable input.
 inline bool fuseToPackedNv12(const uint8_t *bgra,
                              std::size_t srcSize,
                              int width,
@@ -313,21 +214,9 @@ inline bool fuseToPackedNv12(const uint8_t *bgra,
     const std::size_t dstWidthSize = static_cast<std::size_t>(dstW);
     const std::size_t dstRows = static_cast<std::size_t>(dstH);
 
-    // The whole output is filled with 128 first. That is the encoder's own
-    // behaviour for a geometry it cannot cover: its chroma loop is
-    // `y + 1 < dstH`, so an odd final row's chroma is never written and stays at
-    // the fill. Pre-filling covers that case and every unwritten byte with one
-    // rule instead of a special case.
-    //
-    // Do NOT "optimise" this into a per-block constant 128 for the mask half.
-    // For an all-mask block the chroma arithmetic does collapse to 128
-    // (-38*r - 74*g + 112*b) with r = g = b = alpha sums to 0, and
-    // (112*r - 94*g - 18*b) likewise, so the shortcut looks safe and would pass
-    // an even-width fixture. It breaks bit-exactness at an ODD base width,
-    // because exactly one 2x2 block per row pair straddles the colour/mask
-    // boundary and carries one colour pixel and one mask pixel: its true chroma
-    // is not 128, and a constant would flatten it. The whole-output fill has no
-    // such boundary and is what the shipped encoder leaves there anyway.
+    // Fill with 128 first: the encoder's chroma loop is `y + 1 < dstH`, so an
+    // odd final row keeps the fill. Do not constant-fold the mask half: at an odd
+    // base width one 2x2 block per row pair straddles colour/mask and is not 128.
     nv12Out.assign(packedNv12Bytes(width, height), 128);
     uint8_t *const yPlane = nv12Out.data();
     uint8_t *const uvPlane = yPlane + dstWidthSize * dstRows;
