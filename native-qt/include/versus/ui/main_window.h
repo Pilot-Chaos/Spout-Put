@@ -201,6 +201,8 @@ class MainWindow : public QMainWindow {
     QCheckBox *packedAlphaShoulderClampCheck_ = nullptr;
     QCheckBox *sendPacingCheck_ = nullptr;
     QSpinBox *liveBitrateSpin_ = nullptr;
+    QPushButton *liveBitrateApplyButton_ = nullptr;
+    QLabel *liveBitrateCurrentLabel_ = nullptr;
     CollapsibleSection *liveTweaksSection_ = nullptr;
     QFormLayout *liveTweaksForm_ = nullptr;
     // The latency bound, in milliseconds, for the queue the pacing toggle above
@@ -223,6 +225,7 @@ class MainWindow : public QMainWindow {
     void updateAudioEncodingControls();
     void refreshMuteButtons();
     void refreshLiveTweaks();
+    void applyLiveBitrate(int kbps);
     output::Config outputConfigFromUi() const;
     void switchOutputProtocol();
     void updateOutputControls();

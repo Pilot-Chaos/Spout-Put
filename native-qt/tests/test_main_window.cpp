@@ -131,6 +131,10 @@ class MainWindowTestAccess {
         window.refreshLiveTweaks();
     }
 
+    static void applyLiveBitrate(MainWindow &window, int kbps) {
+        window.applyLiveBitrate(kbps);
+    }
+
     static void applyConnectionPreset(MainWindow &window, int slot) {
         window.applyConnectionPreset(slot);
     }
@@ -351,7 +355,7 @@ private slots:
     void testSavePrefersEmptySlot();
     void testSaveGrowsWhenAllConnectionSlotsFilled();
     void testQualitySlotsGrow();
-    void testAudioBelowGoLiveAndLinksInline();
+    void testLinkStatusAboveAudioMetersAndLinksInline();
     void testShareLinksHiddenWhileLive();
     void testMicPrimarySourceDecision();
     void testRemoteControlControls();
@@ -398,6 +402,7 @@ private slots:
     void testEncodingSectionOpenByDefault();
     void testCustomBitrateRowVisibility();
     void testLiveTweaksSectionHoldsLiveControls();
+    void testLiveBitrateApplyUpdatesCurrent();
     void testMuteButtonsAreLiveOnly();
     void testAudioSourceMetersExist();
     void testConnectionHealthPanelExists();
@@ -3867,22 +3872,24 @@ void TestMainWindow::testQualitySlotsGrow()
     QCOMPARE(visible, presets::kQualitySlots + presets::kQualitySlotGrowth);
 }
 
-void TestMainWindow::testAudioBelowGoLiveAndLinksInline()
+void TestMainWindow::testLinkStatusAboveAudioMetersAndLinksInline()
 {
     auto *audio = window_->findChild<QWidget *>(QStringLiteral("audioSourcesSection"));
     auto *goLive = window_->findChild<QWidget *>(QStringLiteral("goLiveSection"));
     auto *share = window_->findChild<QWidget *>(QStringLiteral("shareLinkSection"));
+    auto *status = window_->findChild<QLabel *>(QStringLiteral("statusLabel"));
     auto *health = window_->findChild<QLabel *>(QStringLiteral("connectionHealthLabel"));
     auto *copyButton = window_->findChild<QPushButton *>(QStringLiteral("shareCopyButton"));
     auto *openButton = window_->findChild<QPushButton *>(QStringLiteral("shareOpenButton"));
-    QVERIFY(audio && goLive && share && health && copyButton && openButton);
+    QVERIFY(audio && goLive && share && status && health && copyButton && openButton);
 
     auto *contentLayout = audio->parentWidget()->layout();
     QVERIFY(contentLayout != nullptr);
     const int audioIndex = contentLayout->indexOf(audio);
     const int goLiveIndex = contentLayout->indexOf(goLive);
     const int shareIndex = contentLayout->indexOf(share);
-    QVERIFY(audioIndex >= 0 && goLiveIndex >= 0 && shareIndex >= 0);
+    const int statusIndex = contentLayout->indexOf(status);
+    QVERIFY(audioIndex >= 0 && goLiveIndex >= 0 && shareIndex >= 0 && statusIndex >= 0);
 
     int healthIndex = -1;
     for (int i = 0; i < contentLayout->count(); ++i) {
@@ -3894,9 +3901,10 @@ void TestMainWindow::testAudioBelowGoLiveAndLinksInline()
     }
     QVERIFY(healthIndex >= 0);
 
-    QVERIFY2(goLiveIndex < audioIndex, "Audio Sources must sit below GO LIVE");
-    QVERIFY2(audioIndex < shareIndex, "The share label must sit below the audio meters");
-    QVERIFY2(shareIndex < healthIndex, "The share label must sit above Connection Health");
+    QVERIFY2(goLiveIndex < shareIndex, "The share link must sit below GO LIVE");
+    QVERIFY2(shareIndex < statusIndex, "The status must sit below the share link");
+    QVERIFY2(statusIndex < audioIndex, "Audio Sources must sit below the link and status");
+    QVERIFY2(audioIndex < healthIndex, "Connection Health must sit below the audio meters");
     QVERIFY2(goLive->isAncestorOf(copyButton) && goLive->isAncestorOf(openButton),
              "Copy/Open must sit inline with GO LIVE");
 }
@@ -3965,11 +3973,35 @@ void TestMainWindow::testLiveTweaksSectionHoldsLiveControls() {
     QVERIFY(content->findChild<QCheckBox *>("sendPacingCheck") != nullptr);
     QVERIFY(content->findChild<QCheckBox *>("packedAlphaShoulderClampCheck") != nullptr);
     auto *liveBitrate = content->findChild<QSpinBox *>("liveBitrateSpin");
-    QVERIFY(liveBitrate != nullptr);
+    auto *current = content->findChild<QLabel *>("liveBitrateCurrentLabel");
+    auto *apply = content->findChild<QPushButton *>("liveBitrateApplyButton");
+    QVERIFY(liveBitrate && current && apply);
+    QVERIFY2(liveBitrate->maximumWidth() <= 120, "the bitrate input must not fill the row");
+    QVERIFY(current->text().contains("Current Bitrate"));
+    QVERIFY(!apply->isEnabled());
     QVERIFY(!liveBitrate->isEnabled());
     auto *toggle = window_->findChild<QToolButton *>("sectionToggleLiveTweaks");
     QVERIFY(toggle != nullptr);
     QVERIFY(toggle->isChecked());
+}
+
+void TestMainWindow::testLiveBitrateApplyUpdatesCurrent() {
+    auto *current = window_->findChild<QLabel *>("liveBitrateCurrentLabel");
+    auto *spin = window_->findChild<QSpinBox *>("liveBitrateSpin");
+    auto *apply = window_->findChild<QPushButton *>("liveBitrateApplyButton");
+    QVERIFY(current && spin && apply);
+    QVERIFY2(spin->maximumWidth() <= 120, "the bitrate input must not fill the row");
+    QVERIFY(!apply->isEnabled());
+
+    versus::ui::MainWindowTestAccess::setLive(*window_, true);
+    QVERIFY(apply->isEnabled());
+    QVERIFY(spin->isEnabled());
+    QVERIFY2(current->text().contains("12000"), "the current bitrate starts at the configured value");
+    spin->setValue(8000);
+    apply->click();
+    QVERIFY2(current->text().contains("8000"),
+             "the current display must follow the applied bitrate");
+    versus::ui::MainWindowTestAccess::setLive(*window_, false);
 }
 
 void TestMainWindow::testMuteButtonsAreLiveOnly() {

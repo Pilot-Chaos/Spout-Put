@@ -2400,24 +2400,37 @@ void MainWindow::setupUI() {
     pacingQueueLayout->addStretch();
     liveTweaksForm_->addRow(pacingQueueLayout);
 
+    liveBitrateCurrentLabel_ = new QLabel("Current Bitrate: -", this);
+    liveBitrateCurrentLabel_->setObjectName("liveBitrateCurrentLabel");
+    liveBitrateCurrentLabel_->setStyleSheet(
+        QString("color: %1; font-weight: 600;").arg(COLOR_TEXT));
+    liveTweaksForm_->addRow(liveBitrateCurrentLabel_);
+
     liveBitrateSpin_ = new QSpinBox(this);
     liveBitrateSpin_->setObjectName("liveBitrateSpin");
     liveBitrateSpin_->setRange(500, 50000);
     liveBitrateSpin_->setSuffix(" kbps");
+    liveBitrateSpin_->setMaximumWidth(120);
     liveBitrateSpin_->setEnabled(false);
     liveBitrateSpin_->setToolTip(
         "Applies a new bitrate to the running encoder. The in-process Media Foundation "
         "encoder takes it immediately; the external FFmpeg child has no live bitrate control "
         "and may ignore it.");
     installSpinWheelGuard(liveBitrateSpin_);
-    liveTweaksForm_->addRow("Live video bitrate", liveBitrateSpin_);
-    connect(liveBitrateSpin_, QOverload<int>::of(&QSpinBox::valueChanged), this, [this](int kbps) {
-        if (!isLive_ || !core_) {
-            return;
-        }
-        if (!core_->setRuntimeVideoBitrate(kbps)) {
-            updateStatus("Live bitrate change was rejected by the encoder.", "error");
-        }
+
+    liveBitrateApplyButton_ = new QPushButton("Apply", this);
+    liveBitrateApplyButton_->setObjectName("liveBitrateApplyButton");
+    liveBitrateApplyButton_->setFixedWidth(72);
+    liveBitrateApplyButton_->setEnabled(false);
+    liveBitrateApplyButton_->setToolTip("Apply the entered bitrate to the running encoder.");
+    auto *liveBitrateRow = new QHBoxLayout();
+    liveBitrateRow->setContentsMargins(0, 0, 0, 0);
+    liveBitrateRow->addWidget(liveBitrateSpin_);
+    liveBitrateRow->addWidget(liveBitrateApplyButton_);
+    liveBitrateRow->addStretch(1);
+    liveTweaksForm_->addRow("Set Bitrate", liveBitrateRow);
+    connect(liveBitrateApplyButton_, &QPushButton::clicked, this, [this]() {
+        applyLiveBitrate(liveBitrateSpin_ ? liveBitrateSpin_->value() : 0);
     });
     goLiveWidget_ = new QWidget(this);
     goLiveWidget_->setObjectName("goLiveSection");
@@ -2650,7 +2663,6 @@ void MainWindow::setupUI() {
     shareSectionLayout->addWidget(shareLinkNotice_);
 
     layout->addWidget(goLiveWidget_);
-    layout->addWidget(audioSourcesWidget_);
     layout->addWidget(shareSection_);
 
     shareLiveHint_ = new QLabel(
@@ -2665,6 +2677,7 @@ void MainWindow::setupUI() {
     layout->addWidget(shareLiveHint_);
 
     layout->addWidget(statusLabel_);
+    layout->addWidget(audioSourcesWidget_);
     layout->addLayout(healthLayout);
 
     // Stats panel (hidden initially)
@@ -3985,6 +3998,9 @@ void MainWindow::onBitratePresetChanged(int) {
             requestedBitrateKbps(),
             selectedBitrateKbps());
     }
+    if (!isLive_) {
+        refreshLiveTweaks();
+    }
 }
 
 
@@ -4561,14 +4577,35 @@ void MainWindow::refreshMuteButtons() {
 }
 
 void MainWindow::refreshLiveTweaks() {
-    if (!liveBitrateSpin_) {
+    if (!liveBitrateSpin_ || !liveBitrateCurrentLabel_) {
         return;
     }
+    const int current = selectedBitrateKbps();
     liveBitrateSpin_->setEnabled(isLive_);
-    if (isLive_) {
-        const QSignalBlocker blocker(liveBitrateSpin_);
-        liveBitrateSpin_->setValue(selectedBitrateKbps());
+    if (liveBitrateApplyButton_) {
+        liveBitrateApplyButton_->setEnabled(isLive_);
     }
+    {
+        const QSignalBlocker blocker(liveBitrateSpin_);
+        liveBitrateSpin_->setValue(current);
+    }
+    liveBitrateCurrentLabel_->setText(
+        QStringLiteral("Current Bitrate: %1 kbps").arg(current));
+}
+
+void MainWindow::applyLiveBitrate(int kbps) {
+    if (!isLive_ || kbps <= 0) {
+        return;
+    }
+    if (core_ && !core_->setRuntimeVideoBitrate(kbps)) {
+        updateStatus("Live bitrate change was rejected by the encoder.", "error");
+        return;
+    }
+    if (liveBitrateCurrentLabel_) {
+        liveBitrateCurrentLabel_->setText(
+            QStringLiteral("Current Bitrate: %1 kbps").arg(kbps));
+    }
+    updateStatus(QStringLiteral("Video bitrate set to %1 kbps").arg(kbps), "ready");
 }
 
 void MainWindow::resetOperatorHealthUi() {
