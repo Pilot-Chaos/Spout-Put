@@ -1,25 +1,28 @@
-# Contributing to Game Capture
+# Contributing to Spout Put
 
-Thanks for helping improve Game Capture.
+Spout Put is free and open source under AGPL-3.0 and is intended to remain so. There is no CLA and no copyright assignment.
 
-## Pull Requests
+## Licensing
 
-- Fork the repo and create a feature branch.
-- Keep changes focused and include tests where practical.
-- Run local build/test checks before opening a PR.
-- Open a PR with a clear summary of what changed and why.
+By submitting a pull request, issue attachment, or other contribution, you agree that your contribution is licensed under AGPL-3.0 (inbound = outbound). Do not submit material you cannot license this way.
 
-## Contributor CLA (Required)
+Existing copyright and attribution notices must be preserved. Spout Put is a fork of [Game Capture](https://github.com/steveseguin/game-capture) by Steve Seguin and uses the VDO.Ninja signalling ecosystem; keep upstream notices intact.
 
-By submitting code, documentation, or other material to this repository (via pull request, issue attachment, email, chat, or any other channel), you agree that:
+## Scope
 
-1. You have the legal right to submit the contribution.
-2. You grant Steve Seguin a perpetual, worldwide, irrevocable, royalty-free, transferable, sublicensable right to use, copy, modify, distribute, relicense, and commercialize your contribution as part of this project and related projects.
-3. To the extent legally possible in your jurisdiction, you assign Steve Seguin all right, title, and interest in your contribution. If assignment is not legally effective, you grant the broad license in item 2 as a fallback.
-4. You understand your contribution may be redistributed under open-source and/or proprietary terms.
+The project targets the Windows Spout/SBS-packed capture and send path. Open an issue before large features or rewrites. Small fixes, documentation corrections, and test improvements are welcome.
 
-If you do not agree with the terms above, do not submit contributions.
+## Development
 
-## Code of Conduct
+- Build and test instructions are in the developer documentation.
+- Run the existing unit and end-to-end checks before opening a PR.
+- Describe what you tested and what you did not test; do not call lint, build, or syntax checks "testing".
+- Keep changes focused; avoid drive-by rewrites.
 
-Be respectful and constructive in discussions and reviews.
+## Conduct
+
+Be civil and constructive. Harassment, personal attacks, and disclosure of private information are not accepted.
+
+## Maintainer note
+
+The maintainers do not accept sponsorship or paid priority work. AGPL-3.0 guarantees the source stays open for derivatives; it does not forbid commercial use by others.
