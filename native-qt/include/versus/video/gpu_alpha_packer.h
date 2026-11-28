@@ -107,18 +107,10 @@ class GpuAlphaPacker {
                           AlphaAssociation association,
                           std::vector<uint8_t> &nv12Out);
 
-    // The fused scaled pack with the source SAMPLED WHERE IT LIVES: `source` is a
-    // BGRA texture on this device - a Spout sender's frame, copied GPU to GPU
-    // into a texture the receiver owns - and no host bytes are involved at either
-    // end. It is the same dispatch, the same axis maps and the same arithmetic as
-    // the frame overload above; only where `sourceTexel` gets its four bytes
-    // changes, and the identity case is still an axis map rather than a second
-    // code path.
-    //
-    // This is deliberately NOT the staging overload above it (packToNv12 with a
-    // texture argument): that one copies the texture into a staging resource,
-    // maps it, and uploads the result into the source buffer, which is the host
-    // round trip the texture route exists to delete.
+    // Fused scaled pack sampling the source where it lives: a BGRA texture on this
+    // device, no host bytes at either end. Same dispatch/arithmetic as the frame
+    // overload; only sourceTexel changes. Not the staging overload, which maps the
+    // texture and round-trips through the host.
     bool packScaledToNv12(ID3D11Texture2D *source,
                           int sourceWidth,
                           int sourceHeight,
@@ -127,20 +119,12 @@ class GpuAlphaPacker {
                           AlphaAssociation association,
                           std::vector<uint8_t> &nv12Out);
 
-    // Packs into the output TEXTURE and stops there: no staging copy, no Map and
-    // no host bytes at all. This is the hand-off the "zero-repack" texture accessor
-    // below exists for - an in-process Media Foundation encoder can be handed the
-    // surface as a DXGI surface buffer, which deletes the readback (measured
-    // 1.7-2.0 ms of blocking Map per 1080p frame) and every host copy downstream
-    // of it. The packed bytes, layout, straight-alpha contract and geometry rules
-    // are the same as every other overload; only the transport changes.
-    //
-    // dstBaseWidth/dstBaseHeight are the OUTPUT base geometry, and zero means
-    // identity, exactly as packScaledToNv12's do.
-    //
-    // Returns false and touches nothing on any failure, so a caller can fall back
-    // to the host-bytes overloads. On success `outputTexture()` is the surface
-    // this pack wrote and `lastBytesOut()` its byte count.
+    // Packs into the output TEXTURE and stops: no staging copy, Map or host bytes.
+    // The zero-repack hand-off lets an in-process MF encoder take the surface,
+    // deleting the readback (measured 1.7-2.0 ms Map per 1080p frame) and downstream
+    // copies. Bytes/layout/geometry are unchanged; only transport differs.
+    // dstBaseWidth/Height zero means identity. False touches nothing, so the caller
+    // falls back to host bytes; on success outputTexture()/lastBytesOut() describe it.
     bool packToPackedTexture(const CapturedFrame &frame,
                              int dstBaseWidth,
                              int dstBaseHeight,
@@ -152,14 +136,10 @@ class GpuAlphaPacker {
                              int dstBaseHeight,
                              AlphaAssociation association);
 
-    // ---- Unpacked (1W x H) opaque BGRA/RGBA -> NV12 & NV12 -> NV12 ----
-    //
-    // Window capture delivers BGRA textures and hardware Media Foundation
-    // camera capture delivers NV12 textures, both on this device. These entry
-    // points convert/scale them directly into the 1W x H pooled NV12 surface
-    // (or into host NV12 bytes for FFmpeg/software/LQ fallbacks) with the same
-    // aspect-fit integer bilinear arithmetic as convertBGRAtoNV12 and zero
-    // per-frame host allocations on the texture path.
+    // Unpacked 1W x H input: Window gives BGRA, hardware MF camera gives NV12, both
+    // on this device. Convert/scale into the 1W x H pooled NV12 surface (or host
+    // bytes for FFmpeg/software/LQ) with the same aspect-fit bilinear arithmetic and
+    // no per-frame host allocation on the texture path.
     bool convertOpaqueToNv12Texture(ID3D11Texture2D *source,
                                     int sourceWidth,
                                     int sourceHeight,
@@ -301,12 +281,11 @@ class GpuAlphaPacker {
     // False when this device will not report GPU timestamps, so `lastDispatchUs`
     // is unmeasured rather than small.
     bool gpuTimingAvailable() const { return timingQueriesReady_; }
-    // True when `lastDispatchUs()` is a RESOLVED GPU interval. False means the
-    // sample was not obtained - the previous interval had not reported, the
-    // interval was disjoint, or there was no previous interval - and in that case
-    // `lastDispatchUs()` is 0 because the phase was not measured, NOT because the
-    // dispatch was instant. This is what lets a caller count a missing sample
-    // instead of recording it as a zero.
+    // True when lastDispatchUs() is a RESOLVED GPU interval; false means the sample
+    // was not obtained (previous interval unreported, disjoint, or none), and 0
+    // means unmeasured, not instant. Samples resolved/skipped account for every pack
+    // that reaches the timing block: resolved + skipped == packs_reached - 1 while
+    // timing is on. Early returns reach neither.
     bool lastDispatchWasMeasured() const { return lastGpuSampleResolved_; }
     // Samples obtained and samples not obtained, over this object's life. Together
     // with the pack count they are the accounting: every pack that REACHES the

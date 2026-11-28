@@ -3245,27 +3245,16 @@ versus::video::EncoderConfig MainWindow::buildEncoderConfigFromUi(
     if (config.enableAlpha) {
         config.alphaBackgroundMode = versus::video::AlphaBackgroundMode::None;
     }
-    // Packing is a separate field and is NOT cleared by the alpha clamp above.
-    // Packed mode and the dual-track alpha workflow are mutually exclusive:
-    // packing carries alpha as pixels inside the frame itself, and
-    // primaryVideoEncoderConfig clears enableAlpha only on the copy it returns,
-    // so a packed primary would otherwise be paired with a redundant VP9 alpha
-    // track - a second encoder burning CPU and upload bandwidth for a mask the
-    // receiver never reads. The clamp has to happen here, where the app's own
-    // config is built, because setVideoConfig() can be handed this state.
+    // Packing is separate and NOT cleared by the alpha clamp above. Packed mode and
+    // dual-track VP9 alpha are mutually exclusive: packing carries alpha as pixels,
+    // and primaryVideoEncoderConfig clears enableAlpha only on its copy, so a packed
+    // primary would otherwise get a redundant alpha track. The background fill must
+    // be cleared too: compositeAlphaBackground() runs when alphaBackgroundMode !=
+    // None and enableAlpha is false, forcing every pixel opaque and destroying the
+    // packed transparency. Cleared on the built config only, never the persisted
+    // setting, so the user's choice returns when packing is off.
     if (config.alphaPacking != versus::video::AlphaPacking::None) {
         config.enableAlpha = false;
-        // The background fill has to be cleared with it. Packing forces
-        // enableAlpha false just above, and that is precisely the state
-        // compositeAlphaBackground() treats as "composite this frame": it runs
-        // whenever alphaBackgroundMode != None and enableAlpha is false, then
-        // writes pixel[3] = 255 on every pixel. A chroma or opaque choice left
-        // standing here therefore flattens the packed frame to fully opaque
-        // before it is ever split, silently destroying the transparency that
-        // packing exists to carry. Clearing it on the built config only (never
-        // on the persisted setting) keeps the config coherent - the packer and
-        // the user's intent both contradict a background mode while packing is
-        // on - while the user's choice still applies once packing is off.
         config.alphaBackgroundMode = versus::video::AlphaBackgroundMode::None;
     }
 
@@ -4185,14 +4174,9 @@ void MainWindow::syncCodecUiState() {
         packedAlphaShoulderClampCheck_->setEnabled(packingSelected);
     }
     if (sendPacingCheck_) {
-        // The codec rule comes from the pacing layer, not from a second copy here:
-        // sendPacingSupported is the one definition WebRtcClient's own chain gate
-        // consults, so the operator's toggle and the install cannot disagree about
-        // which codecs are paceable. VP9 is refused there because it has no
-        // packetizer; everything else, and every codec a later build adds, follows
-        // that list rather than a `!= VP9` test written out again (which is how the
-        // VP8 divergence appeared: versus::video::VideoCodec has VP8 and
-        // PeerConfig::VideoCodec has none).
+        // One codec rule: sendPacingSupported is what WebRtcClient's chain gate
+        // consults, so toggle and install cannot disagree. VP9 is refused there
+        // (no packetizer); no second `!= VP9` copy (VP8 divergence).
         const bool pacingSupported = versus::webrtc::sendPacingSupported(selectedCodec);
         {
             // A disabled toggle must not still read as on: on VP9 the checkbox
@@ -4201,11 +4185,8 @@ void MainWindow::syncCodecUiState() {
             QSignalBlocker blocker(sendPacingCheck_);
             sendPacingCheck_->setChecked(pacingSupported && sendPacingPreference_);
         }
-        // Pacing follows codec support alone, deliberately exempt from the
-        // config-controls lock. Codec and resolution ARE locked for the whole
-        // live session because changing them mid-stream is disruptive; pacing
-        // is live-settable by design (the pacer is installed into the running
-        // chain), so an operator must be able to switch it on while streaming.
+        // Pacing is exempt from the config-controls lock: it is live-settable by
+        // design (the pacer installs into the running chain), unlike codec/resolution.
         sendPacingCheck_->setEnabled(pacingSupported);
         sendPacingCheck_->setToolTip(pacingSupported
             ? sendPacingTooltip()
@@ -4696,24 +4677,18 @@ void MainWindow::updateOperatorHealthUi(const versus::app::ConnectionHealth &hea
                 .arg(static_cast<qulonglong>(health.pacerQueuedBytes))
                 .arg(static_cast<qulonglong>(health.pacerOverflowPackets));
             if (health.pacerSendFailures > 0) {
-                // Shown only when non-zero. This count is separate from
-                // videoSendFailures above and is not implied by it: with pacing on,
-                // a failed release inside the pacer is counted here, while
-                // videoSendFailures only sees the one exception that escapes an
-                // outgoing call. Without this the operator loses a transport-failure
-                // count exactly when pacing is doing the sending.
+                // Separate from videoSendFailures: with pacing on, a failed release
+                // inside the pacer is counted here; videoSendFailures only sees an
+                // exception escaping an outgoing call.
                 issueText += QString(", %1 send failures")
                     .arg(static_cast<qulonglong>(health.pacerSendFailures));
             }
         }
         connectionIssueLabel_->setText(issueText);
-        // The colour has to answer "is the pacer healthy NOW", so it is driven by
-        // quantities that can return to zero. pacerOverflowPackets deliberately is
-        // NOT one of them: it is cumulative for the life of a pacer, so colouring on
-        // it would latch the line yellow for the rest of the transport generation
-        // after a single keyframe burst -- and overflow is a diagnosability signal,
-        // not a loss signal. Queue depth is depth-now (zero once the backlog drains)
-        // and a failed send is a real failure whenever it happened.
+        // Colour answers "is the pacer healthy NOW", so use quantities that can
+        // return to zero. pacerOverflowPackets is cumulative and would latch yellow
+        // for the transport after one keyframe burst; it is a diagnosability signal,
+        // not loss. Queue depth and failed sends are current.
         const bool pacerReleasedUnpaced = health.sendPacingActive
             && (health.pacerQueuedBytes > 0 || health.pacerSendFailures > 0);
         const bool hasFailures = health.videoFramesDropped > 0 ||

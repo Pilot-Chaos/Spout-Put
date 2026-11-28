@@ -754,28 +754,12 @@ int main(int argc, char *argv[]) {
         }
     }
 
-    // Alpha packing is applied BEFORE the two flags it overrides, because all
-    // three live in this one deferred block rather than being applied as each
-    // argument is seen. Ordering is what makes the override independent of
-    // command-line order: side-by-side packing and the dual-track VP9 alpha
-    // workflow are mutually exclusive - packing carries alpha as pixels inside
-    // the frame itself, so a VP9 alpha track on top of it is a second encoder
-    // burning CPU and upload bandwidth for a mask the receiver never reads -
-    // and a background fill would flatten the packed frame to fully opaque
-    // before it was ever split, destroying the transparency packing exists to
-    // carry. Applying the packing consequences in this one deferred block,
-    // before the two flags it overrides, is what makes the outcome independent
-    // of argument order. Doing it as "--alpha-packing clears --alpha-workflow"
-    // at parse time would not: it would still be order-sensitive, exactly as
-    // the --alpha-background handling above is, and would leave the workflow
-    // enabled when `--alpha-packing` came first.
-    //
-    // The clearing is explicit rather than merely derived. --alpha-workflow is
-    // the only thing here that sets enableAlpha true, so skipping that
-    // assignment is already enough - but enableAlpha is what
-    // usesVp9AlphaTrack() keys on, and a config that claims packing while still
-    // asking for an alpha track would silently run both. Stating it keeps the
-    // two fields from drifting apart.
+    // Apply packing consequences before the two flags it overrides, in this one
+    // deferred block, so the result is independent of command-line order. Packing
+    // and the VP9 alpha track are mutually exclusive (the track would encode a mask
+    // the receiver never reads), and a background fill would flatten the packed
+    // frame. Clearing enableAlpha explicitly keeps usesVp9AlphaTrack() from running
+    // both.
     if (alphaPackingConfigured) {
         encoderOverride.alphaPacking = alphaPacking;
         if (alphaPacking != versus::video::AlphaPacking::None) {
