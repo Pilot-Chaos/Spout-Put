@@ -491,33 +491,16 @@ class PipelineDiag {
         raiseHighWater(queueDepthHighWaterBytes_, bytes);
     }
 
-    // The size invariant, as measured as the recording site can make it.
-    // `producedBytes` is the buffer the encoder is handed; `frameWidth`/
-    // `frameHeight` are the frame it was handed. A mismatch is counted for every
-    // frame and logged once per window: an encoder whose geometry disagrees with
-    // the frame it is handed disagrees on every frame of that run, so logging
-    // each one would reproduce the per-frame flood this instrument exists to
-    // remove.
+    // Record one encoder input frame. `producedBytes` is the buffer handed to the
+    // encoder; `frameWidth`/`frameHeight` are the frame. A mismatch is counted per
+    // frame and logged once per window, because a geometry disagreement is
+    // per-run, not per-frame.
     //
-    // WHETHER THE COMPARISON CAN FIRE IS A PROPERTY OF THE CALLER, NOT OF THIS
-    // FUNCTION. Where the caller passes the FRAME's own buffer size - the Media
-    // Foundation passthrough - it is a measurement. Where the caller passes a
-    // buffer that was sized from the encoder's configured geometry, and a guard
-    // upstream has already refused any frame whose geometry differs from that
-    // same configuration, the two operands descend from one number and the
-    // comparison cannot fail. See `ingestSizeMismatchCount()` for the branch
-    // table; the FFmpeg NV12 passthrough is the derived case.
-    //
-    // WHAT A MISMATCH MEANS, and what it does not. A produced buffer sized and
-    // filled for the ENCODER CONFIG's geometry reads ZERO when the config and the
-    // frame agree. When they disagree it reads EVERY frame, and that is a
-    // legitimate configuration rather than a defect: convertBGRAtoNV12 begins
-    // with blitBgraAspectFit, which deliberately resamples a frame whose geometry
-    // differs from the configured destination. So a non-zero count says "encoder
-    // geometry differs from frame geometry" and is NOT by itself evidence that
-    // the buffer is the wrong size - the two cases are indistinguishable from
-    // here, because both operands of the comparison are derived and neither is
-    // the encoder's own allocation.
+    // Whether the comparison can fire is a property of the caller: measured where
+    // `producedBytes` is the frame's own buffer size; derived (cannot fail) where
+    // both operands descend from the encoder config. A non-zero count says config
+    // and frame disagree; it is NOT proof the buffer is wrong, because the BGRA
+    // path resamples by design.
     void recordIngestBytes(std::size_t producedBytes, int frameWidth, int frameHeight) {
         if (!enabled()) {
             return;
@@ -564,37 +547,11 @@ class PipelineDiag {
                static_cast<double>(us);
     }
 
-    // Mismatches recorded in the window.
-    //
-    // WHICH BRANCHES THIS ACTUALLY MEASURES, because a zero means different
-    // things on different ones and this board has already paid six times for a
-    // check that was correct in form and empty in substance:
-    //
-    //   * MEASURED, can fire: the Media Foundation passthrough branch, which
-    //     records the frame buffer's own `input.data.size()`
-    //     (video_encoder.cpp, prepareInputBuffer), and the BGRA conversion arm,
-    //     where the produced buffer is sized from the encoder's configured
-    //     geometry against a source that may differ.
-    //   * DERIVED BY CONSTRUCTION, cannot fire: the FFmpeg NV12 passthrough,
-    //     which is the PRIMARY path for every non-H.264 codec (AV1/HEVC/VP9;
-    //     VideoEncoder::Impl::initialize routes them there) and a fallback only
-    //     for H.264. Both operands descend from one geometry - the buffer is
-    //     sized from config_.width/height and the geometry guard inside
-    //     prepareExternalInputFrame has already refused any frame whose own
-    //     dimensions differ from exactly that - so the comparison is
-    //     self-satisfied.
-    //
-    // Therefore a ZERO on an FFmpeg NV12 passthrough run (the AV1/HEVC/VP9
-    // codecs, which route there as their primary path) is truthful but carries
-    // almost no information, and must NOT be cited as independent confirmation of
-    // the NV12 byte count. The check with teeth on that branch is
-    // nv12PassthroughGeometryMatches(), whose removal is a heap over-read rather
-    // than a wrong picture: the copy there is sized from the configured geometry
-    // while the ingest predicate only guarantees the frame's size. A NON-zero
-    // count still means something on every branch - it is the zero that is weak.
-    //
-    // `ingestFrames=` is unaffected by any of this and remains the field that
-    // proves the passthrough was reached at all.
+    // Mismatches recorded in the window. On the FFmpeg NV12 passthrough branch
+    // (primary path for AV1/HEVC/VP9) the comparison is derived by construction
+    // and cannot fire, so zero there is weak evidence; non-zero still means config
+    // and frame disagree. The check with teeth on that branch is
+    // nv12PassthroughGeometryMatches(). `ingestFrames` proves the passthrough ran.
     unsigned ingestSizeMismatchCount() const {
         return ingestSizeMismatches_.load(std::memory_order_relaxed);
     }
