@@ -114,7 +114,7 @@ Optional tuning in **Encoding** and **Advanced**:
 
 ## Part 2: Receive Partners in OBS Studio (`setup-spout-put.lua`)
 
-Run `setup-spout-put.lua` inside OBS to automatically create properly sized Browser Sources, attach `sbs-alpha-unpack.shader`, and crop the right-hand alpha mask away.
+Run [`setup-spout-put.lua`](https://github.com/Pilot-Chaos/Spout-Put/blob/main/receiver/obs/setup-spout-put.lua) inside OBS to automatically create properly sized Browser Sources, attach [`sbs-alpha-unpack.shader`](https://github.com/Pilot-Chaos/Spout-Put/blob/main/receiver/sbs-alpha-unpack.shader), and crop the right-hand alpha mask away.
 
 {% stepper %}
 {% step %}

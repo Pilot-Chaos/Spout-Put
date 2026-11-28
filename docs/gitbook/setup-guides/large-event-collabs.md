@@ -99,7 +99,7 @@ The Central Broadcaster ingests every guest's transparent avatar, composes and m
 
 ### Ingest every participant with `setup-spout-put.lua`
 
-1. Load **`setup-spout-put.lua`** in OBS via **`Tools → Scripts`**.
+1. Load **[`setup-spout-put.lua`](https://github.com/Pilot-Chaos/Spout-Put/blob/main/receiver/obs/setup-spout-put.lua)** in OBS via **`Tools → Scripts`**.
 2. Paste each guest's Spout Put link and give each a clear **Input name** (`GuestOne`, `GuestTwo`, etc.) inside the dedicated **`Spout-Put`** scene.
 3. Double-click each Browser Source in OBS to **match its FPS (`30` or `60`) to the guest's sender FPS** and check **`Control audio via OBS`** if guests are sending audio through Spout Put.
 

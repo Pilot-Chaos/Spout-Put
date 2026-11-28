@@ -27,7 +27,7 @@ Right-click the downloaded Spout Put release `.zip` and extract it to a permanen
 
 ### Keep `setup-spout-put.lua` and `sbs-alpha-unpack.shader` together
 
-Leave `setup-spout-put.lua` and `sbs-alpha-unpack.shader` side by side in the same folder without renaming either file. The Lua script reads `sbs-alpha-unpack.shader` from its own directory automatically.
+Leave [`setup-spout-put.lua`](https://github.com/Pilot-Chaos/Spout-Put/blob/main/receiver/obs/setup-spout-put.lua) and [`sbs-alpha-unpack.shader`](https://github.com/Pilot-Chaos/Spout-Put/blob/main/receiver/sbs-alpha-unpack.shader) side by side in the same folder without renaming either file. The Lua script reads `sbs-alpha-unpack.shader` from its own directory automatically.
 
 {% endstep %}
 
