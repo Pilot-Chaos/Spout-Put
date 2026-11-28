@@ -177,11 +177,13 @@ When `--headless` is passed, Spout Put skips the GUI window, logs to both `%LOCA
 | `--include-microphone` / `--include-mic` | Flag | Mixes a microphone alongside the primary audio source. |
 | `--microphone-device=<id>` / `--mic-device=<id>` | Device ID | Selects a specific microphone and enables mic mixing. |
 | `--audio-codec=<codec>` | `opus` \| `pcm` *(default `opus`)* | PCM is experimental (Chrome VDO.Ninja only). |
-| `--audio-bitrate-kbps=<kbps>` | `6–510` *(default `192`)* | Total Opus bitrate across channels. |
+| `--audio-bitrate-kbps=<kbps>` | `6–510` *(default `128`)* | Total Opus bitrate across channels. |
 | `--audio-channels=<ch>` | `mono` \| `stereo` \| `1` \| `2` \| `6` *(default `2`)* | `6` channels requires Opus and cannot use `--audio-red`. |
 | `--audio-red` / `--no-audio-red` | Flag | Opus RED is enabled automatically on VDO.Ninja stereo/mono Opus; rejected with PCM, 6-channel audio, or external outputs. |
 
 ### External Output Flags (Headless Only)
+
+For GUI setup, protocol details, and `ffplay` receiver examples, see [External Outputs](../setup-guides/external-outputs.md).
 
 | Flag | Values / Default | Notes |
 | --- | --- | --- |
@@ -192,7 +194,7 @@ When `--headless` is passed, Spout Put skips the GUI window, logs to both `%LOCA
 | `--srt-stream-id=<id>` | SRT stream ID | Optional Stream ID for `srt`. |
 | `--srt-passphrase=<pw>` | `10–79` byte passphrase | Optional encryption passphrase for `srt`. |
 | `--srt-latency-ms=<ms>` | `20–8000` *(default `200`)* | SRT recovery buffer in milliseconds. |
-| `--aac-bitrate-kbps=<kbps>` | `32–320` *(default `192`)* | AAC bitrate for SRT, RTMP, RTSP, UDP, and RIST. |
+| `--aac-bitrate-kbps=<kbps>` | `32–320` *(default `128`)* | AAC bitrate for SRT, RTMP, RTSP, UDP, and RIST. |
 
 {% hint style="info" %}
 **Credential visibility note:** Command-line tokens, passwords, and SRT passphrases passed as CLI arguments can be seen by local process inspection tools. In GUI mode, Spout Put stores saved Connection Preset passwords and output credentials encrypted via Windows DPAPI.
@@ -238,4 +240,4 @@ Invoke-RestMethod "$($ctrl.base_url)/commands" -Headers $headers -Method Post `
 
 Supported `POST /commands` actions: `stop`, `quit`, `export_diagnostics`, `issue_report`, and `refresh_peer_transports`.
 
-* **AI / MCP Bridge:** The repository also includes a standalone Node.js MCP stdio server (`native-qt/tools/mcp/server.mjs`) that wraps CLI launch + the Local Control API for AI assistants (`docs/ai-control.md` in the repo).
+* **AI / MCP Bridge & HTTP Reference:** The repository includes a standalone Node.js MCP stdio server (`native-qt/tools/mcp/server.mjs`) that wraps CLI launch and the Local Control API for AI assistants (`docs/local-control-api.md` and `docs/ai-control.md` in the repository).

@@ -41,6 +41,7 @@ flowchart LR
 | **Host a 2–3 person talk show** | [Small Produced Collabs (Talk Shows & Podcasts)](setup-guides/small-produced-collabs.md) | Host assembles scenes & cuts for 1–2 co-hosts and sends the clean show back |
 | **Run a large group event** | [Large Event & Hub-and-Spoke Collabs](setup-guides/large-event-collabs.md) | Panels, game shows & multi-guest broadcasts assembled by one Central Broadcaster |
 | **Explore creative collab ideas** | [Creative Ideas & Collab Showcase](setup-guides/creative-ideas.md) | Filter matching, friend pop-ins with presets, mixed VTuber/face-cam & LAN offload |
+| **Stream to external endpoints** | [External Outputs (WHIP, SRT, RTMP, RTSP, UDP, RIST)](setup-guides/external-outputs.md) | Publish H.264 feeds to WHIP servers, SRT/RTMP/RTSP relays, or LAN UDP/RIST receivers |
 | **Understand the OBS shader** | [OBS Shader & Manual Setup Reference](obs-receiver/shader-and-manual-setup.md) | Anyone tuning `sbs-alpha-unpack.shader` or setting up OBS manually |
 | **Pick codecs, FPS & tuning** | [Codecs, Bitrate, FPS & Tuning](encoding-and-planning/codecs-bitrate-and-tuning.md) | Streamers balancing quality, Mask Shoulder, and long-haul pacing |
 | **Plan GPU & internet limits** | [GPU Capacity Matrix & Calculators](encoding-and-planning/hardware-capacity-and-calculators.md) | Hosts checking RTX/GTX/Radeon multi-stream limits and bitrates |
