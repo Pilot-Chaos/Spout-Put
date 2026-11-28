@@ -246,30 +246,17 @@ class VersusApp {
     bool goLive(const StartOptions &options);
     void stopLive();
 
-    // Turn send pacing on or off for the session. The request is stored first, so
-    // it survives this call; then every peer that already has a client is told,
-    // and peers created later inherit it through their PeerConfig. The pacer's
-    // rate is derived from the current video configuration, in kbps.
-    //
-    // The rate keeps tracking the encoder: whenever the video configuration is
-    // committed with a new bitrate, the same derivation is re-pushed to the
-    // peers, so raising the bitrate mid-session raises the pacer's budget with
-    // it. A re-push never changes whether pacing is on.
-    //
-    // Enabling is not a promise that packets are paced. A transport whose codec
-    // has no packetizer chain (VP9) installs nothing, so sendPacingEnabled()
-    // becomes true while sendPacingActive() -- and the matching metrics field --
-    // stays false. Diagnostics that say whether packets are being paced must read
-    // the effective one.
+    // Turn send pacing on/off for the session. Stored first so it survives this
+    // call; existing peers are told and later peers inherit it. The rate derives
+    // from the video config and is re-pushed when that is committed with a new
+    // bitrate. Enabling is not a promise: a VP9 transport installs nothing, so
+    // sendPacingEnabled() may be true while sendPacingActive() is false.
     void setSendPacingEnabled(bool enabled);
     // The stored request, not the effective state. See setSendPacingEnabled.
     bool sendPacingEnabled() const;
-    // How much added latency the send queue may represent, in milliseconds of the
-    // configured rate, for this and every later peer. The operator's trade of
-    // latency for smoothness: the default smooths jitter shorter than ~50 ms and
-    // releases anything larger unpaced, so a 1080p keyframe is not smoothed at the
-    // default. A non-positive value restores the default. Takes effect on the live
-    // pacers immediately, exactly as the pacing toggle does.
+    // Added latency bound in ms for this and later peers. The default smooths
+    // jitter under ~50 ms and releases larger packets unpaced. Non-positive
+    // restores the default; applies to live pacers immediately.
     void setSendPacingMaxQueueMs(int queueMs);
     // The stored bound in milliseconds. This is the setting, not proof of what the
     // live pacers are running at; the diagnostics report the effective figure.
@@ -1049,15 +1036,10 @@ class VersusApp {
     uint32_t additionalAudioSampleRate_ = 0;
     uint32_t additionalAudioChannels_ = 0;
 
-    // The fused pack-and-convert pass. Held unconditionally: it is cheap to
-    // construct where D3D11 is absent and every method returns false rather than
-    // throwing, so `available()` is the signal to fall back to the fused CPU
-    // kernel. It owns its own ID3D11Device.
-    //
-    // Declared BEFORE every member that submits to it, which is what makes it
-    // outlive them: members are destroyed in reverse declaration order, and the
-    // Spout receiver keeps this device adopted and its contextMutex() taken on
-    // its capture thread until ~SpoutCapture joins that thread.
+    // Fused pack-and-convert pass, held unconditionally: cheap when D3D11 is absent
+    // and false instead of throwing, so available() signals the CPU fallback.
+    // Declared before every submitter so it outlives them (reverse destruction; the
+    // Spout receiver keeps the device adopted until ~SpoutCapture joins).
     versus::video::GpuAlphaPacker gpuPacker_;
     versus::video::WindowCapture windowCapture_;
     versus::video::SpoutCapture spoutCapture_;
@@ -1066,26 +1048,16 @@ class VersusApp {
     versus::video::VideoEncoder videoEncoderLq_;
     versus::video::VideoEncoder videoEncoderAlpha_;
     std::vector<uint8_t> alphaGrayBuffer_;
-    // The frame handed to the HQ encoder in packed mode: 2W x H, colour on the
-    // left and the greyscale alpha mask on the right.
-    //
-    // It is a member, and its `data` vector is the reused packed buffer, because
-    // a per-frame CapturedFrame value would copy the whole 2W x H buffer - the
-    // per-frame allocation packing must not make. The packer resizes `data` only
+    // HQ packed frame: 2W x H, colour left / alpha right. Member with reused
+    // `data` so a per-frame value would not copy the whole buffer; resized only
     // when the packed dimensions change.
     versus::video::CapturedFrame packedFrame_;
-    // The capture-owned texture the last zero-copy Window/Camera hand-off gave the
-    // encoder. It is held only until the encoder confirms that sample has been
-    // released, because the capture pool's shared_ptr use_count() cannot see the
-    // COM reference Media Foundation takes: without this pin the pool can rewrite
-    // a slot the transform is still reading.
+    // Texture from the last zero-copy hand-off, held until the encoder confirms
+    // release: the pool's use_count cannot see Media Foundation's COM reference.
     std::shared_ptr<ID3D11Texture2D> handedSourceTexture_;
-    // Whether the packed stream's sender emits associated (premultiplied)
-    // colour. One state for the whole class because it is decided once, from the
-    // first frame that can be classified, and then cached for the stream's
-    // lifetime - an ambiguous frame must not be able to flip the convention
-    // mid-recording. Reset when packing is reconfigured or capture restarts.
-    // Atomic because the diagnostics reader does not hold videoSendMutex_.
+    // Sender's packed alpha association: decided once from the first classifiable
+    // frame and cached, reset on packing reconfigure/restart. Atomic for the
+    // diagnostics reader without videoSendMutex_.
     enum class AlphaSourceAssociation {
         Undecided,
         Straight,

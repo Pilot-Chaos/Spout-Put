@@ -444,28 +444,19 @@ struct WebRtcClient::Impl : std::enable_shared_from_this<WebRtcClient::Impl> {
         pacerScheduler_->start();
     }
 
-    // The one place that decides whether a chain may be paced, and the only place
-    // a pacer is appended to one. The codec rule itself is not restated here: it
-    // lives in sendPacingSupported (pacing_policy.h), which the operator UI also
-    // consults, so the gate and the control cannot drift apart. VP9 is refused
-    // there because it has no packetizer -- the app hand-builds complete RTP
-    // packets and the chain is a bare NACK responder, so a pacer would be handed
-    // whole encoded frames rather than RTP packets.
-    //
-    // The codec is an argument rather than a member read, so each call site names
-    // the codec its chain was actually built for: a mid-stream switch to VP9
-    // rebuilds the transport and drops the pacer with it.
+    // The one place deciding whether a chain may be paced, and the only place a
+    // pacer is appended. The codec rule lives in sendPacingSupported (shared with
+    // the UI). VP9 is refused there: it has no packetizer, so the chain would hand
+    // a pacer whole frames. The codec is an argument so each call site names the
+    // codec its chain was built for.
     std::shared_ptr<SendPacer> appendPacerIfEnabled(const std::shared_ptr<rtc::Track> &track,
                                                     PeerConfig::VideoCodec codec) {
         if (!track || !sendPacingSupported(codec)) return {};
         if (!sendPacingEnabled_.load(std::memory_order_acquire)) return {};
 
-        // Appended last, never prepended and never in place of the existing chain:
-        // the callback the chain hands to `outgoing` is its terminal send, so a
-        // pacer anywhere but the tail would strand every packet it later releases
-        // behind it, and a pacer ahead of the packetizer would be handed whole
-        // frames instead of RTP. RTCP is unaffected either way -- the SR reporter
-        // emits it through the chain's own send, which bypasses the queue.
+        // Appended last, never prepended: the callback handed to `outgoing` is the
+        // terminal send, so a pacer elsewhere would strand released packets. RTCP is
+        // unaffected; the SR reporter uses the chain's own send, bypassing the queue.
         auto pacer = std::make_shared<SendPacer>(
             static_cast<double>(sendPacingKbps_.load(std::memory_order_acquire)),
             static_cast<double>(sendPacingMaxQueueMs_.load(std::memory_order_acquire)));
@@ -2052,20 +2043,12 @@ void WebRtcClient::setSendPacingEnabled(bool enabled, int kbps, int queueMs) {
 
     std::shared_ptr<SendPacer> video;
     {
-        // Enabling must install, not merely flip a flag. A transport built while
-        // pacing was off has no pacer at all, so without this the client would
-        // report pacing on -- and sendPacingEnabled() would say true -- while the
-        // chain paced nothing until the next renegotiation. The install goes
-        // through appendPacerIfEnabled, the same single creation path a paced
-        // track build uses, so the append-last position and the codec gate stay in
-        // one place: a VP9 chain still installs nothing.
-        //
-        // videoSendMutex is the chain's lock. sendVideo walks the chain under it,
-        // and chainMediaHandler mutates the chain without a lock of its own
-        // (MediaHandler::addToChain -> last()->setNext(...)), so an install taken
-        // without it would race a concurrent send. The scheduler thread is not a
-        // concern here: it never walks the chain, it calls the terminal callback
-        // the pacer stored, so this mutex is the right and sufficient lock.
+        // Enabling must install, not just flip a flag: a transport built while
+        // pacing was off has no pacer, so without this sendPacingEnabled() would say
+        // true while nothing is paced until renegotiation. Install through
+        // appendPacerIfEnabled so append-last and the codec gate stay in one place
+        // (a VP9 chain installs nothing). videoSendMutex is the chain lock:
+        // sendVideo walks under it and chainMediaHandler mutates the chain unlocked.
         std::lock_guard<std::mutex> lock(target->videoSendMutex);
         if (enabled && !target->videoPacer && target->videoTrack) {
             target->videoPacer =
