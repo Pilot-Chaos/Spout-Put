@@ -79,34 +79,16 @@ inline bool isReadableBgraBuffer(const uint8_t *src,
 
 }  // namespace detail
 
-// Packs a BGRA frame into the side-by-side alpha layout that
-// receiver/sbs-alpha-unpack.shader expects:
+// Pack a BGRA frame into the Side-by-Side alpha layout:
+//   encoded = 2W x H; left half = colour bytes as handed in, right half =
+//   R = G = B = source alpha; A = 255 on both halves.
 //
-//     encoded frame = 2W x H
-//     +---------------------------+---------------------------+
-//     | LEFT half:  colour        | RIGHT half: alpha mask    |
-//     | copied byte for byte      | R = G = B = source alpha  |
-//     |                           | A = 255                   |
-//     +---------------------------+---------------------------+
+// The mask carries the source alpha (the fused path may remap it first). This
+// primitive is association-agnostic and copies colour verbatim; the wire format
+// is straight alpha, normalised by packStraightAlphaSideBySideBgra(). Both halves
+// are opaque, so any colour codec carries the transparency.
 //
-// The mask half carries the source alpha. The fused publisher path can
-// optionally remap that alpha to a shoulder ceiling (see
-// nv12_kernel.h remapMaskAlpha) to counter Unity/Warudo single-layer alpha
-// erosion; this primitive itself never remaps, so A here is exactly the source
-// alpha unless the caller remapped it first.
-//
-// This primitive is association-agnostic: it copies the colour bytes it is
-// handed. The wire format requires those bytes to be STRAIGHT (unassociated)
-// alpha, so normalising them is the publisher's job and belongs before this
-// call - packStraightAlphaSideBySideBgra() below is the entry point that does
-// both. The layout is kept free of a convention so it can be tested and reused
-// on its own; it is not a statement about what the colour half contains.
-//
-// The encoded frame is opaque, so A is 255 on both halves. No alpha-capable
-// codec is required, which is the whole point of packing: transparency then
-// survives H.264, HEVC, AV1, or VP9 equally.
-//
-// Returns false without modifying `out` when the input is unusable.
+// Returns false without modifying `out` for unusable input.
 inline bool packSideBySideAlphaBgra(const uint8_t *src,
                                     std::size_t srcSize,
                                     int width,
@@ -265,29 +247,13 @@ inline void straightAlphaColourOf(const uint8_t *pixel,
 
 }  // namespace detail
 
-// Reports, through `out`, which alpha association `src` is in - or, when it
-// proves nothing, which one it must be TREATED as.
-//
-// A single pixel with max(R,G,B) > A proves straight (unassociated) alpha,
-// because premultiplied colour cannot put a channel above its own alpha. The
-// detector is one-sided beyond that: finding no violation is only CONSISTENT
-// with premultiplied alpha, so premultiplied is this function's default - and
-// the residual risk is real. A straight-alpha sender whose partial pixels never
-// happen to exceed their alpha would be un-premultiplied, dividing and
-// brightening its soft edges into halos. The default is still the safe one for
-// the senders measured here: un-premultiplying with the clamped divisor
-// max(A, 1) is a no-op wherever A == 255, which is what binary content (game
-// overlays, chroma keys, cut-out art) is made of, and A == 0 pixels are forced
-// to black either way.
-//
-// The caller must cache the verdict for the packed stream's lifetime rather than
-// deciding per frame, so one ambiguous frame cannot flip the convention
-// mid-recording.
-//
-// Returns false WITHOUT writing `out` for a frame that cannot be read. That
-// distinction is the point of the return value: a caller that cached the
-// default for an unreadable first frame would divide a straight sender's
-// colours for the rest of the recording.
+// Report through `out` which alpha association `src` is in, or which it must be
+// treated as. A channel with max(R,G,B) > A proves straight alpha; finding no
+// violation is only consistent with premultiplied, so premultiplied is the
+// default. That residual risk is real (a straight sender with no bright partial
+// pixel would be brightened into halos) but safe for the binary senders measured
+// here. Cache the verdict for the stream; do not decide per frame. Returns false
+// without writing `out` for an unreadable frame.
 inline bool detectAlphaAssociation(const uint8_t *src,
                                    std::size_t srcSize,
                                    int width,

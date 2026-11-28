@@ -24,33 +24,17 @@ namespace {
 // full budget.
 constexpr int kTimingProbeAttempts = 16;
 
-// The compute shader.
+// Compute shader: term-for-term Nv12Kernel arithmetic (byte equality is the
+// contract; bitrate depends on these bytes). One flat 2W x H luma plane and one
+// W x H/2 interleaved chroma plane; base column c writes colour at c and mask at
+// c + baseWidth; colour rules and truncating un-premultiply match
+// nv12_kernel_detail::packedPixel (A == 0 forced black); chroma is the kernel's
+// 2x2 box with +2 rounding and integer truncation; unwritten positions take 128,
+// matching the prefill.
 //
-// It reproduces Nv12Kernel's arithmetic term for term, because byte equality is
-// the contract and the encoded bitrate depends on these bytes. Read it beside
-// nv12_kernel.h:
-//
-//   * The packed frame is addressed as one flat 2W x H byte plane for luma and
-//     one W x H/2 byte plane for interleaved chroma, exactly as
-//     fuseToPackedNv12's yPlane/uvPlane pointers address it.
-//   * Base column c lands at packed column c as the colour half and packed
-//     column c + baseWidth as the mask half - the defect the kernel's parity
-//     test caught first, so it is stated here in the same terms.
-//   * The colour rules and the truncating un-premultiply are nv12_kernel_detail
-//     ::packedPixel's, including A == 0 forced to black rather than divided.
-//   * The chroma 2x2 box filter, its +2 rounding and the integer division are
-//     the kernel's. That division truncates: use int, never float.
-//   * Every luma and chroma value saturates exactly where the clamp in
-//     convertBGRAtoNV12 saturates, which is why the arithmetic is 32-bit int.
-//   * Unwritten positions take 128, which is the prefill fuseToPackedNv12
-//     assigns and the encoder's own behaviour for a geometry it cannot cover.
-//
-// The source is read as raw BYTES rather than through a texture view on purpose.
-// Loading a BGRA surface as a float4 puts the channels in the view's order, not
-// the buffer's, and on the hardware this was measured on the red channel came
-// back in .x while the byte in memory was blue - which silently swaps two of the
-// BT.601 coefficients and produces output that is wrong by a small amount and
-// looks plausible. A byte read has no channel order to get wrong.
+// Source is read as raw bytes, not a texture view: a float4 view reorders
+// channels (measured red in .x while memory was blue), silently swapping BT.601
+// coefficients. A byte read has no channel order to get wrong.
 const char *const kPackingShaderSource = R"HLSL(
 cbuffer PackConstants : register(b0) {
     int baseWidth;
@@ -1271,29 +1255,13 @@ bool GpuAlphaPacker::readbackOutput() {
                "Map(staging)")) {
         return false;
     }
-    // A mapped NV12 resource holds the luminance plane and then the chroma plane,
-    // and BOTH are RowPitch-strided. RowPitch is not 2W: D3D11 aligns it
-    // (measured on this machine, a 128-wide NV12 staging texture reports 128 but
-    // a 130-wide one reports 256), and the chroma plane is strided identically.
-    // So the only correct addressing is the mapped pitch, and the copy drops the
-    // alignment padding row by row.
-    // A mapped NV12 resource holds the luminance plane and then the chroma plane,
-    // and BOTH are RowPitch-strided. Three measured facts the copy depends on:
-    //
-    // 1. RowPitch is NOT 2W. D3D11 aligns it: measured on this machine a
-    //    128-wide NV12 staging texture reports 128, but a 130-wide one reports
-    //    256 and a 1300-wide one 1408. So the copy must drop the alignment
-    //    padding row by row.
-    // 2. The chroma plane is strided IDENTICALLY, and it begins at the luma
-    //    plane's byte extent, which is `resourceHeight_` rows of RowPitch - not
-    //    of the frame's own row pitch. Using the frame's pitch there reads the
-    //    wrong plane.
-    // 3. The resource may be one luma row and one chroma row taller than the
-    //    frame (see ensureOutputFor: an NV12 resource needs both dimensions
-    //    even). Those rows are not part of the frame and are not copied.
-    // Together these are what made an earlier attempt at this readback appear to
-    // place the chroma plane one row late; the actual cause was the shader's
-    // chroma block addressing, and separating the two is what found it.
+    // A mapped NV12 resource holds luma then chroma, both RowPitch-strided.
+    // RowPitch is NOT 2W: D3D11 aligns it (measured 128 -> 128, 130 -> 256,
+    // 1300 -> 1408), so the copy drops padding row by row and the chroma plane
+    // begins at resourceHeight_ rows of RowPitch. The resource may carry one extra
+    // luma and chroma row for an odd packed height; those are not part of the
+    // frame. The frame has outputBaseHeight_ luma rows and half as many chroma
+    // rows, each 2W bytes.
     const std::size_t rowBytes = static_cast<std::size_t>(outputWidth_);
     const std::size_t pitch = static_cast<std::size_t>(mapped.RowPitch);
     resourceRowPitch_ = mapped.RowPitch;

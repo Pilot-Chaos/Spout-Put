@@ -1,25 +1,16 @@
 #pragma once
 
-// The fused side-by-side alpha pack and BGRA-to-NV12 conversion, on the GPU.
+// Fused Side-by-Side alpha pack and BGRA -> NV12 conversion, on the GPU.
 //
-// This exists because the CPU fused kernel does not fit the frame budget. At
-// 1920x1080 with packing on, the fused CPU pass measures ~12.7-13.4 ms against a
-// 16.7 ms slot while running at ~1.6 GB/s - at the per-core memory ceiling - and
-// the two-pass path it replaced was worse still at ~33 ms. The work has to leave
-// the CPU rather than get cheaper on it.
+// The CPU fused kernel misses the 16.7 ms frame slot at 1080p (~12.7-13.4 ms at
+// ~1.6 GB/s, memory-bound) and the two-pass path was worse (~33 ms), so the work
+// moves to one compute dispatch: upload, dispatch, readback, with no 2W x H
+// intermediate (16.6 MB per 1080p frame).
 //
-// One compute dispatch reads the base BGRA frame and writes the packed NV12
-// frame, never materialising the 2W x H intermediate the two-pass path wrote and
-// read back (16.6 MB per 1080p frame). What is left on the encode thread is an
-// upload, a dispatch and a readback.
-//
-// The shader is held byte for byte to versus::video::fuseToPackedNv12
-// (nv12_kernel.h), which was itself proven against VideoEncoder's shipped
-// convertBGRAtoNV12 through a real oracle hook. A tolerance here would be a
-// defect: the encoded bitrate depends on these exact bytes. The optional mask
-// shoulder clamp is the one value that is packer state here and an argument on
-// the CPU side, so a caller comparing the two paths must pass the same ceiling
-// to fuseToPackedNv12 that setMaskOpaqueCeiling() set here.
+// Byte-identical to fuseToPackedNv12, itself verified against the shipped
+// convertBGRAtoNV12; a tolerance is a defect. The optional mask shoulder ceiling
+// is packer state here and an argument on the CPU side, so a comparison must pass
+// the same value to both.
 
 #include <array>
 #include <atomic>
@@ -64,19 +55,11 @@ class GpuAlphaPacker {
     // caller's signal to use the fused CPU kernel instead.
     bool available() const { return ready_; }
 
-    // The source texture formats this packer can read: the 32-bit orders. The
-    // resident view is a TYPED view of the resource, so .rgb is the logical
-    // colour whichever of these orders the pixels are stored in - the channel
-    // positions are the format's job, and the shader's one reorder produces the
-    // B,G,R the kernel's coefficients want from either. The order only has to be
-    // known where the packer crosses to host bytes for a consumer that expects
-    // BGRA (readbackBgra, uploadTexture), and both convert.
-    //
-    // Four bytes per pixel is the real constraint: every addressing constant here
-    // (textureRowPitch, srcStride, the readback's row copy) assumes it. A caller
-    // that copies a foreign texture 1:1 (the Spout texture route, which inherits
-    // the sender's format) asks this before it copies, because the format cannot
-    // be converted after the fact.
+    // Source texture formats this packer reads: the 32-bit orders. The resident
+    // view is TYPED, so `.rgb` is logical colour whichever order stores it; the
+    // order only matters at host-byte boundaries (`readbackBgra`, `uploadTexture`),
+    // which convert. Four bytes per pixel is the real constraint: every addressing
+    // constant assumes it.
     static bool acceptsSourceTextureFormat(DXGI_FORMAT format) {
         return format == DXGI_FORMAT_B8G8R8A8_UNORM || format == DXGI_FORMAT_B8G8R8X8_UNORM ||
             format == DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -256,25 +239,14 @@ class GpuAlphaPacker {
     ID3D11DeviceContext *immediateContext() const { return context_.Get(); }
 
     // The packed NV12 output for the last successful pack: a real
-    // DXGI_FORMAT_NV12 resource, 2W wide, carrying BIND_SHADER_RESOURCE so an
-    // encoder can take it directly, and it belongs to `device()`.
+    // DXGI_FORMAT_NV12 resource, 2W wide, BIND_SHADER_RESOURCE, on `device()`.
     //
-    // This is the zero-repack hand-off the texture-accessor requirement exists
-    // for. It is written through two PLANE-SPECIFIC UAVs - an R8 view is the
-    // luminance plane and an R8G8 view at half width and height is the
-    // chrominance plane - because D3D11 has no plane index (`PlaneSlice` appears
-    // nowhere in d3d11.h; it is D3D12-only) and a view whose format is NV12 is
-    // rejected with E_INVALIDARG. R8_UINT/R8G8_UINT rather than UNORM because the
-    // shader's UAVs are RWTexture2D<uint> and RWTexture2D<uint2>: a view whose
-    // resource return type does not match is silently dropped by the driver
-    // outside the debug layer.
-    //
-    // There are TWO of these, pooled, and this accessor names the one the LAST
-    // pack wrote. A texture-only pack alternates between them, because the
-    // encoder it was handed to may still be reading that surface when the next
-    // frame's dispatch runs: see packToPackedTexture().
-    //
-    // Borrowed, not owned; null before the first successful pack.
+    // Written through plane-specific UAVs: R8 for luma and R8G8 at half
+    // width/height for chroma. D3D11 has no plane index, and an NV12-format view
+    // is rejected; R8_UINT/R8G8_UINT match the shader's RWTexture2D types. Two
+    // pooled surfaces alternate for texture-only packs because the encoder may
+    // still read the previous one. Borrowed, not owned; null before the first
+    // successful pack.
     ID3D11Texture2D *outputTexture() const;
 
     // The resource's height, which is the packed height ROUNDED UP TO EVEN. An
@@ -285,22 +257,10 @@ class GpuAlphaPacker {
     // resource is H rows tall.
     int outputResourceHeight() const { return resourceHeight_; }
 
-    // The resource's row pitch, in bytes, as the LAST mapping observed it. This
-    // exists because the pitch is a trap in two ways and neither is guessable:
-    //
-    //   * It is NOT `2 * baseWidth`. D3D11 aligns it, and the alignment depends on
-    //     the width: measured on this machine a 128-wide NV12 resource reports 128
-    //     but a 130-wide one reports 256 and a 1300-wide one 1408. A consumer that
-    //     copies `2W` bytes per row out of the resource will shear every row after
-    //     the first.
-    //   * The resource's PLANES are strided by it. The chroma plane begins at the
-    //     luma plane's byte extent, which is `outputResourceHeight() * pitch`, and
-    //     each chroma row is `pitch` bytes - not `2W`.
-    //
-    // So anything walking this resource must stride by this value and must not
-    // derive it from the geometry. Zero until the first successful pack. Note this
-    // is the SURFACE's pitch, which is not the frame's row pitch that
-    // `lastBytesOut()` describes.
+    // The resource's row pitch in bytes, as the last mapping observed. It is NOT
+    // 2W: D3D11 aligns it, and the planes are strided by it; a consumer copying
+    // 2W bytes per row shears. Zero until the first successful pack. This is the
+    // surface pitch, not the frame's tight row pitch from `lastBytesOut()`.
     unsigned outputResourceRowPitch() const { return resourceRowPitch_; }
 
     // The RESOURCE's own bytes from the last successful pack, read by an
