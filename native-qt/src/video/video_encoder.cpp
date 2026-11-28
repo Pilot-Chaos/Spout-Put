@@ -1555,34 +1555,15 @@ std::vector<std::string> buildExternalFfmpegArgs(const ExternalFfmpegArgsRequest
 
 }  // namespace detail
 
-// The warm-up probe's frame shape, and why it is not built inline in the probe.
+// The warm-up probe's frame shape. Must match the LIVE frame format because it
+// goes through the same prepareInputBuffer: a BGRA probe accepted by an ARGB32-
+// negotiated encoder masked a 0-bitrate run. Lives here (CapturedFrame is only
+// forward-declared in the header) so the format choice can be gated.
 //
-// The probe frame must be the format the LIVE frames will be, because it goes
-// through the same prepareInputBuffer. That matters in both directions, and the
-// second one is the failure this exists to prevent: an encoder that negotiated
-// ARGB32 while the live frames are packed NV12 accepts a BGRA probe - the
-// conversion arm handles it - and then refuses every live frame, which is how a
-// 0-bitrate run passed its health check.
-//
-// It lives here rather than in the header because CapturedFrame is only
-// forward-declared there, and rather than inline in runWarmupProbe because the
-// format choice is the part that must be right and the part nothing covered: a
-// mutation restoring the unconditional BGRA probe left every assertion in the
-// input-preference suite green, which was checked by building it. The probe is the
-// only code that runs before the stream starts, so a mis-negotiated subtype has to
-// be caught here.
-//
-// `externalInputIsGray` is the encoder's own VP9-alpha-track state, passed in
-// rather than re-derived: it is set by the FFmpeg backend's argument construction
-// and is not a function of the config, so reading enableAlpha here would be a
-// second, silently divergent definition. The Gray arm takes precedence, because
-// that encoder is fed Gray whatever the packing state.
-//
-// The shape of the frame a warm-up probe hands its encoder: which format, the row
-// stride, and the buffer size. This is VideoEncoder::ProbeFrameShape - the same
-// struct the test-only bridge returns - because the format travels as an int: the
-// enum lives in window_capture.h, which video_encoder.h does not include and should
-// not have to.
+// externalInputIsGray is the encoder's own VP9 alpha-track state, passed in
+// rather than re-derived; Gray takes precedence because that encoder is fed Gray
+// whatever the packing state. ProbeFrameShape::format is an int because the enum
+// lives in window_capture.h.
 VideoEncoder::ProbeFrameShape warmupProbeFrame(int width,
                                                int height,
                                                const EncoderConfig &config,
@@ -2830,13 +2811,10 @@ class VideoEncoder::Impl {
     // input, so a PRODUCED OUTPUT is the confirmation that the surface behind that
     // input is no longer being read.
     //
-    // So: after a hand-off whose call produced no output (a bounded miss, or a
-    // failed submit), nothing may be handed over again until a packet is produced.
-    // While that is pending, acceptsPackedTexture() answers false and the caller
-    // packs to host bytes for the frame - the host path keeps feeding the transform,
-    // the transform drains, the pending frame's output arrives, and the hand-off
-    // resumes by itself. With the pool's two surfaces, at most one surface can be
-    // outstanding at any instant, which is what the pool's size was there for.
+    // After a hand-off that produced no output (bounded miss or failed submit),
+    // nothing may be handed over until a packet is produced; the host path drains
+    // the transform and the hand-off resumes. Two pooled surfaces bound this to one
+    // outstanding surface.
     void refusePackedTexture(const char *why) {
         ++packedTextureHandoffRefusals_;
         if (packedTextureRefused_) {
@@ -2853,26 +2831,14 @@ class VideoEncoder::Impl {
     unsigned long long packedTextureHandoffRefusals() const { return packedTextureHandoffRefusals_; }
     bool packedTextureHandoffUnconfirmed() const { return packedHandoffAwaitingConfirmation_; }
 
-    // The packer's D3D11 device, adopted so this encoder's Media Foundation device
-    // manager runs on the device the packed NV12 texture lives on. Non-owning in
-    // the sense that the caller keeps ownership; this object holds a reference for
-    // as long as it has one.
+    // Adopt the packer's D3D11 device so this encoder's MF device manager runs on
+    // the device the packed texture lives on. Caller keeps ownership; only valid
+    // before initialize() (the manager is reset once).
     //
-    // Only meaningful before initialize(): the manager is reset onto a device once,
-    // and re-pointing it afterwards would leave the transform attached to a manager
-    // holding a different device.
-    //
-    // Adopting the device is also where D3D11's multithread protection is turned
-    // on. It is NOT free and it is NOT a no-op on the byte path: it puts a lock
-    // around every immediate-context API call on this device for the whole process,
-    // single-threaded or not. It is paid because the transform reaches the same
-    // immediate context through IMFDXGIDeviceManager::LockDevice (that is what
-    // MFT_MESSAGE_SET_D3D_MANAGER hands it: the DEVICE, whose immediate context the
-    // MFT serialises its own calls on), and that manager only serialises the MFT's
-    // calls - not this object's capture thread, which still submits on it. The lock
-    // is therefore the only thing keeping two threads off one immediate context.
-    // Enabled only when a packed-texture hand-off is actually being set up, which
-    // is why this call site owns it rather than GpuAlphaPacker::createDevice().
+    // Turns on D3D11 multithread protection: the transform and the capture thread
+    // share the immediate context via LockDevice, and the manager serialises only
+    // the MFT's calls. Enabled only when a hand-off is being set up, which is why
+    // this site owns it.
     void adoptD3D11Device(ID3D11Device *device) {
         if (device && dxgiDeviceManager_) {
             spdlog::warn(
@@ -4638,33 +4604,19 @@ class VideoEncoder::Impl {
         return popExternalAnnexBPacket(output);
     }
 
-    // Parses what is already buffered, in order, and answers the call only with
-    // the packet whose identity this call can be answered with.
+    // Parse buffered packets in order and answer only with the packet whose
+    // identity this call can be answered with. Packets for other frames are held
+    // in externalHeldPackets_ (parse = submission order); the caller drains and
+    // sends them BEFORE the returned packet, so the stream stays submitted frames,
+    // in order, once each.
     //
-    // Answering a call with a packet for some other frame was the whole defect:
-    // the caller believed the packet it got answered the identity it had just
-    // submitted, and it named an earlier frame. Packets that are not this
-    // call's answer are queued in externalHeldPackets_, in parse order - which
-    // is submission order - and the caller drains and sends them BEFORE the
-    // packet this call returned, so the stream is still exactly the submitted
-    // frames, in order, once each.
-    //
-    // WHICH identity is the answer depends on the framing, and the difference is
-    // one call of depth:
-    //   IVF (AV1, VP9) - length delimited, so the child can cut and hand over
-    //     the frame this call submitted. The target is that frame's identity.
-    //   Annex-B (H.264, H.265) - an access unit ends where the next one begins,
-    //     so THIS call's frame is what closes the previous access unit: the
-    //     packet that becomes available is the one for the frame submitted on
-    //     the previous accepted call. The target is that identity, not this
-    //     call's. Answering with whatever happened to parse instead answers
-    //     with the frame before that whenever the child lags one frame, and
-    //     that is a second call of permanent depth on top of the AUD rule's
-    //     one.
-    // Waiting for the target is the caller's bounded wait loop; this function
-    // only reports whether it is here yet. It never answers with another
-    // frame's packet.
-    // Caller must hold externalIoMutex_.
+    // Answer identity depends on framing:
+    //   IVF (AV1/VP9), length-delimited: this call's submitted frame.
+    //   Annex-B (H.264/H.265): this call's frame closes the PREVIOUS access unit,
+    //     so the answer is the previously submitted frame's identity. Answering
+    //     with whatever parsed would lag one frame permanently.
+    // Waiting for the target is the caller's bounded wait; this never answers with
+    // another frame's packet. Caller must hold externalIoMutex_.
     bool popExternalPacketForIdentity(int64_t submittedIdentity,
                                       int64_t previousSubmittedIdentity,
                                       EncodedPacket &output) {
@@ -4745,27 +4697,12 @@ class VideoEncoder::Impl {
             return false;
         }
 
-        // Spec §8.1 row 3's size invariant, and on THIS branch it is DERIVED BY
-        // CONSTRUCTION rather than measured. Both operands descend from the same
-        // geometry: `externalInputBuffer_.size()` was sized from
-        // `config_.width/height` a few statements up, and the NV12 passthrough
-        // inside prepareExternalInputFrame has already refused any frame whose
-        // own geometry differs from exactly that configuration. So on the
-        // passthrough arm this comparison cannot fail.
-        //
-        // That is a statement about provenance, not about correctness: the check
-        // with teeth here is nv12PassthroughGeometryMatches() in
-        // prepareExternalInputFrame, and removing it is a heap over-read (the
-        // copy there is sized from the configured geometry while the predicate
-        // only guarantees the frame's), not merely a wrong picture. What this
-        // recording still does is put the buffer's own byte count on the line for
-        // a reader to compare against bytesOut=, and let the counter fire on the
-        // BGRA conversion arm, where the buffer really is sized against a source
-        // that may differ.
-        //
-        // The MF branch records input.data.size(), the frame buffer itself, so
-        // there the same counter IS a measurement. See the field comment in
-        // pipeline_diag.h.
+        // On this branch the size invariant is derived by construction: the buffer
+        // was sized from config_.width/height and prepareExternalInputFrame already
+        // refused mismatched frames, so the comparison cannot fail. The check with
+        // teeth is nv12PassthroughGeometryMatches(); removing it is a heap
+        // over-read. The counter can still fire on the BGRA conversion arm, and the
+        // MF branch records the frame's own size (a real measurement).
         if (ingestDiag_ && externalInputIsNv12_) {
             ingestDiag_->recordIngestBytes(externalInputBuffer_.size(), input.width, input.height);
         }
@@ -6572,9 +6509,8 @@ bool VideoEncoder::testOnlyPrefersRgbInput(const std::string &encoderName,
     return impl.testOnlyPrefersRgbInput(encoderName, hardware, framesArePackedNv12);
 }
 
-// Test-only bridge to the warm-up probe's frame shape. Same guard and same reason
-// as the two above: it needs Impl, and the probe's format is the half of the input
-// preference fix that nothing else covers.
+// Test-only: warm-up probe shape; needs Impl, and the probe format is otherwise
+// uncovered.
 VideoEncoder::ProbeFrameShape VideoEncoder::testOnlyWarmupProbeFrame(int encoderWidth,
                                                                     int encoderHeight,
                                                                     bool framesArePackedNv12,
