@@ -15,6 +15,7 @@
 * [Small Produced Collabs (Talk Shows & Podcasts)](setup-guides/small-produced-collabs.md)
 * [Large Event & Hub-and-Spoke Collabs](setup-guides/large-event-collabs.md)
 * [Creative Ideas & Collab Showcase](setup-guides/creative-ideas.md)
+* [External Outputs (WHIP, SRT, RTMP, RTSP, UDP, RIST)](setup-guides/external-outputs.md)
 
 ## OBS Receiver & Shader
 

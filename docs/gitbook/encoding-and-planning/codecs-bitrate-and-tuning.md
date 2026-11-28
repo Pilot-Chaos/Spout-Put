@@ -71,4 +71,41 @@ Spout Put defaults **Audio Source** to prevent accidental Discord echo:
 
 * **Avoid double audio:** If your group talks on Discord, leave `Microphone / Input` on **`No microphone`** and keep Spout2/Camera audio disabled.
 * **Live Mute:** If you do select a microphone, the **`Mute`** button beside the microphone dropdown works live while streaming without muting captured window/app audio.
-* **Audio encoding (nested under `Audio`):** Defaults to **Opus, 48 kHz, stereo, 192 kbps** with **RED packet-loss protection enabled** (for VDO.Ninja). Leave RED enabled unless debugging an unusual receiver; use **Experimental PCM** only for Chrome viewers when uncompressed audio is specifically required (Firefox does not support the PCM viewer link).
+* **Audio encoding (nested under `Audio`):** Defaults to **Opus, 48 kHz, stereo, 128 kbps** with **RED packet-loss protection enabled** (for VDO.Ninja).
+  * **Opus bitrate & RED:** Adjustable from **`6–510 kbps`** across both channels (or `32–320 kbps` AAC for external outputs, default `128 kbps`). RED sends the preceding audio packet alongside the current one when negotiated by the receiver, roughly doubling audio bandwidth to recover isolated packet loss; receivers that decline RED receive plain Opus.
+  * **Experimental PCM:** Uncompressed 16-bit audio (`48 kHz` mono / `768 kbps` or `32 kHz` stereo / `1,024 kbps`) for Chrome VDO.Ninja viewers when specifically required; Firefox falls back to Opus and does not use the PCM viewer link.
+  * **Windows process audio sample rate:** Process capture prefers the default output device sample rate and automatically falls back to **`48 kHz`** for rates (such as `22.05 kHz`) that require fractional frames in a 10 ms capture buffer.
+
+---
+
+## First-Run Defaults, Encoder Policies & Packetization
+
+### First-Run Defaults & Custom Resolutions
+
+Fresh installs start with **Spout Put** defaults tuned for Side-by-Side (SBS) packed avatars (existing saved preferences always take precedence):
+
+| Setting | First-Run Default | Notes |
+| --- | --- | --- |
+| **Resolution & FPS** | `1920 × 1080`, `60 fps` | Camera mode retains a separate `1080p30` preference. Custom sizes accept even widths `160–3840` and even heights `90–2160` (SBS doubles encoded width to `2W`; keep `W ≤ 2048` for H.264 NVENC). |
+| **Video Bitrate** | `12,000 kbps` | Video target/ceiling before transport overhead (plus `1.5×` **Packed Bitrate** auto-scale when enabled). |
+| **Encoder & Codec** | `Auto` + `AV1` (`Side-by-side horizontal` packing) | `0` B-frames, `~1 s` keyframes (`gop = fps`), no lookahead. |
+| **Audio** | `48 kHz` stereo, `128 kbps` | Opus + RED for VDO.Ninja; AAC for SRT/RTMP/RTSP/UDP/RIST. Microphone stays `No microphone` until selected. |
+
+### Encoder Backend Policies
+
+**`Auto`** is vendor-neutral (tries available hardware encoders first, including **AMD AMF** when no usable hardware Media Foundation encoder is present, then falls back to software). Explicit **NVENC**, **AMD AMF**, **Intel QSV**, or **Software** selections are strict and report failure visibly rather than silently changing categories.
+
+| Backend | Default Policy |
+| --- | --- |
+| **Windows Media Foundation H.264** | Baseline profile, CBR, low-latency mode, explicit zero B-frames; software mode uses low complexity and 1–4 workers (at most half the logical CPUs). |
+| **FFmpeg NVIDIA NVENC** | `p4` preset, `ll` low-latency tune, `zerolatency 1`, CBR, single pass (`multipass disabled`), lookahead `0`, AQ off, `0` B-frames; H.264 adds `-delay 0`, forced IDRs, and AUDs. |
+| **FFmpeg AMD AMF** | `lowlatency` usage, `balanced` quality, CBR with HRD (`-enforce_hrd 1`), `async_depth 1`; H.264 sets `constrained_baseline`, `0` B-frames, forced IDRs, AUDs, and header spacing. |
+| **FFmpeg Intel Quick Sync** | `veryfast` preset, `async_depth 1`, `0` B-frames; H.264 disables lookahead (`-look_ahead 0`) and uses dynamic D3D11 hardware surface upload. |
+| **Bundled LGPL Software** | `libopenh264` (H.264 fallback), `libkvazaar` (HEVC fallback), `libaom-av1` (`realtime`, `cpu-used 8`, `row-mt 1`, 0 lag, 1–4 workers), and legacy `libvpx-vp9` (`realtime`, `cpu-used 8`, 0 lag, all-keyframes in dual-track alpha). |
+| **User-Supplied `libx264` / `libx265`** | Requires a custom user FFmpeg build (`--ffmpeg-path`); runs `veryfast` + `zerolatency`, `0` B-frames, `0` lookahead, and bounded worker threads (`pools` / `frame-threads=1` on `libx265`). |
+
+### Packetization & Recovery
+
+* **WebRTC / WHIP:** `1,200`-byte maximum RTP codec fragment (leaving headroom for RTP extensions, RTX, SRTP, UDP, and IP overhead). WHIP keeps `1,500 ms` sender repair history and a `500 ms` playback smoothing hint, with NACK/RTX/PLI negotiated per peer. Avoid B-frames so elementary packets match input timestamps in order.
+* **SRT / UDP / RIST:** `1,316`-byte MPEG-TS packet payload. SRT and RIST default to a `200 ms` recovery buffer (`20–8,000 ms`).
+* **RTSP:** `1,200`-byte muxer packet size; uses TCP by default unless `RTSP (UDP)` is selected.

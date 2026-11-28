@@ -108,6 +108,7 @@ At the top of **Encoding**, Spout Put provides three default quality chips (plus
 * **Logs & crash reports:** Open logs anytime via **`Help → Open Log Folder`**:
   * Runtime logs: `%LOCALAPPDATA%\SpoutPut\logs\spout-put-debug.log` (keeps the 4 most recent rolled logs).
   * Crash reports: `%LOCALAPPDATA%\SpoutPut\crashes` (`.json` summary + `.dmp` minidump).
+* **Automatic update checks:** The status footer shows the installed version and quietly checks GitHub Releases about once every 24 hours (ignoring drafts and prereleases), showing **`You’re up to date`**, **`New version available: vX.Y.Z`** with a **Releases** link, or **`Update check unavailable`**. Checks send no settings, credentials, or media, and updates are never downloaded or installed automatically.
 
 {% hint style="warning" %}
 **Strip secrets before sharing logs.** Always remove any private passwords, stream keys, or full viewer URLs before pasting logs into a public bug report or Discord server.

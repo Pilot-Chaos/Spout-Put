@@ -135,8 +135,9 @@ Find your symptom below to fix issues quickly before a collab, or run through th
 
 If your avatar app locks its Spout2 access mutex or stops producing frames, Spout Put holds the last frame briefly and then cleanly stops the stream so partners do not stay stuck on a frozen image:
 
-* **Locked sender (~10s grace):** Restart Spout output inside the avatar app (or restart the avatar app) before clicking `GO LIVE` again.
-* **No new frames (~30s grace):** Happens if a model load or paused app stalls frame delivery for ~30 seconds.
+* **Locked sender (~10s grace):** The log records `Sender '<name>' is not readable (access mutex held); holding the last frame`, followed by `Spout2 sender stopped responding (locked)`. Stop and restart Spout output inside the avatar app (or restart the avatar app) before clicking `GO LIVE` again.
+* **No new frames (~30s grace):** Happens if a model load, paused game, or hung avatar app stops producing fresh frames for ~30 seconds.
+* **Normal FPS drops do not trigger a timeout:** A sender dropping from `60 fps` to `5 fps` still delivers a fresh frame every 200 ms, which resets the stall timer.
 
 </details>
 
