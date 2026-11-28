@@ -1,0 +1,34 @@
+# Summary
+
+* [Spout Put Overview](README.md)
+
+## Getting Started
+
+* [Installation, UI & Presets](getting-started/installation-and-ui.md)
+* [Spout Put vs. Game Capture & VTS Collab](getting-started/why-spout-put.md)
+
+## Setup Guides
+
+* [Transparent Avatar (Spout2 + SBS Alpha)](setup-guides/transparent-avatar.md)
+* [Webcam Setup (Non-Transparent)](setup-guides/webcam.md)
+* [Program & Window Screenshare](setup-guides/program-screenshare.md)
+* [Small Produced Collabs (Talk Shows & Podcasts)](setup-guides/small-produced-collabs.md)
+* [Large Event & Hub-and-Spoke Collabs](setup-guides/large-event-collabs.md)
+* [Creative Ideas & Collab Showcase](setup-guides/creative-ideas.md)
+
+## OBS Receiver & Shader
+
+* [OBS Shader & Manual Setup Reference](obs-receiver/shader-and-manual-setup.md)
+
+## Encoding & Capacity Planning
+
+* [Codecs, Bitrate, FPS & Tuning](encoding-and-planning/codecs-bitrate-and-tuning.md)
+* [GPU Capacity Matrix & Calculators](encoding-and-planning/hardware-capacity-and-calculators.md)
+
+## Automation & CLI
+
+* [Headless & CLI Operations](automation-and-cli/headless-and-cli.md)
+
+## Troubleshooting
+
+* [Troubleshooting & Pre-Collab Checklist](troubleshooting/troubleshooting-and-checklist.md)

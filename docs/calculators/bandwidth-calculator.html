@@ -1,0 +1,1315 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Stream & Collaboration Bandwidth Calculator</title>
+  <style>
+    /* ==========================================================================
+       Design Tokens & Discord/OBS Dark Mode Palette
+       ========================================================================== */
+    :root {
+      --bg-app: #111214;
+      --bg-surface: #1e1f22;
+      --bg-card: #2b2d31;
+      --bg-card-elevated: #313338;
+      --bg-input: #18191c;
+      --border-subtle: #3f4147;
+      --border-focus: #5865f2;
+
+      --text-primary: #f2f3f5;
+      --text-secondary: #b5bac1;
+      --text-muted: #80848e;
+
+      --accent-blurple: #5865f2;
+      --accent-blurple-hover: #4752c4;
+
+      --status-yes-bg: rgba(35, 165, 90, 0.14);
+      --status-yes-border: rgba(35, 165, 90, 0.55);
+      --status-yes-text: #2dc770;
+      --status-yes-badge: #23a55a;
+
+      --status-no-bg: rgba(242, 63, 67, 0.14);
+      --status-no-border: rgba(242, 63, 67, 0.55);
+      --status-no-text: #f23f43;
+      --status-no-badge: #da373c;
+
+      --radius-sm: 6px;
+      --radius-md: 10px;
+      --radius-lg: 14px;
+      --shadow-card: 0 4px 16px rgba(0, 0, 0, 0.28);
+      --transition-fast: 150ms cubic-bezier(0.4, 0, 0.2, 1);
+    }
+
+    /* ==========================================================================
+       Reset & Base Layout
+       ========================================================================== */
+    *, *::before, *::after {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      background-color: var(--bg-app);
+      color: var(--text-primary);
+      line-height: 1.5;
+      min-height: 100vh;
+      padding: 1.25rem;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .app-container {
+      max-width: 1120px;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 1.25rem;
+    }
+
+    /* ==========================================================================
+       Header & Action Toolbar
+       ========================================================================== */
+    .app-header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 1rem;
+      background-color: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-lg);
+      padding: 1.15rem 1.5rem;
+      box-shadow: var(--shadow-card);
+    }
+
+    .header-title-group {
+      display: flex;
+      align-items: center;
+      gap: 0.85rem;
+    }
+
+    .header-icon {
+      width: 42px;
+      height: 42px;
+      border-radius: var(--radius-md);
+      background: linear-gradient(135deg, #5865f2 0%, #3b44a8 100%);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+      color: #ffffff;
+    }
+
+    .header-title-group h1 {
+      font-size: 1.25rem;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+      color: var(--text-primary);
+    }
+
+    .header-title-group p {
+      font-size: 0.85rem;
+      color: var(--text-secondary);
+    }
+
+    .header-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.65rem;
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 0.5rem;
+      padding: 0.6rem 1rem;
+      font-size: 0.875rem;
+      font-weight: 600;
+      border-radius: var(--radius-sm);
+      border: 1px solid transparent;
+      cursor: pointer;
+      transition: background-color var(--transition-fast), border-color var(--transition-fast), transform 80ms ease;
+      user-select: none;
+    }
+
+    .btn:active {
+      transform: translateY(1px);
+    }
+
+    .btn-secondary {
+      background-color: var(--bg-card);
+      color: var(--text-primary);
+      border-color: var(--border-subtle);
+    }
+
+    .btn-secondary:hover {
+      background-color: var(--bg-card-elevated);
+      border-color: #5c5f66;
+    }
+
+    .btn-primary {
+      background-color: var(--accent-blurple);
+      color: #ffffff;
+    }
+
+    .btn-primary:hover {
+      background-color: var(--accent-blurple-hover);
+    }
+
+    /* ==========================================================================
+       Status Banner (Top Prominent Pass/Fail Indicator)
+       ========================================================================== */
+    .status-banner {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 1rem;
+      padding: 1.25rem 1.5rem;
+      border-radius: var(--radius-lg);
+      border: 1.5px solid var(--status-yes-border);
+      background-color: var(--status-yes-bg);
+      transition: background-color 220ms ease, border-color 220ms ease;
+      box-shadow: var(--shadow-card);
+    }
+
+    .status-banner.is-no {
+      border-color: var(--status-no-border);
+      background-color: var(--status-no-bg);
+    }
+
+    .status-main {
+      display: flex;
+      align-items: flex-start;
+      gap: 1rem;
+      flex: 1 1 320px;
+    }
+
+    .status-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.45rem;
+      padding: 0.45rem 0.9rem;
+      border-radius: 999px;
+      font-size: 0.95rem;
+      font-weight: 800;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      color: #ffffff;
+      background-color: var(--status-yes-badge);
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    .status-banner.is-no .status-pill {
+      background-color: var(--status-no-badge);
+    }
+
+    .status-copy h2 {
+      font-size: 1.05rem;
+      font-weight: 700;
+      color: var(--status-yes-text);
+      margin-bottom: 0.2rem;
+    }
+
+    .status-banner.is-no .status-copy h2 {
+      color: var(--status-no-text);
+    }
+
+    .status-copy p {
+      font-size: 0.9rem;
+      color: var(--text-primary);
+    }
+
+    /* ==========================================================================
+       Main Two-Column Responsive Grid
+       ========================================================================== */
+    .main-grid {
+      display: grid;
+      grid-template-columns: 1.35fr 1fr;
+      gap: 1.25rem;
+      align-items: start;
+    }
+
+    @media (max-width: 900px) {
+      .main-grid {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    .column-stack {
+      display: flex;
+      flex-direction: column;
+      gap: 1.25rem;
+    }
+
+    /* ==========================================================================
+       Section Cards
+       ========================================================================== */
+    .section-card {
+      background-color: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-lg);
+      padding: 1.35rem 1.5rem;
+      box-shadow: var(--shadow-card);
+    }
+
+    .section-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.75rem;
+      padding-bottom: 0.85rem;
+      margin-bottom: 1.15rem;
+      border-bottom: 1px solid var(--border-subtle);
+    }
+
+    .section-title {
+      display: flex;
+      align-items: center;
+      gap: 0.55rem;
+      font-size: 0.95rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--text-primary);
+    }
+
+    .section-badge {
+      font-size: 0.75rem;
+      font-weight: 600;
+      padding: 0.2rem 0.55rem;
+      border-radius: 999px;
+      background-color: var(--bg-card);
+      color: var(--text-secondary);
+      border: 1px solid var(--border-subtle);
+    }
+
+    /* ==========================================================================
+       Control Rows (Label + Synced Numeric Box + Range Slider)
+       ========================================================================== */
+    .controls-list {
+      display: flex;
+      flex-direction: column;
+      gap: 1.15rem;
+    }
+
+    .control-item {
+      display: flex;
+      flex-direction: column;
+      gap: 0.45rem;
+      transition: opacity var(--transition-fast);
+    }
+
+    .control-item.is-disabled {
+      opacity: 0.45;
+    }
+
+    .control-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.75rem;
+    }
+
+    .control-label {
+      font-size: 0.9rem;
+      font-weight: 600;
+      color: var(--text-primary);
+    }
+
+    .control-sublabel {
+      font-size: 0.78rem;
+      color: var(--text-muted);
+      display: block;
+      font-weight: 400;
+    }
+
+    .numeric-input-wrap {
+      display: inline-flex;
+      align-items: center;
+      background-color: var(--bg-input);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-sm);
+      padding: 0.25rem 0.55rem;
+      transition: border-color var(--transition-fast);
+    }
+
+    .numeric-input-wrap:focus-within {
+      border-color: var(--border-focus);
+    }
+
+    .numeric-input-wrap input[type="number"] {
+      width: 68px;
+      background: transparent;
+      border: none;
+      color: var(--text-primary);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 0.9rem;
+      font-weight: 600;
+      text-align: right;
+      outline: none;
+      -moz-appearance: textfield;
+    }
+
+    .numeric-input-wrap input[type="number"]::-webkit-outer-spin-button,
+    .numeric-input-wrap input[type="number"]::-webkit-inner-spin-button {
+      -webkit-appearance: none;
+      margin: 0;
+    }
+
+    .numeric-unit {
+      font-size: 0.78rem;
+      font-weight: 600;
+      color: var(--text-muted);
+      margin-left: 0.35rem;
+      user-select: none;
+    }
+
+    /* Custom Range Slider */
+    input[type="range"] {
+      -webkit-appearance: none;
+      appearance: none;
+      width: 100%;
+      height: 6px;
+      border-radius: 999px;
+      background: var(--bg-input);
+      border: 1px solid var(--border-subtle);
+      outline: none;
+      cursor: pointer;
+    }
+
+    input[type="range"]::-webkit-slider-thumb {
+      -webkit-appearance: none;
+      appearance: none;
+      width: 18px;
+      height: 18px;
+      border-radius: 50%;
+      background: var(--accent-blurple);
+      border: 2px solid #ffffff;
+      box-shadow: 0 2px 6px rgba(0, 0, 0, 0.45);
+      cursor: pointer;
+      transition: transform 100ms ease, background-color 150ms ease;
+    }
+
+    input[type="range"]::-webkit-slider-thumb:hover {
+      background: #6c77f5;
+      transform: scale(1.1);
+    }
+
+    input[type="range"]::-moz-range-thumb {
+      width: 18px;
+      height: 18px;
+      border-radius: 50%;
+      background: var(--accent-blurple);
+      border: 2px solid #ffffff;
+      box-shadow: 0 2px 6px rgba(0, 0, 0, 0.45);
+      cursor: pointer;
+      transition: transform 100ms ease, background-color 150ms ease;
+    }
+
+    input[type="range"]:disabled,
+    .numeric-input-wrap input:disabled {
+      cursor: not-allowed;
+    }
+
+    .slider-ticks {
+      display: flex;
+      justify-content: space-between;
+      font-size: 0.72rem;
+      color: var(--text-muted);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+
+    /* ==========================================================================
+       Pill Toggle Switch (Multistream)
+       ========================================================================== */
+    .toggle-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 1rem;
+      padding: 0.75rem 0.95rem;
+      background-color: var(--bg-card);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-md);
+    }
+
+    .toggle-info {
+      display: flex;
+      flex-direction: column;
+    }
+
+    .toggle-info span:first-child {
+      font-size: 0.92rem;
+      font-weight: 600;
+      color: var(--text-primary);
+    }
+
+    .toggle-info span:last-child {
+      font-size: 0.78rem;
+      color: var(--text-secondary);
+    }
+
+    .switch-wrapper {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.55rem;
+      cursor: pointer;
+      user-select: none;
+    }
+
+    .switch-state-label {
+      font-size: 0.8rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--text-muted);
+      min-width: 28px;
+      text-align: right;
+    }
+
+    .switch-state-label.is-on {
+      color: var(--status-yes-text);
+    }
+
+    .pill-switch {
+      position: relative;
+      display: inline-block;
+      width: 48px;
+      height: 26px;
+      flex-shrink: 0;
+    }
+
+    .pill-switch input {
+      opacity: 0;
+      width: 0;
+      height: 0;
+    }
+
+    .pill-slider {
+      position: absolute;
+      inset: 0;
+      background-color: #4e5058;
+      border-radius: 999px;
+      transition: background-color 200ms ease;
+    }
+
+    .pill-slider::before {
+      content: "";
+      position: absolute;
+      height: 20px;
+      width: 20px;
+      left: 3px;
+      bottom: 3px;
+      background-color: #ffffff;
+      border-radius: 50%;
+      box-shadow: 0 2px 4px rgba(0, 0, 0, 0.35);
+      transition: transform 200ms cubic-bezier(0.4, 0, 0.2, 1);
+    }
+
+    .pill-switch input:checked + .pill-slider {
+      background-color: var(--status-yes-badge);
+    }
+
+    .pill-switch input:checked + .pill-slider::before {
+      transform: translateX(22px);
+    }
+
+    .pill-switch input:focus-visible + .pill-slider {
+      outline: 2px solid var(--border-focus);
+      outline-offset: 2px;
+    }
+
+    /* ==========================================================================
+       Live Metric Cards (Right Column)
+       ========================================================================== */
+    .metrics-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 0.85rem;
+    }
+
+    @media (max-width: 480px) {
+      .metrics-grid {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    .metric-card {
+      background-color: var(--bg-card);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-md);
+      padding: 0.95rem 1rem;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 0.35rem;
+    }
+
+    .metric-card.is-highlight {
+      background-color: var(--bg-card-elevated);
+      border-width: 1.5px;
+    }
+
+    .metric-title {
+      font-size: 0.78rem;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+      color: var(--text-secondary);
+    }
+
+    .metric-value {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 1.35rem;
+      font-weight: 700;
+      color: var(--text-primary);
+      line-height: 1.2;
+    }
+
+    .metric-value.is-positive {
+      color: var(--status-yes-text);
+    }
+
+    .metric-value.is-negative {
+      color: var(--status-no-text);
+    }
+
+    .metric-sub {
+      font-size: 0.78rem;
+      color: var(--text-muted);
+    }
+
+    /* Capacity Utilization Bars */
+    .utilization-group {
+      margin-top: 1.15rem;
+      padding-top: 1.05rem;
+      border-top: 1px solid var(--border-subtle);
+      display: flex;
+      flex-direction: column;
+      gap: 0.85rem;
+    }
+
+    .util-row {
+      display: flex;
+      flex-direction: column;
+      gap: 0.35rem;
+    }
+
+    .util-header {
+      display: flex;
+      justify-content: space-between;
+      font-size: 0.82rem;
+      font-weight: 600;
+      color: var(--text-secondary);
+    }
+
+    .util-track {
+      width: 100%;
+      height: 8px;
+      background-color: var(--bg-input);
+      border-radius: 999px;
+      overflow: hidden;
+      border: 1px solid var(--border-subtle);
+    }
+
+    .util-fill {
+      height: 100%;
+      width: 0%;
+      background-color: var(--status-yes-badge);
+      border-radius: 999px;
+      transition: width 180ms ease, background-color 180ms ease;
+    }
+
+    .util-fill.is-warning {
+      background-color: #f0b232;
+    }
+
+    .util-fill.is-over {
+      background-color: var(--status-no-badge);
+    }
+
+    /* ==========================================================================
+       Toast Notification
+       ========================================================================== */
+    .toast {
+      position: fixed;
+      bottom: 1.5rem;
+      right: 1.5rem;
+      background-color: var(--status-yes-badge);
+      color: #ffffff;
+      padding: 0.7rem 1.15rem;
+      border-radius: var(--radius-md);
+      font-size: 0.875rem;
+      font-weight: 600;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+      opacity: 0;
+      transform: translateY(12px);
+      pointer-events: none;
+      transition: opacity 180ms ease, transform 180ms ease;
+      z-index: 100;
+    }
+
+    .toast.is-visible {
+      opacity: 1;
+      transform: translateY(0);
+    }
+  </style>
+</head>
+<body>
+  <div class="app-container">
+    <!-- ======================================================================
+         Header & Actions
+         ====================================================================== -->
+    <header class="app-header">
+      <div class="header-title-group">
+        <div class="header-icon" aria-hidden="true">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M5 12.55a11 11 0 0 1 14.08 0"></path>
+            <path d="M1.42 9a16 16 0 0 1 21.16 0"></path>
+            <path d="M8.53 16.11a6 6 0 0 1 6.95 0"></path>
+            <line x1="12" y1="20" x2="12.01" y2="20"></line>
+          </svg>
+        </div>
+        <div>
+          <h1>Stream &amp; Collaboration Bandwidth Calculator</h1>
+          <p>QA &amp; Testing Team Overhead Validator (Mbps / kbps)</p>
+        </div>
+      </div>
+
+      <div class="header-actions">
+        <button type="button" class="btn btn-secondary" id="resetBtn" title="Restore default test values">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"></path>
+            <path d="M3 3v5h5"></path>
+          </svg>
+          Reset Defaults
+        </button>
+        <button type="button" class="btn btn-primary" id="copyDiscordBtn" title="Copy formatted summary block for Discord">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
+            <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+          </svg>
+          Copy Results for Discord
+        </button>
+      </div>
+    </header>
+
+    <!-- ======================================================================
+         Prominent Result Status Banner
+         ====================================================================== -->
+    <section class="status-banner" id="statusBanner" role="status" aria-live="polite">
+      <div class="status-main">
+        <div class="status-pill" id="statusPill">
+          <span id="statusBadgeText">CAN STREAM: YES</span>
+        </div>
+        <div class="status-copy">
+          <h2 id="statusHeadline">Bandwidth Check Passed</h2>
+          <p id="statusMessage">You have enough bandwidth for this collaboration (including safety headroom).</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- ======================================================================
+         Main Two-Column Calculator Workspace
+         ====================================================================== -->
+    <main class="main-grid">
+      <!-- Left Column: Input Parameters -->
+      <div class="column-stack">
+        <!-- Section 1: Speed Test Results -->
+        <section class="section-card" aria-labelledby="sec1-heading">
+          <div class="section-header">
+            <h2 class="section-title" id="sec1-heading">1. Speed Test Results</h2>
+            <span class="section-badge">Measured in Mbps</span>
+          </div>
+
+          <div class="controls-list">
+            <!-- Upload Speed -->
+            <div class="control-item">
+              <div class="control-top">
+                <label class="control-label" for="uploadSpeedNum">Upload Speed</label>
+                <div class="numeric-input-wrap">
+                  <input type="number" id="uploadSpeedNum" min="0" max="1000" step="1" value="40" />
+                  <span class="numeric-unit">Mbps</span>
+                </div>
+              </div>
+              <input type="range" id="uploadSpeedRange" min="0" max="1000" step="1" value="40" aria-label="Upload Speed Slider" />
+              <div class="slider-ticks"><span>0</span><span>500</span><span>1000 Mbps</span></div>
+            </div>
+
+            <!-- Download Speed -->
+            <div class="control-item">
+              <div class="control-top">
+                <label class="control-label" for="downloadSpeedNum">Download Speed</label>
+                <div class="numeric-input-wrap">
+                  <input type="number" id="downloadSpeedNum" min="0" max="1000" step="1" value="150" />
+                  <span class="numeric-unit">Mbps</span>
+                </div>
+              </div>
+              <input type="range" id="downloadSpeedRange" min="0" max="1000" step="1" value="150" aria-label="Download Speed Slider" />
+              <div class="slider-ticks"><span>0</span><span>500</span><span>1000 Mbps</span></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Section 2: Collaboration Settings -->
+        <section class="section-card" aria-labelledby="sec2-heading">
+          <div class="section-header">
+            <h2 class="section-title" id="sec2-heading">2. Collaboration Settings</h2>
+            <span class="section-badge">Bitrates in kbps</span>
+          </div>
+
+          <div class="controls-list">
+            <!-- OBS Twitch Upload -->
+            <div class="control-item">
+              <div class="control-top">
+                <label class="control-label" for="twitchUploadNum">
+                  OBS Twitch Upload Setting
+                  <span class="control-sublabel">Supports up to 20,000 kbps for Enhanced Broadcasting</span>
+                </label>
+                <div class="numeric-input-wrap">
+                  <input type="number" id="twitchUploadNum" min="0" max="20000" step="500" value="6000" />
+                  <span class="numeric-unit">kbps</span>
+                </div>
+              </div>
+              <input type="range" id="twitchUploadRange" min="0" max="20000" step="500" value="6000" aria-label="OBS Twitch Upload Slider" />
+              <div class="slider-ticks"><span>0</span><span>10,000</span><span>20,000 kbps</span></div>
+            </div>
+
+            <!-- Spout Output Upload -->
+            <div class="control-item">
+              <div class="control-top">
+                <label class="control-label" for="spoutUploadNum">
+                  Spout Put Upload Setting (per collaborator)
+                  <span class="control-sublabel" id="spoutUploadSub">Per partner (4 &times; 6,000 = 24,000 kbps total)</span>
+                </label>
+                <div class="numeric-input-wrap">
+                  <input type="number" id="spoutUploadNum" min="0" max="12000" step="500" value="6000" />
+                  <span class="numeric-unit">kbps</span>
+                </div>
+              </div>
+              <input type="range" id="spoutUploadRange" min="0" max="12000" step="500" value="6000" aria-label="Spout Output Upload Slider" />
+              <div class="slider-ticks"><span>0</span><span>6,000</span><span>12,000 kbps</span></div>
+            </div>
+
+            <!-- Number of Collaborators -->
+            <div class="control-item">
+              <div class="control-top">
+                <label class="control-label" for="collabCountNum">Number of Collaborators</label>
+                <div class="numeric-input-wrap">
+                  <input type="number" id="collabCountNum" min="1" max="10" step="1" value="4" />
+                  <span class="numeric-unit">partners</span>
+                </div>
+              </div>
+              <input type="range" id="collabCountRange" min="1" max="10" step="1" value="4" aria-label="Number of Collaborators Slider" />
+              <div class="slider-ticks"><span>1</span><span>5</span><span>10 partners</span></div>
+            </div>
+
+            <!-- Collaborator Bitrate per Person -->
+            <div class="control-item">
+              <div class="control-top">
+                <label class="control-label" for="collabBitrateNum">Collaborator Bitrate per Person</label>
+                <div class="numeric-input-wrap">
+                  <input type="number" id="collabBitrateNum" min="2500" max="12000" step="500" value="6000" />
+                  <span class="numeric-unit">kbps</span>
+                </div>
+              </div>
+              <input type="range" id="collabBitrateRange" min="2500" max="12000" step="500" value="6000" aria-label="Collaborator Bitrate Slider" />
+              <div class="slider-ticks"><span>2,500</span><span>7,500</span><span>12,000 kbps</span></div>
+            </div>
+
+            <!-- Safety Headroom -->
+            <div class="control-item">
+              <div class="control-top">
+                <label class="control-label" for="headroomNum">
+                  Safety Headroom
+                  <span class="control-sublabel">Added overhead margin on upload &amp; download</span>
+                </label>
+                <div class="numeric-input-wrap">
+                  <input type="number" id="headroomNum" min="0" max="50" step="5" value="25" />
+                  <span class="numeric-unit">%</span>
+                </div>
+              </div>
+              <input type="range" id="headroomRange" min="0" max="50" step="5" value="25" aria-label="Safety Headroom Percentage Slider" />
+              <div class="slider-ticks"><span>0%</span><span>25%</span><span>50%</span></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Section 3: Multistream Settings -->
+        <section class="section-card" aria-labelledby="sec3-heading">
+          <div class="section-header">
+            <h2 class="section-title" id="sec3-heading">3. Multistream Settings</h2>
+            <span class="section-badge">Up to 20,000 kbps</span>
+          </div>
+
+          <div class="controls-list">
+            <div class="toggle-row">
+              <div class="toggle-info">
+                <span>Enable Multistream Output</span>
+                <span>Adds secondary stream bitrate to total required upload</span>
+              </div>
+              <label class="switch-wrapper" for="multistreamToggle">
+                <span class="switch-state-label" id="multistreamStateText">OFF</span>
+                <span class="pill-switch">
+                  <input type="checkbox" id="multistreamToggle" />
+                  <span class="pill-slider"></span>
+                </span>
+              </label>
+            </div>
+
+            <div class="control-item is-disabled" id="multistreamBitrateControl">
+              <div class="control-top">
+                <label class="control-label" for="multistreamUploadNum">
+                  Multistream Upload Setting
+                  <span class="control-sublabel">Supports up to 20,000 kbps for Enhanced Broadcasting</span>
+                </label>
+                <div class="numeric-input-wrap">
+                  <input type="number" id="multistreamUploadNum" min="0" max="20000" step="500" value="6000" disabled />
+                  <span class="numeric-unit">kbps</span>
+                </div>
+              </div>
+              <input type="range" id="multistreamUploadRange" min="0" max="20000" step="500" value="6000" disabled aria-label="Multistream Upload Slider" />
+              <div class="slider-ticks"><span>0</span><span>10,000</span><span>20,000 kbps</span></div>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <!-- Right Column: Section 4 Live Calculations & Breakdown -->
+      <div class="column-stack">
+        <section class="section-card" aria-labelledby="sec4-heading">
+          <div class="section-header">
+            <h2 class="section-title" id="sec4-heading">4. Live Calculations &amp; Overhead</h2>
+            <span class="section-badge">Output in Mbps</span>
+          </div>
+
+          <div class="metrics-grid">
+            <!-- Raw Upload -->
+            <div class="metric-card">
+              <span class="metric-title">Raw Upload</span>
+              <span class="metric-value" id="rawUploadOut">30.00 Mbps</span>
+              <span class="metric-sub" id="rawUploadSub">Twitch + (4 &times; Spout) (30,000 kbps)</span>
+            </div>
+
+            <!-- Total Upload w/ Headroom -->
+            <div class="metric-card">
+              <span class="metric-title">Required Upload</span>
+              <span class="metric-value" id="totalUploadOut">37.50 Mbps</span>
+              <span class="metric-sub" id="totalUploadSub">Includes +25% headroom</span>
+            </div>
+
+            <!-- Raw Download -->
+            <div class="metric-card">
+              <span class="metric-title">Raw Download</span>
+              <span class="metric-value" id="rawDownloadOut">24.00 Mbps</span>
+              <span class="metric-sub" id="rawDownloadSub">4 partners &times; 6,000 kbps</span>
+            </div>
+
+            <!-- Total Download w/ Headroom -->
+            <div class="metric-card">
+              <span class="metric-title">Required Download</span>
+              <span class="metric-value" id="totalDownloadOut">30.00 Mbps</span>
+              <span class="metric-sub" id="totalDownloadSub">Includes +25% headroom</span>
+            </div>
+
+            <!-- Available Upload Bandwidth -->
+            <div class="metric-card is-highlight">
+              <span class="metric-title">Available Upload</span>
+              <span class="metric-value is-positive" id="availUploadOut">+2.50 Mbps</span>
+              <span class="metric-sub" id="availUploadSub">40 Mbps speed &minus; 37.50 req</span>
+            </div>
+
+            <!-- Available Download Bandwidth -->
+            <div class="metric-card is-highlight">
+              <span class="metric-title">Available Download</span>
+              <span class="metric-value is-positive" id="availDownloadOut">+120.00 Mbps</span>
+              <span class="metric-sub" id="availDownloadSub">150 Mbps speed &minus; 30.00 req</span>
+            </div>
+          </div>
+
+          <!-- Capacity Utilization Bars -->
+          <div class="utilization-group">
+            <div class="util-row">
+              <div class="util-header">
+                <span>Upload Capacity Used (w/ Headroom)</span>
+                <span id="uploadUtilPct">93.8%</span>
+              </div>
+              <div class="util-track">
+                <div class="util-fill is-warning" id="uploadUtilBar" style="width: 93.8%;"></div>
+              </div>
+            </div>
+
+            <div class="util-row">
+              <div class="util-header">
+                <span>Download Capacity Used (w/ Headroom)</span>
+                <span id="downloadUtilPct">20.0%</span>
+              </div>
+              <div class="util-track">
+                <div class="util-fill" id="downloadUtilBar" style="width: 20.0%;"></div>
+              </div>
+            </div>
+          </div>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <!-- Toast Notification -->
+  <div class="toast" id="copyToast" role="alert" aria-live="assertive">
+    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+      <polyline points="20 6 9 17 4 12"></polyline>
+    </svg>
+    <span>Copied! Ready to paste into Discord.</span>
+  </div>
+
+  <script>
+    (function () {
+      "use strict";
+
+      /* ========================================================================
+         Default Configuration State
+         ======================================================================== */
+      const DEFAULTS = {
+        uploadSpeed: 40,
+        downloadSpeed: 150,
+        twitchUpload: 6000,
+        spoutUpload: 6000,
+        collabCount: 4,
+        collabBitrate: 6000,
+        headroomPct: 25,
+        multistreamEnabled: false,
+        multistreamUpload: 6000
+      };
+
+      /* ========================================================================
+         DOM Element References
+         ======================================================================== */
+      const pairs = [
+        { key: "uploadSpeed", num: document.getElementById("uploadSpeedNum"), range: document.getElementById("uploadSpeedRange") },
+        { key: "downloadSpeed", num: document.getElementById("downloadSpeedNum"), range: document.getElementById("downloadSpeedRange") },
+        { key: "twitchUpload", num: document.getElementById("twitchUploadNum"), range: document.getElementById("twitchUploadRange") },
+        { key: "spoutUpload", num: document.getElementById("spoutUploadNum"), range: document.getElementById("spoutUploadRange") },
+        { key: "collabCount", num: document.getElementById("collabCountNum"), range: document.getElementById("collabCountRange") },
+        { key: "collabBitrate", num: document.getElementById("collabBitrateNum"), range: document.getElementById("collabBitrateRange") },
+        { key: "headroomPct", num: document.getElementById("headroomNum"), range: document.getElementById("headroomRange") },
+        { key: "multistreamUpload", num: document.getElementById("multistreamUploadNum"), range: document.getElementById("multistreamUploadRange") }
+      ];
+
+      const multistreamToggle = document.getElementById("multistreamToggle");
+      const multistreamStateText = document.getElementById("multistreamStateText");
+      const multistreamBitrateControl = document.getElementById("multistreamBitrateControl");
+      const multistreamUploadNum = document.getElementById("multistreamUploadNum");
+      const multistreamUploadRange = document.getElementById("multistreamUploadRange");
+
+      // Outputs
+      const statusBanner = document.getElementById("statusBanner");
+      const statusBadgeText = document.getElementById("statusBadgeText");
+      const statusHeadline = document.getElementById("statusHeadline");
+      const statusMessage = document.getElementById("statusMessage");
+
+      const spoutUploadSub = document.getElementById("spoutUploadSub");
+      const rawUploadOut = document.getElementById("rawUploadOut");
+      const rawUploadSub = document.getElementById("rawUploadSub");
+      const totalUploadOut = document.getElementById("totalUploadOut");
+      const totalUploadSub = document.getElementById("totalUploadSub");
+
+      const rawDownloadOut = document.getElementById("rawDownloadOut");
+      const rawDownloadSub = document.getElementById("rawDownloadSub");
+      const totalDownloadOut = document.getElementById("totalDownloadOut");
+      const totalDownloadSub = document.getElementById("totalDownloadSub");
+
+      const availUploadOut = document.getElementById("availUploadOut");
+      const availUploadSub = document.getElementById("availUploadSub");
+      const availDownloadOut = document.getElementById("availDownloadOut");
+      const availDownloadSub = document.getElementById("availDownloadSub");
+
+      const uploadUtilPct = document.getElementById("uploadUtilPct");
+      const uploadUtilBar = document.getElementById("uploadUtilBar");
+      const downloadUtilPct = document.getElementById("downloadUtilPct");
+      const downloadUtilBar = document.getElementById("downloadUtilBar");
+
+      const resetBtn = document.getElementById("resetBtn");
+      const copyDiscordBtn = document.getElementById("copyDiscordBtn");
+      const copyToast = document.getElementById("copyToast");
+
+      let latestReportData = null;
+      let toastTimeout = null;
+
+      /* ========================================================================
+         Formatting Helpers
+         ======================================================================== */
+      function formatMbps(val) {
+        return `${val.toFixed(2)} Mbps`;
+      }
+
+      function formatSignedMbps(val) {
+        const sign = val >= 0 ? "+" : "";
+        return `${sign}${val.toFixed(2)} Mbps`;
+      }
+
+      function clamp(val, min, max) {
+        if (Number.isNaN(val)) return min;
+        return Math.min(Math.max(val, min), max);
+      }
+
+      /* ========================================================================
+         Core Calculation & UI Update Loop
+         ======================================================================== */
+      function recalculate() {
+        const uploadSpeed = parseFloat(document.getElementById("uploadSpeedNum").value) || 0;
+        const downloadSpeed = parseFloat(document.getElementById("downloadSpeedNum").value) || 0;
+
+        const twitchKbps = parseFloat(document.getElementById("twitchUploadNum").value) || 0;
+        const spoutKbps = parseFloat(document.getElementById("spoutUploadNum").value) || 0;
+        const collabCount = parseInt(document.getElementById("collabCountNum").value, 10) || 1;
+        const collabBitrateKbps = parseFloat(document.getElementById("collabBitrateNum").value) || 0;
+        const headroomPct = parseFloat(document.getElementById("headroomNum").value) || 0;
+        const headroomFactor = headroomPct / 100;
+
+        const isMultistream = multistreamToggle.checked;
+        const multistreamKbps = isMultistream ? (parseFloat(multistreamUploadNum.value) || 0) : 0;
+
+        // 1. Upload Calculations (1 Mbps = 1000 kbps)
+        // Peer-to-peer Spout output streams to each collaborator individually
+        const totalSpoutKbps = spoutKbps * collabCount;
+        const rawUploadKbps = twitchKbps + totalSpoutKbps + multistreamKbps;
+        const rawUploadMbps = rawUploadKbps / 1000;
+        const totalUploadReqMbps = rawUploadMbps * (1 + headroomFactor);
+
+        // Update live Spout subtitle
+        spoutUploadSub.textContent = `Per partner (${collabCount} \u00d7 ${spoutKbps.toLocaleString()} = ${totalSpoutKbps.toLocaleString()} kbps total)`;
+
+        // 2. Download Calculations
+        const rawDownloadKbps = collabCount * collabBitrateKbps;
+        const rawDownloadMbps = rawDownloadKbps / 1000;
+        const totalDownloadReqMbps = rawDownloadMbps * (1 + headroomFactor);
+
+        // 3. Available Bandwidth
+        const availUploadMbps = uploadSpeed - totalUploadReqMbps;
+        const availDownloadMbps = downloadSpeed - totalDownloadReqMbps;
+
+        // Update Metric Cards
+        rawUploadOut.textContent = formatMbps(rawUploadMbps);
+        rawUploadSub.textContent = isMultistream
+          ? `Twitch + (${collabCount} \u00d7 Spout) + Multi (${rawUploadKbps.toLocaleString()} kbps)`
+          : `Twitch + (${collabCount} \u00d7 Spout) (${rawUploadKbps.toLocaleString()} kbps)`;
+
+        totalUploadOut.textContent = formatMbps(totalUploadReqMbps);
+        totalUploadSub.textContent = `Includes +${headroomPct}% headroom`;
+
+        rawDownloadOut.textContent = formatMbps(rawDownloadMbps);
+        rawDownloadSub.textContent = `${collabCount} partner${collabCount === 1 ? "" : "s"} \u00d7 ${collabBitrateKbps.toLocaleString()} kbps`;
+
+        totalDownloadOut.textContent = formatMbps(totalDownloadReqMbps);
+        totalDownloadSub.textContent = `Includes +${headroomPct}% headroom`;
+
+        // Available Upload Styling & Text
+        availUploadOut.textContent = formatSignedMbps(availUploadMbps);
+        availUploadOut.classList.toggle("is-positive", availUploadMbps >= 0);
+        availUploadOut.classList.toggle("is-negative", availUploadMbps < 0);
+        availUploadSub.textContent = `${uploadSpeed.toFixed(0)} Mbps speed \u2212 ${totalUploadReqMbps.toFixed(2)} req`;
+
+        // Available Download Styling & Text
+        availDownloadOut.textContent = formatSignedMbps(availDownloadMbps);
+        availDownloadOut.classList.toggle("is-positive", availDownloadMbps >= 0);
+        availDownloadOut.classList.toggle("is-negative", availDownloadMbps < 0);
+        availDownloadSub.textContent = `${downloadSpeed.toFixed(0)} Mbps speed \u2212 ${totalDownloadReqMbps.toFixed(2)} req`;
+
+        // Utilization Bars
+        updateUtilizationBar(uploadUtilPct, uploadUtilBar, totalUploadReqMbps, uploadSpeed);
+        updateUtilizationBar(downloadUtilPct, downloadUtilBar, totalDownloadReqMbps, downloadSpeed);
+
+        // Pass / Fail Status Logic
+        const upOk = availUploadMbps >= 0;
+        const downOk = availDownloadMbps >= 0;
+        const canStream = upOk && downOk;
+
+        if (canStream) {
+          statusBanner.classList.remove("is-no");
+          statusBadgeText.textContent = "CAN STREAM: YES";
+          statusHeadline.textContent = "Bandwidth Check Passed";
+          statusMessage.textContent = `You have enough bandwidth for this collaboration (+${availUploadMbps.toFixed(2)} Mbps upload margin, +${availDownloadMbps.toFixed(2)} Mbps download margin after ${headroomPct}% safety headroom).`;
+        } else {
+          statusBanner.classList.add("is-no");
+          statusBadgeText.textContent = "CAN STREAM: NO";
+
+          let bottleneckLabel = "";
+          if (!upOk && !downOk) {
+            bottleneckLabel = "Both Upload and Download exceed capacity";
+            statusMessage.textContent = `Upload is short by ${Math.abs(availUploadMbps).toFixed(2)} Mbps and Download is short by ${Math.abs(availDownloadMbps).toFixed(2)} Mbps. Reduce stream/collaborator bitrates or partner count.`;
+          } else if (!upOk) {
+            bottleneckLabel = "Upload Bottleneck Detected";
+            statusMessage.textContent = `Required upload exceeds your speed by ${Math.abs(availUploadMbps).toFixed(2)} Mbps. Consider lowering OBS/Spout bitrates, reducing partners, or disabling Multistream.`;
+          } else {
+            bottleneckLabel = "Download Bottleneck Detected";
+            statusMessage.textContent = `Required download exceeds your speed by ${Math.abs(availDownloadMbps).toFixed(2)} Mbps. Consider reducing collaborator bitrates or number of partners.`;
+          }
+          statusHeadline.textContent = bottleneckLabel;
+        }
+
+        // Cache snapshot for Discord export
+        latestReportData = {
+          canStream,
+          uploadSpeed,
+          downloadSpeed,
+          twitchKbps,
+          spoutKbps,
+          totalSpoutKbps,
+          isMultistream,
+          multistreamKbps,
+          collabCount,
+          collabBitrateKbps,
+          headroomPct,
+          totalUploadReqMbps,
+          totalDownloadReqMbps,
+          availUploadMbps,
+          availDownloadMbps
+        };
+      }
+
+      function updateUtilizationBar(labelEl, barEl, required, available) {
+        let pct = 0;
+        if (available > 0) {
+          pct = (required / available) * 100;
+        } else if (required > 0) {
+          pct = 100;
+        }
+
+        const displayPct = available <= 0 && required > 0 ? "OVER" : `${pct.toFixed(1)}%`;
+        labelEl.textContent = displayPct;
+
+        const clampedWidth = Math.min(pct, 100);
+        barEl.style.width = `${clampedWidth}%`;
+
+        barEl.classList.remove("is-warning", "is-over");
+        if (pct > 100 || (available <= 0 && required > 0)) {
+          barEl.classList.add("is-over");
+        } else if (pct >= 85) {
+          barEl.classList.add("is-warning");
+        }
+      }
+
+      /* ========================================================================
+         Sync Sliders & Numeric Inputs
+         ======================================================================== */
+      pairs.forEach(({ num, range }) => {
+        range.addEventListener("input", () => {
+          num.value = range.value;
+          recalculate();
+        });
+
+        num.addEventListener("input", () => {
+          const min = parseFloat(num.min);
+          const max = parseFloat(num.max);
+          const rawVal = parseFloat(num.value);
+          if (!Number.isNaN(rawVal)) {
+            range.value = clamp(rawVal, min, max);
+          }
+          recalculate();
+        });
+
+        num.addEventListener("blur", () => {
+          const min = parseFloat(num.min);
+          const max = parseFloat(num.max);
+          const clamped = clamp(parseFloat(num.value), min, max);
+          num.value = clamped;
+          range.value = clamped;
+          recalculate();
+        });
+      });
+
+      /* ========================================================================
+         Multistream Toggle Handler
+         ======================================================================== */
+      function syncMultistreamState() {
+        const enabled = multistreamToggle.checked;
+        multistreamStateText.textContent = enabled ? "ON" : "OFF";
+        multistreamStateText.classList.toggle("is-on", enabled);
+        multistreamBitrateControl.classList.toggle("is-disabled", !enabled);
+        multistreamUploadNum.disabled = !enabled;
+        multistreamUploadRange.disabled = !enabled;
+        recalculate();
+      }
+
+      multistreamToggle.addEventListener("change", syncMultistreamState);
+
+      /* ========================================================================
+         Reset Defaults Handler
+         ======================================================================== */
+      resetBtn.addEventListener("click", () => {
+        pairs.forEach(({ key, num, range }) => {
+          num.value = DEFAULTS[key];
+          range.value = DEFAULTS[key];
+        });
+        multistreamToggle.checked = DEFAULTS.multistreamEnabled;
+        syncMultistreamState();
+      });
+
+      /* ========================================================================
+         Copy Formatted Discord Summary Block
+         ======================================================================== */
+      function buildDiscordSummary(d) {
+        const statusStr = d.canStream ? "YES (PASS)" : "NO (INSUFFICIENT BANDWIDTH)";
+        const multiStr = d.isMultistream ? `${d.multistreamKbps} kbps (ON)` : "OFF";
+        const upAvailStr = `${d.availUploadMbps >= 0 ? "+" : ""}${d.availUploadMbps.toFixed(2)} Mbps`;
+        const downAvailStr = `${d.availDownloadMbps >= 0 ? "+" : ""}${d.availDownloadMbps.toFixed(2)} Mbps`;
+
+        return [
+          "\\`\\`\\`text",
+          "=== STREAM & COLLAB BANDWIDTH TEST ===",
+          `Can Stream   : ${statusStr}`,
+          `Speed Test   : ${d.uploadSpeed} Mbps Up / ${d.downloadSpeed} Mbps Down`,
+          `Stream Setup : OBS ${d.twitchKbps} kbps | Spout ${d.spoutKbps} kbps x ${d.collabCount} (${d.totalSpoutKbps} kbps) | Multi ${multiStr}`,
+          `Collab Setup : ${d.collabCount} partners @ ${d.collabBitrateKbps} kbps each`,
+          `Headroom     : ${d.headroomPct}%`,
+          "--------------------------------------",
+          `Req Upload   : ${d.totalUploadReqMbps.toFixed(2)} Mbps  | Avail: ${upAvailStr}`,
+          `Req Download : ${d.totalDownloadReqMbps.toFixed(2)} Mbps  | Avail: ${downAvailStr}`,
+          "\\`\\`\\`"
+        ].join("\n");
+      }
+
+      function showToast() {
+        copyToast.classList.add("is-visible");
+        if (toastTimeout) clearTimeout(toastTimeout);
+        toastTimeout = setTimeout(() => {
+          copyToast.classList.remove("is-visible");
+        }, 2400);
+      }
+
+      copyDiscordBtn.addEventListener("click", () => {
+        if (!latestReportData) return;
+        const text = buildDiscordSummary(latestReportData);
+
+        const textarea = document.createElement("textarea");
+        textarea.value = text;
+        textarea.setAttribute("readonly", "");
+        textarea.style.position = "fixed";
+        textarea.style.opacity = "0";
+        document.body.appendChild(textarea);
+        textarea.select();
+
+        try {
+          document.execCommand("copy");
+          showToast();
+        } catch (err) {
+          console.error("Failed to copy summary:", err);
+        } finally {
+          document.body.removeChild(textarea);
+        }
+      });
+
+      // Initialize UI on load
+      syncMultistreamState();
+    })();
+  </script>
+</body>
+</html>

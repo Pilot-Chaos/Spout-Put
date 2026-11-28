@@ -1,0 +1,4066 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Spout Put Advanced Collaboration &amp; Hardware Planner</title>
+  <style>
+    /* ==========================================================================
+       Design Tokens & Discord/OBS Dark Mode Palette
+       ========================================================================== */
+    :root {
+      --bg-app: #111214;
+      --bg-surface: #1e1f22;
+      --bg-card: #2b2d31;
+      --bg-card-elevated: #313338;
+      --bg-input: #18191c;
+      --border-subtle: #3f4147;
+      --border-strong: #53565e;
+      --border-focus: #5865f2;
+
+      --text-primary: #f2f3f5;
+      --text-secondary: #b5bac1;
+      --text-muted: #8b909a;
+
+      --accent-blurple: #5865f2;
+      --accent-blurple-hover: #4752c4;
+      --accent-cyan: #00a8fc;
+      --accent-cyan-bg: rgba(0, 168, 252, 0.14);
+
+      --status-yes-bg: rgba(35, 165, 90, 0.14);
+      --status-yes-border: rgba(35, 165, 90, 0.55);
+      --status-yes-text: #2dc770;
+      --status-yes-badge: #23a55a;
+
+      --status-warn-bg: rgba(240, 178, 50, 0.14);
+      --status-warn-border: rgba(240, 178, 50, 0.6);
+      --status-warn-text: #f5c451;
+      --status-warn-badge: #d99b1e;
+
+      --status-no-bg: rgba(242, 63, 67, 0.14);
+      --status-no-border: rgba(242, 63, 67, 0.55);
+      --status-no-text: #f56568;
+      --status-no-badge: #da373c;
+
+      --radius-sm: 6px;
+      --radius-md: 10px;
+      --radius-lg: 14px;
+      --shadow-card: 0 4px 16px rgba(0, 0, 0, 0.28);
+      --transition-fast: 150ms cubic-bezier(0.4, 0, 0.2, 1);
+      --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+
+    /* ==========================================================================
+       Reset & Base Layout
+       ========================================================================== */
+    *, *::before, *::after {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    html {
+      scrollbar-gutter: stable;
+      color-scheme: dark;
+    }
+
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      background-color: var(--bg-app);
+      color: var(--text-primary);
+      line-height: 1.5;
+      min-block-size: 100dvb;
+      padding: 1.25rem;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    :focus-visible {
+      outline: 2px solid var(--border-focus);
+      outline-offset: 2px;
+    }
+
+    .app-container {
+      max-inline-size: 1320px;
+      margin-inline: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 1.25rem;
+    }
+
+    /* ==========================================================================
+       Header & Action Toolbar
+       ========================================================================== */
+    .app-header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: safe center;
+      justify-content: space-between;
+      gap: 1rem;
+      background-color: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-lg);
+      padding-block: 1.15rem;
+      padding-inline: 1.5rem;
+      box-shadow: var(--shadow-card);
+    }
+
+    .header-title-group {
+      display: flex;
+      align-items: center;
+      gap: 0.85rem;
+      min-inline-size: 0;
+    }
+
+    .header-icon {
+      inline-size: 44px;
+      block-size: 44px;
+      border-radius: var(--radius-md);
+      background: linear-gradient(135deg, #00a8fc 0%, #5865f2 100%);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+      color: #ffffff;
+    }
+
+    .header-title-group h1 {
+      font-size: clamp(1.1rem, 2vw, 1.32rem);
+      font-weight: 700;
+      letter-spacing: -0.01em;
+      color: var(--text-primary);
+    }
+
+    .header-title-group p {
+      font-size: 0.85rem;
+      color: var(--text-secondary);
+    }
+
+    .header-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.6rem;
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 0.45rem;
+      padding-block: 0.58rem;
+      padding-inline: 0.95rem;
+      min-block-size: 38px;
+      font: inherit;
+      font-size: 0.86rem;
+      font-weight: 600;
+      border-radius: var(--radius-sm);
+      border: 1px solid transparent;
+      cursor: pointer;
+      transition: background-color var(--transition-fast), border-color var(--transition-fast), transform 80ms ease;
+      user-select: none;
+    }
+
+    .btn:active:not(:disabled) {
+      transform: translateY(1px);
+    }
+
+    .btn:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+
+    .btn-secondary {
+      background-color: var(--bg-card);
+      color: var(--text-primary);
+      border-color: var(--border-subtle);
+    }
+
+    .btn-secondary:hover:not(:disabled) {
+      background-color: var(--bg-card-elevated);
+      border-color: #5c5f66;
+    }
+
+    .btn-primary {
+      background-color: var(--accent-blurple);
+      color: #ffffff;
+    }
+
+    .btn-primary:hover:not(:disabled) {
+      background-color: var(--accent-blurple-hover);
+    }
+
+    .btn-danger-ghost {
+      background-color: transparent;
+      color: var(--text-secondary);
+      border-color: var(--border-subtle);
+      padding-inline: 0.65rem;
+      min-block-size: 32px;
+      font-size: 0.8rem;
+    }
+
+    .btn-danger-ghost:hover:not(:disabled) {
+      background-color: var(--status-no-bg);
+      color: var(--status-no-text);
+      border-color: var(--status-no-border);
+    }
+
+    .btn-sm {
+      min-block-size: 32px;
+      padding-block: 0.35rem;
+      padding-inline: 0.7rem;
+      font-size: 0.8rem;
+    }
+
+    /* ==========================================================================
+       Status & Consensus Recommendation Banner
+       ========================================================================== */
+    .status-banner {
+      display: grid;
+      grid-template-columns: minmax(0, 1.35fr) minmax(320px, 1fr);
+      gap: 1.25rem;
+      align-items: start;
+      padding-block: 1.25rem;
+      padding-inline: 1.4rem;
+      border-radius: var(--radius-lg);
+      border: 1.5px solid var(--status-yes-border);
+      background-color: var(--status-yes-bg);
+      box-shadow: var(--shadow-card);
+      transition: background-color 220ms ease, border-color 220ms ease;
+    }
+
+    .status-banner.is-warn {
+      border-color: var(--status-warn-border);
+      background-color: var(--status-warn-bg);
+    }
+
+    .status-banner.is-no {
+      border-color: var(--status-no-border);
+      background-color: var(--status-no-bg);
+    }
+
+    @media (max-width: 960px) {
+      .status-banner {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    .status-left {
+      display: flex;
+      flex-direction: column;
+      gap: 0.85rem;
+      min-inline-size: 0;
+    }
+
+    .status-top-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.75rem;
+    }
+
+    .status-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.45rem;
+      padding-block: 0.4rem;
+      padding-inline: 0.85rem;
+      border-radius: 999px;
+      font-size: 0.85rem;
+      font-weight: 800;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      color: #ffffff;
+      background-color: var(--status-yes-badge);
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    .status-banner.is-warn .status-pill {
+      background-color: var(--status-warn-badge);
+      color: #111214;
+    }
+
+    .status-banner.is-no .status-pill {
+      background-color: var(--status-no-badge);
+    }
+
+    .status-headline {
+      font-size: 1.1rem;
+      font-weight: 700;
+      color: var(--status-yes-text);
+    }
+
+    .status-banner.is-warn .status-headline {
+      color: var(--status-warn-text);
+    }
+
+    .status-banner.is-no .status-headline {
+      color: var(--status-no-text);
+    }
+
+    .status-message {
+      font-size: 0.9rem;
+      color: var(--text-primary);
+    }
+
+    .bottleneck-list {
+      list-style: none;
+      display: flex;
+      flex-direction: column;
+      gap: 0.4rem;
+      padding: 0.75rem 0.9rem;
+      background-color: rgba(17, 18, 20, 0.55);
+      border: 1px solid rgba(255, 255, 255, 0.1);
+      border-radius: var(--radius-md);
+      font-size: 0.83rem;
+      color: var(--text-secondary);
+    }
+
+    .bottleneck-list li {
+      display: flex;
+      align-items: flex-start;
+      gap: 0.5rem;
+    }
+
+    .bottleneck-tag {
+      font-size: 0.7rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      padding: 0.1rem 0.42rem;
+      border-radius: 4px;
+      background-color: var(--bg-card-elevated);
+      color: var(--text-primary);
+      flex-shrink: 0;
+      margin-block-start: 0.15rem;
+    }
+
+    .bottleneck-tag.is-warn {
+      background-color: rgba(240, 178, 50, 0.25);
+      color: var(--status-warn-text);
+    }
+
+    .bottleneck-tag.is-fail {
+      background-color: rgba(242, 63, 67, 0.28);
+      color: #ff9a9c;
+    }
+
+    .bottleneck-tag.is-ok {
+      background-color: rgba(35, 165, 90, 0.25);
+      color: var(--status-yes-text);
+    }
+
+    /* ==========================================================================
+       Spout Put App Readout Panel (Mirrors Spout Put Encoding Section)
+       ========================================================================== */
+    .spoutput-panel {
+      background-color: #14171d;
+      border: 1px solid #2b3545;
+      border-radius: var(--radius-md);
+      padding: 0.95rem 1.05rem;
+      display: flex;
+      flex-direction: column;
+      gap: 0.65rem;
+      min-inline-size: 0;
+    }
+
+    .spoutput-panel-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.5rem;
+      border-bottom: 1px solid #262e3d;
+      padding-block-end: 0.55rem;
+    }
+
+    .spoutput-panel-title {
+      font-size: 0.82rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: #8cc8ff;
+    }
+
+    .spoutput-chip-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.4rem;
+    }
+
+    .spoutput-app-chip {
+      font-size: 0.76rem;
+      font-weight: 700;
+      padding: 0.28rem 0.62rem;
+      border-radius: 5px;
+      border: 1px solid #284b68;
+      background-color: #1c2430;
+      color: var(--text-muted);
+    }
+
+    .spoutput-app-chip.is-active {
+      background-color: #00b8ff;
+      border-color: #4dd2ff;
+      color: #08121a;
+    }
+
+    .spoutput-rows {
+      display: grid;
+      grid-template-columns: auto minmax(0, 1fr);
+      gap: 0.35rem 0.85rem;
+      align-items: center;
+      font-size: 0.8rem;
+    }
+
+    .spoutput-key {
+      color: var(--text-secondary);
+      font-weight: 600;
+      white-space: nowrap;
+    }
+
+    .spoutput-val {
+      background-color: #1c2028;
+      border: 1px solid #2d3442;
+      border-radius: 5px;
+      padding: 0.25rem 0.55rem;
+      font-family: var(--font-mono);
+      font-size: 0.78rem;
+      color: var(--text-primary);
+      overflow-wrap: anywhere;
+    }
+
+    .spoutput-val.is-muted {
+      opacity: 0.5;
+    }
+
+    .spoutput-val strong {
+      color: #5cd3ff;
+    }
+
+    /* ==========================================================================
+       Section Cards & Shared Controls
+       ========================================================================== */
+    .section-card {
+      background-color: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-lg);
+      padding-block: 1.25rem;
+      padding-inline: 1.4rem;
+      box-shadow: var(--shadow-card);
+    }
+
+    .section-header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.75rem;
+      padding-block-end: 0.8rem;
+      margin-block-end: 1.05rem;
+      border-bottom: 1px solid var(--border-subtle);
+    }
+
+    .section-title {
+      font-size: 0.95rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--text-primary);
+    }
+
+    .section-badge {
+      font-size: 0.75rem;
+      font-weight: 600;
+      padding: 0.2rem 0.6rem;
+      border-radius: 999px;
+      background-color: var(--bg-card);
+      color: var(--text-secondary);
+      border: 1px solid var(--border-subtle);
+    }
+
+    /* ==========================================================================
+       Preset Cards Selector
+       ========================================================================== */
+    .preset-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr));
+      gap: 0.75rem;
+      margin-block-end: 1.1rem;
+    }
+
+    .preset-option {
+      position: relative;
+      display: flex;
+      flex-direction: column;
+      gap: 0.25rem;
+      padding: 0.85rem 0.95rem;
+      border-radius: var(--radius-md);
+      background-color: var(--bg-card);
+      border: 1.5px solid var(--border-subtle);
+      cursor: pointer;
+      text-align: start;
+      color: var(--text-primary);
+      font: inherit;
+      transition: border-color var(--transition-fast), background-color var(--transition-fast);
+    }
+
+    .preset-option:hover {
+      background-color: var(--bg-card-elevated);
+      border-color: var(--border-strong);
+    }
+
+    .preset-option[aria-pressed="true"] {
+      border-color: var(--accent-cyan);
+      background-color: rgba(0, 168, 252, 0.12);
+    }
+
+    .preset-option-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.5rem;
+      font-weight: 700;
+      font-size: 0.92rem;
+    }
+
+    .preset-pill {
+      font-size: 0.7rem;
+      font-weight: 700;
+      font-family: var(--font-mono);
+      padding: 0.12rem 0.45rem;
+      border-radius: 4px;
+      background-color: var(--bg-input);
+      color: var(--accent-cyan);
+      border: 1px solid var(--border-subtle);
+    }
+
+    .preset-spec {
+      font-family: var(--font-mono);
+      font-size: 0.77rem;
+      color: var(--text-secondary);
+    }
+
+    .preset-desc {
+      font-size: 0.76rem;
+      color: var(--text-muted);
+      line-height: 1.35;
+      margin-block-start: 0.15rem;
+    }
+
+    /* Custom Target Drawer */
+    .custom-target-panel {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr));
+      gap: 0.9rem;
+      padding: 1rem;
+      margin-block-end: 1.1rem;
+      background-color: var(--bg-card);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-md);
+    }
+
+    .custom-target-panel[hidden] {
+      display: none;
+    }
+
+    /* Global Control Row */
+    .global-controls-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(min(100%, 270px), 1fr));
+      gap: 0.95rem;
+      align-items: stretch;
+    }
+
+    .global-box {
+      background-color: var(--bg-card);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-md);
+      padding: 0.85rem 1rem;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      gap: 0.55rem;
+      min-inline-size: 0;
+    }
+
+    .lobby-toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.75rem;
+      margin-block-start: 1rem;
+      padding-block-start: 1rem;
+      border-top: 1px solid var(--border-subtle);
+    }
+
+    .lobby-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.6rem;
+    }
+
+    /* ==========================================================================
+       Form Controls, Sliders & Switches
+       ========================================================================== */
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 0.3rem;
+      min-inline-size: 0;
+    }
+
+    .field label {
+      font-size: 0.8rem;
+      font-weight: 600;
+      color: var(--text-secondary);
+    }
+
+    .field select,
+    .field input[type="text"],
+    .field textarea {
+      inline-size: 100%;
+      min-block-size: 36px;
+      padding: 0.42rem 0.65rem;
+      font: inherit;
+      font-size: 0.86rem;
+      color: var(--text-primary);
+      background-color: var(--bg-input);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-sm);
+      transition: border-color var(--transition-fast);
+    }
+
+    .field select:focus,
+    .field input[type="text"]:focus,
+    .field textarea:focus {
+      border-color: var(--border-focus);
+    }
+
+    .control-item {
+      display: flex;
+      flex-direction: column;
+      gap: 0.38rem;
+      min-inline-size: 0;
+    }
+
+    .control-item.is-disabled {
+      opacity: 0.45;
+    }
+
+    .control-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.5rem;
+    }
+
+    .control-label {
+      font-size: 0.82rem;
+      font-weight: 600;
+      color: var(--text-primary);
+    }
+
+    .control-sublabel {
+      font-size: 0.74rem;
+      color: var(--text-muted);
+      display: block;
+      font-weight: 400;
+    }
+
+    .numeric-input-wrap {
+      display: inline-flex;
+      align-items: center;
+      background-color: var(--bg-input);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-sm);
+      padding: 0.2rem 0.5rem;
+      flex-shrink: 0;
+    }
+
+    .numeric-input-wrap:focus-within {
+      border-color: var(--border-focus);
+    }
+
+    .numeric-input-wrap input[type="number"] {
+      inline-size: 62px;
+      background: transparent;
+      border: none;
+      color: var(--text-primary);
+      font-family: var(--font-mono);
+      font-size: 0.85rem;
+      font-weight: 600;
+      text-align: right;
+      outline: none;
+      -moz-appearance: textfield;
+    }
+
+    .numeric-input-wrap input[type="number"]::-webkit-outer-spin-button,
+    .numeric-input-wrap input[type="number"]::-webkit-inner-spin-button {
+      -webkit-appearance: none;
+      margin: 0;
+    }
+
+    .numeric-unit {
+      font-size: 0.74rem;
+      font-weight: 600;
+      color: var(--text-muted);
+      margin-inline-start: 0.3rem;
+      user-select: none;
+    }
+
+    input[type="range"] {
+      -webkit-appearance: none;
+      appearance: none;
+      inline-size: 100%;
+      block-size: 6px;
+      border-radius: 999px;
+      background: var(--border-subtle);
+      border: 1px solid var(--border-strong);
+      outline: none;
+      cursor: pointer;
+    }
+
+    input[type="range"]::-webkit-slider-thumb {
+      -webkit-appearance: none;
+      appearance: none;
+      inline-size: 16px;
+      block-size: 16px;
+      border-radius: 50%;
+      background: var(--accent-blurple);
+      border: 2px solid #ffffff;
+      box-shadow: 0 2px 5px rgba(0, 0, 0, 0.45);
+      cursor: pointer;
+    }
+
+    input[type="range"]::-moz-range-thumb {
+      inline-size: 16px;
+      block-size: 16px;
+      border-radius: 50%;
+      background: var(--accent-blurple);
+      border: 2px solid #ffffff;
+      box-shadow: 0 2px 5px rgba(0, 0, 0, 0.45);
+      cursor: pointer;
+    }
+
+    input[type="range"]:disabled,
+    .numeric-input-wrap input:disabled {
+      cursor: not-allowed;
+    }
+
+    /* Pill Toggle Switch */
+    .toggle-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.75rem;
+    }
+
+    .toggle-info {
+      display: flex;
+      flex-direction: column;
+      min-inline-size: 0;
+    }
+
+    .toggle-info-title {
+      font-size: 0.85rem;
+      font-weight: 600;
+      color: var(--text-primary);
+    }
+
+    .toggle-info-sub {
+      font-size: 0.75rem;
+      color: var(--text-secondary);
+    }
+
+    .switch-wrapper {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.45rem;
+      cursor: pointer;
+      user-select: none;
+      flex-shrink: 0;
+    }
+
+    .switch-state-label {
+      font-size: 0.74rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--text-muted);
+      min-inline-size: 26px;
+      text-align: end;
+    }
+
+    .switch-state-label.is-on {
+      color: var(--status-yes-text);
+    }
+
+    .pill-switch {
+      position: relative;
+      display: inline-block;
+      inline-size: 44px;
+      block-size: 24px;
+      flex-shrink: 0;
+    }
+
+    .pill-switch input {
+      opacity: 0;
+      inline-size: 0;
+      block-size: 0;
+      position: absolute;
+    }
+
+    .pill-slider {
+      position: absolute;
+      inset: 0;
+      background-color: #4e5058;
+      border-radius: 999px;
+      transition: background-color 200ms ease;
+    }
+
+    .pill-slider::before {
+      content: "";
+      position: absolute;
+      block-size: 18px;
+      inline-size: 18px;
+      inset-inline-start: 3px;
+      inset-block-end: 3px;
+      background-color: #ffffff;
+      border-radius: 50%;
+      box-shadow: 0 2px 4px rgba(0, 0, 0, 0.35);
+      transition: transform 200ms cubic-bezier(0.4, 0, 0.2, 1);
+    }
+
+    .pill-switch input:checked + .pill-slider {
+      background-color: var(--status-yes-badge);
+    }
+
+    .pill-switch input:checked + .pill-slider::before {
+      transform: translateX(20px);
+    }
+
+    .pill-switch input:focus-visible + .pill-slider {
+      outline: 2px solid var(--border-focus);
+      outline-offset: 2px;
+    }
+
+    /* Checkbox inline row */
+    .checkbox-inline {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.45rem;
+      cursor: pointer;
+      font-size: 0.82rem;
+      font-weight: 600;
+      color: var(--text-primary);
+    }
+
+    .checkbox-inline input[type="checkbox"] {
+      inline-size: 16px;
+      block-size: 16px;
+      accent-color: var(--accent-blurple);
+      cursor: pointer;
+    }
+
+    /* ==========================================================================
+       Participant Cards Grid
+       ========================================================================== */
+    .participants-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(min(100%, 460px), 1fr));
+      gap: 1.15rem;
+      align-items: start;
+    }
+
+    .participant-card {
+      background-color: var(--bg-surface);
+      border: 1.5px solid var(--border-subtle);
+      border-radius: var(--radius-lg);
+      padding: 1.1rem 1.2rem;
+      box-shadow: var(--shadow-card);
+      display: flex;
+      flex-direction: column;
+      gap: 0.9rem;
+      min-inline-size: 0;
+    }
+
+    .participant-card.is-warn {
+      border-color: var(--status-warn-border);
+    }
+
+    .participant-card.is-fail {
+      border-color: var(--status-no-border);
+    }
+
+    .p-card-header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.5rem;
+      padding-block-end: 0.7rem;
+      border-bottom: 1px solid var(--border-subtle);
+    }
+
+    .p-name-group {
+      display: flex;
+      align-items: center;
+      gap: 0.45rem;
+      flex: 1 1 160px;
+      min-inline-size: 0;
+    }
+
+    .p-index-badge {
+      font-family: var(--font-mono);
+      font-size: 0.75rem;
+      font-weight: 700;
+      padding: 0.18rem 0.45rem;
+      border-radius: 5px;
+      background-color: var(--bg-card);
+      color: var(--text-secondary);
+      border: 1px solid var(--border-subtle);
+      flex-shrink: 0;
+    }
+
+    .p-name-input {
+      inline-size: 100%;
+      min-inline-size: 0;
+      background-color: var(--bg-input);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-sm);
+      padding: 0.3rem 0.55rem;
+      font: inherit;
+      font-size: 0.9rem;
+      font-weight: 700;
+      color: var(--text-primary);
+    }
+
+    .p-card-actions {
+      display: flex;
+      align-items: center;
+      gap: 0.35rem;
+      flex-shrink: 0;
+    }
+
+    .p-status-badge {
+      font-size: 0.72rem;
+      font-weight: 800;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      padding: 0.22rem 0.55rem;
+      border-radius: 999px;
+      background-color: var(--status-yes-bg);
+      color: var(--status-yes-text);
+      border: 1px solid var(--status-yes-border);
+      white-space: nowrap;
+    }
+
+    .p-status-badge.is-warn {
+      background-color: var(--status-warn-bg);
+      color: var(--status-warn-text);
+      border-color: var(--status-warn-border);
+    }
+
+    .p-status-badge.is-fail {
+      background-color: var(--status-no-bg);
+      color: var(--status-no-text);
+      border-color: var(--status-no-border);
+    }
+
+    .p-hw-grid {
+      display: grid;
+      grid-template-columns: 1.45fr 0.75fr;
+      gap: 0.6rem;
+    }
+
+    .p-hw-grid-full {
+      grid-column: 1 / -1;
+    }
+
+    @media (max-width: 460px) {
+      .p-hw-grid {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    .p-speed-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 0.75rem;
+    }
+
+    @media (max-width: 540px) {
+      .p-speed-grid {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    .p-broadcast-box {
+      background-color: var(--bg-card);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-md);
+      padding: 0.7rem 0.85rem;
+      display: flex;
+      flex-direction: column;
+      gap: 0.65rem;
+    }
+
+    /* Native Accordion (<details>) Styling */
+    details.p-accordion {
+      background-color: var(--bg-card);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-md);
+      padding: 0.55rem 0.8rem;
+    }
+
+    details.p-accordion summary {
+      list-style: none;
+      display: flex;
+      align-items: center;
+      gap: 0.5ch;
+      cursor: pointer;
+      font-size: 0.82rem;
+      font-weight: 600;
+      color: var(--text-secondary);
+      user-select: none;
+    }
+
+    details.p-accordion summary::-webkit-details-marker {
+      display: none;
+    }
+
+    details.p-accordion summary::before {
+      content: "";
+      inline-size: 1em;
+      block-size: 1em;
+      flex-shrink: 0;
+      background-color: currentColor;
+      mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6 9 12 15 18 9'/%3E%3C/svg%3E") no-repeat center / contain;
+      -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6 9 12 15 18 9'/%3E%3C/svg%3E") no-repeat center / contain;
+      rotate: -90deg;
+    }
+
+    details.p-accordion[open] > summary::before {
+      rotate: 0deg;
+    }
+
+    @media (prefers-reduced-motion: no-preference) {
+      details.p-accordion summary::before {
+        transition: rotate 0.2s ease;
+      }
+      details.p-accordion::details-content {
+        transition: block-size 0.25s ease, content-visibility 0.25s ease;
+        transition-behavior: allow-discrete;
+      }
+    }
+
+    details.p-accordion::details-content {
+      interpolate-size: allow-keywords;
+      overflow: clip;
+      contain: layout;
+    }
+
+    details.p-accordion:not([open])::details-content {
+      block-size: 0;
+    }
+
+    .override-body {
+      padding-block-start: 0.75rem;
+      margin-block-start: 0.55rem;
+      border-top: 1px solid var(--border-subtle);
+      display: flex;
+      flex-direction: column;
+      gap: 0.65rem;
+    }
+
+    .override-fields {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 0.55rem;
+    }
+
+    .override-fields[hidden] {
+      display: none;
+    }
+
+    .override-note {
+      font-size: 0.76rem;
+      padding: 0.45rem 0.6rem;
+      border-radius: var(--radius-sm);
+      background-color: var(--status-warn-bg);
+      border: 1px solid var(--status-warn-border);
+      color: var(--status-warn-text);
+    }
+
+    .override-note[hidden] {
+      display: none;
+    }
+
+    /* Per-Participant Metrics & Utilization Bars */
+    .p-metrics-panel {
+      background-color: var(--bg-input);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-md);
+      padding: 0.75rem 0.85rem;
+      display: flex;
+      flex-direction: column;
+      gap: 0.6rem;
+    }
+
+    .p-send-summary {
+      display: flex;
+      flex-direction: column;
+      gap: 0.25rem;
+      font-size: 0.78rem;
+      padding-block-end: 0.45rem;
+      border-bottom: 1px solid #2b2d34;
+    }
+
+    .p-send-top {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.4rem;
+    }
+
+    .p-send-summary strong {
+      font-family: var(--font-mono);
+      color: #6bd5ff;
+    }
+
+    .p-send-reason {
+      font-size: 0.74rem;
+      color: var(--text-secondary);
+      line-height: 1.35;
+    }
+
+    .util-row {
+      display: flex;
+      flex-direction: column;
+      gap: 0.25rem;
+    }
+
+    .util-header {
+      display: flex;
+      justify-content: space-between;
+      gap: 0.5rem;
+      font-size: 0.76rem;
+      font-weight: 600;
+      color: var(--text-secondary);
+    }
+
+    .util-header span:last-child {
+      font-family: var(--font-mono);
+      color: var(--text-primary);
+    }
+
+    .util-track {
+      inline-size: 100%;
+      block-size: 7px;
+      background-color: #111214;
+      border-radius: 999px;
+      overflow: clip;
+      border: 1px solid var(--border-subtle);
+    }
+
+    .util-fill {
+      block-size: 100%;
+      inline-size: 0%;
+      background-color: var(--status-yes-badge);
+      border-radius: 999px;
+      transition: inline-size 180ms ease, background-color 180ms ease;
+    }
+
+    .util-fill.is-warning {
+      background-color: #f0b232;
+    }
+
+    .util-fill.is-over {
+      background-color: var(--status-no-badge);
+    }
+
+    .p-issue-box {
+      font-size: 0.76rem;
+      padding: 0.48rem 0.65rem;
+      border-radius: var(--radius-sm);
+      background-color: var(--status-no-bg);
+      border: 1px solid var(--status-no-border);
+      color: var(--status-no-text);
+      line-height: 1.4;
+    }
+
+    .p-issue-box.is-warn {
+      background-color: var(--status-warn-bg);
+      border-color: var(--status-warn-border);
+      color: var(--status-warn-text);
+    }
+
+    .p-issue-box[hidden] {
+      display: none;
+    }
+
+    /* ==========================================================================
+       Responsive Comparison Matrix Table (Modern Web Guidance)
+       ========================================================================== */
+    .table-wrapper {
+      overflow: auto;
+      max-inline-size: 100%;
+      max-block-size: min(560px, 72dvb);
+      container-type: inline-size;
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-md);
+      background-color: var(--bg-input);
+      scrollbar-gutter: stable;
+    }
+
+    .matrix-table {
+      inline-size: 100%;
+      border-collapse: separate;
+      border-spacing: 0;
+      font-size: 0.82rem;
+      text-align: start;
+    }
+
+    .matrix-table caption {
+      text-align: start;
+      padding: 0.75rem 1rem;
+      font-size: 0.82rem;
+      color: var(--text-secondary);
+      background-color: var(--bg-surface);
+      border-bottom: 1px solid var(--border-subtle);
+    }
+
+    .matrix-table th,
+    .matrix-table td {
+      padding: 0.65rem 0.8rem;
+      border-bottom: 1px solid var(--border-subtle);
+      vertical-align: middle;
+      white-space: nowrap;
+    }
+
+    .matrix-table thead {
+      position: sticky;
+      inset-block-start: 0;
+      z-index: 2;
+    }
+
+    .matrix-table thead th {
+      background-color: var(--bg-card);
+      color: var(--text-secondary);
+      font-size: 0.74rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      border-bottom: 1px solid var(--border-strong);
+    }
+
+    .matrix-table thead th:first-child {
+      position: sticky;
+      inset-inline-start: 0;
+      z-index: 3;
+    }
+
+    .matrix-table tbody th {
+      position: sticky;
+      inset-inline-start: 0;
+      z-index: 1;
+      background-color: var(--bg-surface);
+      color: var(--text-primary);
+      font-weight: 700;
+      border-inline-end: 1px solid var(--border-subtle);
+      text-align: start;
+    }
+
+    .matrix-table tbody td {
+      background-color: var(--bg-input);
+      color: var(--text-primary);
+      font-family: var(--font-mono);
+      font-size: 0.78rem;
+    }
+
+    .matrix-table tbody td.is-text {
+      font-family: inherit;
+      white-space: normal;
+      min-inline-size: 180px;
+    }
+
+    .cell-ok {
+      color: var(--status-yes-text);
+      font-weight: 700;
+    }
+
+    .cell-warn {
+      color: var(--status-warn-text);
+      font-weight: 700;
+    }
+
+    .cell-fail {
+      color: var(--status-no-text);
+      font-weight: 700;
+    }
+
+    @container (width < 720px) {
+      .matrix-table,
+      .matrix-table thead,
+      .matrix-table tbody,
+      .matrix-table tr,
+      .matrix-table th,
+      .matrix-table td {
+        display: block;
+      }
+
+      .matrix-table thead {
+        display: none;
+      }
+
+      .matrix-table tbody tr {
+        margin: 0.75rem;
+        border: 1px solid var(--border-subtle);
+        border-radius: var(--radius-md);
+        overflow: clip;
+      }
+
+      .matrix-table tbody th {
+        position: sticky;
+        inset-block-start: 0;
+        z-index: 2;
+        border-inline-end: none;
+        border-bottom: 1px solid var(--border-subtle);
+        background-color: var(--bg-card);
+      }
+
+      .matrix-table tbody td {
+        display: flex;
+        justify-content: space-between;
+        gap: 0.75rem;
+        white-space: normal;
+        text-align: end;
+      }
+
+      .matrix-table tbody td::before {
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        font-weight: 600;
+        color: var(--text-secondary);
+        text-align: start;
+      }
+
+      .matrix-table {
+        --label-2: "GPU & Memory";
+        --label-3: "OBS Version";
+        --label-4: "Sending (Spout Put)";
+        --label-5: "Upload Used / Total";
+        --label-6: "Download Used / Total";
+        --label-7: "GPU & Memory Load";
+        --label-8: "Status & Notes";
+      }
+
+      .matrix-table td:nth-child(2)::before { content: var(--label-2); }
+      .matrix-table td:nth-child(3)::before { content: var(--label-3); }
+      .matrix-table td:nth-child(4)::before { content: var(--label-4); }
+      .matrix-table td:nth-child(5)::before { content: var(--label-5); }
+      .matrix-table td:nth-child(6)::before { content: var(--label-6); }
+      .matrix-table td:nth-child(7)::before { content: var(--label-7); }
+      .matrix-table td:nth-child(8)::before { content: var(--label-8); }
+    }
+
+    /* ==========================================================================
+       Architecture Reference Accordion & Modal Dialog
+       ========================================================================== */
+    .ref-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr));
+      gap: 0.85rem;
+      padding-block-start: 0.75rem;
+    }
+
+    .ref-card {
+      background-color: var(--bg-input);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-sm);
+      padding: 0.75rem 0.85rem;
+      font-size: 0.8rem;
+      color: var(--text-secondary);
+    }
+
+    .ref-card strong {
+      display: block;
+      color: var(--text-primary);
+      margin-block-end: 0.25rem;
+    }
+
+    dialog.modal-dialog {
+      margin: auto;
+      inline-size: min(92vw, 560px);
+      background-color: var(--bg-surface);
+      color: var(--text-primary);
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius-lg);
+      padding: 1.25rem 1.4rem;
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.65);
+    }
+
+    dialog.modal-dialog::backdrop {
+      background: rgba(0, 0, 0, 0.72);
+      backdrop-filter: blur(2px);
+    }
+
+    .dialog-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 1rem;
+      padding-block-end: 0.75rem;
+      margin-block-end: 0.9rem;
+      border-bottom: 1px solid var(--border-subtle);
+    }
+
+    .dialog-header h2 {
+      font-size: 1rem;
+      font-weight: 700;
+    }
+
+    .dialog-body {
+      display: flex;
+      flex-direction: column;
+      gap: 0.85rem;
+    }
+
+    .dialog-body textarea {
+      inline-size: 100%;
+      min-block-size: 115px;
+      font-family: var(--font-mono);
+      font-size: 0.78rem;
+      padding: 0.65rem;
+      background-color: var(--bg-input);
+      color: var(--text-primary);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-sm);
+      resize: vertical;
+    }
+
+    .dialog-actions {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: flex-end;
+      gap: 0.6rem;
+    }
+
+    .dialog-error {
+      font-size: 0.8rem;
+      color: var(--status-no-text);
+    }
+
+    .dialog-error[hidden] {
+      display: none;
+    }
+
+    /* ==========================================================================
+       Toast Notification
+       ========================================================================== */
+    .toast {
+      position: fixed;
+      inset-block-end: 1.5rem;
+      inset-inline-end: 1.5rem;
+      background-color: var(--status-yes-badge);
+      color: #ffffff;
+      padding: 0.7rem 1.15rem;
+      border-radius: var(--radius-md);
+      font-size: 0.86rem;
+      font-weight: 600;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+      opacity: 0;
+      transform: translateY(12px);
+      pointer-events: none;
+      transition: opacity 180ms ease, transform 180ms ease;
+      z-index: 100;
+    }
+
+    .toast.is-visible {
+      opacity: 1;
+      transform: translateY(0);
+    }
+  </style>
+</head>
+<body>
+  <div class="app-container">
+    <!-- ======================================================================
+         Header & Actions
+         ====================================================================== -->
+    <header class="app-header">
+      <div class="header-title-group">
+        <div class="header-icon" aria-hidden="true">
+          <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="2" y="3" width="20" height="14" rx="2" ry="2"></rect>
+            <line x1="8" y1="21" x2="16" y2="21"></line>
+            <line x1="12" y1="17" x2="12" y2="21"></line>
+            <path d="M7 9h2l1.5 3 2-6 1.5 3h3"></path>
+          </svg>
+        </div>
+        <div>
+          <h1>Spout Put Advanced Collaboration &amp; Hardware Planner</h1>
+          <p>Multi-Streamer Setup Planner: Matches everyone's internet speed, graphics card, and OBS version</p>
+        </div>
+      </div>
+
+      <div class="header-actions">
+        <button type="button" class="btn btn-secondary" id="resetDefaultsBtn">Reset Defaults</button>
+        <button type="button" class="btn btn-secondary" id="openShareModalBtn">Share / Import Code</button>
+        <button type="button" class="btn btn-primary" id="copyDiscordBtn">Copy Group Plan for Discord</button>
+      </div>
+    </header>
+
+    <!-- ======================================================================
+         Status Banner + Recommended Spout Put Encoding Mirror
+         ====================================================================== -->
+    <section class="status-banner" id="statusBanner" role="status" aria-live="polite">
+      <div class="status-left">
+        <div class="status-top-row">
+          <span class="status-pill" id="statusBadgeText">READY TO STREAM</span>
+          <h2 class="status-headline" id="statusHeadline">Checking Group Setup...</h2>
+        </div>
+        <p class="status-message" id="statusMessage"></p>
+        <ul class="bottleneck-list" id="bottleneckList"></ul>
+      </div>
+
+      <aside class="spoutput-panel" aria-label="Recommended Spout Put Encoding Settings">
+        <div class="spoutput-panel-header">
+          <span class="spoutput-panel-title">Recommended Spout Put Settings</span>
+          <span class="section-badge" id="meshTopologyBadge">4 Streamers (Receiving 3 Each)</span>
+        </div>
+        <div class="spoutput-chip-row" aria-label="Spout Put Quality Chips">
+          <span class="spoutput-app-chip" id="appChipFullscreen">Full-screen collab</span>
+          <span class="spoutput-app-chip" id="appChipAvatar">Avatar overlay</span>
+          <span class="spoutput-app-chip" id="appChipBalanced">Balanced</span>
+        </div>
+        <div class="spoutput-rows">
+          <span class="spoutput-key">Resolution</span>
+          <span class="spoutput-val" id="mirrorResolution">1920x1080 (1080p)</span>
+          <span class="spoutput-key">FPS</span>
+          <span class="spoutput-val" id="mirrorFps">60</span>
+          <span class="spoutput-key">Bitrate Preset</span>
+          <span class="spoutput-val" id="mirrorBitratePreset">High (12000 kbps)</span>
+          <span class="spoutput-key">Custom Bitrate</span>
+          <span class="spoutput-val is-muted" id="mirrorCustomBitrate">12000 kbps (inactive)</span>
+          <span class="spoutput-key">Encoder</span>
+          <span class="spoutput-val">Auto (Hardware, then Software)</span>
+          <span class="spoutput-key">Video Codec</span>
+          <span class="spoutput-val" id="mirrorCodec">AV1 (experimental, auto fallback)</span>
+        </div>
+      </aside>
+    </section>
+
+    <!-- ======================================================================
+         Section 1: Group Target Preset & Global Constraints
+         ====================================================================== -->
+    <section class="section-card" aria-labelledby="sec1-heading">
+      <div class="section-header">
+        <h2 class="section-title" id="sec1-heading">1. Choose Collaboration Style &amp; Group Rules</h2>
+        <span class="section-badge" id="participantCountBadge">4 Streamers in Collab</span>
+      </div>
+
+      <!-- Preset Selector Cards -->
+      <div class="preset-grid" role="group" aria-label="Target Collaboration Preset">
+        <button type="button" class="preset-option" data-preset="fullscreen" aria-pressed="true">
+          <div class="preset-option-top">
+            <span>Full-screen collab</span>
+            <span class="preset-pill">1080p60</span>
+          </div>
+          <div class="preset-spec">1080p (1920&times;1080) &middot; 12,000 kbps (High)</div>
+          <div class="preset-desc">Best for full-screen gameplay or large side-by-side views. Uses the most internet upload and graphics card power.</div>
+        </button>
+
+        <button type="button" class="preset-option" data-preset="balanced" aria-pressed="false">
+          <div class="preset-option-top">
+            <span>Balanced</span>
+            <span class="preset-pill">1080p30</span>
+          </div>
+          <div class="preset-spec">1080p (1920&times;1080) &middot; 6,000 kbps (Medium)</div>
+          <div class="preset-desc">Sharp 1080p image with cleaner edges and half the graphics card load of 60 fps.</div>
+        </button>
+
+        <button type="button" class="preset-option" data-preset="avatar60" aria-pressed="false">
+          <div class="preset-option-top">
+            <span>Avatar overlay (Smooth)</span>
+            <span class="preset-pill">720p60</span>
+          </div>
+          <div class="preset-spec">720p (1280&times;720) &middot; 4,000 kbps (Standard)</div>
+          <div class="preset-desc">Smooth 60 fps motion for medium-sized VTuber or webcam avatars on screen.</div>
+        </button>
+
+        <button type="button" class="preset-option" data-preset="avatar" aria-pressed="false">
+          <div class="preset-option-top">
+            <span>Avatar overlay</span>
+            <span class="preset-pill">720p30</span>
+          </div>
+          <div class="preset-spec">720p (1280&times;720) &middot; 2,500 kbps (Economy)</div>
+          <div class="preset-desc">Best when partner avatars are smaller on screen. Uses the least internet and graphics card power.</div>
+        </button>
+
+        <button type="button" class="preset-option" data-preset="custom" aria-pressed="false">
+          <div class="preset-option-top">
+            <span>Custom Target</span>
+            <span class="preset-pill">Manual</span>
+          </div>
+          <div class="preset-spec">Custom Resolution / FPS / Codec / Bitrate</div>
+          <div class="preset-desc">Manually pick a specific resolution, frame rate, video format, and bitrate for the group.</div>
+        </button>
+      </div>
+
+      <!-- Custom Target Controls (Visible when Custom Target is active) -->
+      <div class="custom-target-panel" id="customTargetPanel" hidden>
+        <div class="field">
+          <label for="customResSelect">Resolution</label>
+          <select id="customResSelect">
+            <option value="1080p">1080p (1920x1080)</option>
+            <option value="720p">720p (1280x720)</option>
+          </select>
+        </div>
+
+        <div class="field">
+          <label for="customFpsSelect">Frame Rate (FPS)</label>
+          <select id="customFpsSelect">
+            <option value="60">60 fps</option>
+            <option value="30">30 fps</option>
+          </select>
+        </div>
+
+        <div class="field">
+          <label for="customCodecSelect">Video Codec</label>
+          <select id="customCodecSelect">
+            <option value="auto">Auto (Best Group Compatible)</option>
+            <option value="AV1">AV1 (experimental, auto fallback)</option>
+            <option value="HEVC">HEVC (experimental; needs H.265 viewer)</option>
+            <option value="H264">H.264 (compatibility)</option>
+          </select>
+        </div>
+
+        <div class="control-item">
+          <div class="control-top">
+            <label class="control-label" for="customBitrateNum">Target Bitrate</label>
+            <div class="numeric-input-wrap">
+              <input type="number" id="customBitrateNum" min="2500" max="20000" step="500" value="6000" />
+              <span class="numeric-unit">kbps</span>
+            </div>
+          </div>
+          <input type="range" id="customBitrateRange" min="2500" max="20000" step="500" value="6000" aria-label="Custom Target Bitrate Slider" />
+        </div>
+
+        <div class="field" hidden style="display: none;">
+          <label class="checkbox-inline" for="customAutoScaleCheck">
+            <input type="checkbox" id="customAutoScaleCheck" />
+            <span>Auto-scale bitrate 1.5&times;</span>
+          </label>
+        </div>
+      </div>
+
+      <!-- Global Policy Controls -->
+      <div class="global-controls-grid">
+        <div class="global-box">
+          <div class="toggle-row">
+            <div class="toggle-info">
+              <span class="toggle-info-title">Match Group to Weakest Setup (Recommended)</span>
+              <span class="toggle-info-sub">Automatically lowers everyone's settings if one person has slower internet, an older graphics card, or an older OBS version.</span>
+            </div>
+            <label class="switch-wrapper" for="enforceLcdToggle">
+              <span class="switch-state-label is-on" id="enforceLcdText">ON</span>
+              <span class="pill-switch">
+                <input type="checkbox" id="enforceLcdToggle" checked />
+                <span class="pill-slider"></span>
+              </span>
+            </label>
+          </div>
+        </div>
+
+        <div class="global-box">
+          <div class="toggle-row">
+            <div class="toggle-info">
+              <span class="toggle-info-title">Best Possible Per-Streamer Config</span>
+              <span class="toggle-info-sub">Tunes each streamer's send format (AV1 for best quality, HEVC for efficiency, H.264 for compatibility) and bitrate to the best their own GPU and upload can send.</span>
+            </div>
+            <label class="switch-wrapper" for="optimizePerSenderToggle">
+              <span class="switch-state-label is-on" id="optimizePerSenderText">ON</span>
+              <span class="pill-switch">
+                <input type="checkbox" id="optimizePerSenderToggle" checked />
+                <span class="pill-slider"></span>
+              </span>
+            </label>
+          </div>
+        </div>
+
+        <div class="global-box">
+          <div class="toggle-row">
+            <div class="toggle-info">
+              <span class="toggle-info-title">Limit Individual Overrides to Group</span>
+              <span class="toggle-info-sub">Stops a streamer's custom override from using a video format or bitrate that a partner's OBS or download speed can't handle.</span>
+            </div>
+            <label class="switch-wrapper" for="capOverridesToggle">
+              <span class="switch-state-label is-on" id="capOverridesText">ON</span>
+              <span class="pill-switch">
+                <input type="checkbox" id="capOverridesToggle" checked />
+                <span class="pill-slider"></span>
+              </span>
+            </label>
+          </div>
+        </div>
+
+        <div class="global-box">
+          <div class="control-item">
+            <div class="control-top">
+              <label class="control-label" for="headroomNum">
+                Internet Safety Buffer
+                <span class="control-sublabel">Extra breathing room kept free for games, Discord, and normal internet spikes</span>
+              </label>
+              <div class="numeric-input-wrap">
+                <input type="number" id="headroomNum" min="0" max="50" step="5" value="25" />
+                <span class="numeric-unit">%</span>
+              </div>
+            </div>
+            <input type="range" id="headroomRange" min="0" max="50" step="5" value="25" aria-label="Internet Safety Buffer Percentage Slider" />
+          </div>
+        </div>
+      </div>
+
+      <!-- Lobby Actions -->
+      <div class="lobby-toolbar">
+        <div class="lobby-actions">
+          <button type="button" class="btn btn-primary btn-sm" id="addParticipantBtn">+ Add Streamer</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="applyHostToAllBtn">Copy Streamer 1 Setup to Everyone</button>
+        </div>
+        <span class="section-badge" id="lobbyCapacityHint">Supports 2 to 12 streamers in a collab</span>
+      </div>
+    </section>
+
+    <!-- ======================================================================
+         Section 2: Participant Cards Grid
+         ====================================================================== -->
+    <section aria-labelledby="sec2-heading">
+      <div class="section-header" style="border-bottom: none; margin-block-end: 0.65rem; padding-block-end: 0;">
+        <h2 class="section-title" id="sec2-heading">2. Streamer Hardware, OBS &amp; Internet Speeds</h2>
+        <span class="section-badge">Each streamer sends to all partners and receives from all partners</span>
+      </div>
+      <div class="participants-grid" id="participantsGrid"></div>
+    </section>
+
+    <!-- ======================================================================
+         Section 3: Full-Mesh Overview Matrix Table
+         ====================================================================== -->
+    <section class="section-card" aria-labelledby="sec3-heading">
+      <div class="section-header">
+        <h2 class="section-title" id="sec3-heading">3. Quick Overview Table</h2>
+        <span class="section-badge">Scroll sideways if needed on smaller screens</span>
+      </div>
+
+      <div tabindex="0" role="region" aria-labelledby="matrix-table-caption" class="table-wrapper">
+        <table class="matrix-table">
+          <caption id="matrix-table-caption">
+            Summary of everyone's outgoing Spout Put settings, internet usage, graphics card load, and status.
+          </caption>
+          <thead>
+            <tr>
+              <th>Streamer</th>
+              <th>GPU &amp; Memory</th>
+              <th>OBS Version</th>
+              <th>Sending (Spout Put)</th>
+              <th>Upload Used / Total</th>
+              <th>Download Used / Total</th>
+              <th>GPU &amp; Memory Load</th>
+              <th>Status &amp; Notes</th>
+            </tr>
+          </thead>
+          <tbody id="matrixTableBody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- ======================================================================
+         Section 4: Helpful Tips
+         ====================================================================== -->
+    <details class="p-accordion">
+      <summary>Helpful Tips: How OBS Version, Graphics Cards &amp; Internet Affect Your Collab</summary>
+      <div class="ref-grid">
+        <div class="ref-card">
+          <strong>Why OBS 33+ Matters</strong>
+          OBS Studio 33 updated its built-in Browser Source so it can play HEVC (H.265) video streams. If anyone in the collab is still on OBS 32 or older, everyone has to switch to AV1 (newer graphics cards only) or H.264.
+        </div>
+        <div class="ref-card">
+          <strong>Graphics Card Formats (AV1, HEVC, H.264)</strong>
+          RTX 40/50 and Radeon RX 7000/9000 support all three formats. RTX 30 and RX 6600&ndash;6950 XT can receive AV1, but can only send HEVC or H.264. Older cards (RTX 20, GTX 10/16, RX 5000) don't support AV1 at all, and entry-level RX 6400 / 6500 XT cards lack both AV1 playback and any hardware encoder (falling back to CPU encoding to send). Higher-tier cards with dual media engines (RTX 5080/5090, RX 6800&ndash;6950 XT, RX 7700&ndash;7900, RX 9070) support higher multi-stream playback capacity, and HEVC increases concurrent stream limits over H.264 on most GPUs.
+        </div>
+        <div class="ref-card">
+          <strong>6&ndash;8 GB GPU Memory (VRAM) in Big Collabs</strong>
+          Each partner Browser Source you add to OBS uses roughly 200&ndash;300 MB of graphics card memory on top of your game or VTuber software. Cards with 6&ndash;8 GB memory comfortably hold about 9 incoming 1080p partner feeds, or about 16 feeds if everyone drops to 720p.
+        </div>
+        <div class="ref-card">
+          <strong>When to Pick 30 fps vs. 60 fps</strong>
+          1080p 60 fps is ideal for full-screen gameplay when everyone has fast upload internet and newer graphics cards. Switching to 30 fps cuts graphics card load in half and keeps edges cleaner when internet upload is limited to 4,000&ndash;6,000 kbps.
+        </div>
+      </div>
+    </details>
+  </div>
+
+  <!-- Share / Import Config Modal -->
+  <dialog class="modal-dialog" id="shareModal" aria-labelledby="shareModalTitle">
+    <div class="dialog-header">
+      <h2 id="shareModalTitle">Share or Import Collaboration Lobby Config</h2>
+      <button type="button" class="btn btn-secondary btn-sm" id="closeShareModalBtn">Close</button>
+    </div>
+    <div class="dialog-body">
+      <p style="font-size: 0.84rem; color: var(--text-secondary);">
+        Copy this compact lobby code to share your team's hardware and bandwidth setup in Discord, or paste a teammate's code below to load their lobby.
+      </p>
+      <div class="field">
+        <label for="shareCodeInput">Lobby Config Code</label>
+        <textarea id="shareCodeInput" spellcheck="false" autocomplete="off"></textarea>
+      </div>
+      <p class="dialog-error" id="shareModalError" hidden></p>
+      <div class="dialog-actions">
+        <button type="button" class="btn btn-secondary" id="copyShareCodeBtn">Copy Code</button>
+        <button type="button" class="btn btn-primary" id="importShareCodeBtn">Load Code</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Toast Notification -->
+  <div class="toast" id="copyToast" role="alert" aria-live="assertive">
+    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+      <polyline points="20 6 9 17 4 12"></polyline>
+    </svg>
+    <span id="copyToastText">Copied!</span>
+  </div>
+
+  <script>
+    (function () {
+      "use strict";
+
+      /* ======================================================================
+         1. Hardware, OBS & Spout Put Preset Definitions
+         ====================================================================== */
+      const GPU_TIERS = {
+        nv_rtx50_dual: {
+          id: "nv_rtx50_dual",
+          vendor: "NVIDIA",
+          label: "RTX 5080 / 5090",
+          shortLabel: "RTX 5080/5090",
+          encode: ["AV1", "HEVC", "H264"],
+          decode: ["AV1", "HEVC", "H264"],
+          limits: {
+            "1080p_30": { AV1: [26, 36], HEVC: [30, 62], H264: [30, 72] },
+            "1080p_60": { AV1: [15, 18], HEVC: [17, 31], H264: [17, 36] },
+            "720p_30":  { AV1: [40, 82], HEVC: [42, 140], H264: [42, 162] },
+            "720p_60":  { AV1: [26, 41], HEVC: [26, 70], H264: [26, 81] }
+          },
+          note: "High-capacity multi-stream hardware"
+        },
+        nv_rtx50: {
+          id: "nv_rtx50",
+          vendor: "NVIDIA",
+          label: "RTX 5060 – 5070 Ti",
+          shortLabel: "RTX 5060–5070 Ti",
+          encode: ["AV1", "HEVC", "H264"],
+          decode: ["AV1", "HEVC", "H264"],
+          limits: {
+            "1080p_30": { AV1: [16, 18], HEVC: [24, 31], H264: [26, 36] },
+            "1080p_60": { AV1: [8, 9],   HEVC: [13, 15], H264: [15, 18] },
+            "720p_30":  { AV1: [34, 41], HEVC: [40, 70], H264: [40, 81] },
+            "720p_60":  { AV1: [17, 20], HEVC: [23, 35], H264: [24, 40] }
+          },
+          note: "Full AV1, HEVC, and fast H.264 playback"
+        },
+        nv_rtx40: {
+          id: "nv_rtx40",
+          vendor: "NVIDIA",
+          label: "RTX 40-Series (4060 – 4090)",
+          shortLabel: "RTX 40-Series",
+          encode: ["AV1", "HEVC", "H264"],
+          decode: ["AV1", "HEVC", "H264"],
+          limits: {
+            "1080p_30": { AV1: [15, 16], HEVC: [22, 27], H264: [14, 15] },
+            "1080p_60": { AV1: [7, 8],   HEVC: [12, 13], H264: [6, 7] },
+            "720p_30":  { AV1: [32, 38], HEVC: [38, 61], H264: [30, 33] },
+            "720p_60":  { AV1: [16, 19], HEVC: [22, 30], H264: [15, 16] }
+          },
+          note: "Supports AV1, HEVC (best for many streams), and H.264"
+        },
+        nv_rtx30: {
+          id: "nv_rtx30",
+          vendor: "NVIDIA",
+          label: "RTX 30-Series (3050 – 3090)",
+          shortLabel: "RTX 30-Series",
+          encode: ["HEVC", "H264"],
+          decode: ["AV1", "HEVC", "H264"],
+          limits: {
+            "1080p_30": { AV1: [12, 13], HEVC: [18, 20], H264: [10, 11] },
+            "1080p_60": { AV1: [5, 6],   HEVC: [9, 10],  H264: [5, 5] },
+            "720p_30":  { AV1: [26, 29], HEVC: [36, 45], H264: [23, 26] },
+            "720p_60":  { AV1: [13, 14], HEVC: [19, 22], H264: [12, 13] }
+          },
+          note: "Receives AV1, sends HEVC or H.264"
+        },
+        nv_rtx20_gtx16: {
+          id: "nv_rtx20_gtx16",
+          vendor: "NVIDIA",
+          label: "RTX 20 / GTX 16-Series",
+          shortLabel: "RTX 20 / GTX 16",
+          encode: ["HEVC", "H264"],
+          decode: ["HEVC", "H264"],
+          limits: {
+            "1080p_30": { AV1: [0, 0], HEVC: [17, 21], H264: [11, 12] },
+            "1080p_60": { AV1: [0, 0], HEVC: [9, 10],  H264: [5, 6] },
+            "720p_30":  { AV1: [0, 0], HEVC: [34, 49], H264: [24, 28] },
+            "720p_60":  { AV1: [0, 0], HEVC: [18, 24], H264: [12, 14] }
+          },
+          note: "No AV1 support; HEVC handles more streams than H.264"
+        },
+        nv_gtx10: {
+          id: "nv_gtx10",
+          vendor: "NVIDIA",
+          label: "GTX 10-Series (1060 – 1080 Ti)",
+          shortLabel: "GTX 10-Series",
+          encode: ["HEVC", "H264"],
+          decode: ["HEVC", "H264"],
+          limits: {
+            "1080p_30": { AV1: [0, 0], HEVC: [12, 13], H264: [10, 11] },
+            "1080p_60": { AV1: [0, 0], HEVC: [5, 6],   H264: [5, 5] },
+            "720p_30":  { AV1: [0, 0], HEVC: [26, 30], H264: [22, 26] },
+            "720p_60":  { AV1: [0, 0], HEVC: [13, 15], H264: [11, 13] }
+          },
+          note: "Older video chip; no AV1 support"
+        },
+        amd_rx9070_7900: {
+          id: "amd_rx9070_7900",
+          vendor: "AMD",
+          label: "Radeon RX 9070 / RX 7700 – 7900",
+          shortLabel: "RX 9070 / 7700–7900",
+          encode: ["AV1", "HEVC", "H264"],
+          decode: ["AV1", "HEVC", "H264"],
+          limits: {
+            "1080p_30": { AV1: [24, 28], HEVC: [32, 40], H264: [24, 28] },
+            "1080p_60": { AV1: [12, 14], HEVC: [16, 20], H264: [12, 14] },
+            "720p_30":  { AV1: [40, 64], HEVC: [48, 84], H264: [40, 56] },
+            "720p_60":  { AV1: [24, 32], HEVC: [30, 42], H264: [24, 28] }
+          },
+          note: "Dual media engines (VCN 4/5); supports AV1, HEVC, and H.264"
+        },
+        amd_rx9060_7600: {
+          id: "amd_rx9060_7600",
+          vendor: "AMD",
+          label: "Radeon RX 9060 / RX 7600 Series",
+          shortLabel: "RX 9060 / 7600",
+          encode: ["AV1", "HEVC", "H264"],
+          decode: ["AV1", "HEVC", "H264"],
+          limits: {
+            "1080p_30": { AV1: [14, 16], HEVC: [20, 24], H264: [14, 16] },
+            "1080p_60": { AV1: [7, 8],   HEVC: [10, 12], H264: [7, 8] },
+            "720p_30":  { AV1: [30, 36], HEVC: [34, 48], H264: [28, 32] },
+            "720p_60":  { AV1: [15, 18], HEVC: [18, 24], H264: [14, 16] }
+          },
+          note: "Single media engine (VCN 4/5); supports AV1, HEVC, and H.264"
+        },
+        amd_rx6800_6950: {
+          id: "amd_rx6800_6950",
+          vendor: "AMD",
+          label: "Radeon RX 6800 – 6950 XT",
+          shortLabel: "RX 6800–6950",
+          encode: ["HEVC", "H264"],
+          decode: ["AV1", "HEVC", "H264"],
+          limits: {
+            "1080p_30": { AV1: [16, 20], HEVC: [26, 30], H264: [18, 22] },
+            "1080p_60": { AV1: [8, 10],  HEVC: [13, 15], H264: [9, 11] },
+            "720p_30":  { AV1: [34, 44], HEVC: [42, 60], H264: [34, 42] },
+            "720p_60":  { AV1: [17, 22], HEVC: [24, 32], H264: [18, 22] }
+          },
+          note: "Dual VCN 3.0 engines; receives AV1, sends HEVC or H.264"
+        },
+        amd_rx6000: {
+          id: "amd_rx6000",
+          vendor: "AMD",
+          label: "Radeon RX 6600 – 6750 XT",
+          shortLabel: "RX 6600–6750",
+          encode: ["HEVC", "H264"],
+          decode: ["AV1", "HEVC", "H264"],
+          limits: {
+            "1080p_30": { AV1: [10, 12], HEVC: [16, 18], H264: [11, 13] },
+            "1080p_60": { AV1: [5, 6],   HEVC: [8, 9],   H264: [5, 6] },
+            "720p_30":  { AV1: [22, 26], HEVC: [30, 38], H264: [22, 26] },
+            "720p_60":  { AV1: [11, 13], HEVC: [16, 19], H264: [11, 13] }
+          },
+          note: "Single VCN 3.0 engine; receives AV1, sends HEVC or H.264"
+        },
+        amd_rx6400_6500: {
+          id: "amd_rx6400_6500",
+          vendor: "AMD",
+          label: "Radeon RX 6400 / 6500 XT",
+          shortLabel: "RX 6400/6500",
+          encode: [],
+          decode: ["HEVC", "H264"],
+          limits: {
+            "1080p_30": { AV1: [0, 0], HEVC: [14, 16], H264: [10, 12] },
+            "1080p_60": { AV1: [0, 0], HEVC: [7, 8],   H264: [5, 6] },
+            "720p_30":  { AV1: [0, 0], HEVC: [28, 34], H264: [20, 24] },
+            "720p_60":  { AV1: [0, 0], HEVC: [14, 17], H264: [10, 12] }
+          },
+          note: "No hardware video encoder (CPU fallback) & no AV1 playback"
+        },
+        amd_rx5000: {
+          id: "amd_rx5000",
+          vendor: "AMD",
+          label: "Radeon RX 5000 Series",
+          shortLabel: "RX 5000",
+          encode: ["HEVC", "H264"],
+          decode: ["HEVC", "H264"],
+          limits: {
+            "1080p_30": { AV1: [0, 0], HEVC: [12, 14], H264: [10, 11] },
+            "1080p_60": { AV1: [0, 0], HEVC: [6, 7],   H264: [5, 5] },
+            "720p_30":  { AV1: [0, 0], HEVC: [24, 30], H264: [20, 24] },
+            "720p_60":  { AV1: [0, 0], HEVC: [12, 15], H264: [10, 12] }
+          },
+          note: "Older VCN 2.0 video chip; no AV1 support"
+        }
+      };
+
+      const LEGACY_GPU_ALIASES = {
+        amd_rx7000_9000: "amd_rx9060_7600"
+      };
+
+      function resolveGpuId(gpuId) {
+        const mapped = LEGACY_GPU_ALIASES[gpuId] || gpuId;
+        return GPU_TIERS[mapped] ? mapped : "nv_rtx40";
+      }
+
+      const OBS_VERSIONS = {
+        obs33: {
+          id: "obs33",
+          label: "OBS 33 or newer (Supports all formats)",
+          shortLabel: "OBS 33+",
+          supportedCodecs: ["AV1", "HEVC", "H264"]
+        },
+        obs31_32: {
+          id: "obs31_32",
+          label: "OBS 31 – 32 (No HEVC in Browser Source)",
+          shortLabel: "OBS 31–32",
+          supportedCodecs: ["AV1", "H264"]
+        },
+        obs30: {
+          id: "obs30",
+          label: "OBS 30 or older (H.264 Only)",
+          shortLabel: "OBS ≤30",
+          supportedCodecs: ["H264"]
+        }
+      };
+
+      const PRESET_TIERS = {
+        fullscreen: {
+          id: "fullscreen",
+          appChip: "Full-screen collab",
+          label: "Full-screen collab",
+          res: "1080p",
+          baseResLabel: "1920x1080",
+          fps: 60,
+          targetKbps: 12000,
+          minFloorKbps: 6000
+        },
+        balanced: {
+          id: "balanced",
+          appChip: "Balanced",
+          label: "Balanced",
+          res: "1080p",
+          baseResLabel: "1920x1080",
+          fps: 30,
+          targetKbps: 6000,
+          minFloorKbps: 4000
+        },
+        avatar60: {
+          id: "avatar60",
+          appChip: "Avatar overlay",
+          label: "Avatar overlay (Smooth)",
+          res: "720p",
+          baseResLabel: "1280x720",
+          fps: 60,
+          targetKbps: 4000,
+          minFloorKbps: 3500
+        },
+        avatar: {
+          id: "avatar",
+          appChip: "Avatar overlay",
+          label: "Avatar overlay",
+          res: "720p",
+          baseResLabel: "1280x720",
+          fps: 30,
+          targetKbps: 2500,
+          minFloorKbps: 2000
+        }
+      };
+
+      const TIER_LADDER = ["fullscreen", "balanced", "avatar60", "avatar"];
+
+      const BITRATE_PRESETS_MAP = {
+        20000: "Ultra (20000 kbps)",
+        12000: "High (12000 kbps)",
+        6000:  "Medium (6000 kbps)",
+        4000:  "Standard (4000 kbps)",
+        3000:  "Low (3000 kbps)",
+        2500:  "Economy (2500 kbps)"
+      };
+
+      const CODEC_LABELS = {
+        AV1:  "AV1 (experimental, auto fallback)",
+        HEVC: "HEVC (experimental; needs an H.265 viewer)",
+        H264: "H.264 (compatibility)"
+      };
+
+      const CODEC_ROLE_DESC = {
+        AV1:  "Best quality & lowest encoder load",
+        HEVC: "High quality & bandwidth efficient",
+        H264: "Maximum compatibility"
+      };
+
+      const MAX_PARTICIPANTS = 12;
+      const MIN_PARTICIPANTS = 2;
+
+      /* ======================================================================
+         2. Application State & Defaults
+         ====================================================================== */
+      let nextParticipantUid = 1;
+
+      function createParticipant(overrides = {}) {
+        const uid = nextParticipantUid++;
+        return Object.assign(
+          {
+            uid,
+            name: `Streamer ${uid}`,
+            gpu: "nv_rtx40",
+            vram: "12gb+",
+            obs: "obs33",
+            uploadMbps: 40,
+            downloadMbps: 150,
+            twitchKbps: 6000,
+            multistreamEnabled: false,
+            multistreamKbps: 6000,
+            overrideEnabled: false,
+            overrideRes: "1080p",
+            overrideFps: 30,
+            overrideCodec: "auto",
+            overrideBitrateKbps: 6000,
+            overrideAutoScale15x: false
+          },
+          overrides,
+          { uid }
+        );
+      }
+
+      function createDefaultState() {
+        nextParticipantUid = 1;
+        return {
+          targetPreset: "fullscreen",
+          customRes: "1080p",
+          customFps: 60,
+          customCodec: "auto",
+          customBitrateKbps: 6000,
+          customAutoScale15x: false,
+          enforceLcd: true,
+          optimizePerSender: true,
+          capOverrides: true,
+          headroomPct: 25,
+          participants: [
+            createParticipant({ name: "Streamer 1 (Host)", gpu: "nv_rtx40", vram: "12gb+", obs: "obs33", uploadMbps: 45, downloadMbps: 200, twitchKbps: 6000 }),
+            createParticipant({ name: "Streamer 2", gpu: "nv_rtx30", vram: "8gb", obs: "obs33", uploadMbps: 40, downloadMbps: 150, twitchKbps: 6000 }),
+            createParticipant({ name: "Streamer 3", gpu: "amd_rx9060_7600", vram: "12gb+", obs: "obs33", uploadMbps: 50, downloadMbps: 200, twitchKbps: 6000 }),
+            createParticipant({ name: "Streamer 4", gpu: "nv_rtx20_gtx16", vram: "8gb", obs: "obs31_32", uploadMbps: 25, downloadMbps: 100, twitchKbps: 6000 })
+          ]
+        };
+      }
+
+      let state = createDefaultState();
+      let latestReportText = "";
+      let toastTimeout = null;
+
+      /* ======================================================================
+         3. Pure Formatting & Helper Functions
+         ====================================================================== */
+      function clamp(val, min, max) {
+        if (Number.isNaN(val)) return min;
+        return Math.min(Math.max(val, min), max);
+      }
+
+      function formatMbps(val) {
+        return `${val.toFixed(2)} Mbps`;
+      }
+
+      function formatSignedMbps(val) {
+        const sign = val >= 0 ? "+" : "-";
+        return `${sign}${Math.abs(val).toFixed(2)} Mbps`;
+      }
+
+      function matchBitratePresetLabel(kbps) {
+        return BITRATE_PRESETS_MAP[kbps] || `Custom (${kbps.toLocaleString()} kbps)`;
+      }
+
+      function getResMeta(res) {
+        return res === "1080p"
+          ? { res: "1080p", base: "1920x1080" }
+          : { res: "720p", base: "1280x720" };
+      }
+
+      function getGpuLimitPair(gpuId, res, fps, codec) {
+        const gpu = GPU_TIERS[resolveGpuId(gpuId)];
+        const key = `${res}_${fps}`;
+        const row = gpu.limits[key];
+        if (!row || !row[codec]) return [0, 0];
+        return row[codec];
+      }
+
+      function getVramStreamLimit(vramTier, res) {
+        if (vramTier === "8gb") {
+          return res === "1080p" ? 9 : 16;
+        }
+        return res === "1080p" ? 24 : 40;
+      }
+
+      function effectiveBitrate(kbps, autoScale15x) {
+        return autoScale15x ? Math.round(kbps * 1.5) : kbps;
+      }
+
+      function escapeHtml(str) {
+        return String(str)
+          .replace(/&/g, "&amp;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;")
+          .replace(/"/g, "&quot;")
+          .replace(/'/g, "&#39;");
+      }
+
+      /* ======================================================================
+         4. Core Full-Mesh & Lowest Common Denominator (LCD) Solver
+         ====================================================================== */
+      function evaluateGroupCodecEligibility(participants) {
+        const obsBlockingHevc = [];
+        const obsBlockingAv1 = [];
+        const gpuBlockingHevcEncode = [];
+        const gpuBlockingAv1Encode = [];
+        const gpuBlockingAv1Decode = [];
+
+        participants.forEach((p) => {
+          const obs = OBS_VERSIONS[p.obs];
+          const gpu = GPU_TIERS[resolveGpuId(p.gpu)];
+          if (!obs.supportedCodecs.includes("HEVC")) {
+            obsBlockingHevc.push(`${p.name} (${obs.shortLabel})`);
+          }
+          if (!obs.supportedCodecs.includes("AV1")) {
+            obsBlockingAv1.push(`${p.name} (${obs.shortLabel})`);
+          }
+          if (!gpu.encode.includes("HEVC")) {
+            gpuBlockingHevcEncode.push(`${p.name} (${gpu.shortLabel})`);
+          }
+          if (!gpu.encode.includes("AV1")) {
+            gpuBlockingAv1Encode.push(`${p.name} (${gpu.shortLabel})`);
+          }
+          if (!gpu.decode.includes("AV1")) {
+            gpuBlockingAv1Decode.push(`${p.name} (${gpu.shortLabel})`);
+          }
+        });
+
+        const av1GroupValid =
+          obsBlockingAv1.length === 0 &&
+          gpuBlockingAv1Encode.length === 0 &&
+          gpuBlockingAv1Decode.length === 0;
+        const hevcGroupValid =
+          obsBlockingHevc.length === 0 &&
+          gpuBlockingHevcEncode.length === 0;
+        const h264GroupValid = true;
+
+        return {
+          av1GroupValid,
+          hevcGroupValid,
+          h264GroupValid,
+          obsBlockingHevc,
+          obsBlockingAv1,
+          gpuBlockingHevcEncode,
+          gpuBlockingAv1Encode,
+          gpuBlockingAv1Decode
+        };
+      }
+
+      function canGroupDecodeAtTier(participants, res, fps, codec) {
+        const peerCount = participants.length - 1;
+        const failed = [];
+        for (const p of participants) {
+          const obs = OBS_VERSIONS[p.obs];
+          const [obsLimit] = getGpuLimitPair(p.gpu, res, fps, codec);
+          const vramLimit = getVramStreamLimit(p.vram, res);
+
+          if (!obs.supportedCodecs.includes(codec)) {
+            failed.push(`${p.name} (${obs.shortLabel})`);
+          } else if (obsLimit <= 0) {
+            failed.push(`${p.name} (GPU can't play ${codec})`);
+          } else if (peerCount > obsLimit) {
+            failed.push(`${p.name} (${peerCount}/${obsLimit} ${codec} stream limit)`);
+          } else if (peerCount > vramLimit) {
+            failed.push(`${p.name} (${peerCount}/${vramLimit} 6–8 GB GPU memory cap)`);
+          }
+        }
+        return { ok: failed.length === 0, failed };
+      }
+
+      function canReceiversAcceptStream(senderIdx, participants, res, fps, codec) {
+        const peerCount = participants.length - 1;
+        const failed = [];
+        participants.forEach((r, idx) => {
+          if (idx === senderIdx) return;
+          const obs = OBS_VERSIONS[r.obs];
+          const [obsLimit] = getGpuLimitPair(r.gpu, res, fps, codec);
+          const vramLimit = getVramStreamLimit(r.vram, res);
+
+          if (!obs.supportedCodecs.includes(codec)) {
+            failed.push(`${r.name} (${obs.shortLabel})`);
+          } else if (obsLimit <= 0) {
+            failed.push(`${r.name} (GPU can't play ${codec})`);
+          } else if (peerCount > obsLimit) {
+            failed.push(`${r.name} (${peerCount}/${obsLimit} ${codec} stream limit)`);
+          } else if (peerCount > vramLimit) {
+            failed.push(`${r.name} (${peerCount}/${vramLimit} 6–8 GB GPU memory cap)`);
+          }
+        });
+        return { ok: failed.length === 0, failed };
+      }
+
+      function chooseBestSenderCodec(senderIdx, participants, res, fps, eligibility, preferredCodec = "auto") {
+        if (preferredCodec !== "auto") {
+          return { codec: preferredCodec, reason: "Chosen in Custom Target." };
+        }
+
+        const sender = participants[senderIdx];
+        const senderGpu = GPU_TIERS[resolveGpuId(sender.gpu)];
+
+        if (senderGpu.encode.length === 0) {
+          return {
+            codec: "H264",
+            reason: `H.264 (CPU): ${senderGpu.shortLabel} has no hardware video encoder — Spout Put & OBS fall back to CPU encoding.`
+          };
+        }
+
+        if (senderGpu.encode.includes("AV1") && canReceiversAcceptStream(senderIdx, participants, res, fps, "AV1").ok) {
+          return {
+            codec: "AV1",
+            reason: "AV1: Best quality & lowest GPU load (all partners can receive AV1)."
+          };
+        }
+
+        if (senderGpu.encode.includes("HEVC") && canReceiversAcceptStream(senderIdx, participants, res, fps, "HEVC").ok) {
+          if (!senderGpu.encode.includes("AV1") && senderGpu.decode.includes("AV1")) {
+            return {
+              codec: "HEVC",
+              reason: `HEVC: High quality & low bandwidth (${senderGpu.shortLabel} receives AV1, sends HEVC).`
+            };
+          }
+          if (!senderGpu.encode.includes("AV1")) {
+            return {
+              codec: "HEVC",
+              reason: `HEVC: Best quality & low bandwidth format supported by ${senderGpu.shortLabel}.`
+            };
+          }
+          return {
+            codec: "HEVC",
+            reason: "HEVC: High quality & low bandwidth (fits all partners' GPU playback limits)."
+          };
+        }
+
+        const receiverObsBlockingHevc = participants.some(
+          (r, idx) => idx !== senderIdx && !OBS_VERSIONS[r.obs].supportedCodecs.includes("HEVC")
+        );
+        let reason;
+        if (!senderGpu.encode.includes("AV1") && receiverObsBlockingHevc) {
+          reason = `H.264: Max compatibility (${senderGpu.shortLabel} can't send AV1; HEVC blocked by partner OBS 31–32).`;
+        } else if (!senderGpu.encode.includes("AV1")) {
+          reason = `H.264: Maximum compatibility (${senderGpu.shortLabel} can't send AV1 and partner limits block HEVC).`;
+        } else {
+          reason = "H.264: Maximum compatibility with all partners' OBS & GPUs.";
+        }
+        return { codec: "H264", reason };
+      }
+
+      function chooseBestGroupCodec(participants, res, fps, eligibility, preferredCodec = "auto") {
+        if (preferredCodec !== "auto") {
+          return { codec: preferredCodec, reason: "Manually chosen in Custom Target." };
+        }
+
+        const peerCount = participants.length - 1;
+
+        // Prefer AV1 when group-valid and playback fits (matches Spout Put's default),
+        // unless HEVC is needed to handle more concurrent streams on the graphics card.
+        if (eligibility.av1GroupValid) {
+          const av1Fit = canGroupDecodeAtTier(participants, res, fps, "AV1");
+          if (av1Fit.ok) {
+            return {
+              codec: "AV1",
+              reason: "Everyone has AV1 graphics card support and OBS 31+."
+            };
+          }
+          if (eligibility.hevcGroupValid) {
+            const hevcFit = canGroupDecodeAtTier(participants, res, fps, "HEVC");
+            if (hevcFit.ok) {
+              return {
+                codec: "HEVC",
+                reason: `Switched from AV1 to HEVC so everyone's graphics card can handle ${peerCount} incoming ${res}@${fps} streams.`
+              };
+            }
+          }
+        }
+
+        if (eligibility.hevcGroupValid) {
+          return {
+            codec: "HEVC",
+            reason: "Everyone runs OBS 33+; HEVC handles the most partner streams for mixed NVIDIA/AMD graphics cards."
+          };
+        }
+
+        const reasons = [];
+        if (eligibility.obsBlockingHevc.length > 0) {
+          reasons.push(`HEVC blocked by ${eligibility.obsBlockingHevc.join(", ")}`);
+        }
+        if (eligibility.gpuBlockingHevcEncode.length > 0) {
+          reasons.push(`no hardware HEVC encoder on ${eligibility.gpuBlockingHevcEncode.join(", ")}`);
+        }
+        if (eligibility.gpuBlockingAv1Decode.length > 0) {
+          reasons.push(`AV1 playback not supported on ${eligibility.gpuBlockingAv1Decode.join(", ")}`);
+        } else if (eligibility.gpuBlockingAv1Encode.length > 0) {
+          reasons.push(`AV1 sending not supported on ${eligibility.gpuBlockingAv1Encode.join(", ")}`);
+        } else if (eligibility.obsBlockingAv1.length > 0) {
+          reasons.push(`AV1 blocked by ${eligibility.obsBlockingAv1.join(", ")}`);
+        }
+
+        return {
+          codec: "H264",
+          reason: reasons.length > 0
+            ? `Using H.264 for compatibility: ${reasons.join("; ")}.`
+            : "H.264 compatibility mode active."
+        };
+      }
+
+      function solveCollaboration(currentState) {
+        const participants = currentState.participants;
+        const n = participants.length;
+        const peerCount = n - 1;
+        const headroomFactor = currentState.headroomPct / 100;
+        const codecEligibility = evaluateGroupCodecEligibility(participants);
+
+        // 1. Per-participant upload & download ceilings per peer
+        let weakestUp = { name: "", maxKbps: Infinity };
+        let weakestDown = { name: "", maxKbps: Infinity };
+
+        const bwCeilings = participants.map((p) => {
+          const otherUploadKbps = p.twitchKbps + (p.multistreamEnabled ? p.multistreamKbps : 0);
+          const safeTotalUpKbps = (p.uploadMbps * 1000) / (1 + headroomFactor);
+          const safeTotalDownKbps = (p.downloadMbps * 1000) / (1 + headroomFactor);
+          const maxSendKbps = Math.max(0, Math.floor((safeTotalUpKbps - otherUploadKbps) / peerCount));
+          const maxRecvKbps = Math.max(0, Math.floor(safeTotalDownKbps / peerCount));
+
+          if (maxSendKbps < weakestUp.maxKbps) {
+            weakestUp = { name: p.name, maxKbps: maxSendKbps };
+          }
+          if (maxRecvKbps < weakestDown.maxKbps) {
+            weakestDown = { name: p.name, maxKbps: maxRecvKbps };
+          }
+          return { maxSendKbps, maxRecvKbps };
+        });
+
+        const rawLcdMaxKbps = Math.min(weakestUp.maxKbps, weakestDown.maxKbps);
+        const lcdMaxKbps = clamp(Math.floor(rawLcdMaxKbps / 250) * 250, 0, 20000);
+        const weakestBwSource = weakestUp.maxKbps <= weakestDown.maxKbps
+          ? `${weakestUp.name}'s upload speed (max ${weakestUp.maxKbps.toLocaleString()} kbps per partner)`
+          : `${weakestDown.name}'s download speed (max ${weakestDown.maxKbps.toLocaleString()} kbps per partner)`;
+
+        // 2. Determine Desired Target Specification
+        let desired;
+        if (currentState.targetPreset === "custom") {
+          desired = {
+            id: "custom",
+            appChip: currentState.customRes === "720p" && currentState.customFps === 30
+              ? "Avatar overlay"
+              : (currentState.customFps === 30 ? "Balanced" : "Full-screen collab"),
+            label: `Custom (${currentState.customRes}@${currentState.customFps})`,
+            res: currentState.customRes,
+            fps: currentState.customFps,
+            codecPref: currentState.customCodec,
+            targetKbps: currentState.customBitrateKbps,
+            minFloorKbps: currentState.customRes === "1080p"
+              ? (currentState.customFps === 60 ? 6000 : 4000)
+              : (currentState.customFps === 60 ? 3500 : 2000),
+            autoScale15x: currentState.customAutoScale15x
+          };
+        } else {
+          const pDef = PRESET_TIERS[currentState.targetPreset];
+          desired = {
+            id: pDef.id,
+            appChip: pDef.appChip,
+            label: pDef.label,
+            res: pDef.res,
+            fps: pDef.fps,
+            codecPref: "auto",
+            targetKbps: pDef.targetKbps,
+            minFloorKbps: pDef.minFloorKbps,
+            autoScale15x: false
+          };
+        }
+
+        // 3. Solve Consensus Tier & Bitrate
+        let consensus;
+        const bottleneckNotes = [];
+        let steppedDown = false;
+
+        if (!currentState.enforceLcd) {
+          const codecPick = chooseBestGroupCodec(
+            participants,
+            desired.res,
+            desired.fps,
+            codecEligibility,
+            desired.codecPref
+          );
+          const wireKbps = effectiveBitrate(desired.targetKbps, desired.autoScale15x);
+          const rm = getResMeta(desired.res);
+          consensus = {
+            presetId: desired.id,
+            appChip: desired.appChip,
+            isDirtyChip: desired.id === "custom",
+            label: desired.label,
+            res: desired.res,
+            baseResLabel: rm.base,
+            fps: desired.fps,
+            codec: codecPick.codec,
+            configuredKbps: desired.targetKbps,
+            wireKbps,
+            autoScale15x: desired.autoScale15x
+          };
+          bottleneckNotes.push({
+            level: "warn",
+            tag: "Group Rule",
+            text: "\"Match Group to Weakest Setup\" is OFF. Check the streamer cards below for red warnings."
+          });
+          bottleneckNotes.push({
+            level: codecPick.codec === "H264" ? "warn" : "ok",
+            tag: "Format",
+            text: codecPick.reason
+          });
+        } else {
+          // Build ladder starting from desired tier
+          let startIdx = 0;
+          if (desired.id !== "custom") {
+            startIdx = Math.max(0, TIER_LADDER.indexOf(desired.id));
+          } else {
+            // Map custom res/fps onto starting ladder position
+            const customKey = `${desired.res}_${desired.fps}`;
+            const map = { "1080p_60": 0, "1080p_30": 1, "720p_60": 2, "720p_30": 3 };
+            startIdx = map[customKey] ?? 0;
+          }
+
+          let chosenTier = null;
+          let chosenCodec = null;
+          let chosenBitrate = 2500;
+          const stepdownReasons = [];
+
+          for (let idx = startIdx; idx < TIER_LADDER.length; idx++) {
+            const tier = PRESET_TIERS[TIER_LADDER[idx]];
+            const targetKbpsForTier = idx === startIdx && desired.id === "custom"
+              ? desired.targetKbps
+              : tier.targetKbps;
+            const autoScaleForTier = idx === startIdx && desired.id === "custom"
+              ? desired.autoScale15x
+              : false;
+
+            const codecPick = chooseBestGroupCodec(
+              participants,
+              tier.res,
+              tier.fps,
+              codecEligibility,
+              idx === startIdx && desired.id === "custom" ? desired.codecPref : "auto"
+            );
+
+            // Verify GPU/VRAM decode fit with chosen codec; if custom codec forced fail, fall back
+            let decodeCheck = canGroupDecodeAtTier(participants, tier.res, tier.fps, codecPick.codec);
+            let activeCodec = codecPick.codec;
+            let activeCodecReason = codecPick.reason;
+
+            if (!decodeCheck.ok && desired.id === "custom" && desired.codecPref !== "auto") {
+              // If user forced a codec in Custom while Enforce LCD is ON, allow auto fallback
+              const fallbackPick = chooseBestGroupCodec(participants, tier.res, tier.fps, codecEligibility, "auto");
+              const fallbackDecode = canGroupDecodeAtTier(participants, tier.res, tier.fps, fallbackPick.codec);
+              if (fallbackDecode.ok) {
+                activeCodec = fallbackPick.codec;
+                activeCodecReason = fallbackPick.reason;
+                decodeCheck = fallbackDecode;
+              }
+            }
+
+            if (!decodeCheck.ok) {
+              stepdownReasons.push(`${tier.res}@${tier.fps} (${activeCodec}) is too heavy for ${decodeCheck.failed.join(", ")}`);
+              continue;
+            }
+
+            // Bandwidth check against tier quality floor
+            const requiredFloorWire = tier.minFloorKbps;
+            if (lcdMaxKbps < requiredFloorWire && idx < TIER_LADDER.length - 1) {
+              stepdownReasons.push(
+                `${tier.res}@${tier.fps} needs at least ${requiredFloorWire.toLocaleString()} kbps for clean video quality, limited by ${weakestBwSource}`
+              );
+              continue;
+            }
+
+            // Tier fits decode (or is the lowest fallback tier 720p30)
+            const targetWire = effectiveBitrate(targetKbpsForTier, autoScaleForTier);
+            const achievableWire = Math.min(targetWire, Math.max(500, lcdMaxKbps));
+            const snappedConfigured = autoScaleForTier
+              ? Math.max(500, Math.floor(achievableWire / 1.5 / 250) * 250)
+              : clamp(Math.floor(achievableWire / 500) * 500 || Math.floor(achievableWire / 250) * 250, 500, 20000);
+
+            chosenTier = tier;
+            chosenCodec = { codec: activeCodec, reason: activeCodecReason };
+            chosenBitrate = snappedConfigured;
+            if (idx > startIdx || effectiveBitrate(chosenBitrate, autoScaleForTier) < targetWire) {
+              steppedDown = true;
+            }
+
+            if (effectiveBitrate(chosenBitrate, autoScaleForTier) < targetWire && idx === startIdx) {
+              stepdownReasons.push(
+                `Bitrate lowered from ${targetWire.toLocaleString()} → ${effectiveBitrate(chosenBitrate, autoScaleForTier).toLocaleString()} kbps because of ${weakestBwSource}`
+              );
+            }
+            break;
+          }
+
+          if (!chosenTier) {
+            const fallbackTier = PRESET_TIERS.avatar;
+            const fallbackCodec = chooseBestGroupCodec(participants, fallbackTier.res, fallbackTier.fps, codecEligibility, "auto");
+            chosenTier = fallbackTier;
+            chosenCodec = fallbackCodec;
+            chosenBitrate = clamp(Math.floor(lcdMaxKbps / 250) * 250, 500, fallbackTier.targetKbps);
+            steppedDown = true;
+          }
+
+          const rm = getResMeta(chosenTier.res);
+          const autoScaleFinal = chosenTier.id === desired.id && desired.id === "custom" ? desired.autoScale15x : false;
+          const wireKbpsFinal = effectiveBitrate(chosenBitrate, autoScaleFinal);
+          const isExactPresetMatch =
+            !autoScaleFinal &&
+            ((chosenTier.id === "fullscreen" && chosenBitrate === 12000) ||
+             (chosenTier.id === "balanced" && chosenBitrate === 6000) ||
+             (chosenTier.id === "avatar" && chosenBitrate === 2500));
+
+          consensus = {
+            presetId: chosenTier.id,
+            appChip: chosenTier.appChip,
+            isDirtyChip: !isExactPresetMatch,
+            label: chosenTier.label,
+            res: chosenTier.res,
+            baseResLabel: rm.base,
+            fps: chosenTier.fps,
+            codec: chosenCodec.codec,
+            configuredKbps: chosenBitrate,
+            wireKbps: wireKbpsFinal,
+            autoScale15x: autoScaleFinal
+          };
+
+          if (stepdownReasons.length > 0) {
+            stepdownReasons.forEach((reason) => {
+              bottleneckNotes.push({ level: "warn", tag: "Adjusted", text: reason });
+            });
+          } else {
+            bottleneckNotes.push({
+              level: "ok",
+              tag: "Internet",
+              text: `All ${n} streamers can handle ${consensus.wireKbps.toLocaleString()} kbps per partner with a ${currentState.headroomPct}% safety buffer.`
+            });
+          }
+
+          bottleneckNotes.push({
+            level: chosenCodec.codec === "H264" ? "warn" : "ok",
+            tag: "Format",
+            text: chosenCodec.reason
+          });
+        }
+
+        // 4. Determine Each Participant's Outgoing Stream Profile (Consensus, Tuned Per-Streamer, or Override)
+        const minReceiverMaxRecvKbps = Math.min(...bwCeilings.map((c) => c.maxRecvKbps));
+        let anySenderSteppedDown = false;
+        const consensusDefaultNote = `${CODEC_ROLE_DESC[consensus.codec]} (Uniform group mode)`;
+
+        const senderProfiles = participants.map((p, i) => {
+          if (p.overrideEnabled) {
+            let res = p.overrideRes;
+            let fps = p.overrideFps;
+            let codec = p.overrideCodec === "auto"
+              ? (currentState.optimizePerSender
+                ? chooseBestSenderCodec(i, participants, res, fps, codecEligibility, "auto").codec
+                : consensus.codec)
+              : p.overrideCodec;
+            let configuredKbps = p.overrideBitrateKbps;
+            let autoScale15x = p.overrideAutoScale15x;
+            let wireKbps = effectiveBitrate(configuredKbps, autoScale15x);
+            const capReasons = [];
+
+            if (currentState.capOverrides) {
+              const receivers = participants.filter((other) => other.uid !== p.uid);
+              const codecSupportedByAllReceivers = receivers.every((r) => {
+                const rObs = OBS_VERSIONS[r.obs];
+                const rGpu = GPU_TIERS[resolveGpuId(r.gpu)];
+                return rObs.supportedCodecs.includes(codec) && rGpu.decode.includes(codec);
+              });
+              if (!codecSupportedByAllReceivers) {
+                const oldCodec = codec;
+                codec = chooseBestSenderCodec(i, participants, res, fps, codecEligibility, "auto").codec;
+                capReasons.push(`${oldCodec} switched to ${codec} so all partners can watch`);
+              }
+
+              if (wireKbps > minReceiverMaxRecvKbps && minReceiverMaxRecvKbps >= 500) {
+                const clampedWire = clamp(Math.floor(minReceiverMaxRecvKbps / 250) * 250, 500, wireKbps);
+                if (clampedWire < wireKbps) {
+                  wireKbps = clampedWire;
+                  configuredKbps = autoScale15x ? Math.round(wireKbps / 1.5) : wireKbps;
+                  capReasons.push(`bitrate lowered to ${wireKbps.toLocaleString()} kbps for a partner's download speed`);
+                }
+              }
+            }
+
+            const appChip = res === "720p" && fps === 30
+              ? "Avatar overlay"
+              : (res === "720p" ? "Avatar overlay" : (fps === 30 ? "Balanced" : "Full-screen collab"));
+
+            return {
+              res,
+              fps,
+              codec,
+              configuredKbps,
+              wireKbps,
+              autoScale15x,
+              appChip,
+              isDirtyChip: true,
+              tuneNote: `Custom settings override (${CODEC_ROLE_DESC[codec]})`,
+              isOverride: true,
+              cappedNote: capReasons.join("; ")
+            };
+          }
+
+          if (!currentState.optimizePerSender) {
+            return {
+              res: consensus.res,
+              fps: consensus.fps,
+              codec: consensus.codec,
+              configuredKbps: consensus.configuredKbps,
+              wireKbps: consensus.wireKbps,
+              autoScale15x: consensus.autoScale15x,
+              appChip: consensus.appChip,
+              isDirtyChip: consensus.isDirtyChip,
+              tuneNote: consensusDefaultNote,
+              isOverride: false,
+              cappedNote: ""
+            };
+          }
+
+          // Per-streamer optimized recommendation ("Best Possible Per-Streamer Config")
+          const otherRecvLimits = bwCeilings.filter((_, idx) => idx !== i).map((c) => c.maxRecvKbps);
+          const maxRecvOtherKbps = otherRecvLimits.length > 0 ? Math.min(...otherRecvLimits) : Infinity;
+          const rawSenderCeiling = Math.min(bwCeilings[i].maxSendKbps, maxRecvOtherKbps);
+          const senderMaxKbps = clamp(Math.floor(rawSenderCeiling / 250) * 250, 0, 20000);
+          const desiredWireKbps = effectiveBitrate(desired.targetKbps, desired.autoScale15x);
+
+          if (!currentState.enforceLcd) {
+            const codecPick = chooseBestSenderCodec(i, participants, desired.res, desired.fps, codecEligibility, desired.codecPref);
+            return {
+              res: desired.res,
+              fps: desired.fps,
+              codec: codecPick.codec,
+              configuredKbps: desired.targetKbps,
+              wireKbps: desiredWireKbps,
+              autoScale15x: desired.autoScale15x,
+              appChip: desired.appChip,
+              isDirtyChip: desired.id === "custom",
+              tuneNote: codecPick.reason,
+              isOverride: false,
+              cappedNote: ""
+            };
+          }
+
+          let startIdx = 0;
+          if (desired.id !== "custom") {
+            startIdx = Math.max(0, TIER_LADDER.indexOf(desired.id));
+          } else {
+            const customKey = `${desired.res}_${desired.fps}`;
+            const map = { "1080p_60": 0, "1080p_30": 1, "720p_60": 2, "720p_30": 3 };
+            startIdx = map[customKey] ?? 0;
+          }
+
+          let sTier = null;
+          let sCodecPick = null;
+          let sConfiguredKbps = 2500;
+          let sAutoScale = false;
+          let sTierIdx = startIdx;
+
+          for (let idx = startIdx; idx < TIER_LADDER.length; idx++) {
+            const tier = PRESET_TIERS[TIER_LADDER[idx]];
+            const targetKbpsForTier = idx === startIdx && desired.id === "custom" ? desired.targetKbps : tier.targetKbps;
+            const autoScaleForTier = idx === startIdx && desired.id === "custom" ? desired.autoScale15x : false;
+            const prefCodec = idx === startIdx && desired.id === "custom" ? desired.codecPref : "auto";
+
+            let codecPick = chooseBestSenderCodec(i, participants, tier.res, tier.fps, codecEligibility, prefCodec);
+            let recvFit = canReceiversAcceptStream(i, participants, tier.res, tier.fps, codecPick.codec);
+
+            if (!recvFit.ok && prefCodec !== "auto") {
+              const fbPick = chooseBestSenderCodec(i, participants, tier.res, tier.fps, codecEligibility, "auto");
+              const fbFit = canReceiversAcceptStream(i, participants, tier.res, tier.fps, fbPick.codec);
+              if (fbFit.ok) {
+                codecPick = fbPick;
+                recvFit = fbFit;
+              }
+            }
+
+            if (!recvFit.ok) {
+              continue;
+            }
+
+            if (senderMaxKbps < tier.minFloorKbps && idx < TIER_LADDER.length - 1) {
+              continue;
+            }
+
+            const targetWire = effectiveBitrate(targetKbpsForTier, autoScaleForTier);
+            const achievableWire = Math.min(targetWire, Math.max(500, senderMaxKbps));
+            const snappedConfigured = autoScaleForTier
+              ? Math.max(500, Math.floor(achievableWire / 1.5 / 250) * 250)
+              : clamp(Math.floor(achievableWire / 500) * 500 || Math.floor(achievableWire / 250) * 250, 500, 20000);
+
+            sTier = tier;
+            sCodecPick = codecPick;
+            sConfiguredKbps = snappedConfigured;
+            sAutoScale = autoScaleForTier;
+            sTierIdx = idx;
+            break;
+          }
+
+          if (!sTier) {
+            const fallbackTier = PRESET_TIERS.avatar;
+            sTier = fallbackTier;
+            sTierIdx = TIER_LADDER.length - 1;
+            sCodecPick = chooseBestSenderCodec(i, participants, fallbackTier.res, fallbackTier.fps, codecEligibility, "auto");
+            sConfiguredKbps = clamp(Math.floor(senderMaxKbps / 250) * 250, 500, fallbackTier.targetKbps);
+            sAutoScale = false;
+          }
+
+          const sWireKbps = effectiveBitrate(sConfiguredKbps, sAutoScale);
+          if (sTierIdx > startIdx || sWireKbps < desiredWireKbps) {
+            anySenderSteppedDown = true;
+          }
+
+          const isExactSenderMatch =
+            !sAutoScale &&
+            ((sTier.id === "fullscreen" && sConfiguredKbps === 12000) ||
+             (sTier.id === "balanced" && sConfiguredKbps === 6000) ||
+             (sTier.id === "avatar" && sConfiguredKbps === 2500));
+
+          let tuneNote = sCodecPick.reason;
+          if (sTierIdx > startIdx || sWireKbps < desiredWireKbps) {
+            if (bwCeilings[i].maxSendKbps <= maxRecvOtherKbps) {
+              tuneNote += " Quality adjusted to fit your upload speed.";
+            } else {
+              tuneNote += " Quality adjusted to fit a partner's download speed.";
+            }
+          }
+
+          return {
+            res: sTier.res,
+            fps: sTier.fps,
+            codec: sCodecPick.codec,
+            configuredKbps: sConfiguredKbps,
+            wireKbps: sWireKbps,
+            autoScale15x: sAutoScale,
+            appChip: sTier.appChip,
+            isDirtyChip: !isExactSenderMatch,
+            tuneNote,
+            isOverride: false,
+            cappedNote: ""
+          };
+        });
+
+        if (currentState.optimizePerSender) {
+          const activeSenders = senderProfiles.filter((s) => !s.isOverride);
+          const uniqueSenderCodecs = new Set(activeSenders.map((s) => s.codec));
+          const uniqueSenderTiers = new Set(activeSenders.map((s) => `${s.res}@${s.fps}:${s.wireKbps}`));
+          if (uniqueSenderCodecs.size > 1 || uniqueSenderTiers.size > 1) {
+            bottleneckNotes.push({
+              level: "ok",
+              tag: "Per-Streamer",
+              text: "Each streamer's send format (AV1 / HEVC / H.264) and bitrate are tuned to their graphics card and upload speed. See each streamer card below."
+            });
+          }
+        }
+
+        // 5. Evaluate Full-Mesh Bandwidth, GPU Video Load, Memory, & OBS Compatibility per Streamer
+        let anyFail = false;
+        let anyWarn = false;
+
+        const evaluatedParticipants = participants.map((p, i) => {
+          const send = senderProfiles[i];
+          const gpu = GPU_TIERS[resolveGpuId(p.gpu)];
+          const obs = OBS_VERSIONS[p.obs];
+          const issues = [];
+          const warnings = [];
+
+          // Sender encode check
+          if (gpu.encode.length === 0) {
+            warnings.push(`${gpu.shortLabel} has no hardware video encoder — OBS & Spout Put must use CPU encoding for ${send.codec}, increasing CPU load.`);
+          } else if (!gpu.encode.includes(send.codec)) {
+            warnings.push(`${gpu.shortLabel} can't send ${send.codec} on its graphics chip (falls back to CPU or H.264).`);
+          }
+          if (send.cappedNote) {
+            warnings.push(`Override limited: ${send.cappedNote}.`);
+          }
+
+          // Upload math
+          const spoutUploadTotalKbps = send.wireKbps * peerCount;
+          const multistreamKbps = p.multistreamEnabled ? p.multistreamKbps : 0;
+          const rawUploadMbps = (p.twitchKbps + multistreamKbps + spoutUploadTotalKbps) / 1000;
+          const reqUploadMbps = rawUploadMbps * (1 + headroomFactor);
+          const availUploadMbps = p.uploadMbps - reqUploadMbps;
+          const uploadUtilPct = p.uploadMbps > 0 ? (reqUploadMbps / p.uploadMbps) * 100 : (reqUploadMbps > 0 ? Infinity : 0);
+
+          if (availUploadMbps < 0) {
+            issues.push(`Not enough upload speed (short by ${Math.abs(availUploadMbps).toFixed(2)} Mbps; safe max is ${bwCeilings[i].maxSendKbps.toLocaleString()} kbps per partner).`);
+          } else if (uploadUtilPct >= 90) {
+            warnings.push(`Upload speed is very close to the limit (${uploadUtilPct.toFixed(1)}%).`);
+          }
+
+          // Download math (sum of all other peers' outgoing bitrates)
+          const peers = participants
+            .map((other, j) => ({ other, profile: senderProfiles[j], idx: j }))
+            .filter((entry) => entry.idx !== i);
+
+          const rawDownloadKbps = peers.reduce((sum, entry) => sum + entry.profile.wireKbps, 0);
+          const rawDownloadMbps = rawDownloadKbps / 1000;
+          const reqDownloadMbps = rawDownloadMbps * (1 + headroomFactor);
+          const availDownloadMbps = p.downloadMbps - reqDownloadMbps;
+          const downloadUtilPct = p.downloadMbps > 0 ? (reqDownloadMbps / p.downloadMbps) * 100 : (reqDownloadMbps > 0 ? Infinity : 0);
+
+          if (availDownloadMbps < 0) {
+            issues.push(`Not enough download speed (short by ${Math.abs(availDownloadMbps).toFixed(2)} Mbps).`);
+          } else if (downloadUtilPct >= 90) {
+            warnings.push(`Download speed is very close to the limit (${downloadUtilPct.toFixed(1)}%).`);
+          }
+
+          // Receiver OBS + GPU Video Load + Memory load across all incoming partner streams
+          let decodeFractionSum = 0;
+          let rawHwFractionSum = 0;
+          let vramFractionSum = 0;
+          let incompatibleObsPeers = [];
+          let missingHwDecodePeers = [];
+
+          peers.forEach(({ other, profile }) => {
+            if (!obs.supportedCodecs.includes(profile.codec)) {
+              incompatibleObsPeers.push(`${other.name} (${profile.codec})`);
+            }
+            const [obsLimit, rawHwLimit] = getGpuLimitPair(p.gpu, profile.res, profile.fps, profile.codec);
+            if (obsLimit <= 0 || rawHwLimit <= 0) {
+              missingHwDecodePeers.push(`${other.name} (${profile.codec})`);
+            } else {
+              decodeFractionSum += 1 / obsLimit;
+              rawHwFractionSum += 1 / rawHwLimit;
+            }
+            const vramLim = getVramStreamLimit(p.vram, profile.res);
+            vramFractionSum += 1 / vramLim;
+          });
+
+          const normPct = (fractionSum) =>
+            fractionSum <= 1 + 1e-6 ? Math.min(100, fractionSum * 100) : fractionSum * 100;
+
+          const decodeLoadPct = missingHwDecodePeers.length > 0 ? Infinity : normPct(decodeFractionSum);
+          const rawHwLoadPct = missingHwDecodePeers.length > 0 ? Infinity : normPct(rawHwFractionSum);
+          const vramLoadPct = normPct(vramFractionSum);
+
+          if (incompatibleObsPeers.length > 0) {
+            issues.push(`${obs.shortLabel} cannot play ${incompatibleObsPeers.join(", ")} in a Browser Source (update to OBS 33+ for HEVC).`);
+          }
+          if (missingHwDecodePeers.length > 0) {
+            issues.push(`${gpu.shortLabel} doesn't support AV1 playback for ${missingHwDecodePeers.join(", ")} (would cause heavy CPU lag).`);
+          } else if (decodeLoadPct > 100) {
+            issues.push(`Too many high-res streams for ${gpu.shortLabel} (${decodeLoadPct.toFixed(0)}% of safe GPU video limit for ${peerCount} streams). Lower resolution or FPS.`);
+          } else if (decodeLoadPct >= 85) {
+            warnings.push(`Near ${gpu.shortLabel} multi-stream video limit (${decodeLoadPct.toFixed(0)}%).`);
+          }
+
+          if (vramLoadPct > 100) {
+            issues.push(`Too many OBS Browser Sources for ${p.vram === "8gb" ? "6–8 GB" : "10+ GB"} GPU memory (${vramLoadPct.toFixed(0)}% used across ${peerCount} streams). Switch to 720p.`);
+          } else if (vramLoadPct >= 85) {
+            warnings.push(`Near ${p.vram === "8gb" ? "6–8 GB" : "10+ GB"} GPU memory limit (${vramLoadPct.toFixed(0)}%).`);
+          }
+
+          let status = "pass";
+          if (issues.length > 0) {
+            status = "fail";
+            anyFail = true;
+          } else if (warnings.length > 0) {
+            status = "warn";
+            anyWarn = true;
+          }
+
+          return {
+            participant: p,
+            gpu,
+            obs,
+            send,
+            peerCount,
+            spoutUploadTotalKbps,
+            rawUploadMbps,
+            reqUploadMbps,
+            availUploadMbps,
+            uploadUtilPct,
+            rawDownloadMbps,
+            reqDownloadMbps,
+            availDownloadMbps,
+            downloadUtilPct,
+            decodeLoadPct,
+            rawHwLoadPct,
+            vramLoadPct,
+            maxSendKbps: bwCeilings[i].maxSendKbps,
+            maxRecvKbps: bwCeilings[i].maxRecvKbps,
+            issues,
+            warnings,
+            status
+          };
+        });
+
+        let overallStatus = "optimal";
+        if (anyFail) {
+          overallStatus = "bottleneck";
+        } else if (steppedDown || anySenderSteppedDown || anyWarn) {
+          overallStatus = "stepped-down";
+        }
+
+        return {
+          overallStatus,
+          consensus,
+          bottleneckNotes,
+          participants: evaluatedParticipants,
+          lcdMaxKbps,
+          weakestBwSource
+        };
+      }
+
+      /* ======================================================================
+         5. DOM References & Card Rendering (Focus-Preserving Updates)
+         ====================================================================== */
+      const participantsGrid = document.getElementById("participantsGrid");
+      const matrixTableBody = document.getElementById("matrixTableBody");
+      const statusBanner = document.getElementById("statusBanner");
+      const statusBadgeText = document.getElementById("statusBadgeText");
+      const statusHeadline = document.getElementById("statusHeadline");
+      const statusMessage = document.getElementById("statusMessage");
+      const bottleneckList = document.getElementById("bottleneckList");
+
+      const meshTopologyBadge = document.getElementById("meshTopologyBadge");
+      const participantCountBadge = document.getElementById("participantCountBadge");
+      const appChipFullscreen = document.getElementById("appChipFullscreen");
+      const appChipAvatar = document.getElementById("appChipAvatar");
+      const appChipBalanced = document.getElementById("appChipBalanced");
+      const mirrorResolution = document.getElementById("mirrorResolution");
+      const mirrorFps = document.getElementById("mirrorFps");
+      const mirrorBitratePreset = document.getElementById("mirrorBitratePreset");
+      const mirrorCustomBitrate = document.getElementById("mirrorCustomBitrate");
+      const mirrorCodec = document.getElementById("mirrorCodec");
+
+      const presetButtons = Array.from(document.querySelectorAll(".preset-option"));
+      const customTargetPanel = document.getElementById("customTargetPanel");
+      const customResSelect = document.getElementById("customResSelect");
+      const customFpsSelect = document.getElementById("customFpsSelect");
+      const customCodecSelect = document.getElementById("customCodecSelect");
+      const customBitrateNum = document.getElementById("customBitrateNum");
+      const customBitrateRange = document.getElementById("customBitrateRange");
+      const customAutoScaleCheck = document.getElementById("customAutoScaleCheck");
+
+      const enforceLcdToggle = document.getElementById("enforceLcdToggle");
+      const enforceLcdText = document.getElementById("enforceLcdText");
+      const optimizePerSenderToggle = document.getElementById("optimizePerSenderToggle");
+      const optimizePerSenderText = document.getElementById("optimizePerSenderText");
+      const capOverridesToggle = document.getElementById("capOverridesToggle");
+      const capOverridesText = document.getElementById("capOverridesText");
+      const headroomNum = document.getElementById("headroomNum");
+      const headroomRange = document.getElementById("headroomRange");
+
+      const addParticipantBtn = document.getElementById("addParticipantBtn");
+      const applyHostToAllBtn = document.getElementById("applyHostToAllBtn");
+      const resetDefaultsBtn = document.getElementById("resetDefaultsBtn");
+      const copyDiscordBtn = document.getElementById("copyDiscordBtn");
+
+      const shareModal = document.getElementById("shareModal");
+      const openShareModalBtn = document.getElementById("openShareModalBtn");
+      const closeShareModalBtn = document.getElementById("closeShareModalBtn");
+      const shareCodeInput = document.getElementById("shareCodeInput");
+      const shareModalError = document.getElementById("shareModalError");
+      const copyShareCodeBtn = document.getElementById("copyShareCodeBtn");
+      const importShareCodeBtn = document.getElementById("importShareCodeBtn");
+
+      const copyToast = document.getElementById("copyToast");
+      const copyToastText = document.getElementById("copyToastText");
+
+      function buildGpuSelectOptions(selectedId) {
+        const nvidia = Object.values(GPU_TIERS).filter((g) => g.vendor === "NVIDIA");
+        const amd = Object.values(GPU_TIERS).filter((g) => g.vendor === "AMD");
+        const opt = (g) => `<option value="${g.id}" ${g.id === selectedId ? "selected" : ""}>${escapeHtml(g.label)}</option>`;
+        return `
+          <optgroup label="NVIDIA GeForce">${nvidia.map(opt).join("")}</optgroup>
+          <optgroup label="AMD Radeon">${amd.map(opt).join("")}</optgroup>
+        `;
+      }
+
+      function buildObsSelectOptions(selectedId) {
+        return Object.values(OBS_VERSIONS)
+          .map((o) => `<option value="${o.id}" ${o.id === selectedId ? "selected" : ""}>${escapeHtml(o.label)}</option>`)
+          .join("");
+      }
+
+      function renderParticipantCards() {
+        const n = state.participants.length;
+        const canRemove = n > MIN_PARTICIPANTS;
+        addParticipantBtn.disabled = n >= MAX_PARTICIPANTS;
+
+        participantsGrid.innerHTML = state.participants.map((p, index) => {
+          const idPrefix = `p_${p.uid}`;
+          const multiDisabled = !p.multistreamEnabled;
+
+          return `
+            <article class="participant-card" id="${idPrefix}_card" data-uid="${p.uid}">
+              <div class="p-card-header">
+                <div class="p-name-group">
+                  <span class="p-index-badge">#${index + 1}</span>
+                  <label for="${idPrefix}_name" class="visually-hidden" style="position:absolute;clip-path:inset(50%);inline-size:1px;block-size:1px;overflow:hidden;">Participant ${index + 1} Name</label>
+                  <input type="text" class="p-name-input" id="${idPrefix}_name" value="${escapeHtml(p.name)}" maxlength="40" />
+                </div>
+                <div class="p-card-actions">
+                  <span class="p-status-badge" id="${idPrefix}_statusBadge">PASS</span>
+                  <button type="button" class="btn btn-secondary btn-sm" data-action="clone" data-uid="${p.uid}" ${n >= MAX_PARTICIPANTS ? "disabled" : ""} title="Clone participant">Clone</button>
+                  <button type="button" class="btn btn-danger-ghost" data-action="remove" data-uid="${p.uid}" ${canRemove ? "" : "disabled"} title="Remove participant">&times;</button>
+                </div>
+              </div>
+
+              <div class="p-hw-grid">
+                <div class="field">
+                  <label for="${idPrefix}_gpu">Graphics Card (GPU)</label>
+                  <select id="${idPrefix}_gpu" data-field="gpu" data-uid="${p.uid}">
+                    ${buildGpuSelectOptions(p.gpu)}
+                  </select>
+                </div>
+
+                <div class="field">
+                  <label for="${idPrefix}_vram">GPU Memory (VRAM)</label>
+                  <select id="${idPrefix}_vram" data-field="vram" data-uid="${p.uid}">
+                    <option value="12gb+" ${p.vram === "12gb+" ? "selected" : ""}>10 GB or more</option>
+                    <option value="8gb" ${p.vram === "8gb" ? "selected" : ""}>6 &ndash; 8 GB</option>
+                  </select>
+                </div>
+
+                <div class="field p-hw-grid-full">
+                  <label for="${idPrefix}_obs">OBS Studio Version</label>
+                  <select id="${idPrefix}_obs" data-field="obs" data-uid="${p.uid}">
+                    ${buildObsSelectOptions(p.obs)}
+                  </select>
+                </div>
+              </div>
+
+              <div class="p-speed-grid">
+                <div class="control-item">
+                  <div class="control-top">
+                    <label class="control-label" for="${idPrefix}_upNum">Upload Speed</label>
+                    <div class="numeric-input-wrap">
+                      <input type="number" id="${idPrefix}_upNum" data-field="uploadMbps" data-uid="${p.uid}" min="0" max="1000" step="1" value="${p.uploadMbps}" />
+                      <span class="numeric-unit">Mbps</span>
+                    </div>
+                  </div>
+                  <input type="range" id="${idPrefix}_upRange" data-field="uploadMbps" data-uid="${p.uid}" min="0" max="1000" step="1" value="${p.uploadMbps}" aria-label="${escapeHtml(p.name)} Upload Speed Slider" />
+                </div>
+
+                <div class="control-item">
+                  <div class="control-top">
+                    <label class="control-label" for="${idPrefix}_downNum">Download Speed</label>
+                    <div class="numeric-input-wrap">
+                      <input type="number" id="${idPrefix}_downNum" data-field="downloadMbps" data-uid="${p.uid}" min="0" max="1000" step="1" value="${p.downloadMbps}" />
+                      <span class="numeric-unit">Mbps</span>
+                    </div>
+                  </div>
+                  <input type="range" id="${idPrefix}_downRange" data-field="downloadMbps" data-uid="${p.uid}" min="0" max="1000" step="1" value="${p.downloadMbps}" aria-label="${escapeHtml(p.name)} Download Speed Slider" />
+                </div>
+              </div>
+
+              <div class="p-broadcast-box">
+                <div class="control-item">
+                  <div class="control-top">
+                    <label class="control-label" for="${idPrefix}_twitchNum">
+                      OBS Twitch / Main Stream
+                      <span class="control-sublabel">Your own live stream bitrate in OBS (default 6,000 kbps)</span>
+                    </label>
+                    <div class="numeric-input-wrap">
+                      <input type="number" id="${idPrefix}_twitchNum" data-field="twitchKbps" data-uid="${p.uid}" min="0" max="20000" step="500" value="${p.twitchKbps}" />
+                      <span class="numeric-unit">kbps</span>
+                    </div>
+                  </div>
+                  <input type="range" id="${idPrefix}_twitchRange" data-field="twitchKbps" data-uid="${p.uid}" min="0" max="20000" step="500" value="${p.twitchKbps}" aria-label="${escapeHtml(p.name)} Twitch Bitrate Slider" />
+                </div>
+
+                <div class="toggle-row">
+                  <div class="toggle-info">
+                    <span class="toggle-info-title">Multistream Output</span>
+                    <span class="toggle-info-sub">Turn on if you also send a second stream (YouTube, Kick, etc.)</span>
+                  </div>
+                  <label class="switch-wrapper" for="${idPrefix}_multiToggle">
+                    <span class="switch-state-label ${p.multistreamEnabled ? "is-on" : ""}" id="${idPrefix}_multiText">${p.multistreamEnabled ? "ON" : "OFF"}</span>
+                    <span class="pill-switch">
+                      <input type="checkbox" id="${idPrefix}_multiToggle" data-field="multistreamEnabled" data-uid="${p.uid}" ${p.multistreamEnabled ? "checked" : ""} />
+                      <span class="pill-slider"></span>
+                    </span>
+                  </label>
+                </div>
+
+                <div class="control-item ${multiDisabled ? "is-disabled" : ""}" id="${idPrefix}_multiControl">
+                  <div class="control-top">
+                    <label class="control-label" for="${idPrefix}_multiNum">Multistream Bitrate</label>
+                    <div class="numeric-input-wrap">
+                      <input type="number" id="${idPrefix}_multiNum" data-field="multistreamKbps" data-uid="${p.uid}" min="0" max="20000" step="500" value="${p.multistreamKbps}" ${multiDisabled ? "disabled" : ""} />
+                      <span class="numeric-unit">kbps</span>
+                    </div>
+                  </div>
+                  <input type="range" id="${idPrefix}_multiRange" data-field="multistreamKbps" data-uid="${p.uid}" min="0" max="20000" step="500" value="${p.multistreamKbps}" ${multiDisabled ? "disabled" : ""} aria-label="${escapeHtml(p.name)} Multistream Bitrate Slider" />
+                </div>
+              </div>
+
+              <details class="p-accordion" ${p.overrideEnabled ? "open" : ""}>
+                <summary>Custom Send Settings (Optional Override)</summary>
+                <div class="override-body">
+                  <label class="checkbox-inline" for="${idPrefix}_ovrEnable">
+                    <input type="checkbox" id="${idPrefix}_ovrEnable" data-field="overrideEnabled" data-uid="${p.uid}" ${p.overrideEnabled ? "checked" : ""} />
+                    <span>Use custom outgoing Spout Put settings for this streamer</span>
+                  </label>
+
+                  <div class="override-fields" id="${idPrefix}_ovrFields" ${p.overrideEnabled ? "" : "hidden"}>
+                    <div class="field">
+                      <label for="${idPrefix}_ovrRes">Resolution</label>
+                      <select id="${idPrefix}_ovrRes" data-field="overrideRes" data-uid="${p.uid}">
+                        <option value="1080p" ${p.overrideRes === "1080p" ? "selected" : ""}>1080p (1920x1080)</option>
+                        <option value="720p" ${p.overrideRes === "720p" ? "selected" : ""}>720p (1280x720)</option>
+                      </select>
+                    </div>
+
+                    <div class="field">
+                      <label for="${idPrefix}_ovrFps">FPS</label>
+                      <select id="${idPrefix}_ovrFps" data-field="overrideFps" data-uid="${p.uid}">
+                        <option value="60" ${p.overrideFps === 60 ? "selected" : ""}>60 fps</option>
+                        <option value="30" ${p.overrideFps === 30 ? "selected" : ""}>30 fps</option>
+                      </select>
+                    </div>
+
+                    <div class="field">
+                      <label for="${idPrefix}_ovrCodec">Video Codec</label>
+                      <select id="${idPrefix}_ovrCodec" data-field="overrideCodec" data-uid="${p.uid}">
+                        <option value="auto" ${p.overrideCodec === "auto" ? "selected" : ""}>Use Group Codec</option>
+                        <option value="AV1" ${p.overrideCodec === "AV1" ? "selected" : ""}>AV1</option>
+                        <option value="HEVC" ${p.overrideCodec === "HEVC" ? "selected" : ""}>HEVC (H.265)</option>
+                        <option value="H264" ${p.overrideCodec === "H264" ? "selected" : ""}>H.264</option>
+                      </select>
+                    </div>
+
+                    <div class="field">
+                      <label for="${idPrefix}_ovrBitrate">Bitrate (kbps)</label>
+                      <input type="number" id="${idPrefix}_ovrBitrate" data-field="overrideBitrateKbps" data-uid="${p.uid}" min="500" max="20000" step="500" value="${p.overrideBitrateKbps}" style="background-color:var(--bg-input);border:1px solid var(--border-subtle);border-radius:var(--radius-sm);color:var(--text-primary);padding:0.42rem 0.65rem;font-family:var(--font-mono);" />
+                    </div>
+
+                    <label class="checkbox-inline p-hw-grid-full" for="${idPrefix}_ovrScale" hidden style="display: none;">
+                      <input type="checkbox" id="${idPrefix}_ovrScale" data-field="overrideAutoScale15x" data-uid="${p.uid}" ${p.overrideAutoScale15x ? "checked" : ""} />
+                      <span>Auto-scale bitrate 1.5&times;</span>
+                    </label>
+                  </div>
+
+                  <p class="override-note" id="${idPrefix}_ovrNote" hidden></p>
+                </div>
+              </details>
+
+              <div class="p-metrics-panel">
+                <div class="p-send-summary">
+                  <div class="p-send-top">
+                    <span>Sending (&times;<span id="${idPrefix}_peerMult">${n - 1}</span> partners)</span>
+                    <strong id="${idPrefix}_sendSummary">—</strong>
+                  </div>
+                  <span class="p-send-reason" id="${idPrefix}_sendReason"></span>
+                </div>
+
+                <div class="util-row">
+                  <div class="util-header">
+                    <span id="${idPrefix}_upLabel">Upload Used (with Buffer)</span>
+                    <span id="${idPrefix}_upVal">0%</span>
+                  </div>
+                  <div class="util-track"><div class="util-fill" id="${idPrefix}_upBar"></div></div>
+                </div>
+
+                <div class="util-row">
+                  <div class="util-header">
+                    <span id="${idPrefix}_downLabel">Download Used (with Buffer)</span>
+                    <span id="${idPrefix}_downVal">0%</span>
+                  </div>
+                  <div class="util-track"><div class="util-fill" id="${idPrefix}_downBar"></div></div>
+                </div>
+
+                <div class="util-row">
+                  <div class="util-header">
+                    <span id="${idPrefix}_decLabel">GPU Video Load</span>
+                    <span id="${idPrefix}_decVal">0%</span>
+                  </div>
+                  <div class="util-track"><div class="util-fill" id="${idPrefix}_decBar"></div></div>
+                </div>
+
+                <div class="util-row">
+                  <div class="util-header">
+                    <span id="${idPrefix}_vramLabel">GPU Memory (VRAM) Load</span>
+                    <span id="${idPrefix}_vramVal">0%</span>
+                  </div>
+                  <div class="util-track"><div class="util-fill" id="${idPrefix}_vramBar"></div></div>
+                </div>
+              </div>
+
+              <div class="p-issue-box" id="${idPrefix}_issueBox" hidden></div>
+            </article>
+          `;
+        }).join("");
+      }
+
+      function applyBarStyle(barEl, labelEl, pct, displayOverride) {
+        const isInfinite = !Number.isFinite(pct);
+        const clamped = isInfinite ? 100 : clamp(pct, 0, 100);
+        barEl.style.inlineSize = `${clamped}%`;
+        barEl.classList.remove("is-warning", "is-over");
+
+        if (isInfinite || pct > 100) {
+          barEl.classList.add("is-over");
+          labelEl.textContent = displayOverride || (isInfinite ? "UNSUPPORTED" : `${pct.toFixed(0)}% (OVER)`);
+        } else if (pct >= 85) {
+          barEl.classList.add("is-warning");
+          labelEl.textContent = displayOverride || `${pct.toFixed(1)}%`;
+        } else {
+          labelEl.textContent = displayOverride || `${pct.toFixed(1)}%`;
+        }
+      }
+
+      function updateOutputs() {
+        const result = solveCollaboration(state);
+        const n = state.participants.length;
+        const c = result.consensus;
+
+        // 1. Update Global Badges & Preset Pressed States
+        meshTopologyBadge.textContent = `${n} Streamers (Receiving ${n - 1} Each)`;
+        participantCountBadge.textContent = `${n} Streamers in Collab`;
+
+        presetButtons.forEach((btn) => {
+          btn.setAttribute("aria-pressed", btn.dataset.preset === state.targetPreset ? "true" : "false");
+        });
+        customTargetPanel.hidden = state.targetPreset !== "custom";
+
+        enforceLcdText.textContent = state.enforceLcd ? "ON" : "OFF";
+        enforceLcdText.classList.toggle("is-on", state.enforceLcd);
+        optimizePerSenderText.textContent = state.optimizePerSender ? "ON" : "OFF";
+        optimizePerSenderText.classList.toggle("is-on", state.optimizePerSender);
+        capOverridesText.textContent = state.capOverrides ? "ON" : "OFF";
+        capOverridesText.classList.toggle("is-on", state.capOverrides);
+
+        // Compute summary of active outgoing settings across streamers
+        const nonOverrideSends = result.participants.filter((ep) => !ep.send.isOverride).map((ep) => ep.send);
+        const baseSends = nonOverrideSends.length > 0 ? nonOverrideSends : result.participants.map((ep) => ep.send);
+        const uniqueCodecs = [...new Set(baseSends.map((s) => s.codec))];
+        const uniqueRes = [...new Set(baseSends.map((s) => s.res))];
+        const uniqueFps = [...new Set(baseSends.map((s) => s.fps))];
+        const uniqueChips = [...new Set(baseSends.map((s) => s.appChip))];
+        const minWireKbps = Math.min(...baseSends.map((s) => s.wireKbps));
+        const maxWireKbps = Math.max(...baseSends.map((s) => s.wireKbps));
+        const minCfgKbps = Math.min(...baseSends.map((s) => s.configuredKbps));
+        const maxCfgKbps = Math.max(...baseSends.map((s) => s.configuredKbps));
+        const codecLabel = (code) => (code === "H264" ? "H.264" : code);
+        const codecSummary = uniqueCodecs.map(codecLabel).join(" / ");
+        const resSummary = uniqueRes.join(" / ");
+        const fpsSummary = uniqueFps.length === 1
+          ? `${uniqueFps[0]} fps`
+          : `${Math.min(...uniqueFps)}–${Math.max(...uniqueFps)} fps`;
+        const wireKbpsSummary = minWireKbps === maxWireKbps
+          ? `${minWireKbps.toLocaleString()} kbps`
+          : `${minWireKbps.toLocaleString()}–${maxWireKbps.toLocaleString()} kbps`;
+        const isPerSenderMixed = state.optimizePerSender && (
+          uniqueCodecs.length > 1 ||
+          uniqueRes.length > 1 ||
+          uniqueFps.length > 1 ||
+          minCfgKbps !== maxCfgKbps
+        );
+
+        // 2. Update Status Banner
+        statusBanner.classList.remove("is-warn", "is-no");
+        if (result.overallStatus === "optimal") {
+          if (isPerSenderMixed) {
+            statusBadgeText.textContent = "READY (TUNED PER STREAMER)";
+            statusHeadline.textContent = `Best Quality Per Streamer: ${resSummary} @ ${fpsSummary} (${codecSummary})`;
+            statusMessage.textContent = `Each streamer sends the best format and quality (${wireKbpsSummary}) their PC and partners support with a ${state.headroomPct}% safety buffer. Check each card below for exact settings.`;
+          } else {
+            statusBadgeText.textContent = "READY TO STREAM";
+            statusHeadline.textContent = `Recommended Group Preset: ${c.label} (${codecLabel(uniqueCodecs[0] || c.codec)})`;
+            statusMessage.textContent = `Everyone has enough internet speed and GPU power to send and receive ${resSummary || c.res} at ${fpsSummary} (${wireKbpsSummary} per person) with a ${state.headroomPct}% safety buffer.`;
+          }
+        } else if (result.overallStatus === "stepped-down") {
+          statusBanner.classList.add("is-warn");
+          if (isPerSenderMixed) {
+            statusBadgeText.textContent = "TUNED PER STREAMER";
+            statusHeadline.textContent = `Tuned Group Settings: ${resSummary} @ ${fpsSummary} (${codecSummary})`;
+            statusMessage.textContent = `Settings were tuned individually (${wireKbpsSummary}) so faster setups keep higher quality while every partner stays smooth. Check each card below.`;
+          } else {
+            statusBadgeText.textContent = "AUTO-ADJUSTED FOR GROUP";
+            statusHeadline.textContent = `Adjusted Group Settings: ${resSummary || c.res} @ ${fpsSummary} (${codecSummary})`;
+            statusMessage.textContent = `Settings were automatically lowered (${wireKbpsSummary} per person) so everyone's internet, graphics card, and OBS version can keep up smoothly.`;
+          }
+        } else {
+          statusBanner.classList.add("is-no");
+          statusBadgeText.textContent = "ISSUE DETECTED";
+          statusHeadline.textContent = "One or more streamers exceed their internet or hardware limits";
+          statusMessage.textContent = "Check the highlighted streamer cards below. Lower the target quality, turn on \"Match Group to Weakest Setup\", or update OBS.";
+        }
+
+        bottleneckList.innerHTML = result.bottleneckNotes.map((note) => {
+          const tagClass = note.level === "ok" ? "is-ok" : (note.level === "warn" ? "is-warn" : "is-fail");
+          return `<li><span class="bottleneck-tag ${tagClass}">${escapeHtml(note.tag)}</span><span>${escapeHtml(note.text)}</span></li>`;
+        }).join("");
+
+        // 3. Update Spout Put Encoding Mirror
+        appChipFullscreen.classList.toggle("is-active", state.optimizePerSender ? uniqueChips.includes("Full-screen collab") : c.appChip === "Full-screen collab");
+        appChipAvatar.classList.toggle("is-active", state.optimizePerSender ? uniqueChips.includes("Avatar overlay") : c.appChip === "Avatar overlay");
+        appChipBalanced.classList.toggle("is-active", state.optimizePerSender ? uniqueChips.includes("Balanced") : c.appChip === "Balanced");
+
+        const chipHasDirty = (chipName) => {
+          if (!state.optimizePerSender) return c.appChip === chipName && c.isDirtyChip;
+          return baseSends.some((s) => s.appChip === chipName && s.isDirtyChip);
+        };
+        appChipFullscreen.textContent = chipHasDirty("Full-screen collab") ? "Full-screen collab *" : "Full-screen collab";
+        appChipAvatar.textContent = chipHasDirty("Avatar overlay") ? "Avatar overlay *" : "Avatar overlay";
+        appChipBalanced.textContent = chipHasDirty("Balanced") ? "Balanced *" : "Balanced";
+
+        if (uniqueRes.length === 1) {
+          const singleRes = uniqueRes[0];
+          const dimLabel = singleRes === "720p" ? "1280x720" : "1920x1080";
+          mirrorResolution.innerHTML = `<strong>${dimLabel}</strong> (${singleRes})`;
+        } else {
+          mirrorResolution.innerHTML = `<strong>Varies (${resSummary})</strong> — see cards`;
+        }
+
+        if (uniqueFps.length === 1) {
+          mirrorFps.innerHTML = `<strong>${uniqueFps[0]}</strong>`;
+        } else {
+          mirrorFps.innerHTML = `<strong>Varies (${uniqueFps.slice().sort((a, b) => b - a).join(" / ")})</strong>`;
+        }
+
+        if (minCfgKbps === maxCfgKbps) {
+          const presetMatch = BITRATE_PRESETS_MAP[minCfgKbps];
+          if (presetMatch) {
+            mirrorBitratePreset.innerHTML = `<strong>${presetMatch}</strong>`;
+            mirrorCustomBitrate.textContent = `${minCfgKbps.toLocaleString()} kbps (preset active)`;
+            mirrorCustomBitrate.classList.add("is-muted");
+          } else {
+            mirrorBitratePreset.innerHTML = "<strong>Custom</strong>";
+            mirrorCustomBitrate.innerHTML = `<strong>${minCfgKbps.toLocaleString()} kbps</strong>`;
+            mirrorCustomBitrate.classList.remove("is-muted");
+          }
+        } else {
+          mirrorBitratePreset.innerHTML = "<strong>Tuned per streamer</strong>";
+          mirrorCustomBitrate.innerHTML = `<strong>${minCfgKbps.toLocaleString()}&ndash;${maxCfgKbps.toLocaleString()} kbps</strong> (see cards)`;
+          mirrorCustomBitrate.classList.remove("is-muted");
+        }
+
+        if (uniqueCodecs.length === 1) {
+          mirrorCodec.innerHTML = `<strong>${CODEC_LABELS[uniqueCodecs[0]]}</strong>`;
+        } else {
+          mirrorCodec.innerHTML = `<strong>Per-streamer: ${codecSummary}</strong> (see cards)`;
+        }
+
+        // 4. Update Participant Cards In-Place
+        result.participants.forEach((ep) => {
+          const idPrefix = `p_${ep.participant.uid}`;
+          const card = document.getElementById(`${idPrefix}_card`);
+          if (!card) return;
+
+          card.classList.remove("is-warn", "is-fail");
+          const badge = document.getElementById(`${idPrefix}_statusBadge`);
+          badge.classList.remove("is-warn", "is-fail");
+
+          if (ep.status === "fail") {
+            card.classList.add("is-fail");
+            badge.classList.add("is-fail");
+            badge.textContent = "OVER LIMIT";
+          } else if (ep.status === "warn") {
+            card.classList.add("is-warn");
+            badge.classList.add("is-warn");
+            badge.textContent = "CLOSE";
+          } else {
+            badge.textContent = "READY";
+          }
+
+          document.getElementById(`${idPrefix}_peerMult`).textContent = ep.peerCount;
+          const sendCodecDisp = ep.send.codec === "H264" ? "H.264" : ep.send.codec;
+          const sendDirtyMark = ep.send.isDirtyChip && !ep.send.isOverride ? " *" : "";
+          document.getElementById(`${idPrefix}_sendSummary`).textContent =
+            `${ep.send.appChip}${sendDirtyMark} · ${ep.send.res}@${ep.send.fps} ${sendCodecDisp} · ${ep.send.wireKbps.toLocaleString()} kbps${ep.send.isOverride ? " (Custom)" : ""}`;
+          const sendReasonEl = document.getElementById(`${idPrefix}_sendReason`);
+          if (sendReasonEl) {
+            sendReasonEl.textContent = ep.send.tuneNote || "";
+            sendReasonEl.hidden = !ep.send.tuneNote;
+          }
+
+          const ovrNote = document.getElementById(`${idPrefix}_ovrNote`);
+          if (ep.send.cappedNote) {
+            ovrNote.textContent = `Adjusted for group compatibility: ${ep.send.cappedNote}.`;
+            ovrNote.hidden = false;
+          } else {
+            ovrNote.hidden = true;
+          }
+
+          document.getElementById(`${idPrefix}_upLabel`).textContent =
+            `Upload: ${ep.reqUploadMbps.toFixed(1)} / ${ep.participant.uploadMbps} Mbps`;
+          applyBarStyle(
+            document.getElementById(`${idPrefix}_upBar`),
+            document.getElementById(`${idPrefix}_upVal`),
+            ep.uploadUtilPct,
+            `${Number.isFinite(ep.uploadUtilPct) ? ep.uploadUtilPct.toFixed(0) + "%" : "OVER"} (${formatSignedMbps(ep.availUploadMbps)})`
+          );
+
+          document.getElementById(`${idPrefix}_downLabel`).textContent =
+            `Download: ${ep.reqDownloadMbps.toFixed(1)} / ${ep.participant.downloadMbps} Mbps`;
+          applyBarStyle(
+            document.getElementById(`${idPrefix}_downBar`),
+            document.getElementById(`${idPrefix}_downVal`),
+            ep.downloadUtilPct,
+            `${Number.isFinite(ep.downloadUtilPct) ? ep.downloadUtilPct.toFixed(0) + "%" : "OVER"} (${formatSignedMbps(ep.availDownloadMbps)})`
+          );
+
+          document.getElementById(`${idPrefix}_decLabel`).textContent =
+            `GPU Video Load (Receiving ${ep.peerCount} streams)`;
+          applyBarStyle(
+            document.getElementById(`${idPrefix}_decBar`),
+            document.getElementById(`${idPrefix}_decVal`),
+            ep.decodeLoadPct,
+            Number.isFinite(ep.decodeLoadPct) ? `${ep.decodeLoadPct.toFixed(0)}%` : "UNSUPPORTED"
+          );
+
+          document.getElementById(`${idPrefix}_vramLabel`).textContent =
+            `GPU Memory (VRAM) Load (${ep.participant.vram === "8gb" ? "6–8 GB" : "10+ GB"})`;
+          applyBarStyle(
+            document.getElementById(`${idPrefix}_vramBar`),
+            document.getElementById(`${idPrefix}_vramVal`),
+            ep.vramLoadPct,
+            `${ep.vramLoadPct.toFixed(0)}%`
+          );
+
+          const issueBox = document.getElementById(`${idPrefix}_issueBox`);
+          const combinedMessages = [...ep.issues, ...ep.warnings];
+          if (combinedMessages.length > 0) {
+            issueBox.textContent = combinedMessages.join(" ");
+            issueBox.classList.toggle("is-warn", ep.issues.length === 0);
+            issueBox.hidden = false;
+          } else {
+            issueBox.hidden = true;
+          }
+        });
+
+        // 5. Update Matrix Comparison Table
+        matrixTableBody.innerHTML = result.participants.map((ep) => {
+          const upClass = ep.availUploadMbps >= 0 ? (ep.uploadUtilPct >= 85 ? "cell-warn" : "cell-ok") : "cell-fail";
+          const downClass = ep.availDownloadMbps >= 0 ? (ep.downloadUtilPct >= 85 ? "cell-warn" : "cell-ok") : "cell-fail";
+          const gpuWorst = Math.max(ep.decodeLoadPct, ep.vramLoadPct);
+          const gpuClass = (!Number.isFinite(gpuWorst) || gpuWorst > 100) ? "cell-fail" : (gpuWorst >= 85 ? "cell-warn" : "cell-ok");
+          const statusClass = ep.status === "pass" ? "cell-ok" : (ep.status === "warn" ? "cell-warn" : "cell-fail");
+          const statusWord = ep.status === "pass" ? "READY" : (ep.status === "warn" ? "CLOSE" : "OVER");
+          const noteText = ep.issues[0] || ep.warnings[0] || "Good to go";
+
+          return `
+            <tr>
+              <th scope="row">${escapeHtml(ep.participant.name)}</th>
+              <td>${escapeHtml(ep.gpu.shortLabel)} (${ep.participant.vram === "8gb" ? "6–8 GB" : "10+ GB"})</td>
+              <td>${escapeHtml(ep.obs.shortLabel)}</td>
+              <td>${escapeHtml(ep.send.appChip)}${ep.send.isDirtyChip && !ep.send.isOverride ? " *" : ""} · ${ep.send.res}@${ep.send.fps} ${ep.send.codec === "H264" ? "H.264" : ep.send.codec} (${ep.send.wireKbps.toLocaleString()} kbps)</td>
+              <td class="${upClass}">${ep.reqUploadMbps.toFixed(1)} / ${ep.participant.uploadMbps} Mbps (${formatSignedMbps(ep.availUploadMbps)})</td>
+              <td class="${downClass}">${ep.reqDownloadMbps.toFixed(1)} / ${ep.participant.downloadMbps} Mbps (${formatSignedMbps(ep.availDownloadMbps)})</td>
+              <td class="${gpuClass}">GPU ${Number.isFinite(ep.decodeLoadPct) ? ep.decodeLoadPct.toFixed(0) + "%" : "UNSUP"} · Mem ${ep.vramLoadPct.toFixed(0)}%</td>
+              <td class="is-text ${statusClass}">${statusWord}: <span style="font-weight:400;color:var(--text-secondary);">${escapeHtml(noteText)}</span></td>
+            </tr>
+          `;
+        }).join("");
+
+        // 6. Cache Discord Export Text
+        latestReportText = buildDiscordPlanSummary(result);
+      }
+
+      /* ======================================================================
+         6. Discord Export & Share Code Serialization
+         ====================================================================== */
+      function buildDiscordPlanSummary(result) {
+        const c = result.consensus;
+        const nonOverrideSends = result.participants.filter((ep) => !ep.send.isOverride).map((ep) => ep.send);
+        const baseSends = nonOverrideSends.length > 0 ? nonOverrideSends : result.participants.map((ep) => ep.send);
+        const uniqueCodecs = [...new Set(baseSends.map((s) => (s.codec === "H264" ? "H.264" : s.codec)))];
+        const uniqueRes = [...new Set(baseSends.map((s) => s.res))];
+        const uniqueFps = [...new Set(baseSends.map((s) => s.fps))];
+        const uniqueChips = [...new Set(baseSends.map((s) => `${s.appChip}${s.isDirtyChip ? " *" : ""}`))];
+        const minCfg = Math.min(...baseSends.map((s) => s.configuredKbps));
+        const maxCfg = Math.max(...baseSends.map((s) => s.configuredKbps));
+
+        const presetLine = state.optimizePerSender && uniqueChips.length > 1
+          ? uniqueChips.join(" / ")
+          : `${c.appChip}${c.isDirtyChip ? " *" : ""}`;
+        const streamLine = state.optimizePerSender && (uniqueRes.length > 1 || uniqueFps.length > 1 || uniqueCodecs.length > 1)
+          ? `${uniqueRes.join("/")} @ ${uniqueFps.join("/")} fps | ${uniqueCodecs.join(" / ")} (Tuned per streamer)`
+          : `${c.res} (${c.baseResLabel}) @ ${c.fps} fps | ${uniqueCodecs[0] || c.codec}`;
+        const bitrateLine = minCfg === maxCfg
+          ? matchBitratePresetLabel(minCfg)
+          : `Tuned (${minCfg.toLocaleString()}-${maxCfg.toLocaleString()} kbps)`;
+
+        const lines = [
+          "```text",
+          `=== SPOUT PUT ${state.participants.length}-PERSON COLLAB PLAN ===`,
+          `Status         : ${result.overallStatus.toUpperCase()}`,
+          `Best Config    : ${state.optimizePerSender ? "ON (Tuned per streamer)" : "OFF (Uniform group)"}`,
+          `Preset         : ${presetLine}`,
+          `Spout Put      : ${streamLine}`,
+          `Bitrate Preset : ${bitrateLine}`,
+          `Safety Buffer  : ${state.headroomPct}% | Match Weakest Setup: ${state.enforceLcd ? "ON" : "OFF"}`,
+          "----------------------------------------------"
+        ];
+
+        result.participants.forEach((ep, i) => {
+          const decStr = Number.isFinite(ep.decodeLoadPct) ? `${ep.decodeLoadPct.toFixed(0)}%` : "FAIL";
+          const sendCodecDisp = ep.send.codec === "H264" ? "H.264" : ep.send.codec;
+          lines.push(
+            `#${i + 1} ${ep.participant.name} [${ep.status.toUpperCase()}] | ${ep.gpu.shortLabel} (${ep.participant.vram === "8gb" ? "6-8GB" : "10+GB"}) | ${ep.obs.shortLabel} | ` +
+            `${ep.send.appChip}${ep.send.isDirtyChip && !ep.send.isOverride ? "*" : ""} ${ep.send.res}@${ep.send.fps} ${sendCodecDisp} ${ep.send.wireKbps}k | ` +
+            `Up ${ep.reqUploadMbps.toFixed(1)}/${ep.participant.uploadMbps}M | Down ${ep.reqDownloadMbps.toFixed(1)}/${ep.participant.downloadMbps}M | ` +
+            `GPU ${decStr} Mem ${ep.vramLoadPct.toFixed(0)}%`
+          );
+        });
+
+        if (result.bottleneckNotes.length > 0) {
+          lines.push("----------------------------------------------");
+          result.bottleneckNotes.forEach((n) => lines.push(`[${n.tag}] ${n.text}`));
+        }
+        lines.push("```");
+        return lines.join("\n");
+      }
+
+      function encodeShareConfig() {
+        const payload = {
+          v: 1,
+          tp: state.targetPreset,
+          cr: state.customRes,
+          cf: state.customFps,
+          cc: state.customCodec,
+          cb: state.customBitrateKbps,
+          ca: state.customAutoScale15x ? 1 : 0,
+          lcd: state.enforceLcd ? 1 : 0,
+          ops: state.optimizePerSender ? 1 : 0,
+          cap: state.capOverrides ? 1 : 0,
+          hr: state.headroomPct,
+          p: state.participants.map((p) => ({
+            n: p.name,
+            g: p.gpu,
+            vr: p.vram,
+            o: p.obs,
+            u: p.uploadMbps,
+            d: p.downloadMbps,
+            t: p.twitchKbps,
+            me: p.multistreamEnabled ? 1 : 0,
+            mk: p.multistreamKbps,
+            oe: p.overrideEnabled ? 1 : 0,
+            or: p.overrideRes,
+            of: p.overrideFps,
+            oc: p.overrideCodec,
+            ob: p.overrideBitrateKbps,
+            os: p.overrideAutoScale15x ? 1 : 0
+          }))
+        };
+        const json = JSON.stringify(payload);
+        const bytes = new TextEncoder().encode(json);
+        let bin = "";
+        bytes.forEach((b) => { bin += String.fromCharCode(b); });
+        return btoa(bin);
+      }
+
+      function decodeShareConfig(rawCode) {
+        const trimmed = rawCode.trim();
+        if (!trimmed) throw new Error("Paste a lobby config code first.");
+        const bin = atob(trimmed);
+        const bytes = Uint8Array.from(bin, (ch) => ch.charCodeAt(0));
+        const parsed = JSON.parse(new TextDecoder().decode(bytes));
+        if (!parsed || parsed.v !== 1 || !Array.isArray(parsed.p) || parsed.p.length < MIN_PARTICIPANTS) {
+          throw new Error("Invalid or unsupported lobby code format.");
+        }
+
+        const numOr = (val, fallback) => {
+          if (val === undefined || val === null || val === "") return fallback;
+          const num = Number(val);
+          return Number.isFinite(num) ? num : fallback;
+        };
+
+        nextParticipantUid = 1;
+        const importedParticipants = parsed.p.slice(0, MAX_PARTICIPANTS).map((item) =>
+          createParticipant({
+            name: typeof item.n === "string" && item.n.trim() ? item.n.slice(0, 40) : undefined,
+            gpu: resolveGpuId(item.g),
+            vram: item.vr === "8gb" ? "8gb" : "12gb+",
+            obs: OBS_VERSIONS[item.o] ? item.o : "obs33",
+            uploadMbps: clamp(numOr(item.u, 40), 0, 1000),
+            downloadMbps: clamp(numOr(item.d, 150), 0, 1000),
+            twitchKbps: clamp(numOr(item.t, 6000), 0, 20000),
+            multistreamEnabled: Boolean(item.me),
+            multistreamKbps: clamp(numOr(item.mk, 6000), 0, 20000),
+            overrideEnabled: Boolean(item.oe),
+            overrideRes: item.or === "720p" ? "720p" : "1080p",
+            overrideFps: Number(item.of) === 30 ? 30 : 60,
+            overrideCodec: ["auto", "AV1", "HEVC", "H264"].includes(item.oc) ? item.oc : "auto",
+            overrideBitrateKbps: clamp(numOr(item.ob, 6000), 500, 20000),
+            overrideAutoScale15x: Boolean(item.os)
+          })
+        );
+
+        state = {
+          targetPreset: (PRESET_TIERS[parsed.tp] || parsed.tp === "custom") ? parsed.tp : "fullscreen",
+          customRes: parsed.cr === "720p" ? "720p" : "1080p",
+          customFps: Number(parsed.cf) === 30 ? 30 : 60,
+          customCodec: ["auto", "AV1", "HEVC", "H264"].includes(parsed.cc) ? parsed.cc : "auto",
+          customBitrateKbps: clamp(numOr(parsed.cb, 6000), 2500, 20000),
+          customAutoScale15x: Boolean(parsed.ca),
+          enforceLcd: parsed.lcd !== 0,
+          optimizePerSender: parsed.ops !== 0,
+          capOverrides: parsed.cap !== 0,
+          headroomPct: clamp(numOr(parsed.hr, 25), 0, 50),
+          participants: importedParticipants
+        };
+      }
+
+      function copyTextWithFallback(text, successMsg) {
+        if (navigator.clipboard && window.isSecureContext) {
+          navigator.clipboard.writeText(text).then(() => showToast(successMsg)).catch(() => legacyCopy(text, successMsg));
+        } else {
+          legacyCopy(text, successMsg);
+        }
+      }
+
+      function legacyCopy(text, successMsg) {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.setAttribute("readonly", "");
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        try {
+          document.execCommand("copy");
+          showToast(successMsg);
+        } catch (err) {
+          console.error("Copy failed:", err);
+        } finally {
+          document.body.removeChild(ta);
+        }
+      }
+
+      function showToast(msg) {
+        copyToastText.textContent = msg;
+        copyToast.classList.add("is-visible");
+        if (toastTimeout) clearTimeout(toastTimeout);
+        toastTimeout = setTimeout(() => {
+          copyToast.classList.remove("is-visible");
+        }, 2500);
+      }
+
+      /* ======================================================================
+         7. Event Binding
+         ====================================================================== */
+      function syncGlobalInputsFromState() {
+        customResSelect.value = state.customRes;
+        customFpsSelect.value = String(state.customFps);
+        customCodecSelect.value = state.customCodec;
+        customBitrateNum.value = state.customBitrateKbps;
+        customBitrateRange.value = state.customBitrateKbps;
+        customAutoScaleCheck.checked = state.customAutoScale15x;
+        enforceLcdToggle.checked = state.enforceLcd;
+        optimizePerSenderToggle.checked = state.optimizePerSender;
+        capOverridesToggle.checked = state.capOverrides;
+        headroomNum.value = state.headroomPct;
+        headroomRange.value = state.headroomPct;
+      }
+
+      presetButtons.forEach((btn) => {
+        btn.addEventListener("click", () => {
+          state.targetPreset = btn.dataset.preset;
+          updateOutputs();
+        });
+      });
+
+      customResSelect.addEventListener("change", () => { state.customRes = customResSelect.value; updateOutputs(); });
+      customFpsSelect.addEventListener("change", () => { state.customFps = Number(customFpsSelect.value); updateOutputs(); });
+      customCodecSelect.addEventListener("change", () => { state.customCodec = customCodecSelect.value; updateOutputs(); });
+      customAutoScaleCheck.addEventListener("change", () => { state.customAutoScale15x = customAutoScaleCheck.checked; updateOutputs(); });
+
+      customBitrateRange.addEventListener("input", () => {
+        state.customBitrateKbps = Number(customBitrateRange.value);
+        customBitrateNum.value = state.customBitrateKbps;
+        updateOutputs();
+      });
+      customBitrateNum.addEventListener("input", () => {
+        const val = parseFloat(customBitrateNum.value);
+        if (!Number.isNaN(val)) {
+          state.customBitrateKbps = clamp(val, 2500, 20000);
+          customBitrateRange.value = state.customBitrateKbps;
+        }
+        updateOutputs();
+      });
+      customBitrateNum.addEventListener("blur", () => {
+        state.customBitrateKbps = clamp(parseFloat(customBitrateNum.value), 2500, 20000);
+        customBitrateNum.value = state.customBitrateKbps;
+        customBitrateRange.value = state.customBitrateKbps;
+        updateOutputs();
+      });
+
+      enforceLcdToggle.addEventListener("change", () => { state.enforceLcd = enforceLcdToggle.checked; updateOutputs(); });
+      optimizePerSenderToggle.addEventListener("change", () => { state.optimizePerSender = optimizePerSenderToggle.checked; updateOutputs(); });
+      capOverridesToggle.addEventListener("change", () => { state.capOverrides = capOverridesToggle.checked; updateOutputs(); });
+
+      headroomRange.addEventListener("input", () => {
+        state.headroomPct = Number(headroomRange.value);
+        headroomNum.value = state.headroomPct;
+        updateOutputs();
+      });
+      headroomNum.addEventListener("input", () => {
+        const val = parseFloat(headroomNum.value);
+        if (!Number.isNaN(val)) {
+          state.headroomPct = clamp(val, 0, 50);
+          headroomRange.value = state.headroomPct;
+        }
+        updateOutputs();
+      });
+      headroomNum.addEventListener("blur", () => {
+        state.headroomPct = clamp(parseFloat(headroomNum.value), 0, 50);
+        headroomNum.value = state.headroomPct;
+        headroomRange.value = state.headroomPct;
+        updateOutputs();
+      });
+
+      // Delegated events inside Participant Cards Grid
+      participantsGrid.addEventListener("click", (e) => {
+        const btn = e.target.closest("button[data-action]");
+        if (!btn) return;
+        const uid = Number(btn.dataset.uid);
+        const action = btn.dataset.action;
+
+        if (action === "clone" && state.participants.length < MAX_PARTICIPANTS) {
+          const source = state.participants.find((p) => p.uid === uid);
+          if (!source) return;
+          const idx = state.participants.indexOf(source);
+          const { uid: _ignoredUid, ...rest } = source;
+          const copy = createParticipant({ ...rest, name: `${source.name} (Copy)` });
+          state.participants.splice(idx + 1, 0, copy);
+          renderParticipantCards();
+          updateOutputs();
+        } else if (action === "remove" && state.participants.length > MIN_PARTICIPANTS) {
+          state.participants = state.participants.filter((p) => p.uid !== uid);
+          renderParticipantCards();
+          updateOutputs();
+        }
+      });
+
+      participantsGrid.addEventListener("input", (e) => {
+        const target = e.target;
+        if (target.classList.contains("p-name-input")) {
+          const card = target.closest(".participant-card");
+          const uid = Number(card.dataset.uid);
+          const p = state.participants.find((item) => item.uid === uid);
+          if (p) {
+            p.name = target.value.trim() || `Streamer #${uid}`;
+            updateOutputs();
+          }
+          return;
+        }
+
+        const field = target.dataset.field;
+        const uid = Number(target.dataset.uid);
+        if (!field || !uid) return;
+        const p = state.participants.find((item) => item.uid === uid);
+        if (!p) return;
+
+        const idPrefix = `p_${p.uid}`;
+        if (target.type === "range") {
+          const val = Number(target.value);
+          p[field] = val;
+          const map = { uploadMbps: "upNum", downloadMbps: "downNum", twitchKbps: "twitchNum", multistreamKbps: "multiNum" };
+          const numEl = document.getElementById(`${idPrefix}_${map[field]}`);
+          if (numEl) numEl.value = val;
+          updateOutputs();
+        } else if (target.type === "number") {
+          const min = Number(target.min);
+          const max = Number(target.max);
+          const raw = parseFloat(target.value);
+          if (!Number.isNaN(raw)) {
+            p[field] = clamp(raw, min, max);
+            const map = { uploadMbps: "upRange", downloadMbps: "downRange", twitchKbps: "twitchRange", multistreamKbps: "multiRange" };
+            if (map[field]) {
+              const rangeEl = document.getElementById(`${idPrefix}_${map[field]}`);
+              if (rangeEl) rangeEl.value = p[field];
+            }
+          }
+          updateOutputs();
+        }
+      });
+
+      participantsGrid.addEventListener("focusout", (e) => {
+        const target = e.target;
+        if (target.classList.contains("p-name-input")) {
+          const card = target.closest(".participant-card");
+          const uid = Number(card && card.dataset.uid);
+          const p = state.participants.find((item) => item.uid === uid);
+          if (p) {
+            target.value = p.name;
+          }
+          return;
+        }
+        if (target.type !== "number" || !target.dataset.field) return;
+        const field = target.dataset.field;
+        const uid = Number(target.dataset.uid);
+        const p = state.participants.find((item) => item.uid === uid);
+        if (!p) return;
+        const clamped = clamp(parseFloat(target.value), Number(target.min), Number(target.max));
+        p[field] = clamped;
+        target.value = clamped;
+        const map = { uploadMbps: "upRange", downloadMbps: "downRange", twitchKbps: "twitchRange", multistreamKbps: "multiRange" };
+        if (map[field]) {
+          const rangeEl = document.getElementById(`p_${p.uid}_${map[field]}`);
+          if (rangeEl) rangeEl.value = clamped;
+        }
+        updateOutputs();
+      });
+
+      participantsGrid.addEventListener("change", (e) => {
+        const target = e.target;
+        const field = target.dataset.field;
+        const uid = Number(target.dataset.uid);
+        if (!field || !uid) return;
+        const p = state.participants.find((item) => item.uid === uid);
+        if (!p) return;
+
+        const idPrefix = `p_${p.uid}`;
+        if (target.type === "checkbox") {
+          p[field] = target.checked;
+          if (field === "multistreamEnabled") {
+            const on = target.checked;
+            document.getElementById(`${idPrefix}_multiText`).textContent = on ? "ON" : "OFF";
+            document.getElementById(`${idPrefix}_multiText`).classList.toggle("is-on", on);
+            document.getElementById(`${idPrefix}_multiControl`).classList.toggle("is-disabled", !on);
+            document.getElementById(`${idPrefix}_multiNum`).disabled = !on;
+            document.getElementById(`${idPrefix}_multiRange`).disabled = !on;
+          } else if (field === "overrideEnabled") {
+            document.getElementById(`${idPrefix}_ovrFields`).hidden = !target.checked;
+          }
+          updateOutputs();
+        } else if (target.tagName === "SELECT") {
+          p[field] = field === "overrideFps" ? Number(target.value) : target.value;
+          updateOutputs();
+        }
+      });
+
+      // Global Lobby Buttons
+      addParticipantBtn.addEventListener("click", () => {
+        if (state.participants.length >= MAX_PARTICIPANTS) return;
+        const template = state.participants[0];
+        state.participants.push(createParticipant({
+          gpu: template ? template.gpu : "nv_rtx40",
+          vram: template ? template.vram : "12gb+",
+          obs: template ? template.obs : "obs33",
+          uploadMbps: 40,
+          downloadMbps: 150,
+          twitchKbps: 6000
+        }));
+        renderParticipantCards();
+        updateOutputs();
+      });
+
+      applyHostToAllBtn.addEventListener("click", () => {
+        const host = state.participants[0];
+        if (!host) return;
+        state.participants.forEach((p, idx) => {
+          if (idx === 0) return;
+          p.gpu = host.gpu;
+          p.vram = host.vram;
+          p.obs = host.obs;
+          p.uploadMbps = host.uploadMbps;
+          p.downloadMbps = host.downloadMbps;
+          p.twitchKbps = host.twitchKbps;
+          p.multistreamEnabled = host.multistreamEnabled;
+          p.multistreamKbps = host.multistreamKbps;
+        });
+        renderParticipantCards();
+        updateOutputs();
+        showToast("Copied Streamer 1 setup to everyone!");
+      });
+
+      resetDefaultsBtn.addEventListener("click", () => {
+        state = createDefaultState();
+        syncGlobalInputsFromState();
+        renderParticipantCards();
+        updateOutputs();
+      });
+
+      copyDiscordBtn.addEventListener("click", () => {
+        if (latestReportText) {
+          copyTextWithFallback(latestReportText, "Group Plan copied! Ready for Discord.");
+        }
+      });
+
+      // Share / Import Modal
+      openShareModalBtn.addEventListener("click", () => {
+        shareModalError.hidden = true;
+        shareCodeInput.value = encodeShareConfig();
+        if (typeof shareModal.showModal === "function") {
+          shareModal.showModal();
+        } else {
+          shareModal.setAttribute("open", "");
+        }
+      });
+
+      closeShareModalBtn.addEventListener("click", () => {
+        if (typeof shareModal.close === "function") {
+          shareModal.close();
+        } else {
+          shareModal.removeAttribute("open");
+        }
+      });
+
+      copyShareCodeBtn.addEventListener("click", () => {
+        copyTextWithFallback(shareCodeInput.value, "Lobby Config Code copied!");
+      });
+
+      importShareCodeBtn.addEventListener("click", () => {
+        try {
+          decodeShareConfig(shareCodeInput.value);
+          shareModalError.hidden = true;
+          syncGlobalInputsFromState();
+          renderParticipantCards();
+          updateOutputs();
+          if (typeof shareModal.close === "function") {
+            shareModal.close();
+          } else {
+            shareModal.removeAttribute("open");
+          }
+          showToast("Lobby Config imported!");
+        } catch (err) {
+          shareModalError.textContent = err.message || "Could not parse lobby code.";
+          shareModalError.hidden = false;
+        }
+      });
+
+      // Initial Boot
+      syncGlobalInputsFromState();
+      renderParticipantCards();
+      updateOutputs();
+    })();
+  </script>
+</body>
+</html>

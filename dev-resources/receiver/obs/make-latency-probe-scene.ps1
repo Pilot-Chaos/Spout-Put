@@ -118,7 +118,7 @@
     "tickspeedlimit" key.  The named block "Spout2 Capture" does not have one,
     and the brief says to copy that block's settings verbatim.  The neighbouring
     "Spout2 Capture 2" carries "tickspeedlimit": 1.  Reading the plugin source
-    (dev-resources/obs-spout2-plugin/source/win-spout-source.cpp:22,77,238,
+    (untracked/dev-resources/obs-spout2-plugin/source/win-spout-source.cpp:22,77,238,
     412-418) shows tickspeedlimit is the *poll interval for finding a sender
     that is not there yet* - 1/"crazy", 100/"fast" (the plugin's own default),
     500/"normal", 1000/"slow" - and is not on the per-frame path.  Absent means

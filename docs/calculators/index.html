@@ -1,0 +1,169 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Spout Put — Collab Bandwidth &amp; Hardware Calculators</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0b0e14;
+      --panel: #131824;
+      --border: #252e42;
+      --text: #e6edf7;
+      --muted: #9aa7bd;
+      --accent: #38bdf8;
+      --accent-hover: #7dd3fc;
+      --badge: #1e293b;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.6;
+      padding: 2.5rem 1.25rem;
+    }
+    .container {
+      max-width: 920px;
+      margin: 0 auto;
+    }
+    header {
+      margin-bottom: 2rem;
+    }
+    .eyebrow {
+      display: inline-block;
+      font-size: 0.78rem;
+      font-weight: 600;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: var(--accent);
+      background: rgba(56, 189, 248, 0.12);
+      border: 1px solid rgba(56, 189, 248, 0.3);
+      padding: 0.25rem 0.65rem;
+      border-radius: 999px;
+      margin-bottom: 0.75rem;
+    }
+    h1 {
+      margin: 0 0 0.5rem;
+      font-size: 2rem;
+      line-height: 1.2;
+    }
+    p.lead {
+      margin: 0;
+      color: var(--muted);
+      font-size: 1.05rem;
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+      gap: 1.25rem;
+      margin-top: 1.75rem;
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 1.5rem;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 1rem;
+    }
+    .card h2 {
+      margin: 0 0 0.4rem;
+      font-size: 1.25rem;
+    }
+    .card p {
+      margin: 0;
+      color: var(--muted);
+      font-size: 0.95rem;
+    }
+    .tag {
+      display: inline-block;
+      font-size: 0.75rem;
+      color: var(--muted);
+      background: var(--badge);
+      padding: 0.2rem 0.55rem;
+      border-radius: 6px;
+      margin-bottom: 0.6rem;
+    }
+    .btn {
+      display: inline-block;
+      text-align: center;
+      text-decoration: none;
+      font-weight: 600;
+      font-size: 0.95rem;
+      color: #06101b;
+      background: var(--accent);
+      padding: 0.65rem 1rem;
+      border-radius: 8px;
+      transition: background 0.15s ease;
+    }
+    .btn:hover { background: var(--accent-hover); }
+    .note {
+      margin-top: 2rem;
+      padding: 1.15rem 1.25rem;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-left: 4px solid var(--accent);
+      border-radius: 8px;
+      color: var(--muted);
+      font-size: 0.92rem;
+    }
+    .note strong { color: var(--text); }
+    .footer {
+      margin-top: 2rem;
+      font-size: 0.88rem;
+      color: var(--muted);
+    }
+    .footer a { color: var(--accent); text-decoration: none; }
+    .footer a:hover { text-decoration: underline; }
+  </style>
+</head>
+<body>
+  <main class="container">
+    <header>
+      <span class="eyebrow">Spout Put · Collab Planning Tools</span>
+      <h1>Spout Put Calculators &amp; Planners</h1>
+      <p class="lead">
+        Because Spout Put sends peer-to-peer streams directly to each partner, upload bandwidth scales with the number of viewers and decode capacity depends on each GPU and OBS version. Use these tools before your collab to lock in settings everyone can hold cleanly.
+      </p>
+    </header>
+
+    <section class="grid">
+      <article class="card">
+        <div>
+          <span class="tag">Quick 1-Minute Check</span>
+          <h2>Simple Bandwidth Calculator</h2>
+          <p>
+            Enter your upload/download speed, partner count, and Twitch/YouTube multistream bitrate to find safe per-partner bitrates and overhead headroom in seconds.
+          </p>
+        </div>
+        <a class="btn" href="./bandwidth-calculator.html">Open Bandwidth Calculator &rarr;</a>
+      </article>
+
+      <article class="card">
+        <div>
+          <span class="tag">Full Lobby &amp; GPU Planner</span>
+          <h2>Advanced Collab &amp; Hardware Planner</h2>
+          <p>
+            Enter each participant's NVIDIA RTX/GTX or AMD Radeon GPU, VRAM, OBS version (33+ vs 31–32), and internet speed to assign optimal AV1, HEVC, or H.264 settings and share a lobby config.
+          </p>
+        </div>
+        <a class="btn" href="./collab-planner.html">Open Advanced Collab Planner &rarr;</a>
+      </article>
+    </section>
+
+    <aside class="note">
+      <strong>Rule of thumb:</strong> Each watching partner pulls a separate P2P stream from your PC (3 partners at 6,000 kbps = 18 Mbps upload, on top of your main Twitch/YouTube broadcast). On the receiving side, check your GPU's NVDEC decode ceiling and 8 GB VRAM browser-source budget in the Spout Put documentation.
+    </aside>
+
+    <footer class="footer">
+      Back to <a href="../gitbook/README.md">Spout Put Documentation</a> ·
+      <a href="../gitbook/encoding-and-planning/hardware-capacity-and-calculators.md">GPU Capacity Matrix</a>
+    </footer>
+  </main>
+</body>
+</html>
