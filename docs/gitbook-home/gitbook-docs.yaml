@@ -1,0 +1,19 @@
+$schema: https://api.gitbook.com/gitbook-docs.yaml
+version: 1
+
+site:
+  title: Spout Put Docs
+  structure:
+    - type: space
+      key: space-home
+      title: Home
+      path: home
+      default: true
+      content:
+        directory: ./
+    - type: space
+      key: space-documentation
+      title: Documentation
+      path: docs
+      content:
+        directory: /docs/gitbook
