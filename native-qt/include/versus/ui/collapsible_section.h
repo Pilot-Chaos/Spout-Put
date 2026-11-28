@@ -3,7 +3,7 @@
 #include <QString>
 #include <QWidget>
 
-class QCheckBox;
+class QToolButton;
 
 namespace versus::ui {
 
@@ -28,7 +28,7 @@ class CollapsibleSection : public QWidget {
 
     QString id_;
     QString title_;
-    QCheckBox *toggle_ = nullptr;
+    QToolButton *toggle_ = nullptr;
     QWidget *content_ = nullptr;
 };
 

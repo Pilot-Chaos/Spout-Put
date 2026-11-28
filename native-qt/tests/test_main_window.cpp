@@ -12,6 +12,7 @@
 #include <QSpinBox>
 #include <QStandardItemModel>
 #include <QCheckBox>
+#include <QToolButton>
 #include <QClipboard>
 #include <QGuiApplication>
 #include <QDir>
@@ -64,8 +65,8 @@ class MainWindowTestAccess {
         return window.resetPersistedSettingsToDefaults();
     }
 
-    static QCheckBox *advancedToggle(MainWindow &window) {
-        return window.findChild<QCheckBox *>(QStringLiteral("sectionToggleAdvanced"));
+    static QToolButton *advancedToggle(MainWindow &window) {
+        return window.findChild<QToolButton *>(QStringLiteral("sectionToggleAdvanced"));
     }
 
     static QWidget *advancedPanel(MainWindow &window) {
@@ -102,7 +103,7 @@ class MainWindowTestAccess {
         for (const auto &name : {QStringLiteral("sectionToggleRoom"), QStringLiteral("sectionToggleAudio"),
                                  QStringLiteral("sectionToggleEncoding"),
                                  QStringLiteral("sectionToggleAdvanced")}) {
-            if (auto *toggle = window.findChild<QCheckBox *>(name)) toggle->setChecked(true);
+            if (auto *toggle = window.findChild<QToolButton *>(name)) toggle->setChecked(true);
         }
     }
 
@@ -563,7 +564,7 @@ void TestMainWindow::testResetDefaultsRestoresFreshInstallState() {
     auto *passwordInput = window_->findChild<QLineEdit *>("passwordInput");
     auto *roomInput = window_->findChild<QLineEdit *>("roomInput");
     auto *labelInput = window_->findChild<QLineEdit *>("streamLabelInput");
-    auto *advancedToggle = window_->findChild<QCheckBox *>("sectionToggleAdvanced");
+    auto *advancedToggle = window_->findChild<QToolButton *>("sectionToggleAdvanced");
     auto *codec = window_->findChild<QComboBox *>("codecSelect");
     auto *encoder = window_->findChild<QComboBox *>("encoderSelect");
     auto *resolution = window_->findChild<QComboBox *>("resolutionSelect");
@@ -2384,10 +2385,10 @@ void TestMainWindow::testParseStreamTargetInput() {
 }
 
 void TestMainWindow::testSectionsExistAndPersist() {
-    auto *room = window_->findChild<QCheckBox*>("sectionToggleRoom");
-    auto *audio = window_->findChild<QCheckBox*>("sectionToggleAudio");
-    auto *encoding = window_->findChild<QCheckBox*>("sectionToggleEncoding");
-    auto *advanced = window_->findChild<QCheckBox*>("sectionToggleAdvanced");
+    auto *room = window_->findChild<QToolButton*>("sectionToggleRoom");
+    auto *audio = window_->findChild<QToolButton*>("sectionToggleAudio");
+    auto *encoding = window_->findChild<QToolButton*>("sectionToggleEncoding");
+    auto *advanced = window_->findChild<QToolButton*>("sectionToggleAdvanced");
     QVERIFY(room && audio && encoding && advanced);
     QVERIFY(room->isChecked());
     QVERIFY(!audio->isChecked());
@@ -2399,7 +2400,7 @@ void TestMainWindow::testSectionsExistAndPersist() {
 
     delete window_;
     window_ = new versus::ui::MainWindow(nullptr);
-    auto *reloaded = window_->findChild<QCheckBox*>("sectionToggleAdvanced");
+    auto *reloaded = window_->findChild<QToolButton*>("sectionToggleAdvanced");
     QVERIFY(reloaded != nullptr);
     QVERIFY(reloaded->isChecked());
 }
@@ -3940,7 +3941,7 @@ void TestMainWindow::testSourceAndPresetsHeaders() {
 }
 
 void TestMainWindow::testEncodingSectionOpenByDefault() {
-    auto *toggle = window_->findChild<QCheckBox *>("sectionToggleEncoding");
+    auto *toggle = window_->findChild<QToolButton *>("sectionToggleEncoding");
     QVERIFY(toggle != nullptr);
     QVERIFY2(toggle->isChecked(), "Encoding must be expanded on a fresh install");
 }
@@ -3966,7 +3967,7 @@ void TestMainWindow::testLiveTweaksSectionHoldsLiveControls() {
     auto *liveBitrate = content->findChild<QSpinBox *>("liveBitrateSpin");
     QVERIFY(liveBitrate != nullptr);
     QVERIFY(!liveBitrate->isEnabled());
-    auto *toggle = window_->findChild<QCheckBox *>("sectionToggleLiveTweaks");
+    auto *toggle = window_->findChild<QToolButton *>("sectionToggleLiveTweaks");
     QVERIFY(toggle != nullptr);
     QVERIFY(toggle->isChecked());
 }

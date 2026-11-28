@@ -2374,8 +2374,8 @@ void MainWindow::setupUI() {
     layout->addWidget(encoderStatusLabel_);
 
     // Live Tweaks is exempt from the live config lock; the controls here are the
-    // ones an operator may need to change while streaming. The queue bound sits
-    // with the toggle it belongs to.
+    // ones an operator may need to change while streaming. The send buffer length
+    // sits with the toggle it belongs to.
     sendPacingCheck_ = new QCheckBox("Pace outgoing video (smooths bursts on long-haul links)", this);
     sendPacingCheck_->setObjectName("sendPacingCheck");
     sendPacingCheck_->setChecked(false);
@@ -2384,7 +2384,7 @@ void MainWindow::setupUI() {
     auto *pacingQueueLayout = new QHBoxLayout();
     pacingQueueLayout->setContentsMargins(0, 0, 0, 0);
     pacingQueueLayout->addSpacing(20);
-    auto *pacingQueueLabel = new QLabel("Pacing queue bound:", this);
+    auto *pacingQueueLabel = new QLabel("Send buffer length:", this);
     pacingQueueLayout->addWidget(pacingQueueLabel);
     sendPacingQueueSpin_ = new QSpinBox(this);
     sendPacingQueueSpin_->setObjectName("sendPacingQueueSpin");
@@ -2394,7 +2394,7 @@ void MainWindow::setupUI() {
         static_cast<int>(versus::webrtc::kSendPacingMaxQueueSeconds * 1000.0));
     sendPacingQueueSpin_->setSuffix(" ms");
     sendPacingQueueSpin_->setToolTip(sendPacingQueueTooltip());
-    sendPacingQueueSpin_->setAccessibleName("Send pacing latency bound");
+    sendPacingQueueSpin_->setAccessibleName("Send buffer length");
     installSpinWheelGuard(sendPacingQueueSpin_);
     pacingQueueLayout->addWidget(sendPacingQueueSpin_);
     pacingQueueLayout->addStretch();
@@ -2433,7 +2433,14 @@ void MainWindow::setupUI() {
 
     // GO LIVE button
     auto *buttonLayout = new QHBoxLayout();
-    buttonLayout->addStretch();
+    // The Go Live button is centered against the full content width, with the
+    // link buttons right-aligned. A left balance widget as wide as the right
+    // button group makes the two stretches around Go Live equal.
+    auto *leftBalance = new QWidget(this);
+    leftBalance->setObjectName("goLiveLeftBalance");
+    leftBalance->setFixedWidth(0);
+    buttonLayout->addWidget(leftBalance);
+    buttonLayout->addStretch(1);
 
     goLiveButton_ = new QPushButton("GO LIVE", this);
     goLiveButton_->setObjectName("goLiveButton");
@@ -2444,7 +2451,7 @@ void MainWindow::setupUI() {
     connect(goLiveButton_, &QPushButton::clicked, this, &MainWindow::onGoLiveClicked);
     buttonLayout->addWidget(goLiveButton_);
 
-    buttonLayout->addStretch();
+    buttonLayout->addStretch(1);
     goLiveAreaLayout->addLayout(buttonLayout);
 
     // Status label
@@ -2623,6 +2630,8 @@ void MainWindow::setupUI() {
         }
     });
     buttonLayout->addWidget(openShareLinkButton_);
+    leftBalance->setFixedWidth(copyShareLinkButton_->sizeHint().width() +
+                               openShareLinkButton_->sizeHint().width() + 12);
 
     shareStaleWarning_ = new QLabel(this);
     shareStaleWarning_->setObjectName("shareStaleWarning");

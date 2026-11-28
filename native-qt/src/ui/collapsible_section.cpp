@@ -2,9 +2,14 @@
 
 #include "versus/ui/preset_store.h"
 
-#include <QCheckBox>
+#include <QIcon>
+#include <QPainter>
+#include <QPixmap>
+#include <QPoint>
+#include <QPolygon>
 #include <QSettings>
 #include <QSignalBlocker>
+#include <QToolButton>
 #include <QVBoxLayout>
 
 namespace versus::ui {
@@ -14,6 +19,28 @@ QString capitalized(const QString &id)
 {
     if (id.isEmpty()) return id;
     return id.left(1).toUpper() + id.mid(1);
+}
+
+// Both states share one 18px canvas and the same triangle area, rotated. The
+// same colour is painted explicitly because the app theme is a stylesheet, not a
+// palette, and a style-drawn arrow would take the default dark palette colour.
+QIcon arrowIcon(bool open)
+{
+    QPixmap pixmap(18, 18);
+    pixmap.fill(Qt::transparent);
+    QPainter painter(&pixmap);
+    painter.setRenderHint(QPainter::Antialiasing);
+    painter.setPen(Qt::NoPen);
+    painter.setBrush(QColor(QStringLiteral("#eaf4ff")));
+    QPolygon triangle;
+    if (open) {
+        triangle << QPoint(4, 6) << QPoint(14, 6) << QPoint(9, 14);
+    } else {
+        triangle << QPoint(6, 4) << QPoint(6, 14) << QPoint(14, 9);
+    }
+    painter.drawPolygon(triangle);
+    painter.end();
+    return QIcon(pixmap);
 }
 }  // namespace
 
@@ -26,15 +53,22 @@ CollapsibleSection::CollapsibleSection(const QString &id, const QString &title, 
     layout->setSpacing(0);
 
     const QString suffix = capitalized(id);
-    toggle_ = new QCheckBox(title, this);
+    toggle_ = new QToolButton(this);
     toggle_->setObjectName(QStringLiteral("sectionToggle") + suffix);
-    // The control is still a checkable label (keyboard, accessibility and the
-    // existing test contract), but the indicator is hidden and the arrow is the
-    // visible affordance. 18px matches the page headings.
-    toggle_->setStyleSheet(QStringLiteral(
-        "QCheckBox { font-size: 18px; font-weight: 700; padding: 4px 0; }"
-        "QCheckBox::indicator { width: 0px; height: 0px; }"));
+    toggle_->setText(title);
+    toggle_->setCheckable(true);
+    toggle_->setAutoRaise(true);
+    toggle_->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    // One fixed-size painted arrow for both states: character glyphs
+    // (U+25B6/U+25BC) render at different widths and made the header jump.
+    toggle_->setIconSize(QSize(18, 18));
+    toggle_->setIcon(arrowIcon(false));
+    toggle_->setAccessibleName(title);
+    toggle_->setAccessibleDescription(QStringLiteral("Expand or collapse this section"));
     toggle_->setCursor(Qt::PointingHandCursor);
+    toggle_->setStyleSheet(QStringLiteral(
+        "QToolButton { font-size: 18px; font-weight: 700; padding: 4px 0; border: none; "
+        "background: transparent; }"));
     layout->addWidget(toggle_);
 
     if (content_) {
@@ -48,7 +82,7 @@ CollapsibleSection::CollapsibleSection(const QString &id, const QString &title, 
         settings.value(QStringLiteral("ui/sections/%1Open").arg(id_), defaultOpen).toBool();
     applyOpen(open, false);
 
-    connect(toggle_, &QCheckBox::toggled, this,
+    connect(toggle_, &QToolButton::toggled, this,
             [this](bool checked) { applyOpen(checked, true); });
 }
 
@@ -56,8 +90,7 @@ void CollapsibleSection::applyOpen(bool open, bool persist)
 {
     QSignalBlocker blocker(toggle_);
     toggle_->setChecked(open);
-    toggle_->setText((open ? QStringLiteral("\u25BC") : QStringLiteral("\u25B6")) +
-                     QStringLiteral("  ") + title_);
+    toggle_->setIcon(arrowIcon(open));
     if (content_) content_->setVisible(open);
     if (persist) {
         QSettings settings = presets::uiSettings();

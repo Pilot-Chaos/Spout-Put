@@ -1,7 +1,8 @@
 #include <QtTest/QtTest>
-#include <QCheckBox>
+#include <QImage>
 #include <QSettings>
 #include <QTemporaryDir>
+#include <QToolButton>
 #include <QWidget>
 
 #include "versus/ui/collapsible_section.h"
@@ -19,7 +20,7 @@ class TestCollapsibleSection : public QObject {
     void emitsOnChange();
     void hidesContentWhenClosed();
     void objectNamesFollowContract();
-    void arrowTextTracksState();
+    void arrowIconTracksState();
 
   private:
     QTemporaryDir settingsDir_;
@@ -79,21 +80,29 @@ void TestCollapsibleSection::objectNamesFollowContract()
     auto *content = new QWidget;
     CollapsibleSection section(QStringLiteral("advanced"), QStringLiteral("Advanced"), content,
                                false);
-    auto *toggle = section.findChild<QCheckBox *>(QStringLiteral("sectionToggleAdvanced"));
+    auto *toggle = section.findChild<QToolButton *>(QStringLiteral("sectionToggleAdvanced"));
     QVERIFY2(toggle != nullptr, "toggle must expose sectionToggle<Id>");
-    QCOMPARE(toggle->text(), QStringLiteral("\u25B6  Advanced"));
+    QCOMPARE(toggle->text(), QStringLiteral("Advanced"));
+    QCOMPARE(toggle->iconSize(), QSize(18, 18));
+    QVERIFY(!toggle->icon().isNull());
+    const QImage closedIcon = toggle->icon().pixmap(18, 18).toImage();
+    section.setOpen(true);
+    QVERIFY(toggle->icon().pixmap(18, 18).toImage() != closedIcon);
+    QCOMPARE(toggle->iconSize(), QSize(18, 18));
     QCOMPARE(section.contentWidget()->objectName(), QStringLiteral("sectionContentAdvanced"));
 }
 
-void TestCollapsibleSection::arrowTextTracksState()
+void TestCollapsibleSection::arrowIconTracksState()
 {
     CollapsibleSection section(QStringLiteral("room"), QStringLiteral("Room settings"),
                                new QWidget, false);
-    auto *toggle = section.findChild<QCheckBox *>(QStringLiteral("sectionToggleRoom"));
+    auto *toggle = section.findChild<QToolButton *>(QStringLiteral("sectionToggleRoom"));
     QVERIFY(toggle != nullptr);
-    QCOMPARE(toggle->text(), QStringLiteral("\u25B6  Room settings"));
+    QCOMPARE(toggle->iconSize(), QSize(18, 18));
+    const QImage closedIcon = toggle->icon().pixmap(18, 18).toImage();
     section.setOpen(true);
-    QCOMPARE(toggle->text(), QStringLiteral("\u25BC  Room settings"));
+    QVERIFY(toggle->icon().pixmap(18, 18).toImage() != closedIcon);
+    QCOMPARE(toggle->iconSize(), QSize(18, 18));
 }
 
 QTEST_MAIN(TestCollapsibleSection)
