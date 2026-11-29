@@ -78,6 +78,8 @@ Spout Put splits controls between an **always-visible live area** and **five col
 | **Advanced** | Closed | External output protocols (`WHIP`, `SRT`, `RTMP`, `UDP`, `RIST`, `RTSP`) and Remote Control API settings. |
 | **Live Tweaks** | Open | Controls that stay active while live: `Mask Shoulder`, `Pace outgoing` + `Send buffer length`, `Current Bitrate`, and `Set Bitrate` + `Apply` (for live bitrate updates on the in-process Media Foundation encoder). |
 
+![Spout Put Live Tweaks section unlocked while streaming with automatic link hiding](../.gitbook/assets/08-spout-put-live-tweaks.png)
+
 ## Part 3: Connection Presets & Quality Chips
 
 Spout Put uses two layered preset bars so you can switch collab groups with one click while still adjusting quality on the fly without corrupting saved group credentials.

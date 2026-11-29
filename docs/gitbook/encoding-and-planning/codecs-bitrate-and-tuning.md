@@ -53,6 +53,8 @@ Under **Live Tweaks**, Spout Put includes an opt-in checkbox labeled **`Mask Sho
 
 Under **Live Tweaks** (which stays unlocked while streaming), Spout Put provides **`Pace outgoing`** (**`Smooth bursts on long-haul links`**) with a **`Send buffer length`** control (recommended `50–250 ms`), plus live bitrate controls:
 
+![Live Tweaks controls in Spout Put: Mask Shoulder, Pace outgoing, Send buffer length, and live bitrate adjustment](../.gitbook/assets/08-spout-put-live-tweaks.png)
+
 * **Leave `Pace outgoing` OFF by default** for local or low-jitter regional collabs where lowest latency is best.
 * **Turn ON** if a partner across the country or overseas sees periodic micro-stuttering even though CPU/GPU load and average bandwidth look fine.
 * **How to tune `Send buffer length`:** Start at **`50 ms`** and step up toward **`150–250 ms`** only if bursts persist. Pacing trades a small, controlled buffer delay for steadier frame delivery.

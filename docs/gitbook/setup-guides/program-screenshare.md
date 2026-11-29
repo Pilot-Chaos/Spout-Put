@@ -16,6 +16,8 @@ Use this workflow to share Clip Studio Paint, Photoshop, Blender, a browser, or 
 
 ## Part 1: Configure Spout Put (Sender Side)
 
+![Spout Put Window capture configuration with isolated app audio and Alpha Packing Off](../.gitbook/assets/11-window-screenshare-sender.png)
+
 {% stepper %}
 {% step %}
 
@@ -74,6 +76,8 @@ Use this workflow to share Clip Studio Paint, Photoshop, Blender, a browser, or 
 ---
 
 ## Part 2: Receive a Screenshare in OBS Studio (Manual Browser Source)
+
+![Adding a manual OBS Browser Source at 1920x1080 with matched FPS and Shutdown source when not visible checked](../.gitbook/assets/10-obs-manual-browser-source.png)
 
 {% stepper %}
 {% step %}

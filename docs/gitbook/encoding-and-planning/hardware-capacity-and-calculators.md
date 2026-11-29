@@ -18,6 +18,8 @@ Both interactive Spout Put calculators are hosted directly in the browser via Gi
 | **Simple Bandwidth Calculator** | [Open Bandwidth Calculator](https://pilot-chaos.github.io/Spout-Put/bandwidth-calculator.html) | 1-minute upload/download sanity check factoring in partner count, P2P multiplication, and your Twitch/YouTube multistream bitrate. |
 | **Advanced Collab & Hardware Planner** | [Open Collab Planner](https://pilot-chaos.github.io/Spout-Put/collab-planner.html) | Full lobby planner: enter each streamer's GPU, VRAM, OBS version (`33+` vs `31–32`), and internet speeds to assign per-streamer AV1, HEVC, or H.264 presets and export/share a lobby config. |
 
+![Spout Put Advanced Collab and Hardware Planner showing per-streamer GPU, OBS, and bandwidth tuning](../.gitbook/assets/14-calculators-preview.png)
+
 {% hint style="tip" %}
 **Offline copies also included:** Standalone HTML copies live in [`docs/calculators/`](https://github.com/Pilot-Chaos/Spout-Put/tree/main/docs/calculators) in the repository if you ever want to download and open them locally without internet access.
 {% endhint %}

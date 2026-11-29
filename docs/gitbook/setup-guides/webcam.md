@@ -17,6 +17,8 @@ Use this guide when sending or receiving a regular **16:9 webcam or capture-card
 
 ## Part 1: Configure Spout Put (Sender Side)
 
+![Spout Put sender settings for a non-transparent webcam with Alpha Packing Off](../.gitbook/assets/09-webcam-sender-settings.png)
+
 {% stepper %}
 {% step %}
 
@@ -86,6 +88,8 @@ Because a standard webcam sends half the pixels of a side-by-side VTuber frame, 
 ---
 
 ## Part 2: Receive a Webcam Partner in OBS Studio (Manual Browser Source)
+
+![Adding a manual OBS Browser Source at 1920x1080 with matched FPS and Shutdown source when not visible checked](../.gitbook/assets/10-obs-manual-browser-source.png)
 
 {% stepper %}
 {% step %}
