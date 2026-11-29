@@ -27,7 +27,7 @@ https://github.com/user-attachments/assets/ddf04c5e-14fd-4adb-90f5-930a5236b853
 ## Why Spout Put?
 
 - **No More Green Screens:** Hair wisps, soft glows, glasses, and blue or green outfits stay completely clean—no color spill, no halo edges, and no tweaking chroma-key sliders every time someone changes outfits.
-- **Barely Touches Your PC:** Built to run on your GPU so your game, tracking app, and OBS stay smooth—typically using **under 2% CPU** and **200 MB RAM**.
+- **Barely Touches Your PC:** Completely rebuilt video pipeline to run on your GPU so your game, tracking app, and OBS stay smooth—typically using **under 2% CPU** and **200 MB RAM**.
 - **Easy on Everyone's GPU & VRAM:** Partners only decode a video feed instead of rendering multiple heavy Live2D or 3D models on their own PC. *(See [Spout Put vs. Game Capture & VTS Collab](https://spout-put.gitbook.io/spout-put-docs/docs/getting-started/why-spout-put) for a full comparison.)*
 - **Full Quality, Zero Paywalls:** Pick your own resolution, FPS, and bitrate (AV1, H.264, or HEVC)—no Nitro limits or sudden quality drops mid-collab.
 - **Built for Fast Collab Setup:**
