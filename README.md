@@ -1,7 +1,3 @@
-
-
-https://github.com/user-attachments/assets/ddf04c5e-14fd-4adb-90f5-930a5236b853
-
 <p align="center">
   <img src="native-qt/resources/spout-put.png" alt="Spout Put" width="96" height="96">
 </p>
