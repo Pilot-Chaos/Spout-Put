@@ -26,7 +26,7 @@ flowchart LR
 ```
 
 {% hint style="warning" %}
-**Upload bandwidth multiplies per watching partner.** Because each partner pulls a direct P2P stream from your PC, sending at **6,000 kbps** to **3 partners** uses **18 Mbps** of upload on top of your Twitch or YouTube broadcast. Use the [GPU Capacity Matrix & Calculators](encoding-and-planning/hardware-capacity-and-calculators.md) before a large collab.
+**Upload bandwidth multiplies per watching partner.** Because each partner pulls a direct P2P stream from your PC, sending at **6,000 kbps** to **3 partners** uses **18 Mbps** of upload on top of your Twitch or YouTube broadcast. Check your numbers before going live with the [Simple Bandwidth Calculator](https://pilot-chaos.github.io/Spout-Put/bandwidth-calculator.html), [Advanced Collab Planner](https://pilot-chaos.github.io/Spout-Put/collab-planner.html), and [GPU Capacity Matrix & Calculators](encoding-and-planning/hardware-capacity-and-calculators.md).
 {% endhint %}
 
 ## Choose Your Guide
@@ -44,7 +44,7 @@ flowchart LR
 | **Stream to external endpoints** | [External Outputs (WHIP, SRT, RTMP, RTSP, UDP, RIST)](setup-guides/external-outputs.md) | Publish H.264 feeds to WHIP servers, SRT/RTMP/RTSP relays, or LAN UDP/RIST receivers |
 | **Understand the OBS shader** | [OBS Shader & Manual Setup Reference](obs-receiver/shader-and-manual-setup.md) | Anyone tuning `sbs-alpha-unpack.shader` or setting up OBS manually |
 | **Pick codecs, FPS & tuning** | [Codecs, Bitrate, FPS & Tuning](encoding-and-planning/codecs-bitrate-and-tuning.md) | Streamers balancing quality, Mask Shoulder, and long-haul pacing |
-| **Plan GPU & internet limits** | [GPU Capacity Matrix & Calculators](encoding-and-planning/hardware-capacity-and-calculators.md) | Hosts checking RTX/GTX/Radeon multi-stream limits and bitrates |
+| **Plan GPU & internet limits** | [GPU Capacity Matrix & Calculators](encoding-and-planning/hardware-capacity-and-calculators.md) · [Bandwidth](https://pilot-chaos.github.io/Spout-Put/bandwidth-calculator.html) · [Collab Planner](https://pilot-chaos.github.io/Spout-Put/collab-planner.html) | Hosts checking RTX/GTX/Radeon multi-stream limits and group bitrates |
 | **Automate headless / CLI runs** | [Headless & CLI Operations](automation-and-cli/headless-and-cli.md) | Unattended `--headless` streaming, WHIP/SRT/RTMP outputs & Local Control API |
 | **Fix issues before going live** | [Troubleshooting & Pre-Collab Checklist](troubleshooting/troubleshooting-and-checklist.md) | Quick fixes and 30-second pre-stream verification |
 

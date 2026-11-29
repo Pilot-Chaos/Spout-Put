@@ -56,6 +56,8 @@ Use this workflow to share Clip Studio Paint, Photoshop, Blender, a browser, or 
 | **Drawing apps, UI & text** | `1920x1080` · **`30 fps`** · `Low (3000 kbps)` or `Standard (4000 kbps)` | Every frame gets 2× the bits of 60 fps, keeping thin brushstrokes and menus razor sharp. |
 | **Fast-motion games** | `1920x1080` · **`60 fps`** · `Medium (6000 kbps)` (or `1280x720` @ `3000–4000 kbps`) | Smooth motion without excessive upload cost per partner. |
 
+*(Running a second Spout Put instance for a screenshare adds to your per-partner upload—check total upload headroom in the [Simple Bandwidth Calculator](https://pilot-chaos.github.io/Spout-Put/bandwidth-calculator.html) or [Advanced Collab Planner](https://pilot-chaos.github.io/Spout-Put/collab-planner.html).)*
+
 1. Keep **Encoder** on **`Auto (Hardware, then Software)`**.
 2. Match your group's **Video Codec** (`AV1` gives the sharpest UI text at low bitrates; `HEVC` requires OBS 33+; `H.264` works everywhere).
 3. Leave **Alpha** unchecked and set **Alpha Packing** to **`Off`**.

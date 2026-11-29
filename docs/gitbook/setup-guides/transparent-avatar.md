@@ -72,7 +72,7 @@ Enable **Spout / Spout2 output** inside your avatar app and leave it running bef
 Expand **Encoding** and either click a quality chip (`Full-screen collab`, `Balanced`, or `Avatar overlay`) or set each field manually:
 
 - **Resolution & FPS:** Choose `1920x1080` or `1280x720`. At a fixed bitrate, **30 fps always produces cleaner edges and alpha masks than 60 fps**; choose 60 fps only when you want smoother motion and have plenty of upload headroom.
-- **Bitrate Preset:** Remember that **upload multiplies per watching partner** (3 partners watching at `6000 kbps` = `18 Mbps` upload on top of your main Twitch/YouTube stream). See [Codecs, Bitrate, FPS & Tuning](../encoding-and-planning/codecs-bitrate-and-tuning.md).
+- **Bitrate Preset:** Remember that **upload multiplies per watching partner** (3 partners watching at `6000 kbps` = `18 Mbps` upload on top of your main Twitch/YouTube stream). Check your group's headroom with the [Simple Bandwidth Calculator](https://pilot-chaos.github.io/Spout-Put/bandwidth-calculator.html) or [Advanced Collab Planner](https://pilot-chaos.github.io/Spout-Put/collab-planner.html), and see [Codecs, Bitrate, FPS & Tuning](../encoding-and-planning/codecs-bitrate-and-tuning.md).
 - **Encoder:** Keep on **`Auto (Hardware, then Software)`**.
 - **Video Codec:**
   - **`AV1 (experimental, auto fallback)`** — best quality per Mbps when your GPU supports AV1 encode (RTX 40/50, RX 7000/9000) and receivers can decode AV1 (OBS 32+ on RTX 30+/RX 6600+).

@@ -199,7 +199,7 @@ When the **Central Broadcaster** runs flagship production hardware (such as an *
 * **Keep a 20+ guest show silky smooth:**
   * Match every Browser Source's **FPS** property strictly to the guest's sender FPS (`30` vs `60`) to avoid redundant D3D11 shared-texture copies.
   * Keep **`Shutdown source when not visible`** checked so backstage or eliminated contestants drop off the render thread and NVDEC until brought onto stage.
-  * See the full per-GPU breakdown in [GPU Capacity Matrix & Calculators](../encoding-and-planning/hardware-capacity-and-calculators.md).
+  * See the full per-GPU breakdown in [GPU Capacity Matrix & Calculators](../encoding-and-planning/hardware-capacity-and-calculators.md), or model your lobby directly in the [Simple Bandwidth Calculator](https://pilot-chaos.github.io/Spout-Put/bandwidth-calculator.html) and [Advanced Collab Planner](https://pilot-chaos.github.io/Spout-Put/collab-planner.html).
 
 ### 2. Outbound Program Return Bandwidth (Symmetrical Fiber)
 

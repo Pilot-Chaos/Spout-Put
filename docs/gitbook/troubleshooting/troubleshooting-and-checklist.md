@@ -145,8 +145,9 @@ If your avatar app locks its Spout2 access mutex or stops producing frames, Spou
 <summary>Cross-country / overseas partner sees micro-stuttering despite good speeds</summary>
 
 1. Under **Live Tweaks**, turn ON **`Pace outgoing`** (`Smooth bursts on long-haul links`) and adjust **`Send buffer length`** starting at **`50 ms`** (increase up to `150–250 ms` if needed).
-2. If direct P2P UDP is blocked by a strict firewall or symmetric NAT, confirm **Room settings → ICE Mode** is set to **`Auto with TURN fallback (Recommended)`**.
-3. If running a **portable** copy (rather than the installer), allow Spout Put through Windows Defender Firewall when prompted.
+2. Double-check that total P2P upload (`bitrate × watching partners` plus your Twitch/YouTube stream) is not saturating your upload connection using the [Simple Bandwidth Calculator](https://pilot-chaos.github.io/Spout-Put/bandwidth-calculator.html) or [Advanced Collab Planner](https://pilot-chaos.github.io/Spout-Put/collab-planner.html).
+3. If direct P2P UDP is blocked by a strict firewall or symmetric NAT, confirm **Room settings → ICE Mode** is set to **`Auto with TURN fallback (Recommended)`**.
+4. If running a **portable** copy (rather than the installer), allow Spout Put through Windows Defender Firewall when prompted.
 
 </details>
 

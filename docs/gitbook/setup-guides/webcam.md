@@ -64,7 +64,7 @@ Because a standard webcam sends half the pixels of a side-by-side VTuber frame, 
 | **1080p @ 60 fps** | `Medium (6000 kbps)`                        | Do not use 12,000+ kbps VTuber presets for webcams |
 
 {% hint style="info" %}
-**Watch the top preset chips:** Clicking `Full-screen collab` or `Balanced` loads VTuber defaults (including 12,000 kbps on Full-screen collab). If you click one, lower **Bitrate Preset** afterward to `3000–6000 kbps`.
+**Watch the top preset chips:** Clicking `Full-screen collab` or `Balanced` loads VTuber defaults (including 12,000 kbps on Full-screen collab). If you click one, lower **Bitrate Preset** afterward to `3000–6000 kbps`. Because upload still multiplies per watching partner, verify your group's headroom in the [Simple Bandwidth Calculator](https://pilot-chaos.github.io/Spout-Put/bandwidth-calculator.html) or [Advanced Collab Planner](https://pilot-chaos.github.io/Spout-Put/collab-planner.html).
 {% endhint %}
 
 1. Keep **Encoder** on **`Auto (Hardware, then Software)`**.

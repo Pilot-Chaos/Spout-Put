@@ -154,4 +154,5 @@ Unlike 10–30 person events, a Host-produced 2–3 person talk show needs **no 
 **Recurring weekly show tip:** Save a dedicated **`Spout Put Live`** Connection Preset slot (`Ctrl+1`–`Ctrl+9`) for the talk show so the Host and returning co-hosts load the exact stream ID, password, and encoding preset in one click every episode.
 {% endhint %}
 
+* Check your exact Host/Guest upload and GPU headroom before the show with the [Simple Bandwidth Calculator](https://pilot-chaos.github.io/Spout-Put/bandwidth-calculator.html) or [Advanced Collab Planner](https://pilot-chaos.github.io/Spout-Put/collab-planner.html).
 * Scaling up to **6–30+ guests**? See [Large Event & Hub-and-Spoke Collabs](large-event-collabs.md) and the [GPU Capacity Matrix & Calculators](../encoding-and-planning/hardware-capacity-and-calculators.md).

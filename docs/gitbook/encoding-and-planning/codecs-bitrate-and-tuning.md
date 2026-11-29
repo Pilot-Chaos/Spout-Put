@@ -34,6 +34,10 @@ At any fixed bitrate, **60 fps splits the same bit budget across twice as many f
 * **P2P multiplier:** Every watching partner receives a separate direct stream. `6,000 kbps × 3 partners = 18 Mbps` of upload **on top of** your Twitch/YouTube stream bitrate.
 * **`Packed Bitrate (Auto-scale bitrate for packed mode 1.5x)`:** When enabled in **Encoding**, Spout Put automatically scales your chosen bitrate preset by `1.5×` while SBS packing is active to help compensate for the doubled `2W × H` pixel area. Disable it if you prefer exact manual control via **Bitrate Preset** or **Custom Bitrate**.
 
+{% hint style="tip" %}
+**Plan your group's bitrates in the browser:** Run a quick 1-minute upload check with the [Simple Bandwidth Calculator](https://pilot-chaos.github.io/Spout-Put/bandwidth-calculator.html), or enter everyone's GPU, VRAM, OBS version, and internet speeds in the [Advanced Collab & Hardware Planner](https://pilot-chaos.github.io/Spout-Put/collab-planner.html) (also see the [GPU Capacity Matrix](hardware-capacity-and-calculators.md)).
+{% endhint %}
+
 ---
 
 ## Mask Shoulder Clamp (Single Particle Layer)
