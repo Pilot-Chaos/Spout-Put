@@ -6,6 +6,7 @@
 
 * [Installation, UI & Presets](getting-started/installation-and-ui.md)
 * [Spout Put vs. Game Capture & VTS Collab](getting-started/why-spout-put.md)
+* [Creative Ideas & Collab Showcase](getting-started/creative-ideas.md)
 
 ## Setup Guides
 
@@ -14,7 +15,6 @@
 * [Program & Window Screenshare](setup-guides/program-screenshare.md)
 * [Small Produced Collabs (Talk Shows & Podcasts)](setup-guides/small-produced-collabs.md)
 * [Large Event & Hub-and-Spoke Collabs](setup-guides/large-event-collabs.md)
-* [Creative Ideas & Collab Showcase](setup-guides/creative-ideas.md)
 * [External Outputs (WHIP, SRT, RTMP, RTSP, UDP, RIST)](setup-guides/external-outputs.md)
 
 ## OBS Receiver & Shader

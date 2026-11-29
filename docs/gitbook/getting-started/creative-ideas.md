@@ -12,8 +12,8 @@ Because **Spout Put** sends lightweight, transparent GPU-packed video straight i
 
 Instead of making every guest download overlays, sync transitions, or decode `N − 1` streams:
 
-- **2–3 Person Talk Shows & Podcasts:** A Host captures their own avatar locally, receives 1–2 transparent co-hosts in full `1080p`, assembles a clean stage scene with foreground desks, masks, topic clips, and camera cuts, and returns the assembled show back to each co-host as a single Browser Source—leaving everyone free to layer their own sub alerts on top. See [Small Produced Collabs (Talk Shows & Podcasts)](small-produced-collabs.md).
-- **6–30+ Person Panels, Game Shows & Tournaments:** One Central Broadcaster pulls every guest's transparent avatar onto a shared stage, mixes all audio in OBS, and rebroadcasts one synchronized main stream back to every channel. See [Large Event & Hub-and-Spoke Collabs](large-event-collabs.md).
+- **2–3 Person Talk Shows & Podcasts:** A Host captures their own avatar locally, receives 1–2 transparent co-hosts in full `1080p`, assembles a clean stage scene with foreground desks, masks, topic clips, and camera cuts, and returns the assembled show back to each co-host as a single Browser Source—leaving everyone free to layer their own sub alerts on top. See [Small Produced Collabs (Talk Shows & Podcasts)](../setup-guides/small-produced-collabs.md).
+- **6–30+ Person Panels, Game Shows & Tournaments:** One Central Broadcaster pulls every guest's transparent avatar onto a shared stage, mixes all audio in OBS, and rebroadcasts one synchronized main stream back to every channel. See [Large Event & Hub-and-Spoke Collabs](../setup-guides/large-event-collabs.md).
 
 ---
 
@@ -25,7 +25,7 @@ Because Spout Put's zero-copy Window capture uses under **2% CPU**, **200 MB RAM
 - **Head-to-Head Speedrun Races & Multi-POV Gameplay:** Send both your transparent avatar and your live game feed (`Selected window/app audio`), letting a race producer frame split-screen gameplay alongside LiveSplit timers and solo whichever runner's game audio is spotlighted.
 - **Multi-Angle 3D Studio Cuts (Warudo / VNyan):** Publish two different Spout2 cameras from one 3D scene (_Bust Cam_ + _Full-Body / Hand Cam_) through two Spout Put instances so a producer can cut camera angles live.
 
-See [Program & Window Screenshare](program-screenshare.md) for Window-capture tips.
+See [Program & Window Screenshare](../setup-guides/program-screenshare.md) for Window-capture tips.
 
 ---
 
@@ -36,7 +36,7 @@ Spout Put makes mixed **VTuber + IRL / face-cam** collabs effortless without gre
 - **VTuber senders** use `Spout2 (avatar apps)` with **`Alpha Packing: Side-by-side horizontal`** + `setup-spout-put.lua` so their avatar drops cleanly into the face-cam partner's room or gameplay scene.
 - **Face-cam / IRL partners** use `Camera / Webcam` with **`Alpha Packing: Off`** and are added manually as a normal OBS Browser Source—perching a tiny transparent VTuber right on the face-cam streamer's desk, or framing both side by side in a shared studio overlay.
 
-See [Webcam Setup (Non-Transparent)](webcam.md) for camera settings.
+See [Webcam Setup (Non-Transparent)](../setup-guides/webcam.md) for camera settings.
 
 ---
 

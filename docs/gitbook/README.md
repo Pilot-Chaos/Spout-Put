@@ -35,12 +35,12 @@ flowchart LR
 | --- | --- | --- |
 | **Install & learn the UI** | [Installation, UI & Presets](getting-started/installation-and-ui.md) | Everyone setting up Spout Put for the first time |
 | **Compare architecture & VTS Collab** | [Spout Put vs. Game Capture & VTS Collab](getting-started/why-spout-put.md) | Streamers comparing zero-copy GPU optimization & VTS VNet VRAM savings |
+| **Explore creative collab ideas** | [Creative Ideas & Collab Showcase](getting-started/creative-ideas.md) | Filter matching, friend pop-ins with presets, mixed VTuber/face-cam & LAN offload |
 | **Stream a transparent VTuber avatar** | [Transparent Avatar (Spout2 + SBS Alpha)](setup-guides/transparent-avatar.md) | VTubers using VTube Studio, Warudo, VSeeFace, or VNyan |
 | **Stream a regular camera** | [Webcam Setup (Non-Transparent)](setup-guides/webcam.md) | IRL / facecam collab partners and standard camera feeds |
 | **Share a drawing app or game** | [Program & Window Screenshare](setup-guides/program-screenshare.md) | Co-working art collabs, game shares, and multi-instance setups |
 | **Host a 2–3 person talk show** | [Small Produced Collabs (Talk Shows & Podcasts)](setup-guides/small-produced-collabs.md) | Host assembles scenes & cuts for 1–2 co-hosts and sends the clean show back |
 | **Run a large group event** | [Large Event & Hub-and-Spoke Collabs](setup-guides/large-event-collabs.md) | Panels, game shows & multi-guest broadcasts assembled by one Central Broadcaster |
-| **Explore creative collab ideas** | [Creative Ideas & Collab Showcase](setup-guides/creative-ideas.md) | Filter matching, friend pop-ins with presets, mixed VTuber/face-cam & LAN offload |
 | **Stream to external endpoints** | [External Outputs (WHIP, SRT, RTMP, RTSP, UDP, RIST)](setup-guides/external-outputs.md) | Publish H.264 feeds to WHIP servers, SRT/RTMP/RTSP relays, or LAN UDP/RIST receivers |
 | **Understand the OBS shader** | [OBS Shader & Manual Setup Reference](obs-receiver/shader-and-manual-setup.md) | Anyone tuning `sbs-alpha-unpack.shader` or setting up OBS manually |
 | **Pick codecs, FPS & tuning** | [Codecs, Bitrate, FPS & Tuning](encoding-and-planning/codecs-bitrate-and-tuning.md) | Streamers balancing quality, Mask Shoulder, and long-haul pacing |
