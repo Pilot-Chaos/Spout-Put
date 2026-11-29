@@ -13,6 +13,7 @@
   <a href="https://obsproject.com/"><img src="https://img.shields.io/badge/OBS%20Studio-31%2B%20(33%2B%20HEVC)-302E31?style=flat-square" alt="OBS Studio 31+" height="20"></a>
   <a href="https://vdo.ninja/"><img src="https://img.shields.io/badge/powered%20by-VDO.Ninja-1B76FF?style=flat-square" alt="Powered by VDO.Ninja" height="20"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-blue?style=flat-square" alt="AGPL-3.0 License" height="20"></a>
+  <a href="https://ko-fi.com/pilot_chaos"><img src="https://img.shields.io/badge/Ko--fi-Support%20Spout%20Put-FF5E5B?style=flat-square&logo=ko-fi&logoColor=white" alt="Support Spout Put on Ko-fi" height="20"></a>
 </p>
 
 ---
@@ -109,6 +110,12 @@ ctest --test-dir native-qt/build --output-on-failure
 - **Runtime logs:** `%LOCALAPPDATA%\SpoutPut\logs\spout-put-debug.log` (also via **Help → Open Log Folder**; keeps the 4 most recent rolled logs).
 - **Crash reports:** `%LOCALAPPDATA%\SpoutPut\crashes` (`.json` summary + `.dmp` minidump).
 - Please remove any passwords, stream keys, or private viewer URLs before sharing logs publicly.
+
+---
+
+## Support
+
+Spout Put is free and open source with no paywalls. If it saves you time or green-screen headaches on stream, optional tips are welcome on [Ko-fi](https://ko-fi.com/pilot_chaos) — never expected, always appreciated.
 
 ---
 
