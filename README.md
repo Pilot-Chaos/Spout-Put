@@ -1,3 +1,7 @@
+
+
+https://github.com/user-attachments/assets/ddf04c5e-14fd-4adb-90f5-930a5236b853
+
 <p align="center">
   <img src="native-qt/resources/spout-put.png" alt="Spout Put" width="96" height="96">
 </p>
@@ -20,7 +24,7 @@
 
 **Spout Put** is a free, open-source Windows app forked from [steveseguin/game-capture](https://github.com/steveseguin/game-capture) and powered by **VDO.Ninja**. Send clean, transparent avatars from **VTube Studio**, **Warudo**, **VSeeFace**, or **VNyan**—along with standard **webcams** and **art or game windows**—straight into a regular **OBS Browser Source**.
 
-
+https://github.com/user-attachments/assets/ddf04c5e-14fd-4adb-90f5-930a5236b853
 ---
 
 ## Why Spout Put?
