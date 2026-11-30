@@ -11,17 +11,17 @@ description: "Lightweight Windows app for streaming transparent Spout2 VTuber av
 | Problem | Traditional Workarounds | How Spout Put Solves It |
 | --- | --- | --- |
 | **Transparency & edge quality** | Chroma keys / green screens bleed into hair wisps, glow effects, and blue/green outfits. | **Side-by-Side (SBS) Alpha Packing** encodes clean color and an exact grayscale opacity mask on your GPU and restores true alpha in OBS with zero color spill. |
-| **System resource usage** | Extra browser capture tabs or CPU alpha codecs eat frames during games and tracking. | **Native Zero-Copy GPU Pipeline** typically keeps Spout Put under **1% CPU** and **~211 MB working set** (`~324 MB` private memory) in [30-minute 1080p60 SBS testing](getting-started/why-spout-put.md) on a 16-core / RTX 5070 Ti host. |
+| **System resource usage** | Extra browser capture tabs or CPU alpha codecs eat frames during games and tracking. | **Runs on your GPU** — averaged **0.34% CPU** and **~211 MB active RAM** (`~324 MB` total private memory) in [30-minute 1080p60 testing](getting-started/why-spout-put.md) on a 16-core / RTX 5070 Ti PC. |
 | **Quality & bitrate control** | Discord Nitro gates 1080p60 behind subscriptions and throttles bitrate mid-stream. | **Locked Broadcast Settings** honor your chosen resolution, FPS, codec (AV1 / H.264 / HEVC), and bitrate with zero paywalls. |
 
 ## How Your Stream Travels
 
-Spout Put uses VDO.Ninja's WebRTC signaling so video travels **peer-to-peer (PC-to-PC)** directly from your computer to each watching partner's OBS Browser Source, with automatic TURN relay fallback when strict firewalls block direct UDP.
+Spout Put uses VDO.Ninja so video travels **PC-to-PC** directly from your computer to each watching partner's OBS Browser Source, automatically falling back to a relay if a strict firewall blocks direct connections.
 
 ```mermaid
 flowchart LR
-  A["Spout2 / Camera / Window"] --> B["Spout Put (Zero-Copy GPU Pack & Encode)"]
-  B -->|"Direct P2P WebRTC (AV1 / HEVC / H.264)"| C["Partner OBS Browser Source"]
+  A["Spout2 / Camera / Window"] --> B["Spout Put (Packs & Encodes on GPU)"]
+  B -->|"Direct PC-to-PC Stream (AV1 / HEVC / H.264)"| C["Partner OBS Browser Source"]
   C -->|"SBS Alpha Unpack Shader (Avatars)"| D["Transparent Layer in OBS Scene"]
 ```
 
@@ -34,7 +34,7 @@ flowchart LR
 | Goal | Guide | Who Needs It |
 | --- | --- | --- |
 | **Install & learn the UI** | [Installation, UI & Presets](getting-started/installation-and-ui.md) | Everyone setting up Spout Put for the first time |
-| **Compare architecture & VTS Collab** | [Spout Put vs. Game Capture & VTS Collab](getting-started/why-spout-put.md) | Streamers comparing zero-copy GPU optimization & VTS VNet VRAM savings |
+| **Compare architecture & VTS Collab** | [Spout Put vs. Game Capture & VTS Collab](getting-started/why-spout-put.md) | Streamers comparing performance vs. Game Capture & VRAM savings vs. VTube Studio Collab |
 | **Explore creative collab ideas** | [Creative Ideas & Collab Showcase](getting-started/creative-ideas.md) | Filter matching, friend pop-ins with presets, mixed VTuber/face-cam & LAN offload |
 | **Stream a transparent VTuber avatar** | [Transparent Avatar (Spout2 + SBS Alpha)](setup-guides/transparent-avatar.md) | VTubers using VTube Studio, Warudo, VSeeFace, or VNyan |
 | **Stream a regular camera** | [Webcam Setup (Non-Transparent)](setup-guides/webcam.md) | IRL / facecam collab partners and standard camera feeds |
@@ -50,6 +50,6 @@ flowchart LR
 
 ## Platform & License
 
-* **Sender app:** Requires **Windows 10 / 11 (64-bit)** because Spout2 GPU texture sharing and zero-copy D3D11 capture are native to Windows.
+* **Sender app:** Requires **Windows 10 / 11 (64-bit)** because Spout2 avatar sharing is built for Windows.
 * **Receivers (OBS):** Collab partners watching your link only need **OBS Studio 31+** (or **OBS 33+** if receiving HEVC/H.265).
 * **Open Source & Attribution:** Forked from Steve Seguin's `steveseguin/game-capture` & VDO.Ninja and licensed under **AGPL-3.0**.

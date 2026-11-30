@@ -22,7 +22,7 @@ Enable **Spout / Spout2 output** inside your avatar app and leave it running bef
 
 1. Enable **Spout Output** on your Warudo camera or output node (transparent background enabled).
 2. Look for `Warudo Camera 1` (or your named Spout sender) in Spout Put.
-3. Warudo outputs straight (unassociated) alpha, which Spout Put handles automatically.
+3. Warudo's transparent background works automatically with Spout Put—no extra tweaks needed.
    {% endtab %}
 
 {% tab title="VSeeFace / VNyan" %}
@@ -46,9 +46,9 @@ Enable **Spout / Spout2 output** inside your avatar app and leave it running bef
 
 ### Select `Spout2 (avatar apps)` and your avatar sender
 
-1. Set **Video Source** at the top to **`Spout2 (avatar apps)`**.
+1. Set **Type** (under **Source**) at the top to **`Spout2 (avatar apps)`**.
 2. Click your active avatar feed under **Select Spout2 Sender** (for example `VTubeStudioSpout` or `Warudo Camera 1`). If it does not appear, click **Refresh**.
-3. Confirm **Selected Source Preview** shows your Spout2 resolution and notes **Side-by-side packing**.
+3. Confirm **Selected Source Preview** shows your avatar app name and resolution (for example `1920x1080`).
 
 {% endstep %}
 
@@ -61,7 +61,7 @@ Enable **Spout / Spout2 output** inside your avatar app and leave it running bef
 1. **Stream / URL:** Enter a unique stream ID for yourself (for example `PilotNocturneCollab`). **Every streamer in the collab must use a different stream name** or feeds will collide.
 2. **Password:** Set a collab password so random viewers cannot join your stream link.
 3. **Room settings:** Leave **Room** blank (or unchecked) unless your group intentionally uses VDO.Ninja director/room features.
-4. **Save a preset:** Click **`Save preset...`** under `Spout Put Live` to store your stream ID, password, and encoding profile in one of your reusable slots.
+4. **Save a preset:** Click **`Save preset...`** under **Presets** to store your stream ID, password, and encoding profile in one of your reusable slots.
 
 {% endstep %}
 
@@ -72,11 +72,11 @@ Enable **Spout / Spout2 output** inside your avatar app and leave it running bef
 Expand **Encoding** and either click a quality chip (`Full-screen collab`, `Balanced`, or `Avatar overlay`) or set each field manually:
 
 - **Resolution & FPS:** Choose `1920x1080` or `1280x720`. At a fixed bitrate, **30 fps always produces cleaner edges and alpha masks than 60 fps**; choose 60 fps only when you want smoother motion and have plenty of upload headroom.
-- **Bitrate Preset:** Remember that **upload multiplies per watching partner** (3 partners watching at `6000 kbps` = `18 Mbps` upload on top of your main Twitch/YouTube stream). Check your group's headroom with the [Simple Bandwidth Calculator](https://pilot-chaos.github.io/Spout-Put/bandwidth-calculator.html) or [Advanced Collab Planner](https://pilot-chaos.github.io/Spout-Put/collab-planner.html), and see [Codecs, Bitrate, FPS & Tuning](../encoding-and-planning/codecs-bitrate-and-tuning.md).
+- **Bitrate:** Remember that **upload multiplies per watching partner** (3 partners watching at `6000 kbps` = `18 Mbps` upload on top of your main Twitch/YouTube stream). Check your group's headroom with the [Simple Bandwidth Calculator](https://pilot-chaos.github.io/Spout-Put/bandwidth-calculator.html) or [Advanced Collab Planner](https://pilot-chaos.github.io/Spout-Put/collab-planner.html), and see [Codecs, Bitrate, FPS & Tuning](../encoding-and-planning/codecs-bitrate-and-tuning.md).
 - **Encoder:** Keep on **`Auto (Hardware, then Software)`**.
 - **Video Codec:**
   - **`AV1 (experimental, auto fallback)`** — best quality per Mbps when your GPU supports AV1 encode (RTX 40/50, RX 7000/9000) and receivers can decode AV1 (OBS 32+ on RTX 30+/RX 6600+).
-  - **`H.264 (compatibility)`** — safest universal fallback for older GPUs or OBS 31–32. _(Note: H.264 NVENC caps packed width at 4096 px, so base widths wider than 2048 px cannot use H.264 NVENC.)_
+  - **`H.264 (compatibility)`** — safest universal fallback for older GPUs or OBS 31–32. _(Note: stick to 1080p or 720p with H.264 on NVIDIA—1440p packed is too wide for NVIDIA's H.264 encoder.)_
   - **`HEVC (experimental; needs an H.265 viewer)`** — high efficiency, requires **OBS 33+** on receiving PCs.
 
 {% endstep %}
@@ -86,7 +86,7 @@ Expand **Encoding** and either click a quality chip (`Full-screen collab`, `Bala
 ### Verify Alpha Packing is `Side-by-side horizontal` and `Alpha` is UNCHECKED
 
 {% hint style="danger" %}
-**Keep the `Alpha` checkbox UNCHECKED.** The `Alpha (Enable alpha-preserving encode)` checkbox is for the legacy dual-track VP9 path and does **not** work in OBS Browser Sources. Keep **Alpha Packing** set to **`Side-by-side horizontal (2x width, unpack at receiver)`** instead.
+**Keep the `Alpha` checkbox UNCHECKED.** The `Alpha (Enable alpha-preserving encode)` checkbox is for the legacy transparency mode and does **not** work in OBS Browser Sources. Keep **Alpha Packing** set to **`Side-by-side horizontal (2x width, unpack at receiver)`** instead.
 {% endhint %}
 
 Optional tuning in **Encoding** and **Live Tweaks**:

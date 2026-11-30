@@ -4,7 +4,7 @@ description: "Share drawing apps, creative programs, or game windows with low 3D
 
 # Program & Window Screenshare
 
-Use this workflow to share Clip Studio Paint, Photoshop, Blender, a browser, or a game window. Spout Put's **zero-copy GPU NV12 Window pipeline** keeps CPU/RAM overhead low and typical 3D GPU engine load under **3%** on tested hardware—light enough to run a second Spout Put instance alongside your transparent avatar for co-working art collabs.
+Use this workflow to share Clip Studio Paint, Photoshop, Blender, a browser, or a game window. Spout Put's **GPU-accelerated window capture** keeps CPU/RAM overhead low and typical 3D GPU engine load under **3%** on tested hardware—light enough to run a second Spout Put instance alongside your transparent avatar for co-working art collabs.
 
 {% hint style="danger" %}
 **Two rules for program screenshares:**
@@ -21,9 +21,9 @@ Use this workflow to share Clip Studio Paint, Photoshop, Blender, a browser, or 
 {% stepper %}
 {% step %}
 
-### Keep `Video Source` on `Window` and select your app
+### Keep `Type` on `Window` and select your app
 
-1. Leave **Video Source** at the top set to **`Window`**.
+1. Leave **Type** (under **Source**) at the top set to **`Window`**.
 2. Click your target program under **Select Game/Window** (click **Refresh** if you opened the app afterward).
 3. **Do not minimize the target window:** Windows stops painting frames for minimized windows. Leaving the app open behind another window or on a second monitor works fine.
 
@@ -115,7 +115,7 @@ Hold **`Alt`** and drag the edges of the Browser Source in your OBS preview to c
 <details>
 <summary>Quick 30-Second Pre-Collab Checklist (Program Screenshare)</summary>
 
-1. **Sender Source:** `Video Source` on `Window` · target app selected and **not minimized** · unique `Stream / URL` if running a 2nd instance · `Audio Source` on `Selected window/app audio` (or `No audio`).
+1. **Sender Source:** `Type` on `Window` · target app selected and **not minimized** · unique `Stream / URL` if running a 2nd instance · `Audio Source` on `Selected window/app audio` (or `No audio`).
 2. **Sender Encoding:** `3000–4000 kbps` at `1080p30` for art/UI (or `6000 kbps` max at `1080p60`) · `Alpha` **OFF** · `Alpha Packing` set to **`Off`**.
 3. **Share & Go Live:** `Copy Link` sent · `GO LIVE` pressed.
 4. **OBS Receiver:** Added manually via `Sources → + → Browser` (never the Lua script) · `1920×1080` (or `1280×720`) · FPS matched · `Shutdown source when not visible` checked.

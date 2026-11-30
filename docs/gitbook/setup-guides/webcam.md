@@ -4,7 +4,7 @@ description: "Configure Spout Put to send a standard 16:9 webcam or capture card
 
 # Webcam Setup (Non-Transparent)
 
-Use this guide when sending or receiving a regular **16:9 webcam or capture-card feed** with no transparency. Spout Put uses a **zero-copy GPU NV12 pipeline** for Camera capture, keeping CPU and GPU overhead minimal.
+Use this guide when sending or receiving a regular **16:9 webcam or capture-card feed** with no transparency. Spout Put processes your camera directly on your graphics card, keeping CPU and GPU overhead minimal.
 
 {% hint style="danger" %}
 **Two rules for non-transparent webcams:**
@@ -22,9 +22,9 @@ Use this guide when sending or receiving a regular **16:9 webcam or capture-card
 {% stepper %}
 {% step %}
 
-### Switch `Video Source` to `Camera / Webcam`
+### Switch `Type` to `Camera / Webcam`
 
-1. Open Spout Put and change **Video Source** at the top to **`Camera / Webcam`**.
+1. Open Spout Put and change **Type** (under **Source**) at the top to **`Camera / Webcam`**.
 2. Set **Camera Resolution** (`1920x1080` or `1280x720`) and **Frame Rate** (`30 fps` or `60 fps`) to match your collab group's target.
 3. Set **Microphone / Input** to **`No microphone`** if your group already talks in Discord or another voice app so partners do not hear double audio.
 
@@ -37,7 +37,7 @@ Use this guide when sending or receiving a regular **16:9 webcam or capture-card
 Click your webcam or capture card under **Select Camera / Webcam** and check **Selected Source Preview** to verify the requested resolution and frame rate.
 
 - Windows usually allows only one app at a time to open a physical webcam. If your camera is missing or fails to open, close it in OBS/Discord/browsers and click **Refresh**.
-- **Note:** If you encounter webcam sharing issues between OBS and Spout Put, you can add your webcam as a browser source to your own obs to bypass the problem.
+- **Note:** If you encounter webcam sharing issues between OBS and Spout Put, you can add your webcam as a browser source to your own OBS to bypass the problem.
 
 {% endstep %}
 
@@ -47,7 +47,7 @@ Click your webcam or capture card under **Select Camera / Webcam** and check **S
 
 1. Type a unique **Stream / URL** name (every streamer in the collab needs a unique ID) and set a **Password**.
 2. Leave **Room settings** and **Audio** unchecked unless your group specifically asks for them.
-3. Click **`Save preset...`** under `Spout Put Live` if you want to reuse these settings later.
+3. Click **`Save preset...`** under **Presets** if you want to reuse these settings later.
 
 {% endstep %}
 
@@ -57,14 +57,14 @@ Click your webcam or capture card under **Select Camera / Webcam** and check **S
 
 Because a standard webcam sends half the pixels of a side-by-side VTuber frame, it needs much less bitrate:
 
-| Target             | Recommended Bitrate Preset                  | Notes                                              |
+| Target             | Recommended Bitrate                         | Notes                                              |
 | ------------------ | ------------------------------------------- | -------------------------------------------------- |
 | **1080p @ 30 fps** | `Standard (4000 kbps)` or `Low (3000 kbps)` | Best balance for facecams and corner boxes         |
 | **720p @ 30 fps**  | `Economy (2500 kbps)`                       | Lightest upload footprint                          |
 | **1080p @ 60 fps** | `Medium (6000 kbps)`                        | Do not use 12,000+ kbps VTuber presets for webcams |
 
 {% hint style="info" %}
-**Watch the top preset chips:** Clicking `Full-screen collab` or `Balanced` loads VTuber defaults (including 12,000 kbps on Full-screen collab). If you click one, lower **Bitrate Preset** afterward to `3000–6000 kbps`. Because upload still multiplies per watching partner, verify your group's headroom in the [Simple Bandwidth Calculator](https://pilot-chaos.github.io/Spout-Put/bandwidth-calculator.html) or [Advanced Collab Planner](https://pilot-chaos.github.io/Spout-Put/collab-planner.html).
+**Watch the top preset chips:** Clicking `Full-screen collab` or `Balanced` loads VTuber defaults (including 12,000 kbps on Full-screen collab). If you click one, lower **Bitrate** afterward to `3000–6000 kbps`. Because upload still multiplies per watching partner, verify your group's headroom in the [Simple Bandwidth Calculator](https://pilot-chaos.github.io/Spout-Put/bandwidth-calculator.html) or [Advanced Collab Planner](https://pilot-chaos.github.io/Spout-Put/collab-planner.html).
 {% endhint %}
 
 1. Keep **Encoder** on **`Auto (Hardware, then Software)`**.
@@ -125,7 +125,7 @@ In OBS **Sources**, click **`+` → `Browser`**, give it your partner's name (fo
 <details>
 <summary>Quick 30-Second Pre-Collab Checklist (Webcam)</summary>
 
-1. **Sender Source:** `Video Source` on `Camera / Webcam` · camera selected · resolution/FPS matched · `No microphone` selected if using Discord.
+1. **Sender Source:** `Type` on `Camera / Webcam` · camera selected · resolution/FPS matched · `No microphone` selected if using Discord.
 2. **Sender Encoding:** `3000–4000 kbps` (or `6000 kbps` max for 1080p60) · `Alpha` **OFF** · `Alpha Packing` set to **`Off`**.
 3. **Share & Go Live:** `Copy Link` sent to partners · `GO LIVE` pressed.
 4. **OBS Receiver:** Added manually via `Sources → + → Browser` (never the Lua script) · `1920×1080` (or `1280×720`) · FPS matched · `Shutdown source when not visible` checked.

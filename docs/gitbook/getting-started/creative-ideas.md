@@ -59,7 +59,7 @@ Every unpacked Spout Put partner source in OBS behaves just like your own local 
 Because an active OBS Browser Source stays completely transparent until a sender actually starts streaming, you can set up a **persistent cameo channel** for close, trusted friends:
 
 1. **Leave the source active in your live scene:** Add a trusted friend's unpacked Browser Source (`<friend>1080`) into your main OBS scene and keep it visible (`Control audio via OBS` enabled if you want surprise audio/voice/SFX). While your friend is offline, nothing shows on screen and zero video bandwidth is used.
-2. **Save a one-click Connection Preset on their end:** Your friend saves your pop-in `Stream / URL`, `Password`, and encoding settings into one of their **`Spout Put Live`** slots (`Save preset...`, up to **24 DPAPI-encrypted slots**, recalled instantly with **`Ctrl+1`–`Ctrl+9`**).
+2. **Save a one-click preset on their end:** Your friend saves your pop-in `Stream / URL`, `Password`, and encoding settings into one of their **`Presets`** slots (`Save preset...`, up to **24 slots**, recalled instantly with **`Ctrl+1`–`Ctrl+9`**).
 3. **Instant live cameos:** Whenever the moment is right—a bit-redeem interruption, birthday ambush, backseat-gaming cameo, or full-volume jump scare—your friend presses their hotkey, clicks **`GO LIVE`**, pops straight onto your broadcast with full transparency and audio, and disappears cleanly as soon as they stop streaming.
 
 {% hint style="info" %}

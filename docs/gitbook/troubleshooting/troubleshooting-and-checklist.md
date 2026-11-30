@@ -159,7 +159,7 @@ Spout Put's footer displays `Drops/encode/video/audio send: <Drops> (<rate>/s, <
 
 | Counter | Meaning |
 | --- | --- |
-| **`Drops` (`rate/s`)** | Total dropped video frames and recent drop rate (`videoFramesDropped`, `droppedFrameRate`). |
+| **`Drops` (`rate/s`)** | Total dropped video frames and recent drop rate. |
 | **`N of them stalled`** | Subset of dropped frames discarded because their scheduled output slot expired while waiting (e.g., during a lock or reconfiguration) rather than encoding late. |
 | **`encode`** | Video encode failures plus encode timeouts. |
 | **`video send`** | Outgoing WebRTC/network video send failures. |

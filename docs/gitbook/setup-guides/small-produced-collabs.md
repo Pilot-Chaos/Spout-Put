@@ -74,11 +74,11 @@ Choose whichever workflow fits your group best:
 ### Rebroadcast the clean show back to your 1–2 guests
 
 1. Open a second Spout Put window (or configure your outgoing Spout Put instance) and capture **`TalkShow Clean`**:
-   * **Via OBS Windowed Projector:** Right-click **`TalkShow Clean`** in OBS Scenes → **Windowed Projector (Scene)** (keep it open, not minimized) and pick it under **`Video Source: Window`** in Spout Put.
-   * **Or via OBS Spout2 Output:** If using an OBS Spout2 output plugin, pick it under **`Video Source: Spout2 (avatar apps)`**.
-2. Set **`Alpha Packing`** to **`Off`** and leave **`Alpha`** unchecked (the assembled show is an opaque `16:9` frame).
+   * **Via OBS Windowed Projector:** Right-click **`TalkShow Clean`** in OBS Scenes → **Windowed Projector (Scene)** (keep it open, not minimized) and pick it under **`Type: Window`** in Spout Put.
+   * **Or via OBS Spout2 Output:** If using an OBS Spout2 output plugin, pick it under **`Type: Spout2 (avatar apps)`**.
+2. Set **`Alpha Packing`** to **`Off`** and leave **`Alpha`** unchecked (the assembled show is a normal `16:9` frame).
 3. Set **`Resolution`** to `1920x1080` at **`30 fps` (`4,000–4,500 kbps`)** or **`60 fps` (`6,000 kbps`)** using **AV1** or **H.264**.
-4. Enter a unique **`Stream / URL`** and **`Password`** (save it as a **`Spout Put Live`** Connection Preset for future episodes!), click **`Copy Link`**, send that link to your 1–2 guests, and press **`GO LIVE`**.
+4. Enter a unique **`Stream / URL`** and **`Password`** (save it as a **`Presets`** slot for future episodes!), click **`Copy Link`**, send that link to your 1–2 guests, and press **`GO LIVE`**.
 
 {% endstep %}
 {% endstepper %}
@@ -131,10 +131,10 @@ Choose whichever workflow fits your group best:
 A co-host in a 2–3 person talk show, art interview, or duo speedrun showcase can also share a live application window (such as Clip Studio Paint, Photoshop, or a game) alongside their transparent avatar by running a **second Spout Put window** on their PC:
 
 1. **Instance 1 (Avatar):** Keep your first Spout Put window on **`Spout2 (avatar apps)`** with **`Alpha Packing: Side-by-side horizontal`** (`Stream / URL` e.g. `GuestAvatar`).
-2. **Instance 2 (Program / Game):** Launch Spout Put a second time, set **`Video Source`** to **`Window`**, pick the un-minimized drawing app or game, set **`Alpha Packing`** to **`Off`** (legacy **`Alpha`** unchecked), and give it a separate **`Stream / URL`** (e.g. `GuestCanvas` or `GuestGame`).
+2. **Instance 2 (Program / Game):** Launch Spout Put a second time, set **`Type`** to **`Window`**, pick the un-minimized drawing app or game, set **`Alpha Packing`** to **`Off`** (legacy **`Alpha`** unchecked), and give it a separate **`Stream / URL`** (e.g. `GuestCanvas` or `GuestGame`).
    * Use **`1920×1080` @ `30 fps` (`3,000–4,000 kbps`)** + **`Audio Source: No audio`** for sharp art/UI shares, or **`1080p` @ `60 fps` (`6,000 kbps`)** + **`Selected window/app audio`** for gameplay.
 3. **Host OBS integration:** Add the guest's second link as a **manual OBS Browser Source** (`Sources → + → Browser`, `1920×1080`, matched FPS, **`Shutdown source when not visible`** checked—never run `setup-spout-put.lua` on a Window share). Crop out art toolbars with **`Alt`-drag**, control game audio cleanly in OBS's Audio Mixer, and include the canvas/game inside your **`TalkShow Clean`** scene.
-4. **Lightweight footprint:** An extra opaque `16:9` Window share keeps CPU/RAM overhead low and typically adds under **3% 3D GPU engine** on the guest (`3–6 Mbps` upload) and just **1 extra Browser Source** (`~200–300 MB` VRAM) on the Host—still well within everyday `8 GB` consumer hardware.
+4. **Lightweight footprint:** An extra normal (non-transparent) `16:9` Window share keeps CPU/RAM overhead low and typically adds under **3% 3D GPU engine** on the guest (`3–6 Mbps` upload) and just **1 extra Browser Source** (`~200–300 MB` VRAM) on the Host—still well within everyday `8 GB` consumer hardware.
 
 See [Program & Window Screenshare](program-screenshare.md) for Window-capture details, or [Large Event & Hub-and-Spoke Collabs](large-event-collabs.md) for multi-runner speedrun races and large art battles.
 
@@ -148,10 +148,10 @@ Unlike 10–30 person events, a Host-produced 2–3 person talk show needs **no 
 | --- | --- | --- | --- |
 | **Host (1 guest / 2-person show)** | `1×` `3840×1080` SBS (`~200–300 MB` VRAM) | `1×` `16:9` return (`4.5–6 Mbps`) + Twitch (`6–8 Mbps`) ≈ **`11–14 Mbps`** | Mid-range `8 GB` GPU (RTX 3060/4060/5060 or RX 7600+) & standard `20+ Mbps` upload |
 | **Host (2 guests / 3-person show)** | `2×` `3840×1080` SBS (`~400–600 MB` VRAM) | `2×` `16:9` return (`9–12 Mbps`) + Twitch (`6–8 Mbps`) ≈ **`15–20 Mbps`** | Mid-range `8 GB` GPU & `25–35+ Mbps` upload |
-| **Guest (1–2 co-hosts)** | `1×` opaque `16:9` Browser Source (`~200–300 MB` VRAM, no shader) | `1×` `1080p` SBS (`6–12 Mbps`) + Twitch (`6–8 Mbps`) ≈ **`12–20 Mbps`** | Mid-range `8 GB` GPU & `20–30+ Mbps` upload |
+| **Guest (1–2 co-hosts)** | `1×` normal `16:9` Browser Source (`~200–300 MB` VRAM, no shader) | `1×` `1080p` SBS (`6–12 Mbps`) + Twitch (`6–8 Mbps`) ≈ **`12–20 Mbps`** | Mid-range `8 GB` GPU & `20–30+ Mbps` upload |
 
 {% hint style="info" %}
-**Recurring weekly show tip:** Save a dedicated **`Spout Put Live`** Connection Preset slot (`Ctrl+1`–`Ctrl+9`) for the talk show so the Host and returning co-hosts load the exact stream ID, password, and encoding preset in one click every episode.
+**Recurring weekly show tip:** Save a dedicated **`Presets`** slot (`Ctrl+1`–`Ctrl+9`) for the talk show so the Host and returning co-hosts load the exact stream ID, password, and encoding settings in one click every episode.
 {% endhint %}
 
 * Check your exact Host/Guest upload and GPU headroom before the show with the [Simple Bandwidth Calculator](https://pilot-chaos.github.io/Spout-Put/bandwidth-calculator.html) or [Advanced Collab Planner](https://pilot-chaos.github.io/Spout-Put/collab-planner.html).

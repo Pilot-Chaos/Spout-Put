@@ -81,7 +81,7 @@ If the Central Broadcaster is mixing event audio inside OBS:
 ### Add the Central Broadcaster's single Program Return source in OBS
 
 1. In OBS **Sources**, click **`+` → `Browser`**, name it `EventMainFeed`, and paste the single `https://vdo.ninja/?view=...` URL from the producer.
-2. **Do NOT use `setup-spout-put.lua` or `sbs-alpha-unpack.shader`**—the assembled program stream is an ordinary opaque `16:9` feed.
+2. **Do NOT use `setup-spout-put.lua` or `sbs-alpha-unpack.shader`**—the assembled program stream is an ordinary non-transparent `16:9` feed.
 3. Set **Width** to `1920`, **Height** to `1080` (or `1280 × 720`), match **Use custom frame rate** to the producer's FPS (`30` or `60`), and check **`Shutdown source when not visible`**.
 4. Leave the Browser Source's OBS Audio Monitoring set to **`Monitor Off`** (see the audio echo warning below), and optionally layer your own personal Twitch/YouTube chat or sub alerts on top.
 
@@ -121,9 +121,9 @@ The Central Broadcaster ingests every guest's transparent avatar, composes and m
 
 Send the finished OBS **Program** output back out using Spout Put:
 
-1. **Capture OBS Program:** Either enable the OBS **Spout2 Output** plugin (and pick it under **`Video Source: Spout2`**) **or** right-click the OBS Program preview → **Windowed Projector (Program)** and capture it with **`Video Source: Window`** (keep the projector un-minimized on a monitor or behind another window).
+1. **Capture OBS Program:** Either enable the OBS **Spout2 Output** plugin (and pick it under **`Type: Spout2 (avatar apps)`**) **or** right-click the OBS Program preview → **Windowed Projector (Program)** and capture it with **`Type: Window`** (keep the projector un-minimized on a monitor or behind another window).
 2. **Audio:** Under **`Audio → Audio Source`**, route your mixed OBS program audio (for example via a dedicated virtual audio cable or OBS monitor device) so all guests receive the balanced show audio without capturing raw Discord echo.
-3. **Encoding settings (Opaque `16:9`):**
+3. **Encoding settings (Normal `16:9`):**
    * Set **`Alpha Packing`** to **`Off`** and leave **`Alpha`** unchecked.
    * Set **`Resolution`** to `1920x1080` at **`30 fps` (`4,000–4,500 kbps`)** or **`60 fps` (`6,000 kbps`)** using **AV1** or **H.264**.
 
@@ -159,7 +159,7 @@ Send the finished OBS **Program** output back out using Spout Put:
 
 Because Spout Put's zero-copy Window capture pipeline keeps CPU/RAM overhead low and typically uses under **3% 3D GPU engine** on tested hardware, competitors and panelists can launch **two Spout Put instances side by side** on the same PC—sending both their transparent avatar **and** a live game or creative program straight into the Central Broadcaster's OBS for live scene integration.
 
-| Instance | Video Source | Alpha Packing | Stream ID Example | How the Central Broadcaster Receives It |
+| Instance | Source Type | Alpha Packing | Stream ID Example | How the Central Broadcaster Receives It |
 | --- | --- | --- | --- | --- |
 | **Instance 1 (Avatar)** | `Spout2 (avatar apps)` | `Side-by-side horizontal` *(legacy `Alpha` OFF)* | `Runner1Avatar` | Automated via `setup-spout-put.lua` (`<name>1080` / `<name>720` with unpack shader) |
 | **Instance 2 (Program / Game)** | `Window` | **`Off`** *(legacy `Alpha` OFF)* | `Runner1Game` or `Artist1Canvas` | **Manual OBS Browser Source** (`1920×1080` or `1280×720`, no Lua script or shader) |
@@ -175,8 +175,8 @@ Because Spout Put's zero-copy Window capture pipeline keeps CPU/RAM overhead low
 
 {% hint style="info" %}
 **Multi-instance tips for guests & producers:**
-* **Keep the captured program un-minimized** on Windows (behind another window or on a second monitor works fine) and save Instance 1 and Instance 2 in separate **`Spout Put Live`** Connection Preset slots so nobody accidentally overwrites an ID.
-* **Producer capacity math:** Every multi-instance guest adds **2 OBS Browser Sources** (`1` SBS avatar + `1` opaque `16:9` program feed = `~1.5×` the decode load of an avatar alone, plus `~200–300 MB` VRAM per extra Browser Source). For example, an **8-runner speedrun race with avatars = 16 Browser Sources total**—well inside a flagship RTX 5080/5090 producer's capacity. Each runner still uploads **1× per instance** (`~8–12 Mbps` combined).
+* **Keep the captured program un-minimized** on Windows (behind another window or on a second monitor works fine) and save Instance 1 and Instance 2 in separate **`Presets`** slots so nobody accidentally overwrites an ID.
+* **Producer capacity math:** Every multi-instance guest adds **2 OBS Browser Sources** (`1` SBS avatar + `1` normal `16:9` program feed = `~1.5×` the decode load of an avatar alone, plus `~200–300 MB` VRAM per extra Browser Source). For example, an **8-runner speedrun race with avatars = 16 Browser Sources total**—well inside a flagship RTX 5080/5090 producer's capacity. Each runner still uploads **1× per instance** (`~8–12 Mbps` combined).
 * See [Program & Window Screenshare](program-screenshare.md) for detailed Window-capture settings.
 {% endhint %}
 
@@ -195,15 +195,15 @@ When the **Central Broadcaster** runs flagship production hardware (such as an *
 | **`2560×720` (720p SBS) @ `30 fps`** | **AV1** / **HEVC** / **H.264** | **~40+** | Massive ensemble panels and tournament brackets where avatars stay in grid cells. |
 | **`2560×720` (720p SBS) @ `60 fps`** | **AV1** / **HEVC** / **H.264** | **~24–28** | High-guest-count shows that still want `60 fps` motion. |
 
-* **Where the real limit sits on flagship hardware:** With `16–32 GB` of VRAM (`~200–300 MB` per Browser Source) and dual NVDECs, neither VRAM nor video decode silicon is the first wall—**OBS's main render thread and Chromium IPC / CEF process overhead** (`obs-browser-page.exe`) become the primary bottleneck once you pass ~20–30 simultaneous Browser Sources.
+* **Where the real limit sits on flagship hardware:** With `16–32 GB` of VRAM (`~200–300 MB` per Browser Source) and dual video decoders, neither VRAM nor video decode silicon is the first wall—**OBS's main render thread and Browser Source overhead** become the primary bottleneck once you pass ~20–30 simultaneous Browser Sources.
 * **Keep a 20+ guest show silky smooth:**
-  * Match every Browser Source's **FPS** property strictly to the guest's sender FPS (`30` vs `60`) to avoid redundant D3D11 shared-texture copies.
-  * Keep **`Shutdown source when not visible`** checked so backstage or eliminated contestants drop off the render thread and NVDEC until brought onto stage.
+  * Match every Browser Source's **FPS** property strictly to the guest's sender FPS (`30` vs `60`) to avoid extra unnecessary frame copies.
+  * Keep **`Shutdown source when not visible`** checked so backstage or eliminated contestants drop off the render thread and video decoder until brought onto stage.
   * See the full per-GPU breakdown in [GPU Capacity Matrix & Calculators](../encoding-and-planning/hardware-capacity-and-calculators.md), or model your lobby directly in the [Simple Bandwidth Calculator](https://pilot-chaos.github.io/Spout-Put/bandwidth-calculator.html) and [Advanced Collab Planner](https://pilot-chaos.github.io/Spout-Put/collab-planner.html).
 
 ### 2. Outbound Program Return Bandwidth (Symmetrical Fiber)
 
-Because the Central Broadcaster's outgoing program rebroadcast uses **`Alpha Packing: Off`**, it sends a standard opaque `16:9` stream (`4,500–6,000 kbps`) rather than double-wide SBS. On a `500 Mbps–1 Gbps` symmetrical fiber connection, direct P2P fan-out scales easily:
+Because the Central Broadcaster's outgoing program rebroadcast uses **`Alpha Packing: Off`**, it sends a standard non-transparent `16:9` stream (`4,500–6,000 kbps`) rather than double-wide SBS. On a `500 Mbps–1 Gbps` symmetrical fiber connection, direct P2P fan-out scales easily:
 
 * **10 guests @ `1080p60` (`6,000 kbps`):** **`60 Mbps`** total upload
 * **20 guests @ `1080p60` (`6,000 kbps`):** **`120 Mbps`** total upload

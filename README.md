@@ -22,11 +22,11 @@
 
 **Spout Put** is a free, open-source Windows app forked from [steveseguin/game-capture](https://github.com/steveseguin/game-capture) and powered by **VDO.Ninja**. It sends transparent VTuber avatars (**VTube Studio**, **Warudo**, **VSeeFace**, **VNyan**), standard **webcams**, and **art or game windows** directly into a regular **OBS Browser Source**—without green screens, chroma-key spill, or subscription gates.
 
-It pairs GPU-assisted capture and encoding with VDO.Ninja WebRTC and custom OBS compositing to reduce sender CPU/RAM load while keeping hair wisps, glows, and blue/green outfits clean. Stream quality is bounded only by your upload bandwidth and hardware encode/decode capacity.
+It pairs GPU-assisted capture and encoding with direct PC-to-PC streaming (via VDO.Ninja) and a lightweight OBS filter to reduce sender CPU/RAM load while keeping hair wisps, glows, and blue/green outfits clean. Stream quality is bounded only by your upload bandwidth and hardware encode/decode capacity.
 
 - **Sender:** Windows 10 or 11 (64-bit)
 - **Receiver:** OBS Studio 31+ on Windows, macOS, or Linux (`33+` for HEVC; `obs-shaderfilter` required only for transparent avatars)
-- **Output:** AV1, H.264, or HEVC (plus WHIP, SRT, RTMP/RTMPS, RTSP, UDP, and RIST)
+- **Output:** AV1, H.264, or HEVC (plus advanced server/LAN outputs)
 - **Cost:** Free and open source (AGPL-3.0)
 
 ---
@@ -54,7 +54,7 @@ https://github.com/user-attachments/assets/ddf04c5e-14fd-4adb-90f5-930a5236b853
 
 | Role | Requirement |
 | --- | --- |
-| **Sending (Windows only)** | **Windows 10 or 11 (64-bit)**. Direct3D 11 GPU with hardware encoder (`NVENC`, `AMD AMF`, or `Intel Quick Sync`) recommended; software encoding fallback is included. |
+| **Sending (Windows only)** | **Windows 10 or 11 (64-bit)**. Any modern NVIDIA, AMD, or Intel graphics card recommended (falls back to CPU encoding if needed). |
 | **Receiving (Windows, macOS, or Linux)** | **Receiving only.** **OBS Studio 31+** supports standard **H.264** and **AV1** workflows *(hardware AV1 decode requires OBS 32+ and a supported GPU)*; **OBS Studio 33+** is required to receive **HEVC (H.265)**.<br>[obs-shaderfilter](https://obsproject.com/forum/resources/obs-shaderfilter.1736/) is **required only for transparent avatars** (not needed for webcams or window screenshares). |
 | **Upload Bandwidth & GPU Capacity** | Direct P2P streams multiply upload per watching partner (e.g., `6,000 kbps × 3 partners = 18 Mbps` on top of your Twitch/YouTube stream). Plan ahead with the [Interactive Collab Calculators](https://pilot-chaos.github.io/Spout-Put/) and [GPU Capacity Matrix](https://spout-put.gitbook.io/spout-put-docs/docs/encoding-and-capacity-planning/hardware-capacity-and-calculators). |
 
@@ -66,14 +66,14 @@ https://github.com/user-attachments/assets/ddf04c5e-14fd-4adb-90f5-930a5236b853
 
 > [!NOTE]
 > **Unsigned Windows Releases & SmartScreen Verification:** Spout Put is an independent open-source project without a paid code-signing certificate, so Windows SmartScreen may flag downloaded builds.
-> 1. **Verify the file:** Confirm you downloaded directly from the official [GitHub Releases](https://github.com/Pilot-Chaos/Spout-Put/releases/latest) page and check its SHA-256 hash against the checksum listed on that release (or [build from source](#building-from-source-compatibility--contributing)).
+> 1. **Verify the source:** Confirm you downloaded directly from the official [GitHub Releases](https://github.com/Pilot-Chaos/Spout-Put/releases/latest) page (advanced users can also verify the SHA-256 checksum listed on the release, or [build from source](#building-from-source-compatibility--contributing)).
 > 2. **Clear the downloaded file mark:** Right-click the verified `.zip` or `.exe` → **Properties** → check **Unblock** (if shown) → **Apply**.
 > 3. **Use a permanent folder:** Extract the kit into a permanent directory such as `C:\SpoutPut\` (never `Downloads`, because OBS stores the path to `sbs-alpha-unpack.shader`).
 
 1. **Install:** Run `spout-put-0.2.80-setup.exe` (or `spout-put-0.2.80-portable.exe`). On OBS PCs receiving transparent avatars, install [obs-shaderfilter](https://obsproject.com/forum/resources/obs-shaderfilter.1736/) and restart OBS.
 2. **Choose Source & Packing:**
-   - **Transparent avatars:** Select **`Spout2 (avatar apps)`** and keep **Alpha Packing** set to **`Side-by-side horizontal`**.
-   - **Webcams or screenshares:** Select **`Camera / Webcam`** or **`Window`** and set **Alpha Packing** to **`Off`**.
+   - **Transparent avatars:** Set **Type** (under **Source**) to **`Spout2 (avatar apps)`** and keep **Alpha Packing** set to **`Side-by-side horizontal`**.
+   - **Webcams or screenshares:** Set **Type** to **`Camera / Webcam`** or **`Window`** and set **Alpha Packing** to **`Off`**.
    - Leave the legacy **Alpha** checkbox **unchecked**.
 3. **Go Live:** Enter a unique `Stream / URL` and `Password`, match your group's resolution, FPS, bitrate, and codec, click **Copy Link** to share with partners, then click **GO LIVE** *(the link hides automatically while live for stream privacy)*.
 4. **Receive in OBS:**
@@ -84,9 +84,9 @@ https://github.com/user-attachments/assets/ddf04c5e-14fd-4adb-90f5-930a5236b853
 
 ## How It Works & 30-Minute Benchmark
 
-* **Zero-Copy GPU Capture & SBS Alpha Packing:** Custom D3D11 compute shaders pack Spout2 color + grayscale opacity (`2W × H` side-by-side) and convert Window/Camera captures (`NV12`) on the GPU—avoiding CPU readback and chroma-key green-screen halos.
-* **Resilient Encoder Fallback Chain:** Targets in-process GPU encoding via Media Foundation (`AV1`, `HEVC`, `H.264`), falling back to bundled LGPL FFmpeg hardware encoders or software encoding (`libopenh264`, `libkvazaar`, `libaom-av1`) when needed.
-* **Lightweight OBS Compositing & Streamer QoL:** [`sbs-alpha-unpack.shader`](receiver/sbs-alpha-unpack.shader) restores straight alpha inside a standard Browser Source, while DPAPI-encrypted **Connection Presets**, **Quality Chips**, and **Live Tweaks** (`Mask Shoulder`, `Pace outgoing`, live bitrate) keep setup repeatable.
+* **GPU Transparency Without Green Screens:** Packs your avatar's color and transparency mask side by side directly on your graphics card—no copying frames back and forth through system RAM and no green-screen halos.
+* **Automatic Backup Encoders:** Encodes on your graphics card (`AV1`, `HEVC`, or `H.264`) and automatically falls back through backup hardware or software encoders if needed so your stream stays live.
+* **Fast Collab Workflow:** [`sbs-alpha-unpack.shader`](receiver/sbs-alpha-unpack.shader) handles transparency inside a normal OBS Browser Source, while saved **Presets**, **Quality Chips**, and **Live Tweaks** (`Mask Shoulder`, `Pace outgoing`, live bitrate, automatic link hiding) keep setup quick and stream-safe.
 
 ### Concurrent 30-Minute Resource Benchmark (`0.2.80` vs. Upstream `0.2.68`)
 
@@ -97,11 +97,11 @@ Measured across `1,785 s` (`358` samples at 5 s intervals) with both apps stream
 | **Test setup** | Windows 11 Pro N (Build `26200`) · AMD Ryzen 9 5900XT (16C/32T) · NVIDIA RTX 5070 Ti (16 GB, driver `617.42`) · 64 GB RAM · OBS `33.0.1` | Same host, source, and OBS scene concurrently |
 | **Resolution / FPS** | `1920×1080` → `3840×1080` packed @ `60 fps` (`9,000 kbps` target) | `1920×1080` → `3840×1080` browser-alpha @ `60 fps` (`9,000 kbps` target) |
 | **CPU usage (32 threads)** | **0.34% median** (`0.53%` max) · **3.2 core-min** total (`193.9 s`) | 2.51% median (`3.30%` max) · 24.6 core-min total (`1,474.0 s`) |
-| **Memory usage** | **210.9 MB** working set / **324.1 MB** private (median) | 315.9 MB working set / 451.9 MB private (median) |
-| **Playback & faults (`08:48` endpoint)** | **60.0 fps** live · **7** dropped frames · `231,332` lifetime page faults | 37.2 fps live · **33,060** dropped frames (`22.4/s`) · `557,091,446` lifetime page faults |
-| **Comparison basis** | Concurrent run sharing GPU/NVENC; **86.8% less CPU time**, direct RGBA Spout2 GPU route, steady `60.0 fps` | Latest upstream (`0.2.68`, packed alpha H.264 only); lacks direct RGBA GPU route so Warudo RGBA falls back to host staging |
+| **Memory usage** | **210.9 MB** active RAM (`324.1 MB` private) | 315.9 MB active RAM (`451.9 MB` private) |
+| **Playback & memory churn (`08:48` endpoint)** | **60.0 fps** live · **7** dropped frames · `231,332` lifetime page faults | 37.2 fps live · **33,060** dropped frames (`22.4/s`) · `557,091,446` lifetime page faults |
+| **Comparison basis** | Concurrent run sharing GPU/NVENC; **86.8% less CPU time**, routes Warudo RGBA directly on GPU, steady `60.0 fps` | Latest upstream (`0.2.68`, packed alpha H.264 only); copies Warudo RGBA frames through system RAM each frame |
 
-*Full dataset, methodology, and caveats (H.264-only scope rationale, lifetime page-fault cause, GPU engine sum vs. 3D-only, and per-frame CBR byte math):* [30-Minute Resource & Stability Benchmark Report](docs/benchmarks/30min-spout-put-vs-game-capture-2026-11-30.md) · [Why Spout Put? & VTS VNet Comparison](https://spout-put.gitbook.io/spout-put-docs/docs/getting-started/why-spout-put).
+*Full benchmark report, hardware specs & methodology:* [30-Minute Resource & Stability Benchmark Report](docs/benchmarks/30min-spout-put-vs-game-capture-2026-11-30.md) · [Why Spout Put? & VTS VNet Comparison](https://spout-put.gitbook.io/spout-put-docs/docs/getting-started/why-spout-put).
 
 ---
 
@@ -111,10 +111,10 @@ Measured across `1,785 s` (`358` samples at 5 s intervals) with both apps stream
 | --- | --- |
 | **Transparent output appears black, opaque, or side-by-side** | Confirm `obs-shaderfilter` is installed and OBS was restarted; keep `setup-spout-put.lua` and `sbs-alpha-unpack.shader` in the same permanent folder; verify **Alpha Packing** is `Side-by-side horizontal` and legacy **Alpha** is unchecked. For webcams/windows, set **Alpha Packing** to `Off` and use a manual Browser Source. |
 | **OBS shader setup renders invisible/empty source** | Open the **`SBS Alpha Unpack`** filter properties and make sure **`Use Effect File (.effect)`** is **unchecked**, and **Load shader text from file** points to `sbs-alpha-unpack.shader`. |
-| **Encoder unavailable** | Set **Encoder** to `Auto (Hardware, then Software)` and update GPU drivers. If using **H.264 NVENC** in SBS mode, keep base width `≤ 2048 px` (`3840×1080` packed stays within NVENC's `4096 px` width limit). |
+| **Encoder unavailable** | Set **Encoder** to `Auto (Hardware, then Software)` and update GPU drivers. If using **H.264** on NVIDIA with a transparent avatar, stick to **1080p** or **720p** (`1440p` packed is too wide for NVIDIA's H.264 encoder). |
 | **Dropped frames or micro-stuttering** | Check total upload (`bitrate × watching partners` + Twitch/YouTube) in the [Bandwidth Calculator](https://pilot-chaos.github.io/Spout-Put/bandwidth-calculator.html), drop from `60 fps` to `30 fps`, or enable **Live Tweaks → Pace outgoing** (`50–250 ms`). |
 | **Browser Source shows no video** | If the sender uses **HEVC**, receivers must be on **OBS 33+** (or switch sender to `AV1` / `H.264`). On multi-GPU laptops, assign Spout Put and the avatar app to the same GPU in Windows Graphics settings. |
-| **Firewall / network / ghost peers** | Keep **Room settings → ICE Mode** on `Auto with TURN fallback`, allow portable builds through Windows Defender Firewall, hide/delete any `SELFTEST` source, and check **Shutdown source when not visible** on every Browser Source. |
+| **Firewall / network / ghost peers** | Keep **Room settings → ICE Mode** on `Auto with TURN fallback` (the default—automatically routes around strict firewalls), allow portable builds through Windows Defender Firewall, hide/delete any `SELFTEST` source, and check **Shutdown source when not visible** on every Browser Source. |
 
 Full symptom reference & 30-second checklist: **[Troubleshooting & Pre-Collab Checklist](https://spout-put.gitbook.io/spout-put-docs/docs/troubleshooting/troubleshooting-and-checklist)**
 
@@ -124,7 +124,7 @@ Full symptom reference & 30-second checklist: **[Troubleshooting & Pre-Collab Ch
 
 ### Getting Started
 - [Full User Documentation (GitBook)](https://spout-put.gitbook.io/spout-put-docs/docs) — Complete streamer & VTuber manual
-- [Installation, UI & Presets](https://spout-put.gitbook.io/spout-put-docs/docs/getting-started/installation-and-ui) — Setup, 5 collapsible UI sections, DPAPI presets & quality chips
+- [Installation, UI & Presets](https://spout-put.gitbook.io/spout-put-docs/docs/getting-started/installation-and-ui) — Setup, 5 collapsible UI sections, saved presets & quality chips
 - [Spout Put vs. Game Capture & VTS Collab](https://spout-put.gitbook.io/spout-put-docs/docs/getting-started/why-spout-put) — Architecture comparison, benchmarks & VNet VRAM savings
 - [Creative Ideas & Collab Showcase](https://spout-put.gitbook.io/spout-put-docs/docs/getting-started/creative-ideas) — Produced shows, multi-instance sharing, mixed VTuber/face-cam & pop-in presets
 
@@ -133,7 +133,7 @@ Full symptom reference & 30-second checklist: **[Troubleshooting & Pre-Collab Ch
 - [Webcam Setup](https://spout-put.gitbook.io/spout-put-docs/docs/setup-guides/webcam) & [Program Screenshare](https://spout-put.gitbook.io/spout-put-docs/docs/setup-guides/program-screenshare) — Non-transparent 16:9 setup and multi-instance co-working
 - [Small Produced Collabs](https://spout-put.gitbook.io/spout-put-docs/docs/setup-guides/small-produced-collabs) & [Large Event Hub-and-Spoke](https://spout-put.gitbook.io/spout-put-docs/docs/setup-guides/large-event-collabs) — Host-produced talk shows, panels & multi-POV races
 - [External Outputs](https://spout-put.gitbook.io/spout-put-docs/docs/setup-guides/external-outputs) — WHIP, SRT, RTMP/RTMPS, RTSP, UDP/MPEG-TS, and RIST
-- [OBS Shader & Manual Setup](https://spout-put.gitbook.io/spout-put-docs/docs/obs-receiver-and-shader/shader-and-manual-setup) — `2W × H` wire format, [`sbs-alpha-unpack.shader`](receiver/sbs-alpha-unpack.shader) & [`setup-spout-put.lua`](receiver/obs/setup-spout-put.lua)
+- [OBS Shader & Manual Setup](https://spout-put.gitbook.io/spout-put-docs/docs/obs-receiver-and-shader/shader-and-manual-setup) — How the transparency shader works, [`sbs-alpha-unpack.shader`](receiver/sbs-alpha-unpack.shader) & [`setup-spout-put.lua`](receiver/obs/setup-spout-put.lua)
 - [Codecs, Bitrate & Tuning](https://spout-put.gitbook.io/spout-put-docs/docs/encoding-and-planning/codecs-bitrate-and-tuning) — AV1 / H.264 / HEVC, 30 vs. 60 fps, `Mask Shoulder` & `Live Tweaks`
 - [GPU Matrix & Calculators](https://spout-put.gitbook.io/spout-put-docs/docs/encoding-and-capacity-planning/hardware-capacity-and-calculators) — GTX 1080–RTX 5090 limits + [Calculators Hub](https://pilot-chaos.github.io/Spout-Put/) ([Bandwidth](https://pilot-chaos.github.io/Spout-Put/bandwidth-calculator.html) · [Collab Planner](https://pilot-chaos.github.io/Spout-Put/collab-planner.html))
 - [Headless & CLI Operations](https://spout-put.gitbook.io/spout-put-docs/docs/automation-and-cli/headless-and-cli) — Unattended `--headless` flags and multi-instance scripts

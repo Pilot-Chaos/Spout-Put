@@ -37,7 +37,7 @@ Leave [`setup-spout-put.lua`](https://github.com/Pilot-Chaos/Spout-Put/blob/main
 
 Run `spout-put-setup.exe` to install the Spout Put desktop application.
 
-* The Windows installer bundles LGPL FFmpeg (`ffmpeg\bin\ffmpeg.exe`) and registers an inbound Windows Firewall rule for the installed executable.
+* The Windows installer includes built-in FFmpeg (no separate download needed) and registers an inbound Windows Firewall rule for the installed executable.
 * If you run a **portable** copy instead of the installer, Windows may prompt you to allow network access on first launch.
 
 {% endstep %}
@@ -59,8 +59,8 @@ Spout Put splits controls between an **always-visible live area** and **five col
 
 ### Always-Visible Controls
 
-* **Video Source & Device Picker:** Switch between `Window`, `Camera / Webcam`, and `Spout2 (avatar apps)`, pick your microphone/input (`Mute` stays usable while live), and preview the selected feed in **Selected Source Preview**.
-* **Connection Preset Bar (`Spout Put Live`):** One-click slots above `Stream / URL`.
+* **Source & Device Picker:** Set **Type** to `Window`, `Camera / Webcam`, or `Spout2 (avatar apps)`, pick your microphone/input (`Mute` stays usable while live), and preview the selected feed in **Selected Source Preview**.
+* **Presets Bar:** One-click saved preset slots above `Stream / URL`.
 * **Stream / URL & Password:** Your unique stream ID (or pasted VDO.Ninja URL) and stream password.
 * **GO LIVE & Link Controls:** `GO LIVE`, `Copy Link`, `Open Link`, live audio meters, and the **Connection Health** footer (`Drops/encode/video/audio send: <Drops> (<rate>/s, <N> of them stalled) / <encode> / <video send> / <audio send>`).
 
@@ -68,9 +68,9 @@ Spout Put splits controls between an **always-visible live area** and **five col
 
 | Counter | Meaning |
 | --- | --- |
-| **`Drops` (`rate/s`)** | Total dropped video frames and recent drop rate (`videoFramesDropped`, `droppedFrameRate`). |
+| **`Drops` (`rate/s`)** | Total dropped video frames and recent drop rate. |
 | **`N of them stalled`** | Subset of dropped frames discarded because their scheduled output slot expired while waiting (e.g., during a lock or reconfiguration) rather than encoding late. |
-| **`encode`** | Video encode failures plus encode timeouts (`videoEncodeFailures + videoEncodeTimeouts`). |
+| **`encode`** | Video encode failures plus encode timeouts. |
 | **`video send`** | Outgoing WebRTC/network video send failures. |
 | **`audio send`** | Outgoing WebRTC/network audio send failures. |
 | **`Pacer`** *(when `Pace outgoing` is active)* | Queued pacer bytes, unpaced overflow packets, and any pacer send failures. |
@@ -84,23 +84,23 @@ Spout Put splits controls between an **always-visible live area** and **five col
 | Section | Default State | What Lives Inside |
 | --- | --- | --- |
 | **Room settings** | Open | `Room`, `Label`, `Max Viewers`, `Room Quality` (`640x360` low-res room option for H.264), and `ICE Mode` (`Auto with TURN fallback` recommended). |
-| **Audio** | Closed | `Audio Source` (`Selected window/app audio`, `Default output mix`, `Communications output (VOIP)`, `Selected microphone/input`, `No audio`), gains, limiter, and nested **Audio encoding** (Opus 48 kHz stereo / RED / experimental PCM). |
-| **Encoding** | Open | Quality override chips, `Resolution`, `FPS`, `Bitrate Preset`, `Custom Bitrate`, `Encoder`, `Video Codec`, `Alpha`, `Alpha Packing`, `Packed Bitrate`, `Alpha Background`, and FFmpeg overrides. |
+| **Audio** | Closed | `Audio Source` (`Selected window/app audio`, `Default output mix`, `Communications output (VOIP)`, `Selected microphone/input`, `No audio`), gains, limiter, and nested **Audio encoding** (audio quality & bitrate settings—defaults work great). |
+| **Encoding** | Open | Quality override chips, `Resolution`, `FPS`, `Bitrate`, `Encoder`, `Video Codec`, `Alpha`, `Alpha Packing`, `Packed Bitrate`, `Alpha Background`, and FFmpeg overrides. |
 | **Advanced** | Closed | External output protocols (`WHIP`, `SRT`, `RTMP`, `UDP`, `RIST`, `RTSP`) and Remote Control API settings. |
-| **Live Tweaks** | Open | Controls that stay active while live: `Mask Shoulder`, `Pace outgoing` + `Send buffer length`, `Current Bitrate`, and `Set Bitrate` + `Apply` (for live bitrate updates on the in-process Media Foundation encoder). |
+| **Live Tweaks** | Open | Controls that stay active while live: `Mask Shoulder`, `Pace outgoing` + `Send buffer length`, `Current Bitrate`, and `Set Bitrate` + `Apply` (change bitrate live without stopping your stream on hardware encoders). |
 
 ![Spout Put Live Tweaks section unlocked while streaming with automatic link hiding](../.gitbook/assets/08-spout-put-live-tweaks.png)
 
-## Part 3: Connection Presets & Quality Chips
+## Part 3: Presets & Quality Chips
 
-Spout Put uses two layered preset bars so you can switch collab groups with one click while still adjusting quality on the fly without corrupting saved group credentials.
+Spout Put uses two layered preset bars so you can switch collab groups with one click while still adjusting quality on the fly without overwriting saved group credentials.
 
-### Connection Presets (`Spout Put Live`)
+### Saved Presets (`Presets`)
 
-* **What they store:** `Stream / URL`, `Room`, encrypted `Password` (protected with Windows DPAPI so secrets never sit in plaintext config files), `Label`, `Audio Source`, microphone choice, **plus** a snapshot of `Resolution`, `FPS`, `Bitrate Preset`, `Custom Bitrate`, and `Encoder`.
+* **What they store:** `Stream / URL`, `Room`, `Password`, `Label`, `Audio Source`, microphone choice, **plus** a snapshot of `Resolution`, `FPS`, `Bitrate`, and `Encoder`.
 * **Slots & shortcuts:** Starts with **6 slots** and reveals `Add slots` when full (grows in batches of 6 up to **24 slots**). Press **`Ctrl+1` through `Ctrl+9`** to load slots 1–9 instantly.
 * **Managing slots:** Click `Save preset...` to save into the next empty slot (or confirm overwriting an existing one). Right-click any slot to **Rename**, **Overwrite**, **Clear**, or remove trailing empty slots.
-* **Dirty indicator (`*`):** Look at the status line above `GO LIVE` (`Going live as <connection> · <quality>`). An asterisk (`*`) on the connection name means you edited an identity field since loading that preset.
+* **Dirty indicator (`*`):** Look at the status line above `GO LIVE` (`Going live as <preset> · <quality>`). An asterisk (`*`) on the preset name means you changed a setting since loading it.
 
 ### Quality Override Chips (Inside `Encoding`)
 
