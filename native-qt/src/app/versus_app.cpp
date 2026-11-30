@@ -932,6 +932,9 @@ bool VersusApp::startCapture(VideoSourceMode mode, const std::string &sourceId) 
     videoEncodeTimeouts_.store(0, std::memory_order_relaxed);
     videoEncodeHardFailures_.store(0, std::memory_order_relaxed);
     videoSendFailures_.store(0, std::memory_order_relaxed);
+    for (auto &counter : peerVideoSendFailures_) {
+        counter.store(0, std::memory_order_relaxed);
+    }
     alphaPacketsSent_.store(0, std::memory_order_relaxed);
     alphaEncodeFailures_.store(0, std::memory_order_relaxed);
     alphaEncodeTimeouts_.store(0, std::memory_order_relaxed);
@@ -1327,6 +1330,7 @@ bool VersusApp::startCapture(VideoSourceMode mode, const std::string &sourceId) 
 }
 
 void VersusApp::stopCapture() {
+    spdlog::info("[App] stopCapture: stopping capture and encoders");
     stopVideoMaintenanceThread();
     stopEncodeThread();
     windowCapture_.stopCapture();
@@ -1396,6 +1400,7 @@ void VersusApp::stopCapture() {
         pendingVideoFrames_.clear();
         cachedVideoFrame_.reset();
     }
+    spdlog::info("[App] stopCapture: complete");
 }
 
 void VersusApp::setSelectedWindow(const std::string &windowId) {
@@ -1552,6 +1557,9 @@ bool VersusApp::goLive(const StartOptions &options) {
     videoEncodeTimeouts_.store(0, std::memory_order_relaxed);
     videoEncodeHardFailures_.store(0, std::memory_order_relaxed);
     videoSendFailures_.store(0, std::memory_order_relaxed);
+    for (auto &counter : peerVideoSendFailures_) {
+        counter.store(0, std::memory_order_relaxed);
+    }
     alphaPacketsSent_.store(0, std::memory_order_relaxed);
     alphaEncodeFailures_.store(0, std::memory_order_relaxed);
     alphaEncodeTimeouts_.store(0, std::memory_order_relaxed);
@@ -1785,6 +1793,9 @@ std::string VersusApp::getShareLink() const {
             ? "&stereo=0&ab=510"
             : audioOutputChannels_.load(std::memory_order_relaxed) == 6
                 ? "&stereo=4&ab=510" : "&stereo=1&ab=510";
+        // VDO.Ninja now shows a spinner page to a viewer that is not live yet;
+        // cleanoutput keeps a dedicated OBS source transparent instead.
+        url += "&cleanoutput";
         if (pcmAudio_.load(std::memory_order_relaxed)) url += "&audiocodec=pcm";
         else if (audioRed_.load(std::memory_order_relaxed)) url += "&audiocodec=red";
     }
@@ -1820,6 +1831,14 @@ void VersusApp::recordPeerEvent(const std::shared_ptr<PeerSession> &peer, const 
     peer->timeline.push_back(std::to_string(steadyNowMs()) + " " + event);
     while (peer->timeline.size() > 60) {
         peer->timeline.pop_front();
+    }
+}
+
+void VersusApp::recordPeerVideoSendFailure(webrtc::VideoSendFailure reason) {
+    videoSendFailures_.fetch_add(1, std::memory_order_relaxed);
+    const auto index = static_cast<std::size_t>(reason);
+    if (index > 0 && index < peerVideoSendFailures_.size()) {
+        peerVideoSendFailures_[index].fetch_add(1, std::memory_order_relaxed);
     }
 }
 
@@ -2710,6 +2729,12 @@ std::string VersusApp::buildDiagnosticsJson() const {
         {"frames_skipped_before_readback", windowCapture_.framesSkippedBeforeReadback()},
         {"dropped_frame_rate", metrics.droppedFrameRate}
     };
+    root["video"]["peer_send_failure_reasons"] = nlohmann::json::object();
+    for (std::size_t i = 1; i < peerVideoSendFailures_.size(); ++i) {
+        root["video"]["peer_send_failure_reasons"][webrtc::videoSendFailureName(
+            static_cast<webrtc::VideoSendFailure>(i))] =
+            peerVideoSendFailures_[i].load(std::memory_order_relaxed);
+    }
     root["audio"] = {
         {"source_mode", audioSourceModeName(diagnosticsAudioSourceMode)},
         {"include_microphone", diagnosticsIncludeMicrophone},
@@ -3012,23 +3037,38 @@ bool VersusApp::writeDiagnosticsJson(const std::string &path) const {
             }
         }
 
-#ifdef _WIN32
-        QSaveFile out(QString::fromStdWString(outputPath.native()));
-#else
-        QSaveFile out(QString::fromStdString(outputPath.native()));
-#endif
-        if (!out.open(QIODevice::WriteOnly)) {
-            spdlog::warn("[Diagnostics] Failed to open diagnostics output '{}'", path);
-            return false;
-        }
+        const auto fileName = QString::fromStdU16String(outputPath.u16string());
         const std::string bytes = buildDiagnosticsJson() + '\n';
-        if (out.write(bytes.data(), static_cast<qint64>(bytes.size())) != static_cast<qint64>(bytes.size()) ||
-            !out.commit()) {
-            spdlog::warn("[Diagnostics] Failed while writing diagnostics output '{}'", path);
-            return false;
+#ifdef _WIN32
+        // Windows can reject replacement while an observer reads the previous
+        // snapshot. Give short-lived handles time to close, even during quit.
+        constexpr int maxAttempts = 16;
+#else
+        constexpr int maxAttempts = 1;
+#endif
+        for (int attempt = 1; attempt <= maxAttempts; ++attempt) {
+            QSaveFile out(fileName);
+            if (!out.open(QIODevice::WriteOnly) ||
+                out.write(bytes.data(), static_cast<qint64>(bytes.size())) !=
+                    static_cast<qint64>(bytes.size())) {
+                spdlog::warn("[Diagnostics] Could not write '{}': {}",
+                             path,
+                             out.errorString().toStdString());
+                return false;
+            }
+            if (out.commit()) {
+                spdlog::info("[Diagnostics] Wrote diagnostics to {}", path);
+                return true;
+            }
+            if (out.error() != QFileDevice::RenameError || attempt == maxAttempts) {
+                spdlog::warn("[Diagnostics] Could not replace '{}': {}",
+                             path,
+                             out.errorString().toStdString());
+                return false;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
-        spdlog::info("[Diagnostics] Wrote diagnostics to {}", path);
-        return true;
+        return false;
     } catch (const std::exception &e) {
         spdlog::warn("[Diagnostics] Failed to write diagnostics '{}': {}", path, e.what());
     } catch (...) {
@@ -3785,6 +3825,26 @@ void VersusApp::handlePeerConnectionState(
             peer->uuid,
             peer->session);
         return;
+    }
+    // Closed is libdatachannel's terminal state, not a transient ICE outage.
+    // A room guest can close before its final BYE reaches the data callback.
+    // Release that owner instead of occupying a guest slot for the recovery
+    // timeout. Preserve an already requested transport replacement; its
+    // generation guards must continue to protect the replacement connection.
+    if (state == webrtc::ConnectionState::Closed && peer->roomMode &&
+        peer->roleValid.load(std::memory_order_relaxed) &&
+        peer->role.load(std::memory_order_relaxed) == PeerRole::Guest) {
+        bool transitionPending = false;
+        {
+            std::lock_guard<std::mutex> negotiationLock(peer->negotiationMutex);
+            transitionPending = peer->queuedOfferTransition ||
+                peer->offerCreationInProgress || peer->answerApplicationInProgress ||
+                peer->mediaPlanApplicationInProgress;
+        }
+        if (!transitionPending) {
+            removePeerSession(peer, "closed-room-guest");
+            return;
+        }
     }
     if (state != webrtc::ConnectionState::Failed &&
         state != webrtc::ConnectionState::Closed) {
@@ -8264,7 +8324,8 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
                 continue;
             }
             advanceMonotonic(peer->lastVideoWirePtsReserved, packet.pts);
-            if (peer->client->sendVideo(packet)) {
+            webrtc::VideoSendFailure failure = webrtc::VideoSendFailure::None;
+            if (peer->client->sendVideo(packet, &failure)) {
                 detail::FrameTrace::instance().record("sent", nullptr, hqPacket.sourceTimestamp);
                 sentAny = true;
                 sentThisPacket = true;
@@ -8280,7 +8341,7 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
                     peer->waitingForKeyframe.store(false, std::memory_order_relaxed);
                 }
             } else {
-                videoSendFailures_.fetch_add(1, std::memory_order_relaxed);
+                recordPeerVideoSendFailure(failure);
             }
         }
 
@@ -8426,6 +8487,7 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
                 continue;
             }
 
+            webrtc::VideoSendFailure primaryFailure = webrtc::VideoSendFailure::None;
             int64_t peerPairWirePts = std::numeric_limits<int64_t>::min();
             const auto result = dispatchExactAlphaFramePair(
                 pair,
@@ -8482,7 +8544,7 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
                     return peer->client->sendAlphaVideo(alphaPacket);
                 },
                 [&](const video::EncodedPacket &) {
-                    return peer->client->sendVideo(primaryPacket);
+                    return peer->client->sendVideo(primaryPacket, &primaryFailure);
                 });
             if (!result.admitted) {
                 continue;
@@ -8503,7 +8565,7 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
             peer->videoBytesSent.fetch_add(alphaPacket.data.size(), std::memory_order_relaxed);
             alphaPacketsSent_.fetch_add(1, std::memory_order_relaxed);
             if (!result.primarySent) {
-                videoSendFailures_.fetch_add(1, std::memory_order_relaxed);
+                recordPeerVideoSendFailure(primaryFailure);
                 advanceMonotonic(
                     peer->alphaSourceCutoffTimestamp,
                     pair.primary.packet.sourceTimestamp);
@@ -8558,7 +8620,8 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
                 continue;
             }
             advanceMonotonic(peer->lastVideoWirePtsReserved, packet.pts);
-            if (peer->client->sendVideo(packet)) {
+            webrtc::VideoSendFailure failure = webrtc::VideoSendFailure::None;
+            if (peer->client->sendVideo(packet, &failure)) {
                 sentAny = true;
                 videoBytesSentThisCall += packet.data.size();
                 primaryPtsSentThisCall.push_back(packet.pts);
@@ -8574,7 +8637,7 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
                     peer->waitingForKeyframe.store(false, std::memory_order_relaxed);
                 }
             } else {
-                videoSendFailures_.fetch_add(1, std::memory_order_relaxed);
+                recordPeerVideoSendFailure(failure);
             }
         }
     }

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -607,6 +608,7 @@ class VersusApp {
     void emitRuntimeEvent(const std::string &message, bool fatal);
     void handleVideoFrame(versus::video::CapturedFrame frame);
     void recordPeerEvent(const std::shared_ptr<PeerSession> &peer, const std::string &event) const;
+    void recordPeerVideoSendFailure(webrtc::VideoSendFailure reason);
     PeerCounts collectPeerCounts() const;
     RoomQualityDiagnosticsSnapshot roomQualityDiagnosticsSnapshot() const;
     void refreshDiagnosticsTrackObservationsForTesting() const;
@@ -682,6 +684,11 @@ class VersusApp {
     std::atomic<uint64_t> videoEncodeTimeouts_{0};
     std::atomic<uint64_t> videoEncodeHardFailures_{0};
     std::atomic<uint64_t> videoSendFailures_{0};
+    // Per-reason breakdown for diagnostics; the aggregate above stays the
+    // contract for existing consumers. Index 0 (None) is unused.
+    std::array<std::atomic<uint64_t>,
+               static_cast<std::size_t>(webrtc::VideoSendFailure::Count)>
+        peerVideoSendFailures_{};
     std::atomic<uint64_t> alphaPacketsSent_{0};
     std::atomic<uint64_t> alphaEncodeFailures_{0};
     std::atomic<uint64_t> alphaEncodeTimeouts_{0};

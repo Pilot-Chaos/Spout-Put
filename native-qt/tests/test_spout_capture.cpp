@@ -10,6 +10,7 @@
 #include <QTemporaryDir>
 
 #include "versus/video/bounded_event_wait.h"
+#include "versus/video/gpu_alpha_packer.h"
 #include "versus/video/spout_capture.h"
 #include "versus/video/video_encoder.h"
 
@@ -17,6 +18,7 @@
 #include <atomic>
 #include <chrono>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <utility>
@@ -30,16 +32,10 @@ constexpr int kResizeWidth = 224;
 constexpr int kResizeHeight = 126;
 constexpr int kFps = 30;
 
-bool hasSender(versus::video::SpoutCapture &capture, const std::string &name) {
-    const auto senders = capture.getSenders();
-    return std::any_of(senders.begin(), senders.end(), [&name](const auto &sender) {
-        return sender.id == name;
-    });
-}
-
 // Spout enumeration can come up empty while another Spout application owns the
-// registry, but by-name access through GetSenderInfo still works. The stall
-// gates start by name with a bounded retry rather than gating on hasSender().
+// registry, but by-name access through GetSenderInfo still works, so every
+// sender gate starts by name with a bounded retry rather than gating on
+// getSenders().
 bool startCaptureByName(versus::video::SpoutCapture &capture,
                         const std::string &name,
                         int width,
@@ -182,6 +178,7 @@ class TestSpoutCapture : public QObject {
     void testPausedSenderIsReadableStall();
     void testSlowSenderIsNotHeld();
     void testReceivesBgraAlphaFrames();
+    void testTextureRouteReusesPooledSurfaces();
     void testSlowSenderDoesNotProduceFalseFreshFrames();
     void testMovingAlphaGeometryPreserved();
     void testContinuesAfterSenderResize();
@@ -886,10 +883,10 @@ void TestSpoutCapture::testSlowSenderDoesNotProduceFalseFreshFrames() {
     SenderProcess sender(name, {"--fps=10", "--pattern=static"});
     QVERIFY2(sender.start(), sender.output().constData());
     versus::video::SpoutCapture capture;
-    QTRY_VERIFY_WITH_TIMEOUT(hasSender(capture, name), 3000);
     std::atomic<int> count{0};
     capture.setFrameCallback([&](const versus::video::CapturedFrame &) { ++count; });
-    QVERIFY(capture.startCapture(name, kWidth, kHeight, 60));
+    QVERIFY2(startCaptureByName(capture, name, kWidth, kHeight, 60),
+             qPrintable(QString::fromUtf8(sender.output())));
     QTRY_VERIFY_WITH_TIMEOUT(count.load() >= 3, 5000);
     count.store(0);
     QTest::qWait(2100);
@@ -990,7 +987,6 @@ void TestSpoutCapture::testReceivesBgraAlphaFrames() {
     }
 
     versus::video::SpoutCapture capture;
-    QTRY_VERIFY_WITH_TIMEOUT(hasSender(capture, senderName), 3000);
 
     std::atomic<int> frameCount{0};
     std::mutex frameMutex;
@@ -1003,7 +999,8 @@ void TestSpoutCapture::testReceivesBgraAlphaFrames() {
         frameCount.fetch_add(1, std::memory_order_relaxed);
     });
 
-    QVERIFY(capture.startCapture(senderName, kWidth, kHeight, kFps));
+    QVERIFY2(startCaptureByName(capture, senderName, kWidth, kHeight, kFps),
+             qPrintable(QString::fromUtf8(sender.output())));
     QTRY_VERIFY_WITH_TIMEOUT(frameCount.load(std::memory_order_relaxed) >= 2, 5000);
 
     versus::video::CapturedFrame frame;
@@ -1032,6 +1029,65 @@ void TestSpoutCapture::testReceivesBgraAlphaFrames() {
     sender.stop();
 }
 
+// The texture route copies each sender frame GPU->GPU. That copy used to be a
+// fresh D3D11 texture per tick; it now comes from a four-slot pool. Hold the two
+// most recent frames (the production queue holds a couple) and assert the route
+// still stays on a small, reused set of surfaces.
+void TestSpoutCapture::testTextureRouteReusesPooledSurfaces() {
+    versus::video::GpuAlphaPacker packer;
+    if (!packer.available()) {
+        QSKIP("No D3D11 device is available for the texture-route pool gate");
+    }
+    const std::string senderName =
+        "GameCaptureSpoutTexturePoolGate-" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    SenderProcess sender(senderName);
+    if (!sender.start()) {
+        QSKIP((QByteArray("Spout sender process could not start: ") + sender.output()).constData());
+    }
+
+    versus::video::SpoutCapture capture;
+    capture.setGpuPacker(&packer, [] { return true; });
+
+    std::mutex mutex;
+    std::vector<ID3D11Texture2D *> distinct;
+    std::shared_ptr<ID3D11Texture2D> latest;
+    int texturedFrames = 0;
+    bool sawHostBytes = false;
+    capture.setFrameCallback([&](const versus::video::CapturedFrame &frame) {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (!frame.texture) {
+            sawHostBytes = sawHostBytes || !frame.data.empty();
+            return;
+        }
+        ++texturedFrames;
+        if (std::find(distinct.begin(), distinct.end(), frame.texture.get()) == distinct.end()) {
+            distinct.push_back(frame.texture.get());
+        }
+        latest = frame.texture;
+    });
+
+    QVERIFY2(startCaptureByName(capture, senderName, kWidth, kHeight, kFps),
+             qPrintable(QString::fromUtf8(sender.output())));
+    QTRY_VERIFY_WITH_TIMEOUT(texturedFrames >= 24, 6000);
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        QVERIFY2(latest && latest.use_count() >= 2,
+                 "a texture-route frame must still be owned by the capture pool, not be a "
+                 "fresh per-frame allocation");
+    }
+    capture.stopCapture();
+    sender.stop();
+
+    QVERIFY2(!sawHostBytes,
+             "the texture route must emit textures with no host-byte fallback on this sender");
+    QVERIFY2(distinct.size() <= 4,
+             qPrintable(QString("texture route used %1 distinct surfaces across %2 frames; a "
+                                "four-slot pool should reuse them")
+                            .arg(distinct.size())
+                            .arg(texturedFrames)));
+}
+
 void TestSpoutCapture::testMovingAlphaGeometryPreserved() {
     const std::string senderName =
         "GameCaptureSpoutGeometryGate-" +
@@ -1048,7 +1104,6 @@ void TestSpoutCapture::testMovingAlphaGeometryPreserved() {
     }
 
     versus::video::SpoutCapture capture;
-    QTRY_VERIFY_WITH_TIMEOUT(hasSender(capture, senderName), 3000);
 
     std::atomic<int> frameCount{0};
     std::mutex frameMutex;
@@ -1061,7 +1116,8 @@ void TestSpoutCapture::testMovingAlphaGeometryPreserved() {
         frameCount.fetch_add(1, std::memory_order_relaxed);
     });
 
-    QVERIFY(capture.startCapture(senderName, kWidth, kHeight, kFps));
+    QVERIFY2(startCaptureByName(capture, senderName, kWidth, kHeight, kFps),
+             qPrintable(QString::fromUtf8(sender.output())));
     QTRY_VERIFY_WITH_TIMEOUT(frameCount.load(std::memory_order_relaxed) >= 3, 5000);
 
     versus::video::CapturedFrame frame;
@@ -1113,7 +1169,6 @@ void TestSpoutCapture::testContinuesAfterSenderResize() {
     }
 
     versus::video::SpoutCapture capture;
-    QTRY_VERIFY_WITH_TIMEOUT(hasSender(capture, senderName), 3000);
 
     std::atomic<int> initialFrames{0};
     std::atomic<int> resizedFrames{0};
@@ -1132,7 +1187,8 @@ void TestSpoutCapture::testContinuesAfterSenderResize() {
         }
     });
 
-    QVERIFY(capture.startCapture(senderName, kWidth, kHeight, kFps));
+    QVERIFY2(startCaptureByName(capture, senderName, kWidth, kHeight, kFps),
+             qPrintable(QString::fromUtf8(sender.output())));
     QTRY_VERIFY_WITH_TIMEOUT(initialFrames.load(std::memory_order_relaxed) >= 2, 3000);
     QTRY_VERIFY_WITH_TIMEOUT(resizedFrames.load(std::memory_order_relaxed) >= 2, 7000);
 
@@ -1163,7 +1219,6 @@ void TestSpoutCapture::testContinuesAfterSenderRestartWithSameName() {
     }
 
     versus::video::SpoutCapture capture;
-    QTRY_VERIFY_WITH_TIMEOUT(hasSender(capture, senderName), 3000);
 
     std::atomic<int> initialFrames{0};
     std::atomic<int> restartedFrames{0};
@@ -1182,7 +1237,8 @@ void TestSpoutCapture::testContinuesAfterSenderRestartWithSameName() {
         }
     });
 
-    QVERIFY(capture.startCapture(senderName, kWidth, kHeight, kFps));
+    QVERIFY2(startCaptureByName(capture, senderName, kWidth, kHeight, kFps),
+             qPrintable(QString::fromUtf8(firstSender.output())));
     QTRY_VERIFY_WITH_TIMEOUT(initialFrames.load(std::memory_order_relaxed) >= 2, 3000);
     firstSender.stop();
     QTest::qWait(500);

@@ -74,6 +74,9 @@ QString viewerUrlFor(const Link &link, const AudioParams &audio)
         ? QStringLiteral("&stereo=0")
         : audio.channels == 6 ? QStringLiteral("&stereo=4") : QStringLiteral("&stereo=1");
     url += QStringLiteral("&ab=510");
+    // VDO.Ninja now shows a spinner page to a viewer that is not live yet;
+    // cleanoutput keeps a dedicated OBS source transparent instead.
+    url += QStringLiteral("&cleanoutput");
     if (audio.channels != 6) {
         if (audio.pcm) {
             url += QStringLiteral("&audiocodec=pcm");

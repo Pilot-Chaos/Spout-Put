@@ -64,8 +64,9 @@ void TestShareLink::viewerUrlMatchesSignalingFormat()
 
     QCOMPARE(share::viewerUrlFor(link, mono()),
              QStringLiteral("https://vdo.ninja/?view=abc&room=r%201&solo&password=p%2B1"
-                            "&stereo=0&ab=510"));
-    QVERIFY(share::viewerUrlFor(link, stereo()).contains(QStringLiteral("&stereo=1&ab=510")));
+                            "&stereo=0&ab=510&cleanoutput"));
+    QVERIFY(share::viewerUrlFor(link, stereo())
+                .contains(QStringLiteral("&stereo=1&ab=510&cleanoutput")));
 }
 
 void TestShareLink::viewerUrlHonoursPasswordFalse()
@@ -75,7 +76,7 @@ void TestShareLink::viewerUrlHonoursPasswordFalse()
     link.password = QStringLiteral("false");
     link.valid = true;
     QCOMPARE(share::viewerUrlFor(link, stereo()),
-             QStringLiteral("https://vdo.ninja/?view=abc&password=false&stereo=1&ab=510"));
+             QStringLiteral("https://vdo.ninja/?view=abc&password=false&stereo=1&ab=510&cleanoutput"));
 }
 
 void TestShareLink::viewerUrlAddsRedAndPcmSuffix()
@@ -95,7 +96,7 @@ void TestShareLink::viewerUrlAddsRedAndPcmSuffix()
     sixCh.red = true;
     sixCh.pcm = true;
     QCOMPARE(share::viewerUrlFor(link, sixCh),
-             QStringLiteral("https://vdo.ninja/?view=abc&stereo=4&ab=510"));
+             QStringLiteral("https://vdo.ninja/?view=abc&stereo=4&ab=510&cleanoutput"));
 }
 
 void TestShareLink::pushUrlReusesRoomAndPassword()

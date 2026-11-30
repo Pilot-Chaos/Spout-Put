@@ -2,10 +2,12 @@
 #include "versus/video/frame_waiter.h"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <thread>
@@ -180,6 +182,79 @@ struct SpoutCapture::Impl {
     // receive - the GPU route and the CPU route alike - submits on that device's
     // immediate context, so both routes need its lock.
     bool gpuReceiverReady = false;
+
+    // The texture route copies the sender's frame GPU->GPU into a texture this
+    // receiver owns. Window and Camera already reuse four such surfaces; this is
+    // the same pool, so a steady stream does not create and release a full-frame
+    // texture every tick. Capture-thread only.
+    static constexpr std::size_t kTexturePoolSlots = 4;
+    std::array<std::shared_ptr<ID3D11Texture2D>, kTexturePoolSlots> texturePool;
+    UINT texturePoolWidth = 0;
+    UINT texturePoolHeight = 0;
+    DXGI_FORMAT texturePoolFormat = DXGI_FORMAT_UNKNOWN;
+
+    void resetTexturePool() {
+        for (auto &slot : texturePool) {
+            slot.reset();
+        }
+        texturePoolWidth = 0;
+        texturePoolHeight = 0;
+        texturePoolFormat = DXGI_FORMAT_UNKNOWN;
+    }
+
+    static std::shared_ptr<ID3D11Texture2D> createPooledTexture(
+        ID3D11Device *device,
+        UINT width,
+        UINT height,
+        DXGI_FORMAT format) {
+        if (device == nullptr || width == 0 || height == 0) {
+            return {};
+        }
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = width;
+        desc.Height = height;
+        desc.MipLevels = 1;
+        desc.ArraySize = 1;
+        desc.Format = format;
+        desc.SampleDesc.Count = 1;
+        desc.Usage = D3D11_USAGE_DEFAULT;
+        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        ID3D11Texture2D *raw = nullptr;
+        if (FAILED(device->CreateTexture2D(&desc, nullptr, &raw)) || raw == nullptr) {
+            return {};
+        }
+        return std::shared_ptr<ID3D11Texture2D>(raw, [](ID3D11Texture2D *texture) {
+            if (texture) {
+                texture->Release();
+            }
+        });
+    }
+
+    // First free slot, or a new unpooled texture when every slot is still held
+    // downstream: an in-flight consumer must never see its surface rewritten.
+    std::shared_ptr<ID3D11Texture2D> acquirePooledTexture(
+        ID3D11Device *device,
+        UINT width,
+        UINT height,
+        DXGI_FORMAT format) {
+        if (texturePoolWidth != width || texturePoolHeight != height ||
+            texturePoolFormat != format) {
+            resetTexturePool();
+            texturePoolWidth = width;
+            texturePoolHeight = height;
+            texturePoolFormat = format;
+        }
+        for (auto &slot : texturePool) {
+            if (!slot) {
+                slot = createPooledTexture(device, width, height, format);
+                return slot;
+            }
+            if (slot.use_count() == 1) {
+                return slot;
+            }
+        }
+        return createPooledTexture(device, width, height, format);
+    }
 #endif
 };
 
@@ -255,6 +330,7 @@ bool SpoutCapture::startCapture(const std::string &senderName, int, int, int fps
     impl_->senderHeight = height;
     impl_->senderFormat = format;
     impl_->targetFps = std::clamp(fps > 0 ? fps : 60, 1, 120);
+    impl_->resetTexturePool();
     impl_->pixelBuffer.assign(static_cast<size_t>(width) * static_cast<size_t>(height) * 4, 0);
     {
         std::lock_guard<std::mutex> lock(impl_->initMutex);
@@ -445,6 +521,7 @@ bool SpoutCapture::startCapture(const std::string &senderName, int, int, int fps
             impl_->senderWidth = metadata.width;
             impl_->senderHeight = metadata.height;
             impl_->senderFormat = metadata.format;
+            impl_->resetTexturePool();
             impl_->pixelBuffer.assign(
                 static_cast<size_t>(impl_->senderWidth) *
                     static_cast<size_t>(impl_->senderHeight) * 4,
@@ -540,7 +617,7 @@ bool SpoutCapture::startCapture(const std::string &senderName, int, int, int fps
                 GpuAlphaPacker::acceptsSourceTextureFormat(
                     static_cast<DXGI_FORMAT>(impl_->senderFormat));
 
-            Microsoft::WRL::ComPtr<ID3D11Texture2D> receivedTexture;
+            std::shared_ptr<ID3D11Texture2D> receivedTexture;
             bool received = false;
             bool readable = false;
             bool noNewFrame = false;
@@ -576,26 +653,20 @@ bool SpoutCapture::startCapture(const std::string &senderName, int, int, int fps
                         if (senderTexture) {
                             // A copy we own: the sender's shared texture is released
                             // and reopened whenever the sender changes, and this
-                            // frame outlives the copy below.
+                            // frame outlives the copy below. The copy comes from a
+                            // four-slot pool, so a steady stream does not allocate a
+                            // full-frame texture every tick.
                             D3D11_TEXTURE2D_DESC desc{};
                             senderTexture->GetDesc(&desc);
-                            desc.Usage = D3D11_USAGE_DEFAULT;
-                            desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-                            desc.CPUAccessFlags = 0;
-                            desc.MiscFlags = 0;
-                            desc.MipLevels = 1;
-                            desc.ArraySize = 1;
-                            desc.SampleDesc.Count = 1;
-                            desc.SampleDesc.Quality = 0;
                             ID3D11Device *device = impl_->gpuPacker ? impl_->gpuPacker->device() : nullptr;
                             ID3D11DeviceContext *context =
                                 impl_->gpuPacker ? impl_->gpuPacker->immediateContext() : nullptr;
-                            Microsoft::WRL::ComPtr<ID3D11Texture2D> target;
-                            if (device &&
-                                SUCCEEDED(device->CreateTexture2D(&desc, nullptr, target.GetAddressOf())) &&
+                            std::shared_ptr<ID3D11Texture2D> target = impl_->acquirePooledTexture(
+                                device, desc.Width, desc.Height, desc.Format);
+                            if (target &&
                                 copySenderTexture(context,
                                                   senderTexture,
-                                                  target.Get(),
+                                                  target.get(),
                                                   impl_->activeSenderName,
                                                   &accessBlocked)) {
                                 receivedTexture = std::move(target);
@@ -732,13 +803,7 @@ bool SpoutCapture::startCapture(const std::string &senderName, int, int, int fps
                 // frame is value-copied through the frame queue. `data` stays
                 // empty: a consumer that needs the bytes reads them back with
                 // GpuAlphaPacker::readbackBgra().
-                frame.texture = std::shared_ptr<ID3D11Texture2D>(
-                    receivedTexture.Detach(),
-                    [](ID3D11Texture2D *texture) {
-                        if (texture) {
-                            texture->Release();
-                        }
-                    });
+                frame.texture = std::move(receivedTexture);
             } else {
                 frame.data = impl_->pixelBuffer;
             }
@@ -811,6 +876,7 @@ void SpoutCapture::stopCapture() {
     if (impl_->captureThread.joinable()) {
         impl_->captureThread.join();
     }
+    impl_->resetTexturePool();
     impl_->pixelBuffer.clear();
     impl_->activeSenderName.clear();
     impl_->senderWidth = 0;

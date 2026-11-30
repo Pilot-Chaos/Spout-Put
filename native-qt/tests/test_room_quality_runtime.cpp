@@ -1,8 +1,11 @@
 #include <QtTest/QtTest>
 
+#include <QDir>
+#include <QFile>
 #include <QJsonDocument>
 #include <QJsonArray>
 #include <QJsonObject>
+#include <QTemporaryDir>
 
 #include <array>
 #include <atomic>
@@ -14,6 +17,16 @@
 #include <thread>
 #include <utility>
 #include <vector>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 
 #include "versus/app/encoder_recovery_policy.h"
 #include "versus/app/versus_app.h"
@@ -338,6 +351,7 @@ class TestRoomQualityRuntime : public QObject {
     void testExpiredOutputSlotIsCountedAsDroppedFrame();
     void testCurrentOutputSlotIsNotCountedAsDropped();
     void testUnmeasuredLatencyIsReportedAsAbsent();
+    void testDiagnosticsExportRetriesWhileReaderHoldsFile();
 };
 
 void TestRoomQualityRuntime::testExplicitDirectorInitWinsTimeoutFallbackRace() {
@@ -1277,6 +1291,49 @@ void TestRoomQualityRuntime::testUnmeasuredLatencyIsReportedAsAbsent() {
 
     versus::app::VersusAppTestAccess::finishEncodeQueryPath(app);
 }
+
+#ifdef _WIN32
+// A diagnostics observer can hold the previous snapshot open across the replace.
+// The export retries RenameError for a short window instead of losing the file.
+void TestRoomQualityRuntime::testDiagnosticsExportRetriesWhileReaderHoldsFile() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path = dir.filePath(QStringLiteral("diagnostics.json"));
+    {
+        QFile seed(path);
+        QVERIFY(seed.open(QIODevice::WriteOnly));
+        seed.write("{\"old\":true}\n");
+    }
+    const std::wstring nativePath = QDir::toNativeSeparators(path).toStdWString();
+    HANDLE reader = CreateFileW(nativePath.c_str(),
+                                GENERIC_READ,
+                                0,
+                                nullptr,
+                                OPEN_EXISTING,
+                                FILE_ATTRIBUTE_NORMAL,
+                                nullptr);
+    QVERIFY2(reader != INVALID_HANDLE_VALUE,
+             "could not open the diagnostics snapshot with an exclusive reader");
+    std::thread closer([reader]() {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        CloseHandle(reader);
+    });
+    versus::app::VersusApp app;
+    const bool written = app.writeDiagnosticsJson(path.toStdString());
+    closer.join();
+    QVERIFY2(written, "diagnostics export did not retry a transient Windows replace block");
+    QFile out(path);
+    QVERIFY(out.open(QIODevice::ReadOnly));
+    const QByteArray bytes = out.readAll();
+    QVERIFY(!bytes.isEmpty());
+    QVERIFY2(!bytes.contains("\"old\":true"),
+             "diagnostics export left the previous snapshot in place");
+}
+#else
+void TestRoomQualityRuntime::testDiagnosticsExportRetriesWhileReaderHoldsFile() {
+    QSKIP("The replace-block retry is a Windows path");
+}
+#endif
 
 QTEST_MAIN(TestRoomQualityRuntime)
 #include "test_room_quality_runtime.moc"

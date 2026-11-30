@@ -596,19 +596,18 @@ class CameraCapture::Impl {
     void stopCapture() {
         capturing_.store(false, std::memory_order_release);
 
-        ComPtr<IMFSourceReader> reader;
         ComPtr<SourceReaderCallback> callback;
         {
             std::lock_guard<std::mutex> lock(activeSourceMutex_);
-            reader = activeReader_;
             callback = activeCallback_;
         }
         if (callback) {
             callback->cancel();
         }
-        if (reader) {
-            reader->Flush(MF_SOURCE_READER_FIRST_VIDEO_STREAM);
-        }
+        // The capture thread owns the source reader. It flushes and shuts the
+        // source down on its own way out; flushing the same reader from here as
+        // well races that thread inside Media Foundation, and the join below then
+        // never returns. Cancel is the only cross-thread wake-up it needs.
 
         if (captureThread_.joinable()) {
             if (captureThread_.get_id() == std::this_thread::get_id()) {
@@ -1497,7 +1496,6 @@ class CameraCapture::Impl {
         capturing_.store(false, std::memory_order_release);
         sampleCallback->cancel();
         reader->Flush(MF_SOURCE_READER_FIRST_VIDEO_STREAM);
-        source->Shutdown();
         resetGpuPools();
         {
             std::lock_guard<std::mutex> lock(activeSourceMutex_);
@@ -1505,6 +1503,15 @@ class CameraCapture::Impl {
             activeSource_.Reset();
             activeCallback_.Reset();
         }
+        // Release the source reader BEFORE shutting the media source down. The
+        // reader waits for its own pending ReadSample work in its destructor; a
+        // media source shut down underneath it can leave that wait with nothing
+        // to complete it, which hung the capture thread and the stop join after
+        // it. Measured on the camera path only.
+        reader.Reset();
+        source->Shutdown();
+        source.Reset();
+        sampleCallback.Reset();
         spdlog::info("[CameraCapture] Stopped");
     }
 

@@ -16,6 +16,7 @@
 #include <nlohmann/json.hpp>
 
 #include "versus/webrtc/webrtc_client.h"
+#include "../src/webrtc/video_send_failure.h"
 #include "versus/webrtc/send_pacer.h"
 #include "versus/webrtc/media_clock.h"
 #include "../src/webrtc/capture_sr_reporter.h"
@@ -1057,6 +1058,7 @@ class TestWebRtcClient : public QObject {
     void testCriticalOverflowPolicyAndBurstFairness();
     void testCallbackCanShutdownClientWithoutDeadlock();
     void testConcurrentSendResetAndShutdownCompletes();
+    void testVideoSendFailureClassification();
 };
 
 namespace {
@@ -6535,6 +6537,42 @@ void TestWebRtcClient::testConcurrentSendResetAndShutdownCompletes() {
              "The shutdown-retired transport did not clean up within the bound");
     QVERIFY2(offererCleanupCompleted && answererCleanupCompleted,
              "The real loopback pair did not complete bounded cleanup");
+}
+
+void TestWebRtcClient::testVideoSendFailureClassification() {
+    using namespace versus::webrtc;
+    QCOMPARE(classifyVideoSendException("Track is not open", false),
+             VideoSendFailure::TrackClosedDuringSend);
+    QCOMPARE(classifyVideoSendException("Track is closed", false),
+             VideoSendFailure::TrackClosedDuringSend);
+    QCOMPARE(classifyVideoSendException("Track is not open", true),
+             VideoSendFailure::SendFailed);
+    QCOMPARE(classifyVideoSendException("Track is closed", true),
+             VideoSendFailure::SendFailed);
+    QCOMPARE(classifyVideoSendException("SRTP transport error", false),
+             VideoSendFailure::SendFailed);
+    QCOMPARE(classifyVideoSendException("Track is not open: unknown cause", false),
+             VideoSendFailure::SendFailed);
+    QCOMPARE(QString::fromLatin1(videoSendFailureName(VideoSendFailure::PacerFailed)),
+             QStringLiteral("pacer_failed"));
+
+    WebRtcClient client;
+    EncodedVideoPacket packet{{0x00, 0x00, 0x00, 0x01, 0x65}, 1000, true};
+    VideoSendFailure reason = VideoSendFailure::SendFailed;
+    QVERIFY(!client.sendVideo(packet, &reason));
+    QCOMPARE(reason, VideoSendFailure::TransportUnavailable);
+    PeerConfig config;
+    config.enableDataChannel = false;
+    config.initialVideo = true;
+    QVERIFY(client.initialize(config));
+    QVERIFY(!client.sendVideo(EncodedVideoPacket{}, &reason));
+    QCOMPARE(reason, VideoSendFailure::EmptyPacket);
+    QVERIFY(!client.sendVideo(packet, &reason));
+    QCOMPARE(reason, VideoSendFailure::TrackUnavailable);
+    QVERIFY(!client.sendVideo(packet));  // Legacy callers still see false.
+    client.shutdown();
+    QVERIFY(!client.sendVideo(packet, &reason));
+    QCOMPARE(reason, VideoSendFailure::TransportUnavailable);
 }
 
 QTEST_MAIN(TestWebRtcClient)

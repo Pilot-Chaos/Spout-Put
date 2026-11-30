@@ -1,6 +1,9 @@
 #include <QApplication>
+#include <QDir>
+#include <QFileInfo>
 #include <QIcon>
 #include <QScreen>
+#include <QSettings>
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QLockFile>
@@ -186,6 +189,8 @@ QJsonArray audioInputListToJson(const std::vector<versus::audio::AudioDeviceInfo
 int main(int argc, char *argv[]) {
     // Check for --headless mode
     bool headless = false;
+    bool temporarySettings = false;
+    QString settingsDirectory;
     versus::output::Config outputConfig;
     std::string streamId = "steve123";
     std::string password;
@@ -201,6 +206,7 @@ int main(int argc, char *argv[]) {
     std::string videoSourceArg = "window";
     std::string spoutSenderArg;
     std::string cameraFilterArg;
+    std::string cameraIdArg;
     versus::app::VideoSourceMode videoSourceMode = versus::app::VideoSourceMode::Window;
     versus::app::AudioSourceMode audioSourceMode = versus::app::AudioSourceMode::SelectedWindow;
     std::string audioSourceArg = "selected-window";
@@ -236,7 +242,16 @@ int main(int argc, char *argv[]) {
 
     for (int i = 1; i < argc; i++) {
         std::string arg = argv[i];
-        if (arg == "--headless") {
+        if (arg == "--temporary-settings") {
+            temporarySettings = true;
+        } else if (arg.rfind("--settings-dir=", 0) == 0) {
+            const auto value = arg.substr(15);
+            if (value.empty()) {
+                spdlog::error("--settings-dir requires a nonempty directory");
+                return 2;
+            }
+            settingsDirectory = QFileInfo(QString::fromStdString(value)).absoluteFilePath();
+        } else if (arg == "--headless") {
             headless = true;
         } else if (arg.rfind("--output=", 0) == 0) {
             try { outputConfig.protocol = versus::output::parseProtocol(arg.substr(9)); }
@@ -319,6 +334,12 @@ int main(int argc, char *argv[]) {
             spoutSenderArg = arg.substr(15);
         } else if (arg.find("--camera=") == 0) {
             cameraFilterArg = arg.substr(9);
+        } else if (arg.find("--camera-id=") == 0) {
+            cameraIdArg = arg.substr(12);
+            if (cameraIdArg.empty()) {
+                spdlog::error("--camera-id requires an exact, nonempty device ID");
+                return 2;
+            }
         } else if (arg.find("--audio-codec=") == 0) {
             const auto codec = arg.substr(14);
             if (codec != "opus" && codec != "pcm") {
@@ -592,6 +613,16 @@ int main(int argc, char *argv[]) {
             cameraFilterArg = envCameraFilter;
             spdlog::info("[Main] Using camera filter from GAME_CAPTURE_CAMERA");
         }
+    }
+    if (!settingsDirectory.isEmpty()) {
+        if (temporarySettings || headless || !QDir().mkpath(settingsDirectory)) {
+            spdlog::error("--settings-dir requires GUI mode, writable storage, and cannot be combined "
+                          "with --temporary-settings");
+            return 2;
+        }
+        QSettings::setDefaultFormat(QSettings::IniFormat);
+        QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, settingsDirectory);
+        QSettings::setPath(QSettings::IniFormat, QSettings::SystemScope, settingsDirectory);
     }
     if (videoSourceMode == versus::app::VideoSourceMode::Spout && audioSourceArg == "selected-window") {
         audioSourceArg = "none";
@@ -934,7 +965,8 @@ int main(int argc, char *argv[]) {
              windowFilterArg,
              videoSourceMode,
              spoutSenderArg,
-             cameraFilterArg]() {
+             cameraFilterArg,
+             cameraIdArg]() {
             if (videoSourceMode == versus::app::VideoSourceMode::Camera) {
                 auto cameras = core.listCameras();
                 if (cameras.empty()) {
@@ -945,7 +977,19 @@ int main(int argc, char *argv[]) {
                 }
 
                 const versus::video::WindowInfo *selected = nullptr;
-                if (!cameraFilterArg.empty()) {
+                if (!cameraIdArg.empty()) {
+                    const auto match = std::find_if(cameras.begin(), cameras.end(), [&](const auto &camera) {
+                        return camera.id == cameraIdArg;
+                    });
+                    if (match == cameras.end()) {
+                        spdlog::error("[Headless] No camera has the exact requested --camera-id; no "
+                                      "replacement camera will be opened");
+                        spdlog::default_logger()->flush();
+                        QApplication::exit(2);
+                        return;
+                    }
+                    selected = &*match;
+                } else if (!cameraFilterArg.empty()) {
                     selected = versus::video::findBestWindowMatch(cameras, cameraFilterArg);
                     if (!selected) {
                         spdlog::error(
@@ -1076,7 +1120,9 @@ int main(int argc, char *argv[]) {
     }
 
     // Normal GUI mode
-    versus::ui::MainWindow window(&core);
+    versus::ui::MainWindow::RuntimeOptions runtimeOptions;
+    runtimeOptions.persistedSettingsEnabled = !temporarySettings;
+    versus::ui::MainWindow window(&core, runtimeOptions);
     guiWindow = &window;
     // Keep first launch usable on small screens and at high display scaling.
     // The content already scrolls; maximize rather than shrink its controls.

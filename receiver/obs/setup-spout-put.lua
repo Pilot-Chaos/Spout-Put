@@ -218,9 +218,18 @@ end
 
 -- ------------------------------------------------------------------ scene work --
 
+-- VDO.Ninja now shows a spinner page to a viewer whose stream is not live, which
+-- makes a normally transparent OBS source opaque on refresh. cleanoutput keeps
+-- it transparent. Current Spout Put share links already carry it; normalising
+-- here also covers a link pasted from an older build.
+local function with_clean_output(url)
+    if url:find("cleanoutput", 1, true) ~= nil then return url end
+    return url .. (url:find("?", 1, true) and "&" or "?") .. "cleanoutput"
+end
+
 local function browser_settings(url, width, height)
     local s = obs.obs_data_create()
-    obs.obs_data_set_string(s, "url", url)
+    obs.obs_data_set_string(s, "url", with_clean_output(url))
     obs.obs_data_set_int(s, "width", width)
     obs.obs_data_set_int(s, "height", height)
     -- Deliberate: OBS's own defaults are 30 fps and shutdown off. A 30 Hz browser
