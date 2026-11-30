@@ -21,7 +21,7 @@
 **Spout Put** is a free, open-source Windows app forked from [steveseguin/game-capture](https://github.com/steveseguin/game-capture) and powered by **VDO.Ninja**. Send clean, transparent avatars from **VTube Studio**, **Warudo**, **VSeeFace**, or **VNyan**—along with standard **webcams** and **art or game windows**—straight into a regular **OBS Browser Source**.
 - This fork rewrites the capture-processing and encoding pipeline to use GPU acceleration wherever possible, reducing system resource usage.
 
-- In a side-by-side 30-minute test, streaming the same 1080p60 transparent video source to the same OBS instance, Spout Put used about 75% less CPU time than the upstream game-capture project. Task Manager reported approximately 4.5 minutes of CPU time for Spout Put. The tests were started manually, so their start times may have differed slightly.
+- In a side-by-side 30-minute test, streaming the same 1080p60 transparent video source to the same OBS instance, Spout Put used about 75% less CPU time than the upstream game-capture project. Task Manager reported approximately 4.5 minutes of CPU time for Spout Put.
 
 - Encoder fallbacks help keep streams running: the pipeline can fall back from hardware encoding to FFmpeg-based hardware encoding, then to software encoding, aiming to minimize dropped frames.
 
