@@ -4,18 +4,18 @@ description: "How Spout Put improves on upstream game-capture with zero-copy GPU
 
 # Spout Put vs. Game Capture & VTS Collab
 
-**Spout Put** is forked from Steve Seguin's open-source [steveseguin/game-capture](https://github.com/steveseguin/game-capture), but rebuilt specifically around **GPU-resident zero-copy video pipelines**, **hardware-encoded Side-by-Side (SBS) alpha**, and **zero-hassle OBS Browser Source receiving** for VTuber and streamer collabs.
+**Spout Put** is forked from Steve Seguin's open-source [steveseguin/game-capture](https://github.com/steveseguin/game-capture). While upstream `game-capture` is a general-purpose, cross-platform VDO.Ninja capture tool, **Spout Put** focuses specifically on **Windows GPU-resident video pipelines**, **hardware-encoded Side-by-Side (SBS) alpha**, and **zero-hassle OBS Browser Source receiving** for VTuber and streamer collabs.
 
-If you are deciding between upstream `game-capture`, **Spout Put**, or **VTube Studio's VNet Multiplayer Collab DLC**, this page breaks down the exact architectural differences and resource tradeoffs.
+If you are deciding between upstream `game-capture`, **Spout Put**, or **VTube Studio's VNet Multiplayer Collab DLC**, this page breaks down the architectural differences and resource tradeoffs.
 
 ---
 
 ## 1. Spout Put vs. `Game-Capture`
 
-| Area                                 | `Game-Capture`                                                                                                                                      | Spout Put                                                                                                                                    |
+| Area                                 | `Game-Capture` (`0.2.68`)                                                                                                                           | Spout Put                                                                                                                                    |
 | ------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Avatar transparency**              | Relies on Chroma background color-keying or legacy dual-track software alpha (`Alpha` checkbox) requiring the VDO.Ninja OBS native receiver plugin. | **Side-by-Side (SBS) Alpha Packing** on GPU (`2W × H` color + opacity mask), unpacked inside any ordinary **OBS Browser Source**.            |
-| **Hardware codec support for alpha** | True alpha path is CPU-heavy software encoding; GPU chroma background requires green/magenta key filtering in OBS.                                  | Works over **hardware AV1, H.264, and HEVC** (OBS 33+) with no receiver plugin needed.                                                       |
+| **Avatar transparency**              | Supports Chroma background color-keying, legacy dual-track alpha (for the native OBS receiver plugin), or H.264 browser-alpha packing.              | **GPU-resident Side-by-Side (SBS) Alpha Packing** (`2W × H` color + opacity mask), unpacked inside any ordinary **OBS Browser Source**.      |
+| **Hardware codec support for alpha** | Browser-alpha packing is H.264-only; true dual-track alpha uses CPU software encoding, and chroma mode requires green/magenta key filtering in OBS. | Works over **hardware AV1, H.264, and HEVC** (OBS 33+) with no receiver plugin needed.                                                       |
 | **Spout2, Window & Camera GPU path** | Copies frames through system RAM on several paths (higher CPU/RAM load and page-fault churn).                                                       | **Keeps frames on your graphics card** end-to-end across Spout2 (`RGBA` + `BGRA`), Window, and Camera capture.                               |
 | **AV1 & HEVC encoding path**         | Runs a separate background FFmpeg process (`ffmpeg.exe`) fed over system RAM.                                                                       | **Built-in** hardware AV1, HEVC, and H.264 encoding directly on your GPU.                                                                    |
 | **OBS receiving workflow**           | Manual Browser Source setup + manual chroma/color-key tuning per partner.                                                                           | Automated **`setup-spout-put.lua`** builds a dedicated `Spout-Put` scene with pre-configured sources and settings.                           |
