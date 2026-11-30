@@ -38,9 +38,9 @@ NVIDIA benchmarks hardware NVDEC capacity against a standard **`1920×1080` (`2,
 
 ## Concurrent Stream Capacity Matrix (GeForce GTX 1080 → RTX 5090)
 
-This matrix estimates how many **simultaneous SBS packed OBS Browser Sources** a receiving GPU can decode cleanly while compositing and broadcasting a 1080p/720p OBS canvas.
+This matrix estimates how many **simultaneous SBS packed OBS Browser Sources** a receiving GPU can decode cleanly while compositing and broadcasting a 1080p/720p OBS canvas. Figures are **throughput-based practical estimates** scaled from NVIDIA's 1080p NVDEC specifications and OBS Browser Source overhead—not individual lab measurements on every card.
 
-Values are shown as **`Practical OBS Browser Source Limit / (Raw NVDEC Silicon Ceiling)`**:
+Values are shown as **`Estimated Practical OBS Limit / (Raw NVDEC Silicon Ceiling)`**:
 
 | GPU Generation & Models | Incoming Stream | Codec | 30 fps *(OBS Practical / Raw NVDEC)* | 60 fps *(OBS Practical / Raw NVDEC)* | Primary Bottleneck |
 | --- | --- | --- | --- | --- | --- |
@@ -82,6 +82,6 @@ Values are shown as **`Practical OBS Browser Source Limit / (Raw NVDEC Silicon C
 
 1. **8 GB VRAM Ceiling:** Cards with **8 GB VRAM** (GTX 1070/1080, RTX 2070/2080, RTX 3070, RTX 4060, RTX 5060) hit a practical ceiling around **~8–10 streams at `3840×1080`** or **~15–18 streams at `2560×720`** because each `obs-browser-page.exe` renderer process and D3D11 swap chain uses roughly **200–300 MB of VRAM**—especially while a game is also running on the same GPU.
 2. **H.264 vs. HEVC Decoder Asymmetry:** On Pascal, Turing, Ampere, and Ada Lovelace GPUs, the H.264 hardware decode block has roughly **35–45% lower stream capacity** than HEVC. On Blackwell (RTX 50-series), NVIDIA doubled H.264 decode throughput.
-3. **NVENC Session Limit:** Consumer GeForce drivers cap concurrent hardware encoding at **12 sessions** per GPU. Your main OBS broadcast uses 1 session and your outgoing Spout Put feed uses 1 session per live stream instance.
+3. **NVENC Session Limit:** On the tested RTX 5070 Ti (matching NVIDIA's NVENC support matrix), GeForce drivers permit up to **12 concurrent sessions** per GPU; however, NVIDIA's Application Note lists **8 sessions** for non-qualified GeForce GPUs, and limits vary by GPU model and driver branch. Your main OBS broadcast uses 1 session and your outgoing Spout Put feed uses 1 session per live stream instance.
 4. **Match OBS Browser Source FPS to Sender FPS:** Always set each Browser Source's **FPS** property to match the incoming stream (`30` vs `60`) so OBS does not perform redundant D3D11 shared-texture copies—and always keep **`Shutdown source when not visible`** checked.
 5. **AMD Radeon Quick Note:** **RX 7000 / 9000** cards support hardware AV1 encode and decode; **RX 6600–6950 XT** support AV1 decode (great for receiving) but not AV1 encode (send with H.264 or HEVC instead).

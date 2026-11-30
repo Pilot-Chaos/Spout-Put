@@ -98,10 +98,10 @@ Measured across `1,785 s` (`358` samples at 5 s intervals) with both apps stream
 | **Resolution / FPS** | `1920×1080` → `3840×1080` packed @ `60 fps` (`9,000 kbps` target) | `1920×1080` → `3840×1080` browser-alpha @ `60 fps` (`9,000 kbps` target) |
 | **CPU usage (32 threads)** | **0.34% median** (`0.53%` max) · **3.2 core-min** total (`193.9 s`) | 2.51% median (`3.30%` max) · 24.6 core-min total (`1,474.0 s`) |
 | **Memory usage** | **210.9 MB** working set / **324.1 MB** private (median) | 315.9 MB working set / 451.9 MB private (median) |
-| **Playback & faults (`08:48` endpoint)** | **60.0 fps** live · **7** dropped frames · `231,332` page faults | 37.2 fps live · **33,060** dropped frames (`22.4/s`) · `557,091,446` page faults |
-| **Comparison basis** | Concurrent run sharing GPU/NVENC; **86.8% less CPU time** and steady `60.0 fps` | Upstream baseline; capture cadence stayed `60.11 fps`, drops occurred downstream of capture |
+| **Playback & faults (`08:48` endpoint)** | **60.0 fps** live · **7** dropped frames · `231,332` lifetime page faults | 37.2 fps live · **33,060** dropped frames (`22.4/s`) · `557,091,446` lifetime page faults |
+| **Comparison basis** | Concurrent run sharing GPU/NVENC; **86.8% less CPU time**, direct RGBA Spout2 GPU route, steady `60.0 fps` | Latest upstream (`0.2.68`, packed alpha H.264 only); lacks direct RGBA GPU route so Warudo RGBA falls back to host staging |
 
-*Full dataset, methodology, and caveats (including per-frame CBR byte math):* [30-Minute Resource & Stability Benchmark Report](docs/benchmarks/30min-spout-put-vs-game-capture-2026-11-30.md) · [Why Spout Put? & VTS VNet Comparison](https://spout-put.gitbook.io/spout-put-docs/docs/getting-started/why-spout-put).
+*Full dataset, methodology, and caveats (H.264-only scope rationale, lifetime page-fault cause, GPU engine sum vs. 3D-only, and per-frame CBR byte math):* [30-Minute Resource & Stability Benchmark Report](docs/benchmarks/30min-spout-put-vs-game-capture-2026-11-30.md) · [Why Spout Put? & VTS VNet Comparison](https://spout-put.gitbook.io/spout-put-docs/docs/getting-started/why-spout-put).
 
 ---
 
@@ -140,7 +140,7 @@ Full symptom reference & 30-second checklist: **[Troubleshooting & Pre-Collab Ch
 
 ### Troubleshooting & Benchmarks
 - [Troubleshooting & Pre-Collab Checklist](https://spout-put.gitbook.io/spout-put-docs/docs/troubleshooting/troubleshooting-and-checklist) — Symptom-based fixes and 30-second verification
-- [30-Minute Resource & Stability Benchmark](docs/benchmarks/30min-spout-put-vs-game-capture-2026-11-30.md) — Hardware specs, methodology, and `samples.csv` summary
+- [30-Minute Resource & Stability Benchmark](docs/benchmarks/30min-spout-put-vs-game-capture-2026-11-30.md) — Hardware specs, methodology, and 30-minute results
 
 ### Development
 - [Build & Validation Guide](docs/developer-guide.md) — CMake options, 36 CTest targets & E2E workflows

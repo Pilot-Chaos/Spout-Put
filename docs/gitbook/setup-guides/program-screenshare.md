@@ -1,10 +1,10 @@
 ---
-description: "Share drawing apps, creative programs, or game windows at sub-3% GPU load—including running a second Spout Put instance alongside your VTuber avatar."
+description: "Share drawing apps, creative programs, or game windows with low 3D GPU load (<3% typical)—including running a second Spout Put instance alongside your VTuber avatar."
 ---
 
 # Program & Window Screenshare
 
-Use this workflow to share Clip Studio Paint, Photoshop, Blender, a browser, or a game window. Spout Put's **zero-copy GPU NV12 Window pipeline** keeps typical screenshares under **2% CPU**, **200 MB RAM**, and **3% GPU**—light enough to run a second Spout Put instance alongside your transparent avatar for co-working art collabs.
+Use this workflow to share Clip Studio Paint, Photoshop, Blender, a browser, or a game window. Spout Put's **zero-copy GPU NV12 Window pipeline** keeps CPU/RAM overhead low and typical 3D GPU engine load under **3%** on tested hardware—light enough to run a second Spout Put instance alongside your transparent avatar for co-working art collabs.
 
 {% hint style="danger" %}
 **Two rules for program screenshares:**

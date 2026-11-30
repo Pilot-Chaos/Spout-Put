@@ -21,9 +21,10 @@ This report documents a concurrent 30-minute head-to-head run comparing **Spout 
 
 ## Measurement Method
 
+* **Why H.264 only:** Upstream Game Capture `0.2.68` (the current upstream release) only supports packed alpha with H.264, making H.264 the only apples-to-apples packed comparison. Spout Put's direct in-process Media Foundation AV1 and HEVC packed paths have no upstream packed equivalent and are excluded from this comparison.
 * **Measured window:** `1,785.0 s` (~30 minutes) across `358` samples at `5 s` intervals (`2026-11-30 08:16:50` → `08:46:35` CST), with the first `10 s` excluded as warm-up.
 * **CPU & memory basis:** Process CPU percentages are system-wide (`100%` = all 32 logical processors), matching Windows Task Manager's CPU column. Cumulative CPU time integrates the 5 s process CPU samples over the 30-minute window.
-* **GPU engine metric:** Adds per-engine GPU percentages across engines reported by Windows performance counters (values can exceed 100 across multiple engines). Total host GPU is system-wide.
+* **GPU engine metric:** `GPU engine sum` adds `3D`, `VideoEncode`, `Copy`, and other Windows GPU performance-counter engines (so values can exceed 100); it is **not** the Task Manager `3D`-only percentage. Total host GPU is system-wide.
 * **Authoritative dropped-frame & live-FPS endpoint:** Captured from both apps' live **Connection Health / Live Statistics** panels and Windows Task Manager at `08:48` immediately after the 30-minute window. *(Post-exit diagnostics JSON files written at `08:59` include a subsequent stalled Nsight Systems capture attempt and are noted separately below rather than used as the 30-minute endpoint.)*
 
 ---
@@ -54,7 +55,9 @@ This report documents a concurrent 30-minute head-to-head run comparing **Spout 
 | **Task Manager page faults** | **231,332** | **557,091,446** |
 | **Wire video bitrate** *(see note)* | 9,140 kbps | 5,513 kbps |
 
-> **Note on wire bitrate:** Both apps used single-stream packed alpha (`alpha_packets_sent: 0`) and encoded identical per-frame sizes (`18,728` vs. `18,731 bytes/frame`, matching `9,000 kbps @ 60 fps` CBR). Game Capture's lower wire bitrate (`5,513 kbps` at `37.2 fps` in the `08:48` capture; `5,939 kbps` across `1.94 GB` vs. `2.93 GB` lifetime) reflects fewer frames transmitted under `60 fps` CBR due to dropped frames, not reduced per-frame quality.
+> **Note on wire bitrate:** Neither app used a separate legacy VP9 alpha track; both sent one packed H.264 stream and encoded identical per-frame sizes (`18,728` vs. `18,731 bytes/frame`, matching `9,000 kbps @ 60 fps` CBR). Game Capture's lower wire bitrate (`5,513 kbps` at `37.2 fps` in the `08:48` capture; `5,939 kbps` across `1.94 GB` vs. `2.93 GB` lifetime) reflects fewer frames transmitted under `60 fps` CBR due to dropped frames, not reduced per-frame quality.
+>
+> **Note on page faults:** Page faults are lifetime Task Manager counters. Upstream Game Capture `0.2.68` (current upstream release) does not route RGBA Spout2 textures directly on the GPU, so Warudo's RGBA feed falls back to per-frame host staging—consistent with the `557,091,446` page faults and downstream frame drops. Spout Put `0.2.80` routes RGBA Spout2 textures directly on the GPU, keeping lifetime page faults at `231,332`.
 
 ---
 
@@ -70,6 +73,6 @@ This report documents a concurrent 30-minute head-to-head run comparing **Spout 
 ## Methodological Caveats
 
 1. **Concurrent execution:** Both applications ran side by side into the same OBS Studio instance and shared the same GPU and NVENC hardware simultaneously, so GPU percentages reflect concurrent host/engine load rather than isolated solo runs.
-2. **Bitrate & frame drops:** Both apps encoded `~18.73 KB/frame` (`9,000 kbps @ 60 fps` CBR) over packed alpha; Game Capture's lower average wire bitrate tracks its `33.8%` frame-drop rate (`103,598` vs. `156,461` frames sent) rather than encoder throttling.
+2. **Bitrate & frame drops:** Neither app used a separate legacy VP9 alpha track; both sent one packed H.264 stream at `~18.73 KB/frame` (`9,000 kbps @ 60 fps` CBR). Game Capture's lower average wire bitrate tracks its `33.8%` frame-drop rate (`103,598` vs. `156,461` frames sent) rather than encoder throttling.
 3. **Post-run Nsight stall excluded from endpoint:** A subsequent Nsight Systems capture attempt at `08:59` stalled briefly, bringing lifetime exit JSON counters to `12` drops (`59.89 fps`) for Spout Put and `51,607` drops (`39.64 fps`) for Game Capture. The `08:48` capture reflects the actual 30-minute run endpoint.
 4. **Sampling observer:** Process counters were sampled every 5 s via PowerShell and `nvidia-smi`, which introduces negligible host observer overhead equally across the run.

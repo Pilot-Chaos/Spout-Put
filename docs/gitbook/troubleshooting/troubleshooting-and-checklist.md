@@ -153,6 +153,21 @@ If your avatar app locks its Spout2 access mutex or stops producing frames, Spou
 
 ---
 
+## Reading the Connection Health Footer
+
+Spout Put's footer displays `Drops/encode/video/audio send: <Drops> (<rate>/s, <N> of them stalled) / <encode> / <video send> / <audio send> | Last disconnect: <reason>` (and appends `| Pacer: ...` when **Live Tweaks → Pace outgoing** is active):
+
+| Counter | Meaning |
+| --- | --- |
+| **`Drops` (`rate/s`)** | Total dropped video frames and recent drop rate (`videoFramesDropped`, `droppedFrameRate`). |
+| **`N of them stalled`** | Subset of dropped frames discarded because their scheduled output slot expired while waiting (e.g., during a lock or reconfiguration) rather than encoding late. |
+| **`encode`** | Video encode failures plus encode timeouts. |
+| **`video send`** | Outgoing WebRTC/network video send failures. |
+| **`audio send`** | Outgoing WebRTC/network audio send failures. |
+| **`Pacer`** *(when active)* | Currently queued pacer bytes, unpaced overflow packets, and any pacer send failures. |
+
+---
+
 ## Collecting Logs & Crash Reports
 
 Open logs anytime via **`Help → Open Log Folder`** in Spout Put:

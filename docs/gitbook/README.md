@@ -11,7 +11,7 @@ description: "Lightweight Windows app for streaming transparent Spout2 VTuber av
 | Problem | Traditional Workarounds | How Spout Put Solves It |
 | --- | --- | --- |
 | **Transparency & edge quality** | Chroma keys / green screens bleed into hair wisps, glow effects, and blue/green outfits. | **Side-by-Side (SBS) Alpha Packing** encodes clean color and an exact grayscale opacity mask on your GPU and restores true alpha in OBS with zero color spill. |
-| **System resource usage** | Extra browser capture tabs or CPU alpha codecs eat frames during games and tracking. | **Native Zero-Copy GPU Pipeline** typically keeps Spout Put under **1% CPU** and **~211 MB working set RAM** (`0.34%` median CPU in [30-minute 1080p60 SBS testing](getting-started/why-spout-put.md) on a 16-core / RTX 5070 Ti host). |
+| **System resource usage** | Extra browser capture tabs or CPU alpha codecs eat frames during games and tracking. | **Native Zero-Copy GPU Pipeline** typically keeps Spout Put under **1% CPU** and **~211 MB working set** (`~324 MB` private memory) in [30-minute 1080p60 SBS testing](getting-started/why-spout-put.md) on a 16-core / RTX 5070 Ti host. |
 | **Quality & bitrate control** | Discord Nitro gates 1080p60 behind subscriptions and throttles bitrate mid-stream. | **Locked Broadcast Settings** honor your chosen resolution, FPS, codec (AV1 / H.264 / HEVC), and bitrate with zero paywalls. |
 
 ## How Your Stream Travels

@@ -157,7 +157,7 @@ Send the finished OBS **Program** output back out using Spout Put:
 
 ## Multi-Instance Guest Feeds (Speedruns, Art Battles & Multi-POV)
 
-Because Spout Put's zero-copy Window capture pipeline stays under **2% CPU**, **200 MB RAM**, and **3% GPU**, competitors and panelists can launch **two Spout Put instances side by side** on the same PC—sending both their transparent avatar **and** a live game or creative program straight into the Central Broadcaster's OBS for live scene integration.
+Because Spout Put's zero-copy Window capture pipeline keeps CPU/RAM overhead low and typically uses under **3% 3D GPU engine** on tested hardware, competitors and panelists can launch **two Spout Put instances side by side** on the same PC—sending both their transparent avatar **and** a live game or creative program straight into the Central Broadcaster's OBS for live scene integration.
 
 | Instance | Video Source | Alpha Packing | Stream ID Example | How the Central Broadcaster Receives It |
 | --- | --- | --- | --- | --- |

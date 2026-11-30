@@ -62,7 +62,18 @@ Spout Put splits controls between an **always-visible live area** and **five col
 * **Video Source & Device Picker:** Switch between `Window`, `Camera / Webcam`, and `Spout2 (avatar apps)`, pick your microphone/input (`Mute` stays usable while live), and preview the selected feed in **Selected Source Preview**.
 * **Connection Preset Bar (`Spout Put Live`):** One-click slots above `Stream / URL`.
 * **Stream / URL & Password:** Your unique stream ID (or pasted VDO.Ninja URL) and stream password.
-* **GO LIVE & Link Controls:** `GO LIVE`, `Copy Link`, `Open Link`, live audio meters, and the **Connection Health** footer.
+* **GO LIVE & Link Controls:** `GO LIVE`, `Copy Link`, `Open Link`, live audio meters, and the **Connection Health** footer (`Drops/encode/video/audio send: <Drops> (<rate>/s, <N> of them stalled) / <encode> / <video send> / <audio send>`).
+
+### Connection Health Footer Glossary
+
+| Counter | Meaning |
+| --- | --- |
+| **`Drops` (`rate/s`)** | Total dropped video frames and recent drop rate (`videoFramesDropped`, `droppedFrameRate`). |
+| **`N of them stalled`** | Subset of dropped frames discarded because their scheduled output slot expired while waiting (e.g., during a lock or reconfiguration) rather than encoding late. |
+| **`encode`** | Video encode failures plus encode timeouts (`videoEncodeFailures + videoEncodeTimeouts`). |
+| **`video send`** | Outgoing WebRTC/network video send failures. |
+| **`audio send`** | Outgoing WebRTC/network audio send failures. |
+| **`Pacer`** *(when `Pace outgoing` is active)* | Queued pacer bytes, unpaced overflow packets, and any pacer send failures. |
 
 {% hint style="info" %}
 **Controls lock while streaming.** Capture, resolution, codec, and startup bitrate controls intentionally lock once you click `GO LIVE` to prevent UI/encoder drift. Stop the stream first to change those settings. Everything inside **`Live Tweaks`** (`Mask Shoulder`, `Pace outgoing` / `Send buffer length`, and live `Set Bitrate`), plus Microphone `Mute` and live status, stays responsive while live.

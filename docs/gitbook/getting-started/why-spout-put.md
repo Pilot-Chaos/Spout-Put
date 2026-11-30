@@ -36,9 +36,9 @@ Every copy across the PCIe bus between GPU VRAM and system RAM costs CPU cycles,
 - **In-Process Hardware Encoding (Media Foundation):** AV1, HEVC, and H.264 encode directly inside Spout Put via Windows Media Foundation MFTs using a zero-copy D3D11 texture hand-off, eliminating external FFmpeg child process piping and extra frame copies whenever a hardware MFT is available.
 - **Window & Camera Zero-Copy Pools:** Window capture (WGC) and Camera capture (`IMFDXGIDeviceManager`) use 4-slot pooled resident GPU textures and single reusable staging buffers so ordinary screenshares and webcams run with **zero per-frame heap allocations**.
 
-### Measured Resource Gains (RTX 5070 Ti + Ryzen 9 5900XT, `1080p60` → `3840×1080`)
+### Pipeline Harness Gains (Focused Micro-Benchmark: RTX 5070 Ti + Ryzen 9 5900XT, `1080p60` → `3840×1080`)
 
-Measured on a loaded streaming machine running **OBS NVENC (`1080p60` @ `6000 kbps`)**, **Warudo (`1080p60` Spout2)**, and **1–2 1080p60 Twitch decodes** simultaneously:
+Measured on a focused pipeline/harness run (distinct from the full 30-minute GUI run below) on a loaded streaming machine running **OBS NVENC (`1080p60` @ `6000 kbps`)**, **Warudo (`1080p60` Spout2)**, and **1–2 1080p60 Twitch decodes** simultaneously. The **After** column reflects Spout Put's **direct in-process Media Foundation hardware path** (zero-copy packed surface, no FFmpeg child process):
 
 | Metric                                    | Before Zero-Copy / Child Pipe              | After Zero-Copy / In-Process MFT     | Change                     |
 | ----------------------------------------- | ------------------------------------------ | ------------------------------------ | -------------------------- |
@@ -50,11 +50,11 @@ Measured on a loaded streaming machine running **OBS NVENC (`1080p60` @ `6000 kb
 | **Process CPU / frame (HEVC)**            | `6.85 ms` _(+ `4.1–7.8 ms` FFmpeg child)_  | **`1.64 ms`** _(no child process)_   | **−76% (+ child removed)** |
 | **Peak RAM working set (H.264)**          | `167.2 MB`                                 | **`148.0 MB`** _(steady `138 MB`)_   | **−11%**                   |
 
-_Scope note: Measured on one loaded Windows 11 RTX 5070 Ti host (`OBS` kept `0` skipped frames and ~`10.4%` NVENC share across runs); absolute timings vary by GPU and driver._
+_Scope note: Focused pipeline/harness measurement on one loaded Windows 11 RTX 5070 Ti host (`OBS` kept `0` skipped frames and ~`10.4%` NVENC share across runs); full-GUI memory alongside Warudo and OBS is higher (see the 30-minute benchmark below). Absolute timings vary by GPU and driver._
 
 ### 30-Minute Side-by-Side Resource Benchmark (`Spout Put 0.2.80` vs. `Game Capture 0.2.68`)
 
-Measured concurrently across `1,785 s` (`358` samples at `5 s` intervals) with both apps streaming the same live **Warudo** Spout2 `1920×1080` avatar simultaneously into **OBS Studio `33.0.1`** (`1920×1080` → `3840×1080` H.264, `60 fps`, `9,000 kbps` target, **NVIDIA H.264 Encoder MFT**):
+Measured concurrently across `1,785 s` (`358` samples at `5 s` intervals) with both GUI apps streaming the same live **Warudo** Spout2 `1920×1080` avatar simultaneously into **OBS Studio `33.0.1`** (`1920×1080` → `3840×1080` H.264, `60 fps`, `9,000 kbps` target, **NVIDIA H.264 Encoder MFT**). Upstream Game Capture `0.2.68` (current upstream release) only supports packed alpha with H.264, so H.264 is the only apples-to-apples packed comparison—Spout Put's direct in-process AV1 and HEVC packed paths have no upstream packed equivalent.
 
 - **Test Host:** Windows 11 Pro N (`10.0.26200`, Build `26200`) · **AMD Ryzen 9 5900XT** (`16C / 32T`) · **NVIDIA GeForce RTX 5070 Ti** (`16 GB VRAM`, driver `617.42`) · **64 GB RAM** · **OBS Studio `33.0.1`**
 
@@ -65,9 +65,9 @@ Measured concurrently across `1,785 s` (`358` samples at `5 s` intervals) with b
 | **Working set / Private RAM (Median)** | **210.9 MB / 324.1 MB** | 315.9 MB / 451.9 MB |
 | **Live FPS (`08:48` post-run)** | **60.0 fps** | 37.2 fps |
 | **Dropped frames (`08:48` post-run)** | **7** (`0.0/s`) | 33,060 (`22.4/s`) |
-| **Task Manager page faults** | **231,332** | 557,091,446 |
+| **Task Manager page faults (lifetime)** | **231,332** | 557,091,446 |
 
-_Caveats: Both apps shared the same GPU and NVENC hardware simultaneously, so GPU engine sums (`16.67%` vs. `15.94%` median) reflect concurrent runs rather than isolated solo tests. Both also used single-stream packed alpha at `~18.73 KB/frame` (`9,000 kbps @ 60 fps` CBR); Game Capture's lower wire bitrate (`5,513 kbps` at `37.2 fps`) scales proportionally with frames dropped before transmission rather than lower per-frame quality. See the full [30-Minute Benchmark Report & Methodology](https://github.com/Pilot-Chaos/Spout-Put/blob/main/docs/benchmarks/30min-spout-put-vs-game-capture-2026-11-30.md)._
+_Caveats: Both apps shared the same GPU and NVENC hardware simultaneously; `GPU engine sum` (`16.67%` vs. `15.94%` median) adds 3D, VideoEncode, Copy, and other GPU engines (not the Task Manager 3D-only percentage) and reflects concurrent runs rather than isolated solo tests. Page faults are lifetime Task Manager counters: upstream `0.2.68` does not route RGBA Spout2 textures directly on the GPU, so Warudo's RGBA feed falls back to per-frame host staging (consistent with the `557M` page-fault storm and downstream drops), whereas Spout Put routes RGBA directly on the GPU. Neither app used a separate legacy VP9 alpha track; both sent one packed H.264 stream at `~18.73 KB/frame` (`9,000 kbps @ 60 fps` CBR), so Game Capture's lower wire bitrate (`5,513 kbps` at `37.2 fps`) scales proportionally with frames dropped before transmission rather than lower per-frame quality. See the full [30-Minute Benchmark Report & Methodology](https://github.com/Pilot-Chaos/Spout-Put/blob/main/docs/benchmarks/30min-spout-put-vs-game-capture-2026-11-30.md)._
 
 ---
 

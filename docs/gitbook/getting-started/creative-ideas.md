@@ -19,7 +19,7 @@ Instead of making every guest download overlays, sync transitions, or decode `N 
 
 ## 2. Share More Than Just an Avatar (Multi-Instance Spout Put)
 
-Because Spout Put's zero-copy Window capture uses under **2% CPU**, **200 MB RAM**, and **3% GPU**, you can open **multiple Spout Put windows at the same time** on one PC—each with its own `Stream / URL`:
+Because Spout Put's zero-copy Window capture keeps CPU/RAM overhead low and typically uses under **3% 3D GPU engine** on tested hardware, you can open **multiple Spout Put windows at the same time** on one PC—each with its own `Stream / URL`:
 
 - **Art Battles & Co-Working Drawing Streams:** Send your transparent VTuber avatar in Window 1 (`Spout2`, SBS packing) and Clip Studio Paint / Photoshop / Blender in Window 2 (`Window`, `Alpha Packing: Off`). Hosts or partners can `Alt`-crop your toolbars away so viewers see clean drawing canvases beside reacting avatars.
 - **Head-to-Head Speedrun Races & Multi-POV Gameplay:** Send both your transparent avatar and your live game feed (`Selected window/app audio`), letting a race producer frame split-screen gameplay alongside LiveSplit timers and solo whichever runner's game audio is spotlighted.

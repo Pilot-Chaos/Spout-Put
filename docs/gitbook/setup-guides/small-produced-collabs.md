@@ -134,7 +134,7 @@ A co-host in a 2–3 person talk show, art interview, or duo speedrun showcase c
 2. **Instance 2 (Program / Game):** Launch Spout Put a second time, set **`Video Source`** to **`Window`**, pick the un-minimized drawing app or game, set **`Alpha Packing`** to **`Off`** (legacy **`Alpha`** unchecked), and give it a separate **`Stream / URL`** (e.g. `GuestCanvas` or `GuestGame`).
    * Use **`1920×1080` @ `30 fps` (`3,000–4,000 kbps`)** + **`Audio Source: No audio`** for sharp art/UI shares, or **`1080p` @ `60 fps` (`6,000 kbps`)** + **`Selected window/app audio`** for gameplay.
 3. **Host OBS integration:** Add the guest's second link as a **manual OBS Browser Source** (`Sources → + → Browser`, `1920×1080`, matched FPS, **`Shutdown source when not visible`** checked—never run `setup-spout-put.lua` on a Window share). Crop out art toolbars with **`Alt`-drag**, control game audio cleanly in OBS's Audio Mixer, and include the canvas/game inside your **`TalkShow Clean`** scene.
-4. **Lightweight footprint:** An extra opaque `16:9` Window share adds under **2% CPU**, **200 MB RAM**, and **3% GPU** on the guest (`3–6 Mbps` upload) and just **1 extra Browser Source** (`~200–300 MB` VRAM) on the Host—still well within everyday `8 GB` consumer hardware.
+4. **Lightweight footprint:** An extra opaque `16:9` Window share keeps CPU/RAM overhead low and typically adds under **3% 3D GPU engine** on the guest (`3–6 Mbps` upload) and just **1 extra Browser Source** (`~200–300 MB` VRAM) on the Host—still well within everyday `8 GB` consumer hardware.
 
 See [Program & Window Screenshare](program-screenshare.md) for Window-capture details, or [Large Event & Hub-and-Spoke Collabs](large-event-collabs.md) for multi-runner speedrun races and large art battles.
 
