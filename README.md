@@ -5,11 +5,11 @@
 <h1 align="center">Spout Put</h1>
 
 <p align="center">
-  <strong>Stream transparent VTuber avatars, webcams, and screenshares directly into your collab partners' OBS—no green screens, no subscriptions, no heavy PC load.</strong>
+  <strong>Stream transparent VTuber avatars, webcams, and screenshares from Windows into OBS without green screens or paid services.</strong>
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/platform-Windows%2010%20%2F%2011%20(64--bit)-0078D6?style=flat-square" alt="Windows 10/11 64-bit" height="20">
+  <img src="https://img.shields.io/badge/sender-Windows%2010%20%2F%2011%20(64--bit)-0078D6?style=flat-square" alt="Windows 10/11 64-bit" height="20">
   <a href="https://obsproject.com/"><img src="https://img.shields.io/badge/OBS%20Studio-31%2B%20(33%2B%20HEVC)-302E31?style=flat-square" alt="OBS Studio 31+" height="20"></a>
   <a href="https://vdo.ninja/"><img src="https://img.shields.io/badge/powered%20by-VDO.Ninja-1B76FF?style=flat-square" alt="Powered by VDO.Ninja" height="20"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-blue?style=flat-square" alt="AGPL-3.0 License" height="20"></a>
@@ -18,81 +18,144 @@
 
 ---
 
-**Spout Put** is a free, open-source Windows app forked from [steveseguin/game-capture](https://github.com/steveseguin/game-capture) and powered by **VDO.Ninja**. Send clean, transparent avatars from **VTube Studio**, **Warudo**, **VSeeFace**, or **VNyan**—along with standard **webcams** and **art or game windows**—straight into a regular **OBS Browser Source**.
-- This fork rewrites the capture-processing and encoding pipeline to use GPU acceleration wherever possible, reducing system resource usage.
+## What is Spout Put?
 
-- In a side-by-side 30-minute test, streaming the same 1080p60 transparent video source to the same OBS instance, Spout Put used about 75% less CPU time than the upstream game-capture project. Task Manager reported approximately 4.5 minutes of CPU time for Spout Put.
+**Spout Put** is a free, open-source Windows app forked from [steveseguin/game-capture](https://github.com/steveseguin/game-capture) and powered by **VDO.Ninja**. It sends transparent VTuber avatars (**VTube Studio**, **Warudo**, **VSeeFace**, **VNyan**), standard **webcams**, and **art or game windows** directly into a regular **OBS Browser Source**—without green screens, chroma-key spill, or subscription gates.
 
-- Encoder fallbacks help keep streams running: the pipeline can fall back from hardware encoding to FFmpeg-based hardware encoding, then to software encoding, aiming to minimize dropped frames.
+It pairs GPU-assisted capture and encoding with VDO.Ninja WebRTC and custom OBS compositing to reduce sender CPU/RAM load while keeping hair wisps, glows, and blue/green outfits clean. Stream quality is bounded only by your upload bandwidth and hardware encode/decode capacity.
 
-- Custom shaders handle source capture and Spout transparency packing across supported encoder types. A custom OBS shader filter enables low-resource transparency compositing on the receiving side.
-  
-https://github.com/user-attachments/assets/ddf04c5e-14fd-4adb-90f5-930a5236b853
+- **Sender:** Windows 10 or 11 (64-bit)
+- **Receiver:** OBS Studio 31+ on Windows, macOS, or Linux (`33+` for HEVC; `obs-shaderfilter` required only for transparent avatars)
+- **Output:** AV1, H.264, or HEVC (plus WHIP, SRT, RTMP/RTMPS, RTSP, UDP, and RIST)
+- **Cost:** Free and open source (AGPL-3.0)
 
 ---
 
-## Why Spout Put?
+## Preview
 
-- **No More Green Screens:** Hair wisps, soft glows, glasses, and blue or green outfits stay completely clean—no color spill, no halo edges, and no tweaking chroma-key sliders every time someone changes outfits.
-- **Barely Touches Your PC:** Completely rebuilt video pipeline to run on your GPU so your game, tracking app, and OBS stay smooth—typically using **under 2% CPU** and **200 MB RAM**.
-- **Easy on Everyone's GPU & VRAM:** Partners only decode a video feed instead of rendering multiple heavy Live2D or 3D models on their own PC. *(See [Spout Put vs. Game Capture & VTS Collab](https://spout-put.gitbook.io/spout-put-docs/docs/getting-started/why-spout-put) for a full comparison.)*
-- **Full Quality, Zero Paywalls:** Pick your own resolution, FPS, and bitrate (AV1, H.264, or HEVC)—no Nitro limits or sudden quality drops mid-collab.
-- **Built for Fast Collab Setup:**
-  - **One-Click Presets:** Save your favorite collab groups and switch quality presets without overwriting anyone's room info.
-  - **Stream-Safe Links:** Copy your share link before going live; once you hit **GO LIVE**, the URL hides automatically so you won't leak it on stream.
-  - **Automatic OBS Setup:** Run [`setup-spout-put.lua`](receiver/obs/setup-spout-put.lua) in OBS, paste your partners' links, and it builds your whole transparent collab scene for you.
-  - **Works for Mixed Groups:** Use it for 2D/3D VTubers, facecams, and drawing/game screenshares all in the same collab—even overseas with built-in smoothing for long-distance connections.
+https://github.com/user-attachments/assets/ddf04c5e-14fd-4adb-90f5-930a5236b853
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/gitbook/.gitbook/assets/02-spout-put-sender-top.png" alt="Spout Put Sender UI" />
+      <br /><sub><strong>Sender UI:</strong> Spout2 source picker, presets, and encoding controls</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/gitbook/.gitbook/assets/06-obs-spout-put-scene.png" alt="OBS Spout-Put Scene Setup" />
+      <br /><sub><strong>OBS Receiving Setup:</strong> Automated <code>Spout-Put</code> scene via <code>setup-spout-put.lua</code></sub>
+    </td>
+  </tr>
+</table>
 
 ---
 
 ## Requirements
 
-| | Requirement |
+| Role | Requirement |
 | --- | --- |
-| **Sending** | Windows 10 or 11 (64-bit) |
-| **Receiving** | OBS Studio 31+ (`33+` for HEVC) on Windows, macOS, or Linux<br>[obs-shaderfilter](https://obsproject.com/forum/resources/obs-shaderfilter.1736/) *(required only for transparent avatars)* |
-| **Upload Bandwidth** | Scales per watching partner (e.g. `6,000 kbps × 3 partners = 18 Mbps` on top of your Twitch/YouTube stream). Plan ahead with the [Interactive Collab Calculators](https://pilot-chaos.github.io/Spout-Put/) and [GPU Capacity Matrix](https://spout-put.gitbook.io/spout-put-docs/docs/encoding-and-capacity-planning/hardware-capacity-and-calculators). |
+| **Sending (Windows only)** | **Windows 10 or 11 (64-bit)**. Direct3D 11 GPU with hardware encoder (`NVENC`, `AMD AMF`, or `Intel Quick Sync`) recommended; software encoding fallback is included. |
+| **Receiving (Windows, macOS, or Linux)** | **Receiving only.** **OBS Studio 31+** supports standard **H.264** and **AV1** workflows *(hardware AV1 decode requires OBS 32+ and a supported GPU)*; **OBS Studio 33+** is required to receive **HEVC (H.265)**.<br>[obs-shaderfilter](https://obsproject.com/forum/resources/obs-shaderfilter.1736/) is **required only for transparent avatars** (not needed for webcams or window screenshares). |
+| **Upload Bandwidth & GPU Capacity** | Direct P2P streams multiply upload per watching partner (e.g., `6,000 kbps × 3 partners = 18 Mbps` on top of your Twitch/YouTube stream). Plan ahead with the [Interactive Collab Calculators](https://pilot-chaos.github.io/Spout-Put/) and [GPU Capacity Matrix](https://spout-put.gitbook.io/spout-put-docs/docs/encoding-and-capacity-planning/hardware-capacity-and-calculators). |
 
 ---
 
-## Quick Start
+## Download & Quick Start
 
-> [!WARNING]
-> **Unsigned Windows Releases:** Spout Put is an independent open-source project and does not currently have a paid code-signing certificate. Because `spout-put-setup.exe` and portable builds are **unsigned**, Windows SmartScreen (*"Windows protected your PC"*) may warn you on first launch. If you downloaded the release directly from this repository's Releases page, click **More info → Run anyway**—or you are always welcome to inspect the code and [build from source](#building-from-source--developer-docs).
+**Latest Release (`v0.2.80`):** [All Release Assets](https://github.com/Pilot-Chaos/Spout-Put/releases/latest) · [Complete Release Kit `.zip`](https://github.com/Pilot-Chaos/Spout-Put/releases/download/v0.2.80/00-spout-put-0.2.80-release-kit.zip) *(recommended)* · [Windows Installer (`spout-put-0.2.80-setup.exe`)](https://github.com/Pilot-Chaos/Spout-Put/releases/download/v0.2.80/spout-put-0.2.80-setup.exe) · [Portable (`spout-put-0.2.80-portable.exe`)](https://github.com/Pilot-Chaos/Spout-Put/releases/download/v0.2.80/spout-put-0.2.80-portable.exe)
 
-1. **Download & Extract:** Grab the latest release from the [Releases page](https://github.com/Pilot-Chaos/Spout-Put/releases/latest) and unzip the release kit into a **permanent folder** (like `C:\SpoutPut\`—not `Downloads`, since OBS links to the shader file inside).
-2. **Install:** Run `spout-put-setup.exe`. On receiving OBS PCs, install [obs-shaderfilter](https://obsproject.com/forum/resources/obs-shaderfilter.1736/) and restart OBS.
-3. **Go Live:**
-   - Pick `Spout2 (avatar apps)` with **Alpha Packing** set to **`Side-by-side horizontal`** (or `Camera / Webcam` / `Window` with **Alpha Packing** set to **`Off`**). Keep the legacy **Alpha** checkbox **unchecked**.
-   - Enter a unique `Stream / URL` and `Password`, then match your group's resolution, FPS, bitrate, and codec.
-   - Click **Copy Link** to send your URL to partners, then click **GO LIVE**.
-4. **Add Partners in OBS:**
-   - **Transparent avatars:** Load [`receiver/obs/setup-spout-put.lua`](receiver/obs/setup-spout-put.lua) in OBS under **Tools → Scripts**, paste each partner's link, and click **Add sources**.
-   - **Webcams & screenshares:** Add a normal OBS **Browser Source** manually with **Shutdown source when not visible** checked.
+> [!NOTE]
+> **Unsigned Windows Releases & SmartScreen Verification:** Spout Put is an independent open-source project without a paid code-signing certificate, so Windows SmartScreen may flag downloaded builds.
+> 1. **Verify the file:** Confirm you downloaded directly from the official [GitHub Releases](https://github.com/Pilot-Chaos/Spout-Put/releases/latest) page and check its SHA-256 hash against the checksum listed on that release (or [build from source](#building-from-source-compatibility--contributing)).
+> 2. **Clear the downloaded file mark:** Right-click the verified `.zip` or `.exe` → **Properties** → check **Unblock** (if shown) → **Apply**.
+> 3. **Use a permanent folder:** Extract the kit into a permanent directory such as `C:\SpoutPut\` (never `Downloads`, because OBS stores the path to `sbs-alpha-unpack.shader`).
+
+1. **Install:** Run `spout-put-0.2.80-setup.exe` (or `spout-put-0.2.80-portable.exe`). On OBS PCs receiving transparent avatars, install [obs-shaderfilter](https://obsproject.com/forum/resources/obs-shaderfilter.1736/) and restart OBS.
+2. **Choose Source & Packing:**
+   - **Transparent avatars:** Select **`Spout2 (avatar apps)`** and keep **Alpha Packing** set to **`Side-by-side horizontal`**.
+   - **Webcams or screenshares:** Select **`Camera / Webcam`** or **`Window`** and set **Alpha Packing** to **`Off`**.
+   - Leave the legacy **Alpha** checkbox **unchecked**.
+3. **Go Live:** Enter a unique `Stream / URL` and `Password`, match your group's resolution, FPS, bitrate, and codec, click **Copy Link** to share with partners, then click **GO LIVE** *(the link hides automatically while live for stream privacy)*.
+4. **Receive in OBS:**
+   - **Transparent avatars:** Load [`receiver/obs/setup-spout-put.lua`](receiver/obs/setup-spout-put.lua) in OBS under **Tools → Scripts** (kept next to [`sbs-alpha-unpack.shader`](receiver/sbs-alpha-unpack.shader)), paste each partner's link, and click **Add sources**.
+   - **Webcams & screenshares:** Add a normal OBS **Browser Source** manually (`1920×1080` or `1280×720`, matched FPS, with **Shutdown source when not visible** checked).
 
 ---
 
-## Documentation & Planning Tools
+## How It Works & 30-Minute Benchmark
 
-| Guide / Tool | What It Covers | Location |
+* **Zero-Copy GPU Capture & SBS Alpha Packing:** Custom D3D11 compute shaders pack Spout2 color + grayscale opacity (`2W × H` side-by-side) and convert Window/Camera captures (`NV12`) on the GPU—avoiding CPU readback and chroma-key green-screen halos.
+* **Resilient Encoder Fallback Chain:** Targets in-process GPU encoding via Media Foundation (`AV1`, `HEVC`, `H.264`), falling back to bundled LGPL FFmpeg hardware encoders or software encoding (`libopenh264`, `libkvazaar`, `libaom-av1`) when needed.
+* **Lightweight OBS Compositing & Streamer QoL:** [`sbs-alpha-unpack.shader`](receiver/sbs-alpha-unpack.shader) restores straight alpha inside a standard Browser Source, while DPAPI-encrypted **Connection Presets**, **Quality Chips**, and **Live Tweaks** (`Mask Shoulder`, `Pace outgoing`, live bitrate) keep setup repeatable.
+
+### Concurrent 30-Minute Resource Benchmark (`0.2.80` vs. Upstream `0.2.68`)
+
+Measured across `1,785 s` (`358` samples at 5 s intervals) with both apps streaming the same live **Warudo** Spout2 `1920×1080` avatar simultaneously into **OBS Studio `33.0.1`** at `60 fps`, `9,000 kbps` target, **NVIDIA H.264 Encoder MFT**.
+
+| Category | Spout Put `0.2.80` (SBS H.264) | Game Capture `0.2.68` (Browser Alpha H.264) |
 | --- | --- | --- |
-| **Full User Documentation** | Complete streamer & VTuber manual | [Public GitBook](https://spout-put.gitbook.io/spout-put-docs/docs) |
-| **Installation, UI & Presets** | Setup, collapsible UI sections, saved presets & quality chips | [Installation, UI & Presets](https://spout-put.gitbook.io/spout-put-docs/docs/getting-started/installation-and-ui) |
-| **Why Spout Put?** | Detailed comparison vs. upstream `game-capture` & VTube Studio VNet Collab | [Why Spout Put?](https://spout-put.gitbook.io/spout-put-docs/docs/getting-started/why-spout-put) |
-| **Transparent Avatar Guide** | Spout2 (`VTube Studio`, `Warudo`, `VSeeFace`, `VNyan`) + OBS Lua script | [Transparent Avatar](https://spout-put.gitbook.io/spout-put-docs/docs/setup-guides/transparent-avatar) |
-| **Webcam & Screenshare Guides** | Non-transparent setup and multi-instance co-working shares | [Webcam](https://spout-put.gitbook.io/spout-put-docs/docs/setup-guides/webcam) · [Screenshare](https://spout-put.gitbook.io/spout-put-docs/docs/setup-guides/program-screenshare) |
-| **External Output Destinations** | Streaming to WHIP, SRT, RTMP/RTMPS, RTSP, UDP/MPEG-TS, and RIST | [External Outputs](https://spout-put.gitbook.io/spout-put-docs/docs/setup-guides/external-outputs) |
-| **OBS Shader & Receiver Kit** | Manual OBS setup, shader options & receiver files | [Shader Reference](https://spout-put.gitbook.io/spout-put-docs/docs/obs-receiver-and-shader/shader-and-manual-setup) · [shader](receiver/sbs-alpha-unpack.shader) · [Lua script](receiver/obs/setup-spout-put.lua) |
-| **Codecs, Defaults & Tuning** | AV1 / H.264 / HEVC tradeoffs, 30 vs. 60 fps, Mask Shoulder & long-haul pacing | [Codecs & Tuning](https://spout-put.gitbook.io/spout-put-docs/docs/encoding-and-capacity-planning/codecs-bitrate-and-tuning) |
-| **GPU Matrix & Calculators** | Stream limits by GPU, VRAM budgets & interactive browser collab planners | [GPU Matrix](https://spout-put.gitbook.io/spout-put-docs/docs/encoding-and-capacity-planning/hardware-capacity-and-calculators) · [Calculators](https://pilot-chaos.github.io/Spout-Put/) ([Bandwidth](https://pilot-chaos.github.io/Spout-Put/bandwidth-calculator.html) · [Collab Planner](https://pilot-chaos.github.io/Spout-Put/collab-planner.html)) |
-| **Headless & CLI Operations** | Unattended `--headless` streaming, CLI flags & multi-instance scripts | [Headless & CLI](https://spout-put.gitbook.io/spout-put-docs/docs/automation-and-cli/headless-and-cli) |
-| **Troubleshooting** | Quick fixes and 30-second Pre-Collab Checklist | [Troubleshooting](https://spout-put.gitbook.io/spout-put-docs/docs/troubleshooting/troubleshooting-and-checklist) |
+| **Test setup** | Windows 11 Pro N (Build `26200`) · AMD Ryzen 9 5900XT (16C/32T) · NVIDIA RTX 5070 Ti (16 GB, driver `617.42`) · 64 GB RAM · OBS `33.0.1` | Same host, source, and OBS scene concurrently |
+| **Resolution / FPS** | `1920×1080` → `3840×1080` packed @ `60 fps` (`9,000 kbps` target) | `1920×1080` → `3840×1080` browser-alpha @ `60 fps` (`9,000 kbps` target) |
+| **CPU usage (32 threads)** | **0.34% median** (`0.53%` max) · **3.2 core-min** total (`193.9 s`) | 2.51% median (`3.30%` max) · 24.6 core-min total (`1,474.0 s`) |
+| **Memory usage** | **210.9 MB** working set / **324.1 MB** private (median) | 315.9 MB working set / 451.9 MB private (median) |
+| **Playback & faults (`08:48` endpoint)** | **60.0 fps** live · **7** dropped frames · `231,332` page faults | 37.2 fps live · **33,060** dropped frames (`22.4/s`) · `557,091,446` page faults |
+| **Comparison basis** | Concurrent run sharing GPU/NVENC; **86.8% less CPU time** and steady `60.0 fps` | Upstream baseline; capture cadence stayed `60.11 fps`, drops occurred downstream of capture |
+
+*Full dataset, methodology, and caveats (including why Game Capture's displayed video bitrate excludes its separate transparency stream allocation):* [30-Minute Resource & Stability Benchmark Report](docs/benchmarks/30min-spout-put-vs-game-capture-2026-11-30.md) · [Why Spout Put? & VTS VNet Comparison](https://spout-put.gitbook.io/spout-put-docs/docs/getting-started/why-spout-put).
 
 ---
 
-## Building from Source & Developer Docs
+## Troubleshooting
 
-Requires **Windows 10/11 (64-bit)**, **Visual Studio 2022 (C++20)**, **CMake 3.24+**, **Qt 6** (`Widgets`, `Network`, and `Test` for unit tests), and **vcpkg**:
+| Symptom | Most Likely Cause & Quick Fix |
+| --- | --- |
+| **Transparent output appears black, opaque, or side-by-side** | Confirm `obs-shaderfilter` is installed and OBS was restarted; keep `setup-spout-put.lua` and `sbs-alpha-unpack.shader` in the same permanent folder; verify **Alpha Packing** is `Side-by-side horizontal` and legacy **Alpha** is unchecked. For webcams/windows, set **Alpha Packing** to `Off` and use a manual Browser Source. |
+| **OBS shader setup renders invisible/empty source** | Open the **`SBS Alpha Unpack`** filter properties and make sure **`Use Effect File (.effect)`** is **unchecked**, and **Load shader text from file** points to `sbs-alpha-unpack.shader`. |
+| **Encoder unavailable** | Set **Encoder** to `Auto (Hardware, then Software)` and update GPU drivers. If using **H.264 NVENC** in SBS mode, keep base width `≤ 2048 px` (`3840×1080` packed stays within NVENC's `4096 px` width limit). |
+| **Dropped frames or micro-stuttering** | Check total upload (`bitrate × watching partners` + Twitch/YouTube) in the [Bandwidth Calculator](https://pilot-chaos.github.io/Spout-Put/bandwidth-calculator.html), drop from `60 fps` to `30 fps`, or enable **Live Tweaks → Pace outgoing** (`50–250 ms`). |
+| **Browser Source shows no video** | If the sender uses **HEVC**, receivers must be on **OBS 33+** (or switch sender to `AV1` / `H.264`). On multi-GPU laptops, assign Spout Put and the avatar app to the same GPU in Windows Graphics settings. |
+| **Firewall / network / ghost peers** | Keep **Room settings → ICE Mode** on `Auto with TURN fallback`, allow portable builds through Windows Defender Firewall, hide/delete any `SELFTEST` source, and check **Shutdown source when not visible** on every Browser Source. |
+
+Full symptom reference & 30-second checklist: **[Troubleshooting & Pre-Collab Checklist](https://spout-put.gitbook.io/spout-put-docs/docs/troubleshooting/troubleshooting-and-checklist)**
+
+---
+
+## Documentation
+
+### Getting Started
+- [Full User Documentation (GitBook)](https://spout-put.gitbook.io/spout-put-docs/docs) — Complete streamer & VTuber manual
+- [Installation, UI & Presets](https://spout-put.gitbook.io/spout-put-docs/docs/getting-started/installation-and-ui) — Setup, 5 collapsible UI sections, DPAPI presets & quality chips
+- [Spout Put vs. Game Capture & VTS Collab](https://spout-put.gitbook.io/spout-put-docs/docs/getting-started/why-spout-put) — Architecture comparison, benchmarks & VNet VRAM savings
+- [Creative Ideas & Collab Showcase](https://spout-put.gitbook.io/spout-put-docs/docs/getting-started/creative-ideas) — Produced shows, multi-instance sharing, mixed VTuber/face-cam & pop-in presets
+
+### Streaming Guides
+- [Transparent Avatar (Spout2 + SBS Alpha)](https://spout-put.gitbook.io/spout-put-docs/docs/setup-guides/transparent-avatar) — VTube Studio, Warudo, VSeeFace, VNyan + `setup-spout-put.lua`
+- [Webcam Setup](https://spout-put.gitbook.io/spout-put-docs/docs/setup-guides/webcam) & [Program Screenshare](https://spout-put.gitbook.io/spout-put-docs/docs/setup-guides/program-screenshare) — Non-transparent 16:9 setup and multi-instance co-working
+- [Small Produced Collabs](https://spout-put.gitbook.io/spout-put-docs/docs/setup-guides/small-produced-collabs) & [Large Event Hub-and-Spoke](https://spout-put.gitbook.io/spout-put-docs/docs/setup-guides/large-event-collabs) — Host-produced talk shows, panels & multi-POV races
+- [External Outputs](https://spout-put.gitbook.io/spout-put-docs/docs/setup-guides/external-outputs) — WHIP, SRT, RTMP/RTMPS, RTSP, UDP/MPEG-TS, and RIST
+- [OBS Shader & Manual Setup](https://spout-put.gitbook.io/spout-put-docs/docs/obs-receiver-and-shader/shader-and-manual-setup) — `2W × H` wire format, [`sbs-alpha-unpack.shader`](receiver/sbs-alpha-unpack.shader) & [`setup-spout-put.lua`](receiver/obs/setup-spout-put.lua)
+- [Codecs, Bitrate & Tuning](https://spout-put.gitbook.io/spout-put-docs/docs/encoding-and-planning/codecs-bitrate-and-tuning) — AV1 / H.264 / HEVC, 30 vs. 60 fps, `Mask Shoulder` & `Live Tweaks`
+- [GPU Matrix & Calculators](https://spout-put.gitbook.io/spout-put-docs/docs/encoding-and-capacity-planning/hardware-capacity-and-calculators) — GTX 1080–RTX 5090 limits + [Calculators Hub](https://pilot-chaos.github.io/Spout-Put/) ([Bandwidth](https://pilot-chaos.github.io/Spout-Put/bandwidth-calculator.html) · [Collab Planner](https://pilot-chaos.github.io/Spout-Put/collab-planner.html))
+- [Headless & CLI Operations](https://spout-put.gitbook.io/spout-put-docs/docs/automation-and-cli/headless-and-cli) — Unattended `--headless` flags and multi-instance scripts
+
+### Troubleshooting & Benchmarks
+- [Troubleshooting & Pre-Collab Checklist](https://spout-put.gitbook.io/spout-put-docs/docs/troubleshooting/troubleshooting-and-checklist) — Symptom-based fixes and 30-second verification
+- [30-Minute Resource & Stability Benchmark](docs/benchmarks/30min-spout-put-vs-game-capture-2026-11-30.md) — Hardware specs, methodology, and `samples.csv` summary
+
+### Development
+- [Build & Validation Guide](docs/developer-guide.md) — CMake options, 36 CTest targets & E2E workflows
+- [Local Control JSON API](docs/local-control-api.md) · [AI / MCP Control Bridge](docs/ai-control.md) — Authenticated `127.0.0.1` HTTP API & Node.js MCP server
+- [Release Playbook](docs/RELEASES.md) · [Local Security Guards](docs/development-security.md) · [Contributing](CONTRIBUTING.md)
+
+---
+
+## Building from Source, Compatibility & Contributing
+
+### Minimum Build & Hardware Requirements
+
+- **OS:** Windows 10 or 11 (64-bit) for building and sending; Windows/macOS/Linux for OBS Browser Source receiving
+- **Toolchain:** Visual Studio 2022 (`C++20`), **CMake 3.24+**, **Qt 6** (`Widgets`, `Network`, and `Test` for unit tests), **vcpkg**, and Ninja (or Visual Studio generator)
+- **GPU:** Direct3D 11 GPU (`NVENC`, `AMD AMF`, or `Intel QSV` recommended; RTX 40/50 or RX 7000/9000 for AV1 hardware encode; software fallback included)
 
 ```powershell
 # Stage the pinned LGPL FFmpeg bundle
@@ -107,17 +170,15 @@ cmake --build native-qt/build
 ctest --test-dir native-qt/build --output-on-failure
 ```
 
-- [Build & validation guide](docs/developer-guide.md) — CMake options, CTest suite, E2E harnesses, and preset/share-link internals
-- [Local Control JSON API](docs/local-control-api.md) · [AI / MCP control bridge](docs/ai-control.md) — Authenticated `127.0.0.1` automation API and optional Node.js MCP server
-- [Release playbook](docs/RELEASES.md) · [Local security guards](docs/development-security.md) · [Contributing](CONTRIBUTING.md)
+### Project & Release Metadata
 
----
-
-## Logs & Bug Reports
-
-- **Runtime logs:** `%LOCALAPPDATA%\SpoutPut\logs\spout-put-debug.log` (also via **Help → Open Log Folder**; keeps the 4 most recent rolled logs).
-- **Crash reports:** `%LOCALAPPDATA%\SpoutPut\crashes` (`.json` summary + `.dmp` minidump).
-- Please remove any passwords, stream keys, or private viewer URLs before sharing logs publicly.
+* **Supported & tested versions:** Windows 10/11 64-bit *(v0.2.80 validated on Windows 11 Pro N Build `26200`)*; OBS Studio `31+` for H.264/AV1 and `33+` for HEVC *(tested on OBS `33.0.1`)*.
+* **Release cadence:** Tagged releases are published as-ready after packaged Windows E2E and soak validation (see [docs/RELEASES.md](docs/RELEASES.md)).
+* **Logs & bug reports:**
+  * Runtime logs: `%LOCALAPPDATA%\SpoutPut\logs\spout-put-debug.log` (**Help → Open Log Folder**; keeps 4 rolled logs).
+  * Crash reports: `%LOCALAPPDATA%\SpoutPut\crashes` (`.json` summary + `.dmp` minidump).
+  * Strip any passwords, stream keys, or private `vdo.ninja/?view=...` URLs before sharing logs. See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution guidelines.
+* **Security reporting:** Please do **not** disclose security vulnerabilities in public logs, pull requests, or Discord channels. Report security issues privately to the repository maintainers (or via GitHub private vulnerability reporting when enabled), and review local secret-scanning rules in [docs/development-security.md](docs/development-security.md).
 
 ---
 

@@ -52,6 +52,23 @@ Measured on a loaded streaming machine running **OBS NVENC (`1080p60` @ `6000 kb
 
 _Scope note: Measured on one loaded Windows 11 RTX 5070 Ti host (`OBS` kept `0` skipped frames and ~`10.4%` NVENC share across runs); absolute timings vary by GPU and driver._
 
+### 30-Minute Side-by-Side Resource Benchmark (`Spout Put 0.2.80` vs. `Game Capture 0.2.68`)
+
+Measured concurrently across `1,785 s` (`358` samples at `5 s` intervals) with both apps streaming the same live **Warudo** Spout2 `1920×1080` avatar simultaneously into **OBS Studio `33.0.1`** (`1920×1080` → `3840×1080` H.264, `60 fps`, `9,000 kbps` target, **NVIDIA H.264 Encoder MFT**):
+
+- **Test Host:** Windows 11 Pro N (`10.0.26200`, Build `26200`) · **AMD Ryzen 9 5900XT** (`16C / 32T`) · **NVIDIA GeForce RTX 5070 Ti** (`16 GB VRAM`, driver `617.42`) · **64 GB RAM** · **OBS Studio `33.0.1`**
+
+| Metric | Spout Put `0.2.80` (SBS H.264) | Game Capture `0.2.68` (Browser Alpha H.264) |
+| --- | ---: | ---: |
+| **CPU % (32 threads) — Median / Max** | **0.34% / 0.53%** | 2.51% / 3.30% |
+| **Cumulative CPU time (30 min)** | **3.2 core-min** (`193.9 s`) | 24.6 core-min (`1,474.0 s`) |
+| **Working set / Private RAM (Median)** | **210.9 MB / 324.1 MB** | 315.9 MB / 451.9 MB |
+| **Live FPS (`08:48` post-run)** | **60.0 fps** | 37.2 fps |
+| **Dropped frames (`08:48` post-run)** | **7** (`0.0/s`) | 33,060 (`22.4/s`) |
+| **Task Manager page faults** | **231,332** | 557,091,446 |
+
+_Caveats: Both apps shared the same GPU and NVENC hardware simultaneously, so GPU engine sums (`16.67%` vs. `15.94%` median) reflect concurrent runs rather than isolated solo tests. Note also that Game Capture's displayed video bitrate (`5,513 kbps`) is a color-stream readout only—it allocates transparency bitrate separately without displaying it in that counter, not a bitrate collapse. See the full [30-Minute Benchmark Report & Methodology](https://github.com/Pilot-Chaos/Spout-Put/blob/main/docs/benchmarks/30min-spout-put-vs-game-capture-2026-11-30.md)._
+
 ---
 
 ## 3. Why Receiving OBS Needs Zero Chroma-Key Filters

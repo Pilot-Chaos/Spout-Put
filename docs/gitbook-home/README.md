@@ -27,7 +27,7 @@ layout:
 
 # Spout Put
 
-**Spout Put** is a free, open-source Windows app forked from [steveseguin/game-capture](https://github.com/steveseguin/game-capture) and powered by **VDO.Ninja**. Send live transparent VTuber avatars, standard webcams, and drawing or game windows directly into collab partners' **OBS Browser Sources**—with zero green screens, sub-2% CPU load, and full control over resolution, FPS, and bitrate.
+**Spout Put** is a free, open-source Windows app forked from [steveseguin/game-capture](https://github.com/steveseguin/game-capture) and powered by **VDO.Ninja**. Send live transparent VTuber avatars, standard webcams, and drawing or game windows directly into collab partners' **OBS Browser Sources**—with zero green screens, low GPU-assisted CPU/RAM overhead, and full control over resolution, FPS, and bitrate.
 
 <a href="https://spout-put.gitbook.io/spout-put-docs/docs/setup-guides/transparent-avatar" class="button primary" data-icon="sparkles">Transparent Avatar Setup</a> <a href="https://spout-put.gitbook.io/spout-put-docs/docs/" class="button secondary" data-icon="book-open">Browse Documentation</a> <a href="https://spout-put.gitbook.io/spout-put-docs/docs/encoding-and-capacity-planning/hardware-capacity-and-calculators" class="button secondary" data-icon="calculator">GPU Capacity &#x26; Calculators</a>
 
@@ -40,7 +40,7 @@ layout:
 ## Why Spout Put?
 
 * **Clean Transparency Without Green Screens:** Side-by-side GPU alpha packing transmits straight color and a full-resolution grayscale opacity mask over standard video—preserving hair wisps, soft glows, and blue/green outfits with zero chroma spill.
-* **Ultra-Low Resource Footprint:** Zero-copy GPU capture keeps Spout Put under **2% CPU** and **200 MB RAM**, using **<7% GPU** for SBS avatars and **<3% GPU** for webcams or window shares.
+* **Low Resource Footprint:** Zero-copy GPU capture and encoding kept Spout Put at **0.34% median CPU** and **~211 MB median working set RAM** in 30-minute `1080p60` SBS testing on a 16-core / RTX 5070 Ti host (actual usage varies by hardware and codec).
 * **Full Broadcast Control, Zero Paywalls:** Lock in exact resolution, FPS, codec, and bitrate with no Nitro limits or sudden quality drops—plus encrypted **Connection Presets** and live-privacy URL hiding.
 
 {% hint style="warning" icon="life-ring" %}
