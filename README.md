@@ -35,7 +35,7 @@ It pairs GPU-assisted capture and encoding with direct PC-to-PC streaming (via V
 
 https://github.com/user-attachments/assets/ddf04c5e-14fd-4adb-90f5-930a5236b853
 
-*3D model by [PixiMeat](https://www.twitch.tv/pixi_meat). Thanks for all your help during development and testing!*
+*3D model owned by [PixiMeat](https://www.twitch.tv/pixi_meat). Thanks for all your help during development and testing!*
 
 <table>
   <tr>
