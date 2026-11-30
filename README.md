@@ -101,7 +101,7 @@ Measured across `1,785 s` (`358` samples at 5 s intervals) with both apps stream
 | **Playback & faults (`08:48` endpoint)** | **60.0 fps** live · **7** dropped frames · `231,332` page faults | 37.2 fps live · **33,060** dropped frames (`22.4/s`) · `557,091,446` page faults |
 | **Comparison basis** | Concurrent run sharing GPU/NVENC; **86.8% less CPU time** and steady `60.0 fps` | Upstream baseline; capture cadence stayed `60.11 fps`, drops occurred downstream of capture |
 
-*Full dataset, methodology, and caveats (including why Game Capture's displayed video bitrate excludes its separate transparency stream allocation):* [30-Minute Resource & Stability Benchmark Report](docs/benchmarks/30min-spout-put-vs-game-capture-2026-11-30.md) · [Why Spout Put? & VTS VNet Comparison](https://spout-put.gitbook.io/spout-put-docs/docs/getting-started/why-spout-put).
+*Full dataset, methodology, and caveats (including per-frame CBR byte math):* [30-Minute Resource & Stability Benchmark Report](docs/benchmarks/30min-spout-put-vs-game-capture-2026-11-30.md) · [Why Spout Put? & VTS VNet Comparison](https://spout-put.gitbook.io/spout-put-docs/docs/getting-started/why-spout-put).
 
 ---
 

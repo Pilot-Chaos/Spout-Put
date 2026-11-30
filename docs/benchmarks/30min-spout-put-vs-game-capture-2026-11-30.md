@@ -52,9 +52,9 @@ This report documents a concurrent 30-minute head-to-head run comparing **Spout 
 | **Live FPS** | **60.0 fps** | 37.2 fps |
 | **Dropped frames** | **7** (`0.0/s`) | **33,060** (`22.4/s`) |
 | **Task Manager page faults** | **231,332** | **557,091,446** |
-| **Displayed video bitrate** *(see note)* | 9,140 kbps | 5,513 kbps |
+| **Wire video bitrate** *(see note)* | 9,140 kbps | 5,513 kbps |
 
-> **Note on displayed video bitrate:** Game Capture `0.2.68`'s `5,513 kbps` readout is **not a bitrate collapse**. In `browser-alpha` mode, Game Capture allocates bitrate for the transparency portion of the stream separately and does not include that transparency portion in its displayed video bitrate counter, whereas Spout Put packs color + alpha into a single SBS frame (`9,140 kbps` combined).
+> **Note on wire bitrate:** Both apps used single-stream packed alpha (`alpha_packets_sent: 0`) and encoded identical per-frame sizes (`18,728` vs. `18,731 bytes/frame`, matching `9,000 kbps @ 60 fps` CBR). Game Capture's lower wire bitrate (`5,513 kbps` at `37.2 fps` in the `08:48` capture; `5,939 kbps` across `1.94 GB` vs. `2.93 GB` lifetime) reflects fewer frames transmitted under `60 fps` CBR due to dropped frames, not reduced per-frame quality.
 
 ---
 
@@ -70,6 +70,6 @@ This report documents a concurrent 30-minute head-to-head run comparing **Spout 
 ## Methodological Caveats
 
 1. **Concurrent execution:** Both applications ran side by side into the same OBS Studio instance and shared the same GPU and NVENC hardware simultaneously, so GPU percentages reflect concurrent host/engine load rather than isolated solo runs.
-2. **Bitrate display asymmetry:** As noted above, Game Capture allocates transparency stream bitrate separately without displaying it in its video bitrate counter; `9,140 kbps` vs. `5,513 kbps` is a reporting difference, not a throughput collapse.
+2. **Bitrate & frame drops:** Both apps encoded `~18.73 KB/frame` (`9,000 kbps @ 60 fps` CBR) over packed alpha; Game Capture's lower average wire bitrate tracks its `33.8%` frame-drop rate (`103,598` vs. `156,461` frames sent) rather than encoder throttling.
 3. **Post-run Nsight stall excluded from endpoint:** A subsequent Nsight Systems capture attempt at `08:59` stalled briefly, bringing lifetime exit JSON counters to `12` drops (`59.89 fps`) for Spout Put and `51,607` drops (`39.64 fps`) for Game Capture. The `08:48` capture reflects the actual 30-minute run endpoint.
 4. **Sampling observer:** Process counters were sampled every 5 s via PowerShell and `nvidia-smi`, which introduces negligible host observer overhead equally across the run.

@@ -67,7 +67,7 @@ Measured concurrently across `1,785 s` (`358` samples at `5 s` intervals) with b
 | **Dropped frames (`08:48` post-run)** | **7** (`0.0/s`) | 33,060 (`22.4/s`) |
 | **Task Manager page faults** | **231,332** | 557,091,446 |
 
-_Caveats: Both apps shared the same GPU and NVENC hardware simultaneously, so GPU engine sums (`16.67%` vs. `15.94%` median) reflect concurrent runs rather than isolated solo tests. Note also that Game Capture's displayed video bitrate (`5,513 kbps`) is a color-stream readout only—it allocates transparency bitrate separately without displaying it in that counter, not a bitrate collapse. See the full [30-Minute Benchmark Report & Methodology](https://github.com/Pilot-Chaos/Spout-Put/blob/main/docs/benchmarks/30min-spout-put-vs-game-capture-2026-11-30.md)._
+_Caveats: Both apps shared the same GPU and NVENC hardware simultaneously, so GPU engine sums (`16.67%` vs. `15.94%` median) reflect concurrent runs rather than isolated solo tests. Both also used single-stream packed alpha at `~18.73 KB/frame` (`9,000 kbps @ 60 fps` CBR); Game Capture's lower wire bitrate (`5,513 kbps` at `37.2 fps`) scales proportionally with frames dropped before transmission rather than lower per-frame quality. See the full [30-Minute Benchmark Report & Methodology](https://github.com/Pilot-Chaos/Spout-Put/blob/main/docs/benchmarks/30min-spout-put-vs-game-capture-2026-11-30.md)._
 
 ---
 
