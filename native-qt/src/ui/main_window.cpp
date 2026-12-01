@@ -3488,7 +3488,7 @@ void MainWindow::onGoLiveClicked() {
 
         const bool requiresFfmpeg =
             muxedOutput || codecUsesExternalFfmpeg(config.codec) || config.forceFfmpegNvenc || config.enableAlpha ||
-            (config.explicitEncoderSelection && (config.preferredHardware == versus::video::HardwareEncoder::QuickSync || config.preferredHardware == versus::video::HardwareEncoder::AMF));
+            (config.explicitEncoderSelection && config.preferredHardware == versus::video::HardwareEncoder::QuickSync);
 
         const QString streamTargetRaw = externalOutput ? QString() : streamIdInput_->text().trimmed();
         const ParsedStreamTarget parsedTarget = parseStreamTargetInput(streamTargetRaw);

@@ -18,6 +18,14 @@ std::vector<HardwareEncoder> autoEncoderCandidateOrder(const AdapterVendors &v) 
     return order;
 }
 
+std::vector<HardwareEncoder> autoH264HardwareChildOrder(const AdapterVendors &v) {
+    std::vector<HardwareEncoder> order;
+    if (v.nvidia) order.push_back(HardwareEncoder::NVENC);
+    if (v.intel) order.push_back(HardwareEncoder::QuickSync);
+    if (v.amd) order.push_back(HardwareEncoder::AMF);
+    return order;
+}
+
 bool requiresExternalFfmpeg(const EncoderConfig &config) {
     if (config.forceFfmpegNvenc) {
         return true;

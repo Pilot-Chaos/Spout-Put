@@ -4663,7 +4663,14 @@ bool VersusApp::applyRuntimeVideoControl(int bitrateKbps,
         (activeEncoder == "FFmpeg h264_qsv" || activeEncoder == "FFmpeg h264_nvenc");
     if (prepareReplacement) {
         const auto revision = videoEncoder_.configurationRevision();
-        const auto nextPrimaryConfig = primaryEncoderConfigForActiveSource(nextConfig);
+        auto nextPrimaryConfig = primaryEncoderConfigForActiveSource(nextConfig);
+        if (!nextPrimaryConfig.explicitEncoderSelection) {
+            if (activeEncoder == "FFmpeg h264_qsv") {
+                nextPrimaryConfig.preferredHardware = video::HardwareEncoder::QuickSync;
+            } else if (activeEncoder == "FFmpeg h264_nvenc") {
+                nextPrimaryConfig.preferredHardware = video::HardwareEncoder::NVENC;
+            }
+        }
         replacement = std::make_unique<video::VideoEncoder>();
         // The replacement takes the packed surface too: the hand-off is a property
         // of the packer this process owns, and the pipeline being replaced on an

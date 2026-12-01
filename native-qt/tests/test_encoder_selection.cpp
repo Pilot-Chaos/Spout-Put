@@ -15,6 +15,7 @@ class TestEncoderSelection : public QObject {
   private slots:
     void testAutoOrderPrefersTheOnlyVendor();
     void testAutoOrderMixedAndUnknownVendors();
+    void testAutoH264HardwareChildOrderMatchesDetectedVendors();
     void testExplicitAmfStaysNativeWhenInProcessMfEnabled();
     void testExplicitQsvStillForcesTheChild();
     void testAutoH265AndAv1StayNative();
@@ -79,6 +80,27 @@ void TestEncoderSelection::testAutoOrderMixedAndUnknownVendors() {
     QVERIFY(autoEncoderCandidateOrder({}) ==
             (std::vector<HardwareEncoder>{HardwareEncoder::NVENC, HardwareEncoder::QuickSync,
                                           HardwareEncoder::AMF, HardwareEncoder::None}));
+}
+
+void TestEncoderSelection::testAutoH264HardwareChildOrderMatchesDetectedVendors() {
+    QVERIFY(autoH264HardwareChildOrder({.nvidia = true}) ==
+            (std::vector<HardwareEncoder>{HardwareEncoder::NVENC}));
+    QVERIFY(autoH264HardwareChildOrder({.intel = true}) ==
+            (std::vector<HardwareEncoder>{HardwareEncoder::QuickSync}));
+    QVERIFY(autoH264HardwareChildOrder({.amd = true}) ==
+            (std::vector<HardwareEncoder>{HardwareEncoder::AMF}));
+
+    QVERIFY(autoH264HardwareChildOrder({.nvidia = true, .intel = true}) ==
+            (std::vector<HardwareEncoder>{HardwareEncoder::NVENC, HardwareEncoder::QuickSync}));
+    QVERIFY(autoH264HardwareChildOrder({.amd = true, .nvidia = true}) ==
+            (std::vector<HardwareEncoder>{HardwareEncoder::NVENC, HardwareEncoder::AMF}));
+    QVERIFY(autoH264HardwareChildOrder({.amd = true, .intel = true}) ==
+            (std::vector<HardwareEncoder>{HardwareEncoder::QuickSync, HardwareEncoder::AMF}));
+    QVERIFY(autoH264HardwareChildOrder({.amd = true, .nvidia = true, .intel = true}) ==
+            (std::vector<HardwareEncoder>{HardwareEncoder::NVENC, HardwareEncoder::QuickSync,
+                                          HardwareEncoder::AMF}));
+
+    QVERIFY(autoH264HardwareChildOrder({}).empty());
 }
 
 void TestEncoderSelection::testExplicitAmfStaysNativeWhenInProcessMfEnabled() {

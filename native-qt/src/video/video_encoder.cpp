@@ -2127,28 +2127,44 @@ class VideoEncoder::Impl {
             }
             spdlog::warn("[VideoEncoder] No in-process {} MFT; using the FFmpeg child",
                          videoCodecName(config_.codec));
+            resetCurrentTransform();
+            shutdownCurrentActivation();
             if (config_.codec == VideoCodec::H264) {
                 const HardwareEncoder previousHardware = config_.preferredHardware;
                 config_.preferredHardware = HardwareEncoder::None;
                 if (initializeExternalFfmpegNvenc() && applyExternalChildSuccess()) {
                     // Retain Software in the backend config through fresh-process
                     // reset, bitrate changes, and restarts. Public request stays Auto.
+                    shutdownMf();
+                    releaseCom();
                     return true;
                 }
                 shutdownExternalFfmpegNvenc();
                 config_.preferredHardware = previousHardware;
                 return false;
             }
-            if (initializeExternalFfmpegNvenc()) {
-                return applyExternalChildSuccess();
+            if (initializeExternalFfmpegNvenc() && applyExternalChildSuccess()) {
+                shutdownMf();
+                releaseCom();
+                return true;
             }
             return false;
+        };
+
+        bool autoHardwareChildAttempted = false;
+        const auto tryAutoHardwareChild = [&]() {
+            if (autoHardwareChildAttempted) return false;
+            autoHardwareChildAttempted = true;
+            return initializeAutoHardwareChildFallback(prepareHandover);
         };
 
         // Test-only: exercise the fallback chain on a host where the MFT exists.
         if (!requireExternalFfmpeg &&
             g_testOnlyForceInProcessMfFailure.load(std::memory_order_relaxed)) {
             spdlog::warn("[VideoEncoder] Test-only: in-process MF failure forced; exercising the fallback");
+            if (tryAutoHardwareChild()) {
+                return true;
+            }
             if (fallbackToExternalChild()) {
                 return true;
             }
@@ -2158,14 +2174,8 @@ class VideoEncoder::Impl {
         }
 
         const auto candidates = orderedEncoderCandidates();
-        bool autoAmfAttempted = false;
-        const auto tryAutoAmf = [&]() {
-            if (autoAmfAttempted) return false;
-            autoAmfAttempted = true;
-            return initializeAutoAmfFallback(prepareHandover);
-        };
         if (candidates.empty()) {
-            if (tryAutoAmf()) return true;
+            if (tryAutoHardwareChild()) return true;
             if (fallbackToExternalChild()) return true;
             if (config_.explicitEncoderSelection && config_.preferredHardware == HardwareEncoder::AMF) {
                 spdlog::error("[VideoEncoder] AMD AMF requested but no in-process AMD MFT was found for {}; "
@@ -2181,9 +2191,11 @@ class VideoEncoder::Impl {
 
         HRESULT lastHr = E_FAIL;
         for (const auto &candidate : candidates) {
-            // AMD drivers can provide AMF without registering a hardware MFT.
-            // Preserve working MFTs, but try AMF before spending CPU in software.
-            if (!candidate.hardware && tryAutoAmf()) return true;
+            // Hardware drivers can provide NVENC/QSV/AMF without registering a
+            // hardware MFT (or hardware MFTs can fail activation/warm-up).
+            // Preserve working hardware MFTs, but try FFmpeg hardware child
+            // fallbacks before spending CPU in software.
+            if (!candidate.hardware && tryAutoHardwareChild()) return true;
             resetCurrentTransform();
             shutdownCurrentActivation();
             spdlog::info("[VideoEncoder] Trying {} encoder: {}",
@@ -2300,7 +2312,7 @@ class VideoEncoder::Impl {
             lastHr = E_FAIL;
         }
 
-        if (tryAutoAmf()) return true;
+        if (tryAutoHardwareChild()) return true;
         if (fallbackToExternalChild()) return true;
         if (config_.explicitEncoderSelection && config_.preferredHardware == HardwareEncoder::AMF) {
             spdlog::error("[VideoEncoder] AMD AMF requested but no in-process AMD MFT succeeded for {} "
@@ -2321,40 +2333,63 @@ class VideoEncoder::Impl {
         return false;
     }
 
-    bool initializeAutoAmfFallback(bool prepareHandover) {
-        // H.265/AV1 Auto AMF fallback is owned by VideoEncoder::initialize's candidate loop.
+    bool initializeAutoHardwareChildFallback(bool prepareHandover) {
+        // H.265/AV1 Auto FFmpeg child fallback is owned by VideoEncoder::initialize's candidate loop.
+        // Keep HardwareEncoder::None excluded: explicit/internal software fallbacks must never probe hardware.
         if (prepareHandover || config_.explicitEncoderSelection ||
             config_.preferredHardware == HardwareEncoder::None ||
             config_.codec != VideoCodec::H264) return false;
 
-        // Avoid probing missing vendor runtimes on non-AMD computers. Enumerate
-        // every physical adapter: AMD need not own the primary display.
-        if (!detectAdapterVendors().amd) return false;
+        // Enumerate every physical adapter so vendor children are only probed on
+        // GPUs present in the system (priority: NVENC -> QuickSync -> AMF).
+        const auto vendorOrder = detail::autoH264HardwareChildOrder(detectAdapterVendors());
+        if (vendorOrder.empty()) return false;
 
         resetCurrentTransform();
         shutdownCurrentActivation();
-        const auto previousHardware = config_.preferredHardware;
-        config_.preferredHardware = HardwareEncoder::AMF;
-        spdlog::info("[VideoEncoder] Auto: no usable hardware MFT; trying AMD AMF before software");
-        if (initializeExternalFfmpegNvenc()) {
-            initialized_ = true;
-            usingHardware_ = externalUsingHardware_;
-            setActiveEncoderName(externalEncoderName_);
-            activeCodec_.store(config_.codec, std::memory_order_relaxed);
-            // Retain AMD in the backend configuration through the fresh-process
-            // reset, bitrate changes and restarts. The public request stays Auto.
-            if (runWarmupProbeAndPrepareLivePipeline()) {
-                frameCount_ = 0;
-                spdlog::info("[VideoEncoder] Auto selected hardware encoder: {}", activeEncoderName());
-                return true;
+        const HardwareEncoder previousHardware = config_.preferredHardware;
+        const auto autoVendorLabel = [](HardwareEncoder hw) {
+            switch (hw) {
+                case HardwareEncoder::NVENC:
+                    return "NVENC";
+                case HardwareEncoder::QuickSync:
+                    return "QuickSync";
+                case HardwareEncoder::AMF:
+                    return "AMF";
+                default:
+                    return "None";
             }
+        };
+
+        for (const HardwareEncoder vendor : vendorOrder) {
+            config_.preferredHardware = vendor;
+            spdlog::info("[VideoEncoder] Auto: no usable H.264 hardware MFT; trying FFmpeg {} before software",
+                         autoVendorLabel(vendor));
+            if (initializeExternalFfmpegNvenc()) {
+                initialized_ = true;
+                usingHardware_ = externalUsingHardware_;
+                setActiveEncoderName(externalEncoderName_);
+                activeCodec_.store(config_.codec, std::memory_order_relaxed);
+                // Retain the selected hardware vendor in the backend configuration
+                // through fresh-process reset, bitrate changes, and restarts.
+                // The public request stays Auto.
+                if (runWarmupProbeAndPrepareLivePipeline()) {
+                    frameCount_ = 0;
+                    shutdownMf();
+                    releaseCom();
+                    spdlog::info("[VideoEncoder] Auto selected hardware encoder: {}", activeEncoderName());
+                    return true;
+                }
+            }
+            shutdownExternalFfmpegNvenc();
+            initialized_ = false;
+            usingHardware_ = false;
+            setActiveEncoderName("");
+            activeCodec_.store(VideoCodec::H264, std::memory_order_relaxed);
         }
-        shutdownExternalFfmpegNvenc();
-        initialized_ = false;
-        usingHardware_ = false;
-        setActiveEncoderName("");
+
         config_.preferredHardware = previousHardware;
-        spdlog::warn("[VideoEncoder] AMD AMF unavailable or unhealthy; Auto will continue with software");
+        spdlog::warn("[VideoEncoder] Auto: FFmpeg hardware child fallbacks unavailable or unhealthy; continuing with software");
         return false;
     }
 
@@ -3398,7 +3433,9 @@ class VideoEncoder::Impl {
         // Advanced options may override this for a receiver known to accept High.
         if (config_.codec == VideoCodec::H264) {
             args.insert(args.end(), {"-profile:v",
-                encoderName == "h264_amf" ? "constrained_baseline" : "baseline"});
+                (encoderName == "h264_amf" || encoderName == "libopenh264")
+                    ? "constrained_baseline"
+                    : "baseline"});
         }
         if (qsvHardwareUpload) {
             // Pool raw decoder input before hardware upload. Direct raw-frame
@@ -3571,7 +3608,7 @@ class VideoEncoder::Impl {
             }
         } else {
             args.push_back("-pix_fmt");
-            args.push_back(qsvHardwareUpload ? "qsv" : "nv12");
+            args.push_back(qsvHardwareUpload ? "qsv" : (externalUsingHardware_ ? "nv12" : "yuv420p"));
         }
 
         if (externalInputIsNv12_) {
@@ -5733,6 +5770,11 @@ class VideoEncoder::Impl {
 
     void resetCurrentTransform() {
         mfPendingSourceTimestamps_.clear();
+        // Reset per-candidate zero-copy state so a candidate that refuses D3D11
+        // or the DXGI device manager cannot poison subsequent MFT candidates.
+        packedHandoffAwaitingConfirmation_ = false;
+        packedTextureRefused_ = false;
+        d3d11Aware_ = false;
         if (codecApi_) {
             codecApi_->Release();
             codecApi_ = nullptr;
@@ -6800,9 +6842,11 @@ bool VideoEncoder::initialize(const EncoderConfig &config, const CapturedFrame *
     // degradation, so the wording must not claim the in-process route was lost.
     // The generic message above covers the software case less specifically, so
     // this is written after it.
-    if (initialized_ && config_.preferInProcessMf &&
+    if (initialized_ &&
         !requestedConfig.explicitEncoderSelection && !requestedConfig.forceFfmpegNvenc &&
-        (config_.codec == VideoCodec::AV1 || config_.codec == VideoCodec::H265) &&
+        (config_.codec == VideoCodec::H264 ||
+         (config_.preferInProcessMf &&
+          (config_.codec == VideoCodec::AV1 || config_.codec == VideoCodec::H265))) &&
         impl_->activeEncoderName().rfind("FFmpeg", 0) == 0) {
         fallbackReason_ =
             std::string("In-process ") + videoCodecName(config_.codec) +
