@@ -39,6 +39,7 @@ class MainWindow : public QMainWindow {
     struct RuntimeOptions {
         bool persistedSettingsEnabled = true;
         bool systemIntegrationsEnabled = true;
+        QString diagnosticsLogFolderOverride;
     };
 
     struct ParsedStreamTarget {
@@ -98,6 +99,10 @@ class MainWindow : public QMainWindow {
     void loadPersistedSettings();
     bool resetPersistedSettingsToDefaults();
     void showFirewallWarningIfNeeded();
+    QString diagnosticsLogFolderPath() const;
+    QString startDiagnosticsJsonSessionPath();
+    bool writeDiagnosticsJsonSnapshot(const char *reason, bool startNewSession = false);
+    void onRecordDiagnosticsJsonToggled(bool checked);
     void maybeQuitAfterPendingOperations();
     void savePersistedSettings();
     void connectPersistedSettingSignals();
@@ -300,9 +305,11 @@ class MainWindow : public QMainWindow {
     QAction *openShareLinkTrayAction_ = nullptr;
     QAction *resetDefaultsAction_ = nullptr;
     QAction *minimizeToTrayOnCloseAction_ = nullptr;
+    QAction *recordDiagnosticsJsonAction_ = nullptr;
 
     // Stats timer
     QTimer *statsTimer_ = nullptr;
+    QTimer *diagnosticsTimer_ = nullptr;
     QTimer *previewTimer_ = nullptr;
     QTimer *stopWatchdogTimer_ = nullptr;
     QTimer *ffmpegProbeTimer_ = nullptr;
@@ -321,6 +328,9 @@ class MainWindow : public QMainWindow {
     bool forceQuitEnabled_ = false;
     bool forceQuitRequested_ = false;
     bool minimizeToTrayOnClose_ = true;
+    bool recordDiagnosticsJson_ = false;
+    QString activeDiagnosticsJsonPath_;
+    quint64 diagnosticsSessionSeq_ = 0;
     bool loadingPersistedSettings_ = false;
     bool roomModeLqPreference_ = true;
     // The operator's stored send-pacing intent, kept apart from the checkbox's

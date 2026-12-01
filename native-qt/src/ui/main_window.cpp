@@ -13,6 +13,7 @@
 #include <QColorDialog>
 #include <QCoreApplication>
 #include <QCryptographicHash>
+#include <QDateTime>
 #include <QDesktopServices>
 #include <QDir>
 #include <QCursor>
@@ -757,6 +758,15 @@ MainWindow::MainWindow(
     statsTimer_->setInterval(1000);
     connect(statsTimer_, &QTimer::timeout, this, &MainWindow::onStatsTimer);
 
+    // Periodic diagnostics JSON snapshot timer (matches headless 5 s cadence while live)
+    diagnosticsTimer_ = new QTimer(this);
+    diagnosticsTimer_->setInterval(5000);
+    connect(diagnosticsTimer_, &QTimer::timeout, this, [this]() {
+        if (recordDiagnosticsJson_ && isLive_ && !stopInProgress_) {
+            writeDiagnosticsJsonSnapshot("gui-periodic");
+        }
+    });
+
     // Preview timer for selected window thumbnail
     previewTimer_ = new QTimer(this);
     previewTimer_->setInterval(1500);
@@ -818,10 +828,18 @@ MainWindow::MainWindow(
                 reconnectNoticeActive_ = false;
 
                 if (core_ && isLive_) {
+                    if (diagnosticsTimer_) {
+                        diagnosticsTimer_->stop();
+                    }
+                    if (recordDiagnosticsJson_) {
+                        writeDiagnosticsJsonSnapshot("runtime-fatal");
+                    }
                     // Route through the asynchronous stop path: calling stopLive()/
                     // stopCapture() here joins worker threads on the GUI thread, and
                     // runs concurrently with a user-initiated stop otherwise.
                     requestStop();
+                } else if (recordDiagnosticsJson_) {
+                    writeDiagnosticsJsonSnapshot("runtime-fatal");
                 }
                 isLive_ = false;
                 refreshMuteButtons();
@@ -919,7 +937,91 @@ void MainWindow::showFirewallWarningIfNeeded() {
 #endif
 }
 
+QString MainWindow::diagnosticsLogFolderPath() const {
+    if (!runtimeOptions_.diagnosticsLogFolderOverride.isEmpty()) {
+        QDir().mkpath(runtimeOptions_.diagnosticsLogFolderOverride);
+        return QDir(runtimeOptions_.diagnosticsLogFolderOverride).absolutePath();
+    }
+    return defaultLogFolderPath();
+}
+
+QString MainWindow::startDiagnosticsJsonSessionPath() {
+    const QString folder = diagnosticsLogFolderPath();
+    const QString stamp =
+        QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd-HHmmss-zzz"));
+    const QDir dir(folder);
+    QString candidate = dir.filePath(QStringLiteral("spout-put-diagnostics-%1.json").arg(stamp));
+    while (QFileInfo::exists(candidate)) {
+        candidate = dir.filePath(QStringLiteral("spout-put-diagnostics-%1-%2.json")
+                                     .arg(stamp)
+                                     .arg(++diagnosticsSessionSeq_));
+    }
+    activeDiagnosticsJsonPath_ = candidate;
+    return activeDiagnosticsJsonPath_;
+}
+
+bool MainWindow::writeDiagnosticsJsonSnapshot(const char *reason, bool startNewSession) {
+    if (!core_ || !recordDiagnosticsJson_) {
+        return false;
+    }
+    if (startNewSession || activeDiagnosticsJsonPath_.isEmpty()) {
+        startDiagnosticsJsonSessionPath();
+    }
+    const std::string path = activeDiagnosticsJsonPath_.toStdString();
+    const bool ok = core_->writeDiagnosticsJson(path);
+    if (ok) {
+        spdlog::info("[Diagnostics] Recorded diagnostics JSON reason={} path={}",
+                     reason ? reason : "unspecified",
+                     path);
+    } else {
+        spdlog::warn("[Diagnostics] Failed to record diagnostics JSON reason={} path={}",
+                     reason ? reason : "unspecified",
+                     path);
+    }
+    return ok;
+}
+
+void MainWindow::onRecordDiagnosticsJsonToggled(bool checked) {
+    recordDiagnosticsJson_ = checked;
+    if (loadingPersistedSettings_) {
+        if (!checked) {
+            if (diagnosticsTimer_) {
+                diagnosticsTimer_->stop();
+            }
+            activeDiagnosticsJsonPath_.clear();
+        }
+        return;
+    }
+    if (checked) {
+        writeDiagnosticsJsonSnapshot("menu-enabled", /*startNewSession=*/true);
+        if (isLive_ && !stopInProgress_ && diagnosticsTimer_) {
+            diagnosticsTimer_->start();
+        }
+    } else {
+        if (diagnosticsTimer_) {
+            diagnosticsTimer_->stop();
+        }
+        if (isLive_ && !activeDiagnosticsJsonPath_.isEmpty() && core_) {
+            const std::string path = activeDiagnosticsJsonPath_.toStdString();
+            if (core_->writeDiagnosticsJson(path)) {
+                spdlog::info("[Diagnostics] Recorded diagnostics JSON reason=menu-disabled path={}",
+                             path);
+            } else {
+                spdlog::warn("[Diagnostics] Failed to record diagnostics JSON reason=menu-disabled path={}",
+                             path);
+            }
+        }
+        activeDiagnosticsJsonPath_.clear();
+    }
+}
+
 MainWindow::~MainWindow() {
+    if (diagnosticsTimer_) {
+        diagnosticsTimer_->stop();
+    }
+    if (!forceQuitRequested_ && recordDiagnosticsJson_ && !activeDiagnosticsJsonPath_.isEmpty() && core_) {
+        writeDiagnosticsJsonSnapshot("gui-exit");
+    }
     if (qApp) {
         qApp->removeEventFilter(this);
     }
@@ -1179,6 +1281,10 @@ void MainWindow::loadPersistedSettings() {
     if (minimizeToTrayOnCloseAction_) {
         minimizeToTrayOnCloseAction_->setChecked(minimizeToTrayOnClose_);
     }
+    recordDiagnosticsJson_ = settings.value("diagnostics/recordJsonToLogFolder", false).toBool();
+    if (recordDiagnosticsJsonAction_) {
+        recordDiagnosticsJsonAction_->setChecked(recordDiagnosticsJson_);
+    }
 
     onBitratePresetChanged(bitrateSelect_ ? bitrateSelect_->currentIndex() : 0);
     outputProfiles_.clear();
@@ -1229,6 +1335,7 @@ void MainWindow::savePersistedSettings() {
     settings.setValue("stream/maxViewers", viewerLimitSpin_ ? viewerLimitSpin_->value() : 10);
     settings.setValue("stream/roomModeLqEnabled", roomModeLqPreference_);
     settings.setValue("ui/minimizeToTrayOnClose", minimizeToTrayOnClose_);
+    settings.setValue("diagnostics/recordJsonToLogFolder", recordDiagnosticsJson_);
     const auto resolution = canonicalResolution(resolutionSelect_ ? resolutionSelect_->currentText() : QString("1280x720"));
     // Do not replace the last valid setting while a custom value is incomplete.
     if (!resolution.isEmpty()) settings.setValue("video/resolution", resolution);
@@ -1517,6 +1624,9 @@ void MainWindow::connectPersistedSettingSignals() {
     if (minimizeToTrayOnCloseAction_) {
         connect(minimizeToTrayOnCloseAction_, &QAction::toggled, this, saveNow);
     }
+    if (recordDiagnosticsJsonAction_) {
+        connect(recordDiagnosticsJsonAction_, &QAction::toggled, this, saveNow);
+    }
 }
 
 void MainWindow::setupMenuBar() {
@@ -1589,9 +1699,17 @@ void MainWindow::setupMenuBar() {
                 .arg(APP_BRAND, APP_VERSION_TEXT));
     });
     helpMenu->addSeparator();
+    recordDiagnosticsJsonAction_ = helpMenu->addAction("Record Diagnostics JSON to Log Folder");
+    recordDiagnosticsJsonAction_->setObjectName("recordDiagnosticsJsonAction");
+    recordDiagnosticsJsonAction_->setCheckable(true);
+    recordDiagnosticsJsonAction_->setChecked(recordDiagnosticsJson_);
+    recordDiagnosticsJsonAction_->setStatusTip(
+        "Periodically save diagnostics JSON snapshots into the log folder while live and on stop/exit");
+    connect(recordDiagnosticsJsonAction_, &QAction::toggled, this,
+            &MainWindow::onRecordDiagnosticsJsonToggled);
     auto *openLogsAction = helpMenu->addAction("Open Log Folder");
-    connect(openLogsAction, &QAction::triggered, this, []() {
-        QDesktopServices::openUrl(QUrl::fromLocalFile(defaultLogFolderPath()));
+    connect(openLogsAction, &QAction::triggered, this, [this]() {
+        QDesktopServices::openUrl(QUrl::fromLocalFile(diagnosticsLogFolderPath()));
     });
     helpMenu->addSeparator();
     auto *openVdoAction = helpMenu->addAction("Open VDO.Ninja");
@@ -3349,6 +3467,12 @@ void MainWindow::onGoLiveClicked() {
         if (stopWatchdogTimer_) {
             stopWatchdogTimer_->start();
         }
+        if (diagnosticsTimer_) {
+            diagnosticsTimer_->stop();
+        }
+        if (recordDiagnosticsJson_) {
+            writeDiagnosticsJsonSnapshot("stream-stopping");
+        }
 
         QPointer<MainWindow> self(this);
         auto *core = core_;
@@ -3376,6 +3500,10 @@ void MainWindow::onGoLiveClicked() {
                 if (self->statsTimer_) {
                     self->statsTimer_->stop();
                 }
+                if (self->diagnosticsTimer_) {
+                    self->diagnosticsTimer_->stop();
+                }
+                self->activeDiagnosticsJsonPath_.clear();
                 if (self->previewTimer_) {
                     self->previewTimer_->start();
                 }
@@ -3635,6 +3763,13 @@ void MainWindow::onGoLiveClicked() {
                 self->forceQuitEnabled_ = false;
                 if (!started) {
                     self->isLive_ = false;
+                    if (self->diagnosticsTimer_) {
+                        self->diagnosticsTimer_->stop();
+                    }
+                    if (self->recordDiagnosticsJson_) {
+                        self->writeDiagnosticsJsonSnapshot("stream-start-failed", /*startNewSession=*/true);
+                    }
+                    self->activeDiagnosticsJsonPath_.clear();
                     self->updateStatus(failureStatus.isEmpty() ? "Failed to start stream" : failureStatus, "error");
                     self->setConfigControlsEnabled(true);
                     if (self->previewTimer_) {
@@ -3653,6 +3788,12 @@ void MainWindow::onGoLiveClicked() {
                 self->reconnectNoticeActive_ = false;
                 if (self->statsTimer_) {
                     self->statsTimer_->start();
+                }
+                if (self->recordDiagnosticsJson_) {
+                    self->writeDiagnosticsJsonSnapshot("stream-started", /*startNewSession=*/true);
+                    if (self->diagnosticsTimer_) {
+                        self->diagnosticsTimer_->start();
+                    }
                 }
                 if (self->previewTimer_) {
                     self->previewTimer_->stop();

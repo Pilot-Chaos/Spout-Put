@@ -16,6 +16,9 @@
 #include <QClipboard>
 #include <QGuiApplication>
 #include <QDir>
+#include <QFile>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QProgressBar>
 #include <QScrollArea>
 #include <QScrollBar>
@@ -145,6 +148,14 @@ class MainWindowTestAccess {
 
     static int activeConnectionSlot(const MainWindow &window) {
         return window.activeConnectionSlot_;
+    }
+
+    static QString activeDiagnosticsJsonPath(const MainWindow &window) {
+        return window.activeDiagnosticsJsonPath_;
+    }
+
+    static bool diagnosticsTimerActive(const MainWindow &window) {
+        return window.diagnosticsTimer_ && window.diagnosticsTimer_->isActive();
     }
 
     static void removeEmptyTrailingSlots(MainWindow &window) {
@@ -447,6 +458,7 @@ private slots:
     void testGoingLiveLabelShowsPair();
     void testQualityEncoderFallsBackToAuto();
     void testLiveDisablesQualityChips();
+    void testHelpMenuRecordDiagnosticsJsonWritesToLogFolderAndPersists();
 
 private:
     QTemporaryDir settingsDir_;
@@ -4057,6 +4069,77 @@ void TestMainWindow::testMuteButtonsAreLiveOnly() {
 
     versus::ui::MainWindowTestAccess::setLive(*window_, false);
     QVERIFY(primary->isHidden());
+}
+
+void TestMainWindow::testHelpMenuRecordDiagnosticsJsonWritesToLogFolderAndPersists() {
+    QTemporaryDir logDir;
+    QVERIFY(logDir.isValid());
+
+    versus::app::VersusApp core;
+    versus::ui::MainWindow::RuntimeOptions opts;
+    opts.persistedSettingsEnabled = true;
+    opts.systemIntegrationsEnabled = false;
+    opts.diagnosticsLogFolderOverride = logDir.path();
+
+    auto listJsonFiles = [&]() {
+        return QDir(logDir.path())
+            .entryList(QStringList{QStringLiteral("spout-put-diagnostics-*.json")},
+                       QDir::Files, QDir::Name);
+    };
+
+    {
+        versus::ui::MainWindow win(&core, opts);
+        auto *action = win.findChild<QAction *>(QStringLiteral("recordDiagnosticsJsonAction"));
+        QVERIFY(action != nullptr);
+        QVERIFY(action->isCheckable());
+        QVERIFY(!action->isChecked());
+        QCOMPARE(listJsonFiles().size(), 0);
+
+        // Toggling ON writes an initial diagnostics JSON into the log folder.
+        action->setChecked(true);
+        QCoreApplication::processEvents();
+
+        const QStringList afterEnable = listJsonFiles();
+        QCOMPARE(afterEnable.size(), 1);
+        const QString firstPath = QDir(logDir.path()).filePath(afterEnable.first());
+        QCOMPARE(versus::ui::MainWindowTestAccess::activeDiagnosticsJsonPath(win), firstPath);
+
+        QFile jsonFile(firstPath);
+        QVERIFY(jsonFile.open(QIODevice::ReadOnly));
+        const QJsonDocument doc = QJsonDocument::fromJson(jsonFile.readAll());
+        QVERIFY(doc.isObject());
+        QCOMPARE(doc.object().value(QStringLiteral("schema")).toString(),
+                 QStringLiteral("game-capture-diagnostics-v1"));
+
+        // While live + checked, toggling OFF writes a closing snapshot, stops the timer,
+        // and clears activeDiagnosticsJsonPath_; toggling ON again starts a new file + timer.
+        versus::ui::MainWindowTestAccess::setLive(win, true);
+        action->setChecked(false);
+        QCoreApplication::processEvents();
+        QVERIFY(!versus::ui::MainWindowTestAccess::diagnosticsTimerActive(win));
+        QVERIFY(versus::ui::MainWindowTestAccess::activeDiagnosticsJsonPath(win).isEmpty());
+
+        QTest::qWait(5);
+        action->setChecked(true);
+        QCoreApplication::processEvents();
+        QVERIFY(versus::ui::MainWindowTestAccess::diagnosticsTimerActive(win));
+        const QStringList afterReenable = listJsonFiles();
+        QCOMPARE(afterReenable.size(), 2);
+        QVERIFY(afterReenable.at(0) != afterReenable.at(1));
+        versus::ui::MainWindowTestAccess::setLive(win, false);
+    }
+
+    // Reopening restores checked=true from QSettings without writing a spurious startup file.
+    const int filesBeforeRestart = listJsonFiles().size();
+    {
+        versus::ui::MainWindow win(&core, opts);
+        auto *action = win.findChild<QAction *>(QStringLiteral("recordDiagnosticsJsonAction"));
+        QVERIFY(action != nullptr);
+        QVERIFY(action->isChecked());
+        QCOMPARE(listJsonFiles().size(), filesBeforeRestart);
+        QVERIFY(versus::ui::MainWindowTestAccess::resetPersistedSettingsToDefaults(win));
+        QVERIFY(!action->isChecked());
+    }
 }
 
 QTEST_MAIN(TestMainWindow)
