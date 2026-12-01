@@ -1281,9 +1281,9 @@ void MainWindow::loadPersistedSettings() {
     if (minimizeToTrayOnCloseAction_) {
         minimizeToTrayOnCloseAction_->setChecked(minimizeToTrayOnClose_);
     }
-    recordDiagnosticsJson_ = settings.value("diagnostics/recordJsonToLogFolder", false).toBool();
+    recordDiagnosticsJson_ = false;
     if (recordDiagnosticsJsonAction_) {
-        recordDiagnosticsJsonAction_->setChecked(recordDiagnosticsJson_);
+        recordDiagnosticsJsonAction_->setChecked(false);
     }
 
     onBitratePresetChanged(bitrateSelect_ ? bitrateSelect_->currentIndex() : 0);
@@ -1335,7 +1335,6 @@ void MainWindow::savePersistedSettings() {
     settings.setValue("stream/maxViewers", viewerLimitSpin_ ? viewerLimitSpin_->value() : 10);
     settings.setValue("stream/roomModeLqEnabled", roomModeLqPreference_);
     settings.setValue("ui/minimizeToTrayOnClose", minimizeToTrayOnClose_);
-    settings.setValue("diagnostics/recordJsonToLogFolder", recordDiagnosticsJson_);
     const auto resolution = canonicalResolution(resolutionSelect_ ? resolutionSelect_->currentText() : QString("1280x720"));
     // Do not replace the last valid setting while a custom value is incomplete.
     if (!resolution.isEmpty()) settings.setValue("video/resolution", resolution);
@@ -1624,9 +1623,6 @@ void MainWindow::connectPersistedSettingSignals() {
     if (minimizeToTrayOnCloseAction_) {
         connect(minimizeToTrayOnCloseAction_, &QAction::toggled, this, saveNow);
     }
-    if (recordDiagnosticsJsonAction_) {
-        connect(recordDiagnosticsJsonAction_, &QAction::toggled, this, saveNow);
-    }
 }
 
 void MainWindow::setupMenuBar() {
@@ -1704,7 +1700,7 @@ void MainWindow::setupMenuBar() {
     recordDiagnosticsJsonAction_->setCheckable(true);
     recordDiagnosticsJsonAction_->setChecked(recordDiagnosticsJson_);
     recordDiagnosticsJsonAction_->setStatusTip(
-        "Periodically save diagnostics JSON snapshots into the log folder while live and on stop/exit");
+        "Periodically save diagnostics JSON snapshots into the log folder while live and on stop/exit (this session only)");
     connect(recordDiagnosticsJsonAction_, &QAction::toggled, this,
             &MainWindow::onRecordDiagnosticsJsonToggled);
     auto *openLogsAction = helpMenu->addAction("Open Log Folder");

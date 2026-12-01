@@ -458,7 +458,7 @@ private slots:
     void testGoingLiveLabelShowsPair();
     void testQualityEncoderFallsBackToAuto();
     void testLiveDisablesQualityChips();
-    void testHelpMenuRecordDiagnosticsJsonWritesToLogFolderAndPersists();
+    void testHelpMenuRecordDiagnosticsJsonWritesToLogFolderSessionOnly();
 
 private:
     QTemporaryDir settingsDir_;
@@ -4071,7 +4071,7 @@ void TestMainWindow::testMuteButtonsAreLiveOnly() {
     QVERIFY(primary->isHidden());
 }
 
-void TestMainWindow::testHelpMenuRecordDiagnosticsJsonWritesToLogFolderAndPersists() {
+void TestMainWindow::testHelpMenuRecordDiagnosticsJsonWritesToLogFolderSessionOnly() {
     QTemporaryDir logDir;
     QVERIFY(logDir.isValid());
 
@@ -4129,16 +4129,16 @@ void TestMainWindow::testHelpMenuRecordDiagnosticsJsonWritesToLogFolderAndPersis
         versus::ui::MainWindowTestAccess::setLive(win, false);
     }
 
-    // Reopening restores checked=true from QSettings without writing a spurious startup file.
+    // Reopening starts with the toggle OFF again (session-only) and does not persist or write on startup.
     const int filesBeforeRestart = listJsonFiles().size();
     {
+        QSettings settings(QSettings::IniFormat, QSettings::UserScope, "Spout Put", "Spout Put");
+        QVERIFY(!settings.contains("diagnostics/recordJsonToLogFolder"));
         versus::ui::MainWindow win(&core, opts);
         auto *action = win.findChild<QAction *>(QStringLiteral("recordDiagnosticsJsonAction"));
         QVERIFY(action != nullptr);
-        QVERIFY(action->isChecked());
-        QCOMPARE(listJsonFiles().size(), filesBeforeRestart);
-        QVERIFY(versus::ui::MainWindowTestAccess::resetPersistedSettingsToDefaults(win));
         QVERIFY(!action->isChecked());
+        QCOMPARE(listJsonFiles().size(), filesBeforeRestart);
     }
 }
 
