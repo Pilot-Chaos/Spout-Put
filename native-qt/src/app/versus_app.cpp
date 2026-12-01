@@ -1180,9 +1180,13 @@ bool VersusApp::startCapture(VideoSourceMode mode, const std::string &sourceId) 
         videoEncoder_.adoptD3D11Device(gpuPacker_.available() ? gpuPacker_.device() : nullptr);
         if (!videoEncoder_.initialize(primaryConfig)) {
             const std::string requestedEncoder = videoEncoder_.requestedEncoderMode();
-            const std::string encoderError =
-                "Requested " + requestedEncoder + " encoder could not start with " +
-                videoCodecName(config.codec) + ". No different encoder category was selected.";
+            const bool explicitAmfFailure =
+                config.explicitEncoderSelection &&
+                config.preferredHardware == video::HardwareEncoder::AMF;
+            const std::string encoderError = explicitAmfFailure
+                ? "AMD AMF was requested but no native AMD encoder was available. Select Auto to allow the FFmpeg AMF fallback."
+                : ("Requested " + requestedEncoder + " encoder could not start with " +
+                   videoCodecName(config.codec) + ". No different encoder category was selected.");
             {
                 std::lock_guard<std::mutex> errorLock(captureErrorMutex_);
                 lastCaptureError_ = encoderError;
@@ -1199,6 +1203,9 @@ bool VersusApp::startCapture(VideoSourceMode mode, const std::string &sourceId) 
                 return false;
             }
             if (config.codec == video::VideoCodec::H264 || config.explicitEncoderSelection) {
+                if (explicitAmfFailure) {
+                    emitRuntimeEvent(encoderError, true);
+                }
                 windowCapture_.stopCapture();
                 spoutCapture_.stopCapture();
                 cameraCapture_.stopCapture();

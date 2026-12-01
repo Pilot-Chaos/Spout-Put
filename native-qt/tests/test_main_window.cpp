@@ -349,6 +349,7 @@ private slots:
     void testSavedCodecIsPreserved();
     void testHevcCodecWarnsAboutObs33();
     void testSavedHevcCodecShowsObs33Warning();
+    void testAv1CodecTooltipMentionsAmdVcnFloor();
     void testShareCopyEnabledBeforeLive();
     void testShareCopyWarnsWhenLinkChanges();
     void testInvalidClipboardShowsNotice();
@@ -3762,6 +3763,37 @@ void TestMainWindow::testSavedHevcCodecShowsObs33Warning()
     QCOMPARE(codec->currentData().toString(), QStringLiteral("h265"));
     QVERIFY2(!note->isHidden(), "A saved HEVC selection must show the OBS 33 warning on load");
     QVERIFY(note->text().contains(QStringLiteral("OBS 33.0")));
+}
+
+void TestMainWindow::testAv1CodecTooltipMentionsAmdVcnFloor()
+{
+    auto *codec = window_->findChild<QComboBox *>(QStringLiteral("codecSelect"));
+    auto *encoder = window_->findChild<QComboBox *>(QStringLiteral("encoderSelect"));
+    auto *ffmpegStatus = window_->findChild<QLabel *>(QStringLiteral("ffmpegStatusLabel"));
+    QVERIFY(codec != nullptr);
+    QVERIFY(encoder != nullptr);
+    QVERIFY(ffmpegStatus != nullptr);
+
+    const int av1Index = codec->findData(QStringLiteral("av1"));
+    QVERIFY(av1Index >= 0);
+    codec->setCurrentIndex(av1Index);
+    QCoreApplication::processEvents();
+    const QString tooltip = codec->toolTip();
+    QVERIFY2(tooltip.contains(QStringLiteral("VCN 4.0")), qPrintable(tooltip));
+    QVERIFY2(tooltip.contains(QStringLiteral("RX 7000")), qPrintable(tooltip));
+    QVERIFY2(tooltip.contains(QStringLiteral("RX 6000")), qPrintable(tooltip));
+
+    // Explicit AMD H.264 uses the native AMD MFT path and does not require FFmpeg upfront.
+    const int h264Index = codec->findData(QStringLiteral("h264"));
+    const int amfIndex = encoder->findData(QStringLiteral("amf"));
+    QVERIFY(h264Index >= 0);
+    QVERIFY(amfIndex >= 0);
+    codec->setCurrentIndex(h264Index);
+    encoder->setCurrentIndex(amfIndex);
+    QCoreApplication::processEvents();
+    const QString statusText = ffmpegStatus->text();
+    QVERIFY2(statusText.contains(QStringLiteral("Needed for")), qPrintable(statusText));
+    QVERIFY2(!statusText.contains(QStringLiteral("Checking")), qPrintable(statusText));
 }
 
 void TestMainWindow::testShareCopyEnabledBeforeLive()

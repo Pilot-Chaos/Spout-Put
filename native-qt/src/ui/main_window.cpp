@@ -171,9 +171,10 @@ QString codecTooltipFor(versus::video::VideoCodec codec) {
                "Spout Put falls back to H.264 automatically.";
     }
     if (codec == versus::video::VideoCodec::AV1) {
-        return "AV1 publish is experimental. Spout Put will try the selected encoder preference and fall back to "
-               "H.264 if startup or encode stability fails. Alpha-preserving AV1 paths vary by viewer; the current "
-               "OBS VDO.Ninja transparency workflow uses VP9 instead.";
+        return "AV1 publish is experimental. Hardware AV1 encoding on AMD requires VCN 4.0 (RX 7000) or newer; "
+               "VCN 3.x (RX 6000) can decode but not encode AV1. Spout Put will try the selected encoder "
+               "preference and fall back to H.264 if startup or encode stability fails. Alpha-preserving AV1 "
+               "paths vary by viewer; the current OBS VDO.Ninja transparency workflow uses VP9 instead.";
     }
     if (codec == versus::video::VideoCodec::VP9) {
         return "VP9 publish is experimental and software-heavy. Spout Put will fall back to H.264 if startup or "
@@ -4291,7 +4292,7 @@ void MainWindow::refreshFfmpegStatus() {
         codecSelect_ &&
         (muxedOutput || codecUsesExternalFfmpeg(selectedCodec) ||
          (encoderSelect_ && (encoderSelect_->currentData().toString() == "ffmpeg_nvenc" ||
-                             (encoderSelect_->currentData().toString() == "qsv" || encoderSelect_->currentData().toString() == "amf"))) ||
+                             encoderSelect_->currentData().toString() == "qsv")) ||
          alphaWorkflowSelected);
     if (!needsFfmpeg) {
         ffmpegStatusLabel_->setText("Needed for VP9/AV1/H.265, FFmpeg NVENC, Intel Quick Sync, or OBS alpha.");
