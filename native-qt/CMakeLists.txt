@@ -175,6 +175,7 @@ set(VERSUS_SOURCES
     src/video/camera_capture.cpp
     src/video/spout_capture.cpp
     src/video/window_capture.cpp
+    src/video/encoder_selection.cpp
     src/video/video_encoder.cpp
     src/video/gpu_alpha_packer.cpp
     src/audio/audio_format_converter.cpp
@@ -208,6 +209,7 @@ set(VERSUS_HEADERS
     include/versus/video/camera_capture.h
     include/versus/video/spout_capture.h
     include/versus/video/window_capture.h
+    include/versus/video/encoder_selection.h
     include/versus/video/video_encoder.h
     include/versus/video/pipeline_diag.h
     include/versus/video/gpu_alpha_packer.h
@@ -407,6 +409,7 @@ if(VERSUS_BUILD_TESTS)
         src/video/camera_capture.cpp
         src/video/spout_capture.cpp
         src/video/window_capture.cpp
+        src/video/encoder_selection.cpp
         src/video/video_encoder.cpp
         src/video/gpu_alpha_packer.cpp
         src/audio/audio_format_converter.cpp
@@ -630,6 +633,13 @@ if(VERSUS_BUILD_TESTS)
     target_link_libraries(test_external_ffmpeg_args PRIVATE versus-lib Qt6::Test)
     add_test(NAME ExternalFfmpegArgsTest COMMAND test_external_ffmpeg_args)
     versus_set_qt_test_environment(ExternalFfmpegArgsTest)
+
+    # Gate: AMD/multi-vendor encoder selection policy and AMF FFmpeg arguments
+    add_executable(test_encoder_selection tests/test_encoder_selection.cpp)
+    set_target_properties(test_encoder_selection PROPERTIES AUTOMOC ON)
+    target_link_libraries(test_encoder_selection PRIVATE versus-lib Qt6::Test)
+    add_test(NAME EncoderSelectionTest COMMAND test_encoder_selection)
+    versus_set_qt_test_environment(EncoderSelectionTest)
 
     # Test: VDO signaling helpers
     add_executable(test_vdo_signaling tests/test_vdo_signaling.cpp)

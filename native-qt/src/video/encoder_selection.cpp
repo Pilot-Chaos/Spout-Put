@@ -1,0 +1,74 @@
+#include "versus/video/encoder_selection.h"
+
+namespace versus::video::detail {
+
+std::vector<HardwareEncoder> autoEncoderCandidateOrder(const AdapterVendors &v) {
+    if (!v.nvidia && !v.intel && !v.amd) {
+        return {HardwareEncoder::NVENC, HardwareEncoder::QuickSync,
+                HardwareEncoder::AMF, HardwareEncoder::None};
+    }
+    std::vector<HardwareEncoder> order;
+    if (v.nvidia) order.push_back(HardwareEncoder::NVENC);
+    if (v.intel) order.push_back(HardwareEncoder::QuickSync);
+    if (v.amd) order.push_back(HardwareEncoder::AMF);
+    order.push_back(HardwareEncoder::None);
+    return order;
+}
+
+bool requiresExternalFfmpeg(const EncoderConfig &config) {
+    if (config.forceFfmpegNvenc) {
+        return true;
+    }
+    const bool explicitQsv =
+        config.explicitEncoderSelection &&
+        config.preferredHardware == HardwareEncoder::QuickSync;
+    if (config.codec == VideoCodec::H264) {
+        return explicitQsv;
+    }
+    if (config.codec == VideoCodec::AV1 || config.codec == VideoCodec::H265) {
+        return !config.preferInProcessMf || explicitQsv;
+    }
+    return true;  // VP8/VP9 stay on the external FFmpeg child
+}
+
+bool allowsH264SoftwareChildFallback(const EncoderConfig &config) {
+    return config.codec == VideoCodec::H264 &&
+           !config.explicitEncoderSelection &&
+           !config.forceFfmpegNvenc;
+}
+
+bool allowsExternalChildFallback(const EncoderConfig &config) {
+    if (config.forceFfmpegNvenc) {
+        return false;
+    }
+    if (config.explicitEncoderSelection &&
+        (config.preferredHardware == HardwareEncoder::QuickSync ||
+         config.preferredHardware == HardwareEncoder::AMF)) {
+        return false;
+    }
+    if (config.codec == VideoCodec::H264) {
+        return allowsH264SoftwareChildFallback(config);
+    }
+    return true;
+}
+
+std::vector<std::string> amfEncoderArgs(VideoCodec codec) {
+    std::vector<std::string> args{"-usage", "lowlatency", "-quality", "balanced",
+                                  "-rc", "cbr", "-enforce_hrd", "1", "-async_depth", "1"};
+    if (codec == VideoCodec::H264) {
+        args.insert(args.end(), {"-bf", "0", "-forced_idr", "1", "-aud", "1",
+                                 "-header_spacing", "1"});
+    } else if (codec == VideoCodec::H265) {
+        args.insert(args.end(), {"-forced_idr", "1", "-aud", "1",
+                                 "-header_insertion_mode", "idr"});
+    } else if (codec == VideoCodec::AV1) {
+        // FFmpeg's av1_amf exposes header_insertion_mode values: none, gop, frame
+        // (AMF_VIDEO_ENCODER_AV1_HEADER_INSERTION_MODE_KEY_FRAME_ALIGNED).
+        // It does not expose "idr" or "-aud".
+        args.insert(args.end(), {"-bf", "0", "-forced_idr", "1",
+                                 "-header_insertion_mode", "frame"});
+    }
+    return args;
+}
+
+}  // namespace versus::video::detail
