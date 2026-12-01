@@ -22,6 +22,8 @@ class TestEncoderSelection : public QObject {
     void testAllowsExternalChildFallback();
     void testAutoH264CanUseTheSoftwareChild();
     void testAmfArgsCodecSpecificTails();
+    void testAutoHardwareMftPriorityRanksVendorBeforeDx12AndGeneric();
+    void testMftActivationShutdownAvoidsDoubleShutdown();
 };
 
 namespace {
@@ -204,6 +206,102 @@ void TestEncoderSelection::testAmfArgsCodecSpecificTails() {
     QVERIFY(hasPair(hevc, "-header_insertion_mode", "idr"));
     QVERIFY(!hasToken(hevc, "-bf"));
     QVERIFY(!hasToken(hevc, "-header_spacing"));
+}
+
+void TestEncoderSelection::testAutoHardwareMftPriorityRanksVendorBeforeDx12AndGeneric() {
+    QCOMPARE(autoHardwareMftPriority("AMDh264Encoder"), 0);
+    QCOMPARE(autoHardwareMftPriority("AMDh265Encoder"), 0);
+    QCOMPARE(autoHardwareMftPriority("AMDav1Encoder"), 0);
+    QCOMPARE(autoHardwareMftPriority("NVIDIA H.264 Encoder MFT"), 0);
+    QCOMPARE(autoHardwareMftPriority("Intel Quick Sync Video H.264 Encoder MFT"), 0);
+
+    QCOMPARE(autoHardwareMftPriority("Microsoft AVC DX12 Encoder"), 1);
+    QCOMPARE(autoHardwareMftPriority("Microsoft HEVC DX12 Encoder"), 1);
+
+    QCOMPARE(autoHardwareMftPriority("H264 Encoder MFT"), 2);
+    QCOMPARE(autoHardwareMftPriority("HEVCVideoExtensionEncoder"), 2);
+    QCOMPARE(autoHardwareMftPriority(""), 2);
+
+    std::vector<std::string> amdHost = {
+        "H264 Encoder MFT",
+        "AMDh264Encoder",
+        "AMDh264Encoder",
+        "Microsoft AVC DX12 Encoder",
+    };
+    std::stable_sort(amdHost.begin(), amdHost.end(), [](const std::string &a, const std::string &b) {
+        return autoHardwareMftPriority(a) < autoHardwareMftPriority(b);
+    });
+    QCOMPARE(amdHost,
+             (std::vector<std::string>{"AMDh264Encoder", "AMDh264Encoder",
+                                       "Microsoft AVC DX12 Encoder", "H264 Encoder MFT"}));
+}
+
+void TestEncoderSelection::testMftActivationShutdownAvoidsDoubleShutdown() {
+    // Case A: ShutdownObject completes IMFShutdown internally (AMD/NVIDIA standard CMFTActivate).
+    {
+        int shutdownObjCount = 0;
+        int shutdownDirectCount = 0;
+        int waitCount = 0;
+        const bool ok = shutdownMftActivation({
+            .shutdownObject = [&]() { ++shutdownObjCount; return true; },
+            .hasAsyncShutdown = true,
+            .queryShutdownStatus = []() { return AsyncShutdownQuery::Completed; },
+            .shutdownDirect = [&]() { ++shutdownDirectCount; return true; },
+            .waitForShutdownCompletion = [&]() { ++waitCount; },
+        });
+        QVERIFY(ok);
+        QCOMPARE(shutdownObjCount, 1);
+        QCOMPARE(shutdownDirectCount, 0);
+        QCOMPARE(waitCount, 0);
+    }
+
+    // Case B: ShutdownObject initiated async shutdown; wait for completion without calling Shutdown again.
+    {
+        int shutdownDirectCount = 0;
+        int waitCount = 0;
+        const bool ok = shutdownMftActivation({
+            .shutdownObject = []() { return true; },
+            .hasAsyncShutdown = true,
+            .queryShutdownStatus = []() { return AsyncShutdownQuery::Initiated; },
+            .shutdownDirect = [&]() { ++shutdownDirectCount; return true; },
+            .waitForShutdownCompletion = [&]() { ++waitCount; },
+        });
+        QVERIFY(ok);
+        QCOMPARE(shutdownDirectCount, 0);
+        QCOMPARE(waitCount, 1);
+    }
+
+    // Case C: Custom activation that released reference without calling IMFShutdown::Shutdown.
+    {
+        int shutdownDirectCount = 0;
+        int waitCount = 0;
+        const bool ok = shutdownMftActivation({
+            .shutdownObject = []() { return true; },
+            .hasAsyncShutdown = true,
+            .queryShutdownStatus = []() { return AsyncShutdownQuery::NotInitiated; },
+            .shutdownDirect = [&]() { ++shutdownDirectCount; return true; },
+            .waitForShutdownCompletion = [&]() { ++waitCount; },
+        });
+        QVERIFY(ok);
+        QCOMPARE(shutdownDirectCount, 1);
+        QCOMPARE(waitCount, 1);
+    }
+
+    // Case D: ShutdownObject fails -> fail closed and skip direct shutdown/wait.
+    {
+        int queryCount = 0;
+        int shutdownDirectCount = 0;
+        const bool ok = shutdownMftActivation({
+            .shutdownObject = []() { return false; },
+            .hasAsyncShutdown = true,
+            .queryShutdownStatus = [&]() { ++queryCount; return AsyncShutdownQuery::Completed; },
+            .shutdownDirect = [&]() { ++shutdownDirectCount; return true; },
+            .waitForShutdownCompletion = []() {},
+        });
+        QVERIFY(!ok);
+        QCOMPARE(queryCount, 0);
+        QCOMPARE(shutdownDirectCount, 0);
+    }
 }
 
 QTEST_MAIN(TestEncoderSelection)

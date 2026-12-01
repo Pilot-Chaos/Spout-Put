@@ -5715,6 +5715,22 @@ class VideoEncoder::Impl {
         detail::waitForBoundedEvent(drainQueuedEvents, waitBudgetMs);
     }
 
+    static void waitForAsyncMftShutdownCompletion(IMFShutdown *shutdown) {
+        if (!shutdown) {
+            return;
+        }
+        MFSHUTDOWN_STATUS status = MFSHUTDOWN_INITIATED;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
+        while (shutdown->GetShutdownStatus(&status) == S_OK &&
+               status != MFSHUTDOWN_COMPLETED &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        if (status != MFSHUTDOWN_COMPLETED) {
+            spdlog::warn("[VideoEncoder] Async MFT shutdown did not report completion before release");
+        }
+    }
+
     void resetCurrentTransform() {
         mfPendingSourceTimestamps_.clear();
         if (codecApi_) {
@@ -5733,30 +5749,24 @@ class VideoEncoder::Impl {
             }
             if (wasAsyncMft) {
                 // Async MFTs own an event queue and must be explicitly shut
-                // down before their final interface is released. Releasing
-                // the transform and immediately reactivating the same
-                // IMFActivate can otherwise leave a vendor work-queue
-                // callback racing a destroyed encoder instance.
+                // down before the next activation. When activeActivation_ is
+                // held, defer IMFShutdown::Shutdown() to shutdownCurrentActivation()
+                // so IMFActivate::ShutdownObject() runs once without double-
+                // shutting down AMD MFTs (which return E_FAIL on ShutdownObject
+                // after an explicit Shutdown()).
                 ComPtr<IMFShutdown> shutdown;
                 const HRESULT queryHr = transform_.As(&shutdown);
                 if (SUCCEEDED(queryHr) && shutdown) {
-                    const HRESULT shutdownHr = shutdown->Shutdown();
-                    if (SUCCEEDED(shutdownHr)) {
-                        activeObjectExplicitlyShutdown_ = true;
-                        MFSHUTDOWN_STATUS status = MFSHUTDOWN_INITIATED;
-                        const auto deadline = std::chrono::steady_clock::now() +
-                            std::chrono::milliseconds(250);
-                        while (shutdown->GetShutdownStatus(&status) == S_OK &&
-                               status != MFSHUTDOWN_COMPLETED &&
-                               std::chrono::steady_clock::now() < deadline) {
-                            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-                        }
-                        if (status != MFSHUTDOWN_COMPLETED) {
-                            spdlog::warn("[VideoEncoder] Async MFT shutdown did not report completion before release");
-                        }
+                    if (activeActivation_) {
+                        pendingAsyncShutdown_ = shutdown;
                     } else {
-                        spdlog::warn("[VideoEncoder] IMFShutdown::Shutdown failed hr=0x{:08x}",
-                                     static_cast<unsigned>(shutdownHr));
+                        const HRESULT shutdownHr = shutdown->Shutdown();
+                        if (SUCCEEDED(shutdownHr)) {
+                            waitForAsyncMftShutdownCompletion(shutdown.Get());
+                        } else {
+                            spdlog::warn("[VideoEncoder] IMFShutdown::Shutdown failed hr=0x{:08x}",
+                                         static_cast<unsigned>(shutdownHr));
+                        }
                     }
                 } else {
                     spdlog::warn("[VideoEncoder] Async MFT did not expose required IMFShutdown hr=0x{:08x}",
@@ -5772,32 +5782,56 @@ class VideoEncoder::Impl {
     }
 
     bool shutdownCurrentActivation() {
-        if (!activeActivation_) {
-            activeObjectExplicitlyShutdown_ = false;
+        ComPtr<IMFShutdown> asyncShutdown = std::move(pendingAsyncShutdown_);
+        ComPtr<IMFActivate> activation = std::move(activeActivation_);
+        if (!activation) {
+            if (asyncShutdown) {
+                MFSHUTDOWN_STATUS status = MFSHUTDOWN_INITIATED;
+                if (asyncShutdown->GetShutdownStatus(&status) == MF_E_INVALIDREQUEST) {
+                    if (SUCCEEDED(asyncShutdown->Shutdown())) {
+                        waitForAsyncMftShutdownCompletion(asyncShutdown.Get());
+                    }
+                } else if (status != MFSHUTDOWN_COMPLETED) {
+                    waitForAsyncMftShutdownCompletion(asyncShutdown.Get());
+                }
+            }
             return true;
         }
-        const bool detachExplicitlyShutdownObject = activeObjectExplicitlyShutdown_;
-        HRESULT hr = detachExplicitlyShutdownObject
-            ? activeActivation_->DetachObject()
-            : activeActivation_->ShutdownObject();
-        if (detachExplicitlyShutdownObject && hr == E_NOTIMPL) {
-            // DetachObject is optional. NVIDIA's H.264 activation object can
-            // return E_NOTIMPL even though its encoder initialized and encoded
-            // correctly. ShutdownObject still releases the activation object's
-            // retained reference before we request a clean live instance.
-            spdlog::info(
-                "[VideoEncoder] IMFActivate::DetachObject is not implemented; falling back to ShutdownObject");
-            hr = activeActivation_->ShutdownObject();
-        }
-        activeObjectExplicitlyShutdown_ = false;
-        activeActivation_.Reset();
-        if (FAILED(hr)) {
-            spdlog::warn("[VideoEncoder] IMFActivate::{} failed hr=0x{:08x}",
-                         detachExplicitlyShutdownObject ? "DetachObject" : "ShutdownObject",
-                         static_cast<unsigned>(hr));
-            return false;
-        }
-        return true;
+        return detail::shutdownMftActivation({
+            [&]() {
+                const HRESULT hr = activation->ShutdownObject();
+                if (FAILED(hr)) {
+                    spdlog::warn("[VideoEncoder] IMFActivate::ShutdownObject failed hr=0x{:08x}",
+                                 static_cast<unsigned>(hr));
+                    return false;
+                }
+                return true;
+            },
+            asyncShutdown != nullptr,
+            [&]() {
+                MFSHUTDOWN_STATUS status = MFSHUTDOWN_INITIATED;
+                const HRESULT hr = asyncShutdown->GetShutdownStatus(&status);
+                if (hr == MF_E_INVALIDREQUEST) {
+                    return detail::AsyncShutdownQuery::NotInitiated;
+                }
+                if (FAILED(hr)) {
+                    return detail::AsyncShutdownQuery::Unavailable;
+                }
+                return status == MFSHUTDOWN_COMPLETED
+                    ? detail::AsyncShutdownQuery::Completed
+                    : detail::AsyncShutdownQuery::Initiated;
+            },
+            [&]() {
+                const HRESULT hr = asyncShutdown->Shutdown();
+                if (FAILED(hr)) {
+                    spdlog::warn("[VideoEncoder] IMFShutdown::Shutdown failed hr=0x{:08x}",
+                                 static_cast<unsigned>(hr));
+                    return false;
+                }
+                return true;
+            },
+            [&]() { waitForAsyncMftShutdownCompletion(asyncShutdown.Get()); },
+        });
     }
 
     bool prepareInputBuffer(const CapturedFrame &input, std::vector<uint8_t> &out) {
@@ -6018,8 +6052,13 @@ class VideoEncoder::Impl {
     std::vector<EncoderCandidate> orderedEncoderCandidates() {
         MFT_REGISTER_TYPE_INFO outputType = {MFMediaType_Video, mfOutputSubtypeForCodec(config_.codec)};
 
-        const DWORD hardwareFlags = MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_HARDWARE;
-        const DWORD softwareFlags = MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER;
+        // MFT_ENUM_FLAG_* categories are OR'd by MFTEnumEx. Including SYNCMFT or
+        // ASYNCMFT here pulls software MFTs (such as Microsoft's synchronous
+        // "H264 Encoder MFT" or "HEVCVideoExtensionEncoder") into hardwareEncoders,
+        // mislabeling them as hardware and letting them preempt vendor hardware MFTs
+        // like AMDh264Encoder. Hardware MFTs are enumerated by MFT_ENUM_FLAG_HARDWARE.
+        const DWORD hardwareFlags = MFT_ENUM_FLAG_HARDWARE;
+        const DWORD softwareFlags = MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER;
 
         std::vector<EncoderCandidate> hardwareEncoders = enumerateEncoders(hardwareFlags, true, nullptr, &outputType);
         std::vector<EncoderCandidate> softwareEncoders = enumerateEncoders(softwareFlags, false, nullptr, &outputType);
@@ -6047,11 +6086,16 @@ class VideoEncoder::Impl {
 
         if (!config_.explicitEncoderSelection &&
             preferred != HardwareEncoder::None) {
-            // Auto is vendor-neutral: accept any healthy hardware encoder in
-            // the order provided by Media Foundation, then software (for H.264;
+            // Auto is vendor-neutral: prefer vendor-named hardware MFTs over
+            // generic DX12 or unbranded ones, then software (for H.264;
             // non-H.264 Auto runs a separate HardwareEncoder::None pass after
             // hardware FFmpeg child fallbacks so software MFTs like
             // HEVCVideoExtensionEncoder never preempt hardware *_amf/*_nvenc).
+            std::stable_sort(hardwareEncoders.begin(), hardwareEncoders.end(),
+                             [](const EncoderCandidate &left, const EncoderCandidate &right) {
+                                 return detail::autoHardwareMftPriority(left.name) <
+                                        detail::autoHardwareMftPriority(right.name);
+                             });
             appendMatching(hardwareEncoders, [](const EncoderCandidate &) { return true; });
             if (config_.codec == VideoCodec::H264) {
                 appendMatching(softwareEncoders, [](const EncoderCandidate &) { return true; });
@@ -6302,6 +6346,7 @@ class VideoEncoder::Impl {
     EncoderConfig config_{};
     ComPtr<IMFTransform> transform_;
     ComPtr<IMFActivate> activeActivation_;
+    ComPtr<IMFShutdown> pendingAsyncShutdown_;
     ComPtr<ID3D11Device> d3dDevice_;
     ComPtr<ID3D11DeviceContext> d3dContext_;
     ComPtr<IMFDXGIDeviceManager> dxgiDeviceManager_;
@@ -6311,7 +6356,6 @@ class VideoEncoder::Impl {
     UINT dxgiResetToken_ = 0;
     bool comInitialized_ = false;
     bool asyncMft_ = false;
-    bool activeObjectExplicitlyShutdown_ = false;
     bool mfStarted_ = false;
     bool initialized_ = false;
     std::atomic<bool> usingHardware_{false};

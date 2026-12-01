@@ -1,5 +1,6 @@
 #pragma once
 
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -32,5 +33,37 @@ bool allowsH264SoftwareChildFallback(const EncoderConfig &config);
 
 // Codec-specific AMF FFmpeg arguments (without the shared input/output/rate-control prefix).
 std::vector<std::string> amfEncoderArgs(VideoCodec codec);
+
+// Priority tier for hardware MFTs in Auto mode (lower is preferred):
+//   0: Vendor-named hardware MFT (NVIDIA/NVENC/GeForce, AMD/Radeon/AMF, Intel/Quick Sync/QSV)
+//   1: Generic DX12 hardware MFT (e.g. "Microsoft AVC DX12 Encoder", "Microsoft HEVC DX12 Encoder")
+//   2: Unbranded/generic MFT (e.g. "H264 Encoder MFT", "HEVCVideoExtensionEncoder")
+int autoHardwareMftPriority(const std::string &encoderName);
+
+enum class AsyncShutdownQuery {
+    NotInitiated,
+    Initiated,
+    Completed,
+    Unavailable
+};
+
+struct MftActivationShutdownOps {
+    // Calls IMFActivate::ShutdownObject(); returns true on SUCCEEDED(hr).
+    std::function<bool()> shutdownObject;
+    // True when an async transform's IMFShutdown interface is held for completion verification.
+    bool hasAsyncShutdown = false;
+    // Queries IMFShutdown::GetShutdownStatus on the held transform.
+    std::function<AsyncShutdownQuery()> queryShutdownStatus;
+    // Calls IMFShutdown::Shutdown() directly (fallback only if ShutdownObject did not initiate shutdown).
+    std::function<bool()> shutdownDirect;
+    // Waits boundedly for IMFShutdown::GetShutdownStatus to report Completed.
+    std::function<void()> waitForShutdownCompletion;
+};
+
+// Shuts down an activated Media Foundation transform without double-calling
+// IMFShutdown::Shutdown(). Standard Windows CMFTActivate::ShutdownObject()
+// calls IMFShutdown::Shutdown() internally and returns E_FAIL (0x80004005) on
+// AMD MFTs (AMDav1Encoder, AMDh265Encoder) if Shutdown() was already called.
+bool shutdownMftActivation(const MftActivationShutdownOps &ops);
 
 }  // namespace versus::video::detail

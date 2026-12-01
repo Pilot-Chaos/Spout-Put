@@ -1,5 +1,8 @@
 #include "versus/video/encoder_selection.h"
 
+#include <algorithm>
+#include <cctype>
+
 namespace versus::video::detail {
 
 std::vector<HardwareEncoder> autoEncoderCandidateOrder(const AdapterVendors &v) {
@@ -69,6 +72,51 @@ std::vector<std::string> amfEncoderArgs(VideoCodec codec) {
                                  "-header_insertion_mode", "frame"});
     }
     return args;
+}
+
+int autoHardwareMftPriority(const std::string &encoderName) {
+    std::string lower = encoderName;
+    std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char ch) {
+        return static_cast<char>(std::tolower(ch));
+    });
+    if (lower.find("nvidia") != std::string::npos ||
+        lower.find("nvenc") != std::string::npos ||
+        lower.find("geforce") != std::string::npos ||
+        lower.find("amd") != std::string::npos ||
+        lower.find("radeon") != std::string::npos ||
+        lower.find("amf") != std::string::npos ||
+        lower.find("intel") != std::string::npos ||
+        lower.find("quick sync") != std::string::npos ||
+        lower.find("qsv") != std::string::npos) {
+        return 0;
+    }
+    if (lower.find("dx12") != std::string::npos ||
+        lower.find("avc dx") != std::string::npos ||
+        lower.find("hevc dx") != std::string::npos) {
+        return 1;
+    }
+    return 2;
+}
+
+bool shutdownMftActivation(const MftActivationShutdownOps &ops) {
+    if (!ops.shutdownObject || !ops.shutdownObject()) {
+        return false;
+    }
+    if (ops.hasAsyncShutdown) {
+        const AsyncShutdownQuery status = ops.queryShutdownStatus
+            ? ops.queryShutdownStatus()
+            : AsyncShutdownQuery::Unavailable;
+        if (status == AsyncShutdownQuery::NotInitiated) {
+            if (ops.shutdownDirect && ops.shutdownDirect() && ops.waitForShutdownCompletion) {
+                ops.waitForShutdownCompletion();
+            }
+        } else if (status == AsyncShutdownQuery::Initiated) {
+            if (ops.waitForShutdownCompletion) {
+                ops.waitForShutdownCompletion();
+            }
+        }
+    }
+    return true;
 }
 
 }  // namespace versus::video::detail
