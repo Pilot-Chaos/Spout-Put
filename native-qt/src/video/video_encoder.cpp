@@ -6048,9 +6048,14 @@ class VideoEncoder::Impl {
         if (!config_.explicitEncoderSelection &&
             preferred != HardwareEncoder::None) {
             // Auto is vendor-neutral: accept any healthy hardware encoder in
-            // the order provided by Media Foundation, then software.
+            // the order provided by Media Foundation, then software (for H.264;
+            // non-H.264 Auto runs a separate HardwareEncoder::None pass after
+            // hardware FFmpeg child fallbacks so software MFTs like
+            // HEVCVideoExtensionEncoder never preempt hardware *_amf/*_nvenc).
             appendMatching(hardwareEncoders, [](const EncoderCandidate &) { return true; });
-            appendMatching(softwareEncoders, [](const EncoderCandidate &) { return true; });
+            if (config_.codec == VideoCodec::H264) {
+                appendMatching(softwareEncoders, [](const EncoderCandidate &) { return true; });
+            }
         } else if (preferred == HardwareEncoder::None) {
             // Explicit Software, and Auto's internal software fallback, must
             // never silently resolve back to hardware.
