@@ -314,8 +314,12 @@ void TestEncoderOutputConfig::testRoutePredicateFollowsTheMeasuredCodecs() {
     config.preferInProcessMf = false;
     QCOMPARE(versus::video::testOnlyRequiresExternalFfmpeg(config), true);
     config.preferInProcessMf = true;
+    // Explicit AMD now tries the in-process AMD MFT first; only QuickSync and
+    // forceFfmpegNvenc force the external FFmpeg child upfront.
     config.explicitEncoderSelection = true;
     config.preferredHardware = HardwareEncoder::AMF;
+    QCOMPARE(versus::video::testOnlyRequiresExternalFfmpeg(config), false);
+    config.preferredHardware = HardwareEncoder::QuickSync;
     QCOMPARE(versus::video::testOnlyRequiresExternalFfmpeg(config), true);
 
     config.explicitEncoderSelection = false;
