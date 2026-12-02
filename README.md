@@ -64,7 +64,7 @@ https://github.com/user-attachments/assets/ddf04c5e-14fd-4adb-90f5-930a5236b853
 
 ## Download & Quick Start
 
-**Latest Release (`v0.2.81`):** [All Release Assets](https://github.com/Pilot-Chaos/Spout-Put/releases/latest) · [Complete Release Kit `.zip`](https://github.com/Pilot-Chaos/Spout-Put/releases/download/v0.2.81/00-spout-put-0.2.81-release-kit.zip) *(recommended)* · [Windows Installer (`spout-put-0.2.81-setup.exe`)](https://github.com/Pilot-Chaos/Spout-Put/releases/download/v0.2.81/spout-put-0.2.81-setup.exe) · [Portable (`spout-put-0.2.81-portable.exe`)](https://github.com/Pilot-Chaos/Spout-Put/releases/download/v0.2.81/spout-put-0.2.81-portable.exe)
+**Latest Release (`v0.2.82`):** [All Release Assets](https://github.com/Pilot-Chaos/Spout-Put/releases/latest) · [Complete Release Kit `.zip`](https://github.com/Pilot-Chaos/Spout-Put/releases/download/v0.2.82/00-spout-put-0.2.82-release-kit.zip) *(recommended)* · [Windows Installer (`spout-put-0.2.82-setup.exe`)](https://github.com/Pilot-Chaos/Spout-Put/releases/download/v0.2.82/spout-put-0.2.82-setup.exe) · [Portable (`spout-put-0.2.82-portable.exe`)](https://github.com/Pilot-Chaos/Spout-Put/releases/download/v0.2.82/spout-put-0.2.82-portable.exe)
 
 > [!NOTE]
 > **Unsigned Windows Releases & SmartScreen Verification:** Spout Put is an independent open-source project without a paid code-signing certificate, so Windows SmartScreen may flag downloaded builds.
@@ -72,7 +72,7 @@ https://github.com/user-attachments/assets/ddf04c5e-14fd-4adb-90f5-930a5236b853
 > 2. **Clear the downloaded file mark:** Right-click the verified `.zip` or `.exe` → **Properties** → check **Unblock** (if shown) → **Apply**.
 > 3. **Use a permanent folder:** Extract the kit into a permanent directory such as `C:\SpoutPut\` (never `Downloads`, because OBS stores the path to `sbs-alpha-unpack.shader`).
 
-1. **Install:** Run `spout-put-0.2.81-setup.exe` (or `spout-put-0.2.81-portable.exe`). On OBS PCs receiving transparent avatars, install [obs-shaderfilter](https://obsproject.com/forum/resources/obs-shaderfilter.1736/) and restart OBS.
+1. **Install:** Run `spout-put-0.2.82-setup.exe` (or `spout-put-0.2.82-portable.exe`). On OBS PCs receiving transparent avatars, install [obs-shaderfilter](https://obsproject.com/forum/resources/obs-shaderfilter.1736/) and restart OBS.
 2. **Choose Source & Packing:**
    - **Transparent avatars:** Set **Type** (under **Source**) to **`Spout2 (avatar apps)`** and keep **Alpha Packing** set to **`Side-by-side horizontal`**.
    - **Webcams or screenshares:** Set **Type** to **`Camera / Webcam`** or **`Window`** and set **Alpha Packing** to **`Off`**.
