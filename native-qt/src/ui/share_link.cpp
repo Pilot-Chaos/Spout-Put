@@ -1,5 +1,7 @@
 #include "versus/ui/share_link.h"
 
+#include "versus/signaling/vdo_signaling.h"
+
 #include <QUrl>
 #include <QUrlQuery>
 #include <QUuid>
@@ -21,6 +23,12 @@ bool looksLikeVdoHost(const QUrl &url)
 }
 
 }  // namespace
+
+QString sanitizeStreamId(const QString &value)
+{
+    return QString::fromStdString(
+        versus::signaling::VdoSignaling::sanitizeStreamId(value.toStdString()));
+}
 
 Link parseLink(const QString &text)
 {
@@ -58,9 +66,10 @@ Link parseLink(const QString &text)
 
 QString viewerUrlFor(const Link &link, const AudioParams &audio)
 {
-    if (link.streamId.isEmpty()) return {};
+    const QString sanitizedId = sanitizeStreamId(link.streamId);
+    if (sanitizedId.isEmpty()) return {};
 
-    QString url = QStringLiteral("https://vdo.ninja/?view=") + encode(link.streamId);
+    QString url = QStringLiteral("https://vdo.ninja/?view=") + encode(sanitizedId);
     if (!link.room.isEmpty()) {
         url += QStringLiteral("&room=") + encode(link.room) + QStringLiteral("&solo");
     }
@@ -112,7 +121,7 @@ PushLink pushUrlFromLink(const QString &clipboardText)
 QString uniqueStreamName()
 {
     const QString suffix = QUuid::createUuid().toString(QUuid::Id128).left(8).toLower();
-    return QStringLiteral("gc-") + suffix;
+    return QStringLiteral("gc_") + suffix;
 }
 
 }  // namespace versus::ui::share

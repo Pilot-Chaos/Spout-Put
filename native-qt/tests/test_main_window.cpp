@@ -459,6 +459,7 @@ private slots:
     void testQualityEncoderFallsBackToAuto();
     void testLiveDisablesQualityChips();
     void testHelpMenuRecordDiagnosticsJsonWritesToLogFolderSessionOnly();
+    void testStreamIdFieldSanitizesPlainInputAndPreservesUrls();
 
 private:
     QTemporaryDir settingsDir_;
@@ -4140,6 +4141,51 @@ void TestMainWindow::testHelpMenuRecordDiagnosticsJsonWritesToLogFolderSessionOn
         QVERIFY(!action->isChecked());
         QCOMPARE(listJsonFiles().size(), filesBeforeRestart);
     }
+}
+
+void TestMainWindow::testStreamIdFieldSanitizesPlainInputAndPreservesUrls() {
+    auto *stream = window_->findChild<QLineEdit *>(QStringLiteral("streamIdInput"));
+    auto *copy = window_->findChild<QPushButton *>(QStringLiteral("shareCopyButton"));
+    QVERIFY(stream && copy);
+
+    // Pre-live viewer URL sanitizes plain input immediately as the user types.
+    stream->setText(QStringLiteral("cam.test"));
+    QCoreApplication::processEvents();
+    copy->click();
+    QVERIFY2(QGuiApplication::clipboard()->text().startsWith(
+                 QStringLiteral("https://vdo.ninja/?view=cam_test&")),
+             qPrintable(QGuiApplication::clipboard()->text()));
+
+    // Finishing edits normalizes the text field itself and persists the sanitized ID.
+    emit stream->editingFinished();
+    QCoreApplication::processEvents();
+    QCOMPARE(stream->text(), QStringLiteral("cam_test"));
+    {
+        QSettings settings(QSettings::IniFormat, QSettings::UserScope, "Spout Put", "Spout Put");
+        QCOMPARE(settings.value("stream/target").toString(), QStringLiteral("cam_test"));
+    }
+
+    // Full VDO.Ninja URLs stay intact in the field while the viewer URL sanitizes streamID.
+    const QString vdoUrl = QStringLiteral("https://vdo.ninja/?push=rasta.face&room=r1");
+    stream->setText(vdoUrl);
+    emit stream->editingFinished();
+    QCoreApplication::processEvents();
+    QCOMPARE(stream->text(), vdoUrl);
+    copy->click();
+    QVERIFY2(QGuiApplication::clipboard()->text().startsWith(
+                 QStringLiteral("https://vdo.ninja/?view=rasta_face&room=r1&solo")),
+             qPrintable(QGuiApplication::clipboard()->text()));
+
+    // Legacy persisted values with punctuation sanitize when MainWindow loads settings.
+    {
+        QSettings settings(QSettings::IniFormat, QSettings::UserScope, "Spout Put", "Spout Put");
+        settings.setValue("stream/target", QStringLiteral("rasta.face"));
+        settings.sync();
+    }
+    versus::ui::MainWindow reloaded(nullptr);
+    auto *reloadedStream = reloaded.findChild<QLineEdit *>(QStringLiteral("streamIdInput"));
+    QVERIFY(reloadedStream != nullptr);
+    QCOMPARE(reloadedStream->text(), QStringLiteral("rasta_face"));
 }
 
 QTEST_MAIN(TestMainWindow)

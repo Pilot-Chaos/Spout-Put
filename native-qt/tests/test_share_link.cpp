@@ -13,6 +13,7 @@ class TestShareLink : public QObject {
     void viewerUrlMatchesSignalingFormat();
     void viewerUrlHonoursPasswordFalse();
     void viewerUrlAddsRedAndPcmSuffix();
+    void viewerUrlSanitizesStreamIdPunctuation();
     void pushUrlReusesRoomAndPassword();
     void invalidClipboardYieldsNoUrl();
     void uniqueNamesDiffer();
@@ -99,12 +100,33 @@ void TestShareLink::viewerUrlAddsRedAndPcmSuffix()
              QStringLiteral("https://vdo.ninja/?view=abc&stereo=4&ab=510&cleanoutput"));
 }
 
+void TestShareLink::viewerUrlSanitizesStreamIdPunctuation()
+{
+    share::Link dotted;
+    dotted.streamId = QStringLiteral("cam.test");
+    dotted.valid = true;
+    QVERIFY(share::viewerUrlFor(dotted, stereo())
+                .startsWith(QStringLiteral("https://vdo.ninja/?view=cam_test&")));
+
+    share::Link hyphenAndSpace;
+    hyphenAndSpace.streamId = QStringLiteral("my-stream 1");
+    hyphenAndSpace.valid = true;
+    QVERIFY(share::viewerUrlFor(hyphenAndSpace, stereo())
+                .startsWith(QStringLiteral("https://vdo.ninja/?view=my_stream_1&")));
+
+    const share::Link parsed =
+        share::parseLink(QStringLiteral("https://vdo.ninja/?push=rasta.face&room=r1"));
+    QVERIFY(parsed.valid);
+    QVERIFY(share::viewerUrlFor(parsed, stereo())
+                .startsWith(QStringLiteral("https://vdo.ninja/?view=rasta_face&room=r1&solo")));
+}
+
 void TestShareLink::pushUrlReusesRoomAndPassword()
 {
     const auto result = share::pushUrlFromLink(
         QStringLiteral("https://vdo.ninja/?view=abc&room=room1&password=pw"));
     QVERIFY2(result.error.isEmpty(), qPrintable(result.error));
-    QVERIFY(result.name.startsWith(QStringLiteral("gc-")));
+    QVERIFY(result.name.startsWith(QStringLiteral("gc_")));
     QVERIFY(result.url.startsWith(QStringLiteral("https://vdo.ninja/?push=")));
     QVERIFY(result.url.contains(QStringLiteral("&room=room1")));
     QVERIFY(result.url.contains(QStringLiteral("&password=pw")));
@@ -122,7 +144,7 @@ void TestShareLink::uniqueNamesDiffer()
 {
     const QString first = share::uniqueStreamName();
     const QString second = share::uniqueStreamName();
-    QVERIFY(first.startsWith(QStringLiteral("gc-")));
+    QVERIFY(first.startsWith(QStringLiteral("gc_")));
     QCOMPARE(first.size(), 11);
     QVERIFY(first != second);
 }

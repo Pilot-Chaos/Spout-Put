@@ -725,6 +725,31 @@ MainWindow::ParsedStreamTarget MainWindow::parseStreamTargetInput(const QString 
     return parsed;
 }
 
+QString MainWindow::sanitizeStreamTargetForUi(const QString &input) {
+    const QString trimmed = input.trimmed();
+    if (trimmed.isEmpty()) {
+        return {};
+    }
+
+    const bool looksLikeUrl = trimmed.startsWith("http://", Qt::CaseInsensitive) ||
+                              trimmed.startsWith("https://", Qt::CaseInsensitive) ||
+                              trimmed.contains("vdo.ninja/", Qt::CaseInsensitive);
+    if (looksLikeUrl) {
+        return trimmed;
+    }
+    return share::sanitizeStreamId(trimmed);
+}
+
+void MainWindow::normalizeStreamIdInput() {
+    if (!streamIdInput_) {
+        return;
+    }
+    const QString normalized = sanitizeStreamTargetForUi(streamIdInput_->text());
+    if (streamIdInput_->text() != normalized) {
+        streamIdInput_->setText(normalized);
+    }
+}
+
 MainWindow::MainWindow(versus::app::VersusApp *core, QWidget *parent)
     : MainWindow(core, RuntimeOptions{}, parent) {}
 
@@ -1123,7 +1148,8 @@ void MainWindow::loadPersistedSettings() {
     }
 
     if (streamIdInput_) {
-        streamIdInput_->setText(settings.value("stream/target").toString());
+        streamIdInput_->setText(
+            sanitizeStreamTargetForUi(settings.value("stream/target").toString()));
     }
     if (roomInput_) {
         roomInput_->setText(settings.value("stream/room").toString());
@@ -1328,7 +1354,9 @@ void MainWindow::savePersistedSettings() {
     settings.setValue("ui/activeConnectionPreset", activeConnectionSlot_);
     settings.setValue("ui/activeQualityOverride", activeQualityOverride_);
     settings.setValue("window/geometry", saveGeometry());
-    settings.setValue("stream/target", streamIdInput_ ? streamIdInput_->text().trimmed() : QString());
+    settings.setValue(
+        "stream/target",
+        streamIdInput_ ? sanitizeStreamTargetForUi(streamIdInput_->text()) : QString());
     settings.setValue("stream/room", roomInput_ ? roomInput_->text().trimmed() : QString());
     settings.setValue("stream/password", passwordInput_ ? passwordInput_->text() : QString());
     settings.setValue("stream/label", labelInput_ ? labelInput_->text() : QString());
@@ -1475,6 +1503,9 @@ void MainWindow::connectPersistedSettingSignals() {
 
     if (streamIdInput_) {
         connect(streamIdInput_, &QLineEdit::textChanged, this, saveNow);
+        connect(streamIdInput_, &QLineEdit::editingFinished, this, [this]() {
+            normalizeStreamIdInput();
+        });
     }
     if (roomInput_) {
         connect(roomInput_, &QLineEdit::textChanged, this, saveNow);
@@ -1952,6 +1983,9 @@ void MainWindow::setupUI() {
     streamIdInput_->setObjectName("streamIdInput");
     streamIdInput_->setAccessibleName("Stream ID or VDO.Ninja URL");
     streamIdInput_->setPlaceholderText("Stream ID or VDO.Ninja URL (push/view)");
+    streamIdInput_->setToolTip(
+        "Stream IDs use letters, numbers, and underscores (other characters normalize to '_'), "
+        "or paste a VDO.Ninja push/view URL.");
     basicForm->addRow("Stream / URL", streamIdInput_);
 
     passwordInput_ = new QLineEdit(this);
@@ -3413,6 +3447,9 @@ versus::app::StartOptions MainWindow::buildStartOptionsFromUi() const {
     if (resolvedStreamId.isEmpty()) {
         resolvedStreamId = streamTargetRaw;
     }
+    if (!resolvedStreamId.isEmpty()) {
+        resolvedStreamId = share::sanitizeStreamId(resolvedStreamId);
+    }
 
     const QString roomText = roomInput_ ? roomInput_->text().trimmed() : QString();
     const QString passwordText = passwordInput_ ? passwordInput_->text().trimmed() : QString();
@@ -3625,6 +3662,9 @@ void MainWindow::onGoLiveClicked() {
         if (resolvedStreamId.isEmpty()) {
             resolvedStreamId = streamTargetRaw;
         }
+        if (!resolvedStreamId.isEmpty()) {
+            resolvedStreamId = share::sanitizeStreamId(resolvedStreamId);
+        }
 
         versus::app::StartOptions options = buildStartOptionsFromUi();
         const auto outputError = output::validateConfig(options.output);
@@ -3638,6 +3678,8 @@ void MainWindow::onGoLiveClicked() {
             if (passwordInput_ && passwordInput_->text().trimmed().isEmpty() && !parsedTarget.password.isEmpty()) {
                 passwordInput_->setText(parsedTarget.password);
             }
+        } else if (!resolvedStreamId.isEmpty() && streamIdInput_->text() != resolvedStreamId) {
+            streamIdInput_->setText(resolvedStreamId);
         }
 
         reconnectNoticeActive_ = false;
@@ -5399,7 +5441,7 @@ presets::QualitySettings MainWindow::currentQuality() const
 
 void MainWindow::applyIdentityToUi(const presets::IdentitySettings &identity)
 {
-    if (streamIdInput_) streamIdInput_->setText(identity.stream);
+    if (streamIdInput_) streamIdInput_->setText(sanitizeStreamTargetForUi(identity.stream));
     if (roomInput_) roomInput_->setText(identity.room);
     if (passwordInput_) {
         passwordInput_->setText(identity.password);

@@ -57,6 +57,7 @@ class MainWindow : public QMainWindow {
         QWidget *parent = nullptr);
     ~MainWindow() override;
     static ParsedStreamTarget parseStreamTargetInput(const QString &input);
+    static QString sanitizeStreamTargetForUi(const QString &input);
     static versus::webrtc::IceMode iceModeFromUiValue(const QString &value);
 
   public slots:
@@ -135,6 +136,7 @@ class MainWindow : public QMainWindow {
     void applyIdentityToUi(const presets::IdentitySettings &identity);
     void applyQualityToUi(const presets::QualitySettings &quality);
     void persistActivePresetSlots();
+    void normalizeStreamIdInput();
     void refreshQualityPresetChips();
     void applyQualityPreset(int slot);
     void saveQualityPreset(int slot);
