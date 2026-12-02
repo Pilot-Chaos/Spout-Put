@@ -108,6 +108,8 @@ class VdoSignaling {
     std::string getViewUrl() const;
     std::string getStreamId() const;
     std::string getRoomId() const;
+    static std::string sanitizeStreamId(const std::string &streamId);
+    std::string wireStreamIdFor(const std::string &streamId) const;
 
     void onConnected(ConnectedCallback cb);
     void onDisconnected(DisconnectedCallback cb);

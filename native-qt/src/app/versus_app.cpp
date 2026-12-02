@@ -1709,7 +1709,7 @@ bool VersusApp::goLive(const StartOptions &options) {
         std::lock_guard<std::mutex> lock(signalingOpsMutex_);
         resolvedStreamId = signaling_.getStreamId();
     } else {
-        resolvedStreamId = options.streamId;
+        resolvedStreamId = signaling::VdoSignaling::sanitizeStreamId(options.streamId);
     }
     if (resolvedStreamId.empty()) {
         resolvedStreamId = "gamecapture_" + std::to_string(std::chrono::system_clock::now().time_since_epoch().count());
@@ -1737,10 +1737,13 @@ bool VersusApp::goLive(const StartOptions &options) {
 
     spdlog::info("[App] Publishing stream: {}", resolvedStreamId);
     bool streamPublished = false;
+    std::string publishedStreamId;
     {
         std::lock_guard<std::mutex> lock(signalingOpsMutex_);
         streamPublished = signaling_.publish(resolvedStreamId, options.label);
-        if (!streamPublished) {
+        if (streamPublished) {
+            publishedStreamId = signaling_.getStreamId();
+        } else {
             signaling_.disconnect();
         }
     }
@@ -1748,6 +1751,10 @@ bool VersusApp::goLive(const StartOptions &options) {
         spdlog::error("[App] Failed to publish stream");
         stopLive();
         return false;
+    }
+    if (!publishedStreamId.empty()) {
+        std::lock_guard<std::mutex> lock(lifecycleStateMutex_);
+        streamId_ = publishedStreamId;
     }
 
     const std::string viewUrl = getShareLink();

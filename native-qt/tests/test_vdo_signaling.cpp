@@ -18,6 +18,7 @@ class TestVdoSignaling : public QObject {
     void testParsesServerAlertAliases();
     void testRejectsEmptyCandidatePayloads();
     void testParserTorturePayloads();
+    void testWireStreamIdSanitizesPunctuationToMatchPublish();
 };
 
 void TestVdoSignaling::testViewUrlEncodesPasswordAndRoom() {
@@ -215,6 +216,37 @@ void TestVdoSignaling::testParserTorturePayloads() {
         R"({"iceRestartRequest":false,"UUID":"viewer","session":"default","streamID":"stream"})",
         parsed));
     QVERIFY(parsed.hasIceRestartRequest);
+}
+
+void TestVdoSignaling::testWireStreamIdSanitizesPunctuationToMatchPublish() {
+    using versus::signaling::VdoSignaling;
+
+    QCOMPARE(QString::fromStdString(VdoSignaling::sanitizeStreamId("rasta.face")),
+             QStringLiteral("rasta_face"));
+    QCOMPARE(QString::fromStdString(VdoSignaling::sanitizeStreamId("gc-1234abcd")),
+             QStringLiteral("gc_1234abcd"));
+
+    VdoSignaling signaling;
+    // Default password ("someEncryptionKey123") + salt ("vdo.ninja") hashes streamID on wire.
+    const std::string dottedDefault = signaling.wireStreamIdFor("rasta.face");
+    const std::string cleanDefault = signaling.wireStreamIdFor("rasta_face");
+    QCOMPARE(QString::fromStdString(dottedDefault), QString::fromStdString(cleanDefault));
+    QVERIFY(dottedDefault.find('.') == std::string::npos);
+    QCOMPARE(static_cast<int>(dottedDefault.size()), static_cast<int>(std::string("rasta_face").size() + 6));
+
+    // Custom password preserves exact sanitization + 6-hex suffix parity.
+    signaling.setPassword("secret-pass");
+    const std::string dottedCustom = signaling.wireStreamIdFor("rasta.face");
+    const std::string cleanCustom = signaling.wireStreamIdFor("rasta_face");
+    QCOMPARE(QString::fromStdString(dottedCustom), QString::fromStdString(cleanCustom));
+    QVERIFY(dottedCustom.find('.') == std::string::npos);
+    QCOMPARE(static_cast<int>(dottedCustom.size()), static_cast<int>(std::string("rasta_face").size() + 6));
+    QVERIFY(dottedCustom != dottedDefault);
+
+    // Unencrypted wire streamID matches sanitized plain ID directly.
+    signaling.disableEncryption();
+    QCOMPARE(QString::fromStdString(signaling.wireStreamIdFor("rasta.face")),
+             QStringLiteral("rasta_face"));
 }
 
 QTEST_MAIN(TestVdoSignaling)

@@ -873,7 +873,7 @@ struct VdoSignaling::Impl {
         return hashHex(room + pass + salt, 16);
     }
 
-    std::string hashedStreamId(const std::string &streamId) {
+    std::string hashedStreamId(const std::string &streamId) const {
         if (encryptionDisabled) {
             return streamId;
         }
@@ -1145,15 +1145,10 @@ bool VdoSignaling::sendOffer(const SignalOffer &offer) {
     desc["type"] = "offer";
     desc["sdp"] = offer.sdp;
 
-    std::string streamIdToSend = offer.streamId.empty() ? impl_->streamId : offer.streamId;
-    if (!impl_->encryptionDisabled) {
-        streamIdToSend = impl_->hashedStreamId(streamIdToSend);
-    }
-
     json msg;
     msg["UUID"] = offer.uuid;
     msg["session"] = offer.session;
-    msg["streamID"] = streamIdToSend;
+    msg["streamID"] = wireStreamIdFor(offer.streamId);
     if (impl_->encryptionDisabled) {
         spdlog::info("[Signaling] Sending offer WITHOUT encryption");
         msg["description"] = desc;
@@ -1180,15 +1175,10 @@ bool VdoSignaling::sendAnswer(const SignalAnswer &answer) {
     desc["type"] = "answer";
     desc["sdp"] = answer.sdp;
 
-    std::string streamIdToSend = answer.streamId.empty() ? impl_->streamId : answer.streamId;
-    if (!impl_->encryptionDisabled) {
-        streamIdToSend = impl_->hashedStreamId(streamIdToSend);
-    }
-
     json msg;
     msg["UUID"] = answer.uuid;
     msg["session"] = answer.session;
-    msg["streamID"] = streamIdToSend;
+    msg["streamID"] = wireStreamIdFor(answer.streamId);
     if (impl_->encryptionDisabled) {
         msg["description"] = desc;
     } else {
@@ -1263,6 +1253,18 @@ std::string VdoSignaling::getViewUrl() const {
 
 std::string VdoSignaling::getStreamId() const {
     return impl_->streamId;
+}
+
+std::string VdoSignaling::sanitizeStreamId(const std::string &streamId) {
+    return sanitizeId(streamId, 64);
+}
+
+std::string VdoSignaling::wireStreamIdFor(const std::string &streamId) const {
+    std::string sanitized = sanitizeId(streamId, 64);
+    if (sanitized.empty()) {
+        sanitized = impl_->streamId;
+    }
+    return impl_->hashedStreamId(sanitized);
 }
 
 std::string VdoSignaling::getRoomId() const {
