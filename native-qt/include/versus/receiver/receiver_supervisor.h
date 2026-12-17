@@ -64,6 +64,17 @@ struct ReceiveCardConfig {
     int volume = 100;
     bool mute = false;
     int bufferMs = 0;
+    // The unpack shader controls, carried to the worker on Start and again on a live change. Defaults
+    // are the conforming packed-sbs-v1 values, so a card that never touched the controls behaves
+    // exactly as it did before they existed.
+    double splitFraction = 0.5;
+    bool limitedRange = true;
+    double alphaGain = 1.0;
+    double alphaLift = 0.0;
+    // The card's explicit layout declaration: the publisher packs SBS (2W x H) but never sends the
+    // packed-sbs-v1 announcement (the shipped 0.2.82). Off by default; the worker never guesses a
+    // layout from geometry.
+    bool senderPacksSbs = false;
 };
 
 // Owns one child process per active card and translates its JSON-lines events into card state.
@@ -90,6 +101,9 @@ class ReceiverSupervisor : public QObject {
     ~ReceiverSupervisor() override;
 
     int addCard(const ReceiveCardConfig &config);
+    // Updates an existing card's connection and media config in place (clamping numeric fields) so
+    // editing a card's link does not abandon ghost slots in receiveDiagnostics().
+    bool updateCardConfig(int card, const ReceiveCardConfig &config);
     void activate(int card);
     void deactivate(int card);
 
@@ -113,6 +127,18 @@ class ReceiverSupervisor : public QObject {
     // timeout. With it set, the reap reports the process as still running.
     void setReapSimulationForTesting(bool processSurvivesKill);
 
+    // Test seam for the finished-before-readyRead ordering. Windows can deliver QProcess::finished
+    // before readyReadStandardOutput; with deferral on, the readyRead-driven read of stdout is skipped
+    // so the line a dying worker already wrote is still pending when handleFinished() runs. The drain in
+    // handleFinished is what must pick it up, and it is deliberately not deferred.
+    void setStdoutDeferredForTesting(int card, bool deferred);
+
+    // Test seam for the destructor's per-card teardown. With the job object valid, a card whose
+    // AssignProcessToJobObject failed is not covered by the handle's kill-on-close, so the destructor
+    // must kill that QProcess itself. Real assignment failures need a denied handle, which a test
+    // session cannot arrange on demand.
+    void skipJobAssignmentForTesting(bool skip);
+
     // Where this supervisor writes its per-card logs. Unset means the documented default,
     // %LOCALAPPDATA%\SpoutPut\logs\receiver; tests point it at a temporary directory.
     void setLogDirectory(const QString &directory);
@@ -125,6 +151,17 @@ class ReceiverSupervisor : public QObject {
     // not been activated yet only stores them in its config.
     void applyAudio(int card, const std::string &deviceId, int volume, bool mute);
     void applyBuffer(int card, int bufferMs);
+    // The card's SBS-packed declaration. A running session keeps the layout openVideoPath() fixed
+    // from it; the stored config carries the new value so a supervisor restart rebuilds Start with it.
+    void applySenderPacksSbs(int card, bool senderPacksSbs);
+    // A live unpack-control change: the same four values Start carries, applied to a running worker
+    // through a set_unpack command. Out-of-range values are clamped here, at the producer, so the
+    // decoder never sees a message it would refuse.
+    void applyUnpack(int card, double splitFraction, bool limitedRange, double alphaGain,
+                     double alphaLift);
+    // What the card was last configured with, so a diagnostics view or a test can read the values
+    // the Supervisor would send without reaching into the private card list.
+    [[nodiscard]] ReceiveCardConfig cardConfig(int card) const;
 
     // Observable facts the UI and the tests read back.
     bool workerRunning(int card) const;
@@ -156,7 +193,7 @@ class ReceiverSupervisor : public QObject {
     struct Private;
 
     void startProcess(int card);
-    void handleStdout(int card);
+    void handleStdout(int card, bool drainingAfterExit = false);
     void handleStderr(int card);
     void handleFinished(int card, int exitCode);
     void transition(int card, ReceiveCardState next, const QString &detail);

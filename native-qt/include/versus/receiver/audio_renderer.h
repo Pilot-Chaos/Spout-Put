@@ -59,8 +59,18 @@ class AudioSink {
     void setVolumePercent(float percent);
     void setMuted(bool muted);
 
+    // Playout cushion. fill() writes silence until this many frames are queued and returns to that
+    // state after a real underrun. 0 disables it (immediate playback), which is what the no-device
+    // tests and seams use; the WASAPI renderer sets three endpoint periods.
+    void setPrebufferFrames(std::size_t frames);
+
     // Linear ramp to exact zeros over `milliseconds`, then silence.
     void beginFadeOut(int milliseconds = 20);
+
+    // Undo a fade and drop everything queued, for a fresh endpoint. A fade is one-way by design (the
+    // stop path relies on it), so a renderer that reopens must restart the sink or it stays silent
+    // forever; volume and mute survive because they are settings, not stream state.
+    void restart();
 
     [[nodiscard]] float currentGain() const;
     [[nodiscard]] std::size_t fadeFrames() const;
@@ -76,7 +86,7 @@ class AudioSink {
 };
 
 // Audio's own time base against the stream's media time: offset = media seconds -
-// (frames played / sample rate + endpoint stream latency). Drift is trimmed by asking the audio
+// (frames played / clock frequency + endpoint stream latency). Drift is trimmed by asking the audio
 // engine to run the stream a fraction faster or slower, not by dropping audible blocks.
 //
 // Budget: 40 ms end to end, below the ITU-R BT.1359-1 perceptibility thresholds (sound more than
@@ -89,14 +99,18 @@ class RenderClock {
     static constexpr double kMaxRateCorrection = 0.005;
     static constexpr std::uint32_t kSampleRate = 48000;
 
-    // qpcHns is IAudioClock's QPC position, kept for diagnostics; the offset uses the played frame
-    // count and the endpoint latency.
-    void onWrite(std::int64_t framesPlayed, std::int64_t qpcHns, std::int64_t streamLatencyHns,
-                 double mediaSeconds);
+    // framesPlayed and clockFrequency come from IAudioClock::GetPosition/GetFrequency: the position
+    // is expressed in the clock's own units, which is not always 48 kHz (a shared-mode render client
+    // can report byte-rate multiples), so dividing by a hardcoded sample rate is wrong. qpcHns is
+    // IAudioClock's QPC position, kept for diagnostics.
+    void onWrite(std::int64_t framesPlayed, std::uint32_t clockFrequency, std::int64_t qpcHns,
+                 std::int64_t streamLatencyHns, double mediaSeconds);
 
     [[nodiscard]] int offsetMs() const;
     [[nodiscard]] bool withinBudget(int budgetMs = kBudgetMs) const;
-    // 1.0 inside the deadband, otherwise 1.0 -+ up to kMaxRateCorrection (audio ahead slows down).
+    // 1.0 inside the deadband, otherwise 1.0 +- up to kMaxRateCorrection. A positive offset means the
+    // render position is behind the media, so the engine must run faster (rate > 1); a negative one
+    // means it is ahead and must slow down.
     [[nodiscard]] double rateCorrection() const;
 
   private:
@@ -126,6 +140,25 @@ class AudioRenderer {
     // Media time of the newest submitted sample, supplied by the pipeline. Without it the renderer
     // assumes 1:1 playback, which is what --test-tone needs.
     void setMediaPositionSeconds(double seconds);
+
+    // The reopen bookkeeping every fresh endpoint needs: restart the sink (undo the stop fade, drop
+    // stale queued audio) and re-base the render clock. open() calls it before touching COM, so a
+    // failed reopen still leaves the sink able to play the next attempt, and reconnect() calls it
+    // before opening the replacement endpoint so that endpoint's queried IAudioClock::GetFrequency
+    // survives. Public because it is exactly what a reopened renderer must do and because it is
+    // testable without an audio device.
+    void prepareForReopen();
+
+    // Test seam: the real reconnect() sequence (release, reset, open) with a replacement endpoint
+    // that reports `reportedClockFrequency`, as a shared-mode IAudioClock can (some drivers report
+    // the byte rate). Zero means the endpoint never opened and no reconnect is reported. Production
+    // reconnect() supplies openDevice(); only the endpoint is substituted.
+    [[nodiscard]] bool reconnectForTesting(std::uint32_t reportedClockFrequency);
+
+    // Test/diagnostic seams: the sink is the whole sample stage, and the clock frequency is what the
+    // endpoint actually reports (48000 until an endpoint says otherwise).
+    [[nodiscard]] AudioSink &sinkForTesting();
+    [[nodiscard]] std::uint32_t clockFrequency() const;
 
     [[nodiscard]] bool isOpen() const;
     [[nodiscard]] double levelRms() const;

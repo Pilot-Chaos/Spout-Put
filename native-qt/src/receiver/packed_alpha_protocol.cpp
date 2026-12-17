@@ -5,13 +5,24 @@
 
 #include <nlohmann/json.hpp>
 
+#include <cstdint>
+#include <limits>
+
 namespace versus::receiver {
 
 namespace {
 
 using nlohmann::json;
 
-constexpr const char *kToken = "packed-sbs-v1";
+// What Spout Put emits. VDO.Ninja's "packed-sbs-v1" is accepted on receive (kVdoPackedAlphaToken) so
+// a future VDO.Ninja publisher is not excluded, but it is never sent: a VDO.Ninja browser peer treats
+// that exact string as "prepare the alpha renderer", which is the browser-source lag this fixes.
+constexpr const char *kToken = kSpoutPutPackedAlphaToken;
+
+bool isAcceptedToken(const std::string &value)
+{
+    return value == kSpoutPutPackedAlphaToken || value == kVdoPackedAlphaToken;
+}
 
 std::string readString(const json &object, const char *key)
 {
@@ -28,7 +39,22 @@ int readInt(const json &object, const char *key)
     if (it == object.end() || !it->is_number_integer()) {
         return 0;
     }
-    return it->get<int>();
+    // get<int>() truncates a 64-bit value silently: 2^32+1 would read back as 1, and a geometry of
+    // "1x1" is worse than "not stated", because it looks real. Anything that does not fit reads as 0,
+    // which every field here treats as unset.
+    if (it->is_number_unsigned()) {
+        const auto wide = it->get<std::uint64_t>();
+        if (wide > static_cast<std::uint64_t>(std::numeric_limits<int>::max())) {
+            return 0;
+        }
+        return static_cast<int>(wide);
+    }
+    const auto wide = it->get<std::int64_t>();
+    if (wide < static_cast<std::int64_t>(std::numeric_limits<int>::min()) ||
+        wide > static_cast<std::int64_t>(std::numeric_limits<int>::max())) {
+        return 0;
+    }
+    return static_cast<int>(wide);
 }
 
 json encodeMeta(const PackedAlphaMeta &meta)
@@ -86,21 +112,36 @@ PackedAlphaMeta decodeMeta(const json &object)
 
 }  // namespace
 
+std::string encodePackedAlphaHello()
+{
+    // A capability hello, not an announcement: no mid, no meta, one field. A peer that does not know
+    // the field ignores the message, and no VDO.Ninja client is ever sent one.
+    json message;
+    message["alpha_hello"] = kSpoutPutPackedAlphaHelloToken;
+    return message.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+}
+
 std::string encodePackedAlphaSend(std::string_view mid, const PackedAlphaMeta &meta)
 {
     json message;
     message["alpha_send"] = kToken;
     message["alpha_mid"] = std::string(mid);
     message["alpha_meta"] = encodeMeta(meta);
-    return message.dump();
+    // replace, not strict: a non-ASCII label arrives from a Windows ANSI argv, and a strict dump
+    // of invalid UTF-8 throws - inside startProcess that is a crash, not a degraded label.
+    return message.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
 }
 
-std::string encodePackedAlphaAck(std::string_view mid)
+std::string encodePackedAlphaAck(std::string_view mid, std::string_view token)
 {
     json message;
-    message["alpha_receive"] = kToken;
+    // Echo the token of the announcement being acknowledged (see the header): our own peers get the
+    // Spout Put namespace, a VDO.Ninja publisher gets its own spelling back.
+    message["alpha_receive"] = std::string(token);
     message["alpha_mid"] = std::string(mid);
-    return message.dump();
+    // replace, not strict: a non-ASCII label arrives from a Windows ANSI argv, and a strict dump
+    // of invalid UTF-8 throws - inside startProcess that is a crash, not a degraded label.
+    return message.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
 }
 
 std::string encodePackedAlphaWithdraw(std::string_view mid)
@@ -110,7 +151,9 @@ std::string encodePackedAlphaWithdraw(std::string_view mid)
     json message;
     message["alpha_receive"] = "";
     message["alpha_mid"] = std::string(mid);
-    return message.dump();
+    // replace, not strict: a non-ASCII label arrives from a Windows ANSI argv, and a strict dump
+    // of invalid UTF-8 throws - inside startProcess that is a crash, not a degraded label.
+    return message.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
 }
 
 std::optional<PackedAlphaMessage> parsePackedAlpha(std::string_view text, std::string_view expectedMid)
@@ -121,20 +164,35 @@ std::optional<PackedAlphaMessage> parsePackedAlpha(std::string_view text, std::s
         return std::nullopt;
     }
 
+    const auto helloIt = message.find("alpha_hello");
     const auto sendIt = message.find("alpha_send");
     const auto receiveIt = message.find("alpha_receive");
     PackedAlphaMessage parsed;
+    if (helloIt != message.end() && helloIt->is_string()) {
+        // The capability hello: no mid, no meta. An unknown hello value is not a hello at all, so a
+        // sender that never sends this message (VDO.Ninja browsers, 0.2.82) is never gated in.
+        if (helloIt->get<std::string>() != kSpoutPutPackedAlphaHelloToken) {
+            return std::nullopt;
+        }
+        parsed.kind = PackedAlphaKind::Hello;
+        parsed.token = helloIt->get<std::string>();
+        return parsed;
+    }
     if (sendIt != message.end() && sendIt->is_string()) {
-        if (sendIt->get<std::string>() != kToken) {
+        const std::string value = sendIt->get<std::string>();
+        // Both spellings are announcements: ours, and VDO.Ninja's for cross-publisher compatibility.
+        if (!isAcceptedToken(value)) {
             return std::nullopt;  // an unknown sender token grants nothing
         }
         parsed.kind = PackedAlphaKind::Send;
+        parsed.token = value;
     } else if (receiveIt != message.end() && receiveIt->is_string()) {
         const std::string value = receiveIt->get<std::string>();
         if (value.empty()) {
             parsed.kind = PackedAlphaKind::Withdraw;
-        } else if (value == kToken) {
+        } else if (isAcceptedToken(value)) {
             parsed.kind = PackedAlphaKind::Ack;
+            parsed.token = value;
         } else {
             return std::nullopt;
         }

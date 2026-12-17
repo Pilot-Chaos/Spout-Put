@@ -94,7 +94,8 @@ std::optional<DecoderBackend> selectBackend(const DecoderCapabilities &capabilit
 }
 
 std::unique_ptr<VideoDecoder> makeDecoder(ID3D11Device *device, VideoCodec codec,
-                                          DecoderBackend preferred, std::string *reason)
+                                          DecoderBackend preferred, std::string *reason,
+                                          DecoderBackend *chosen)
 {
     if (device == nullptr) {
         if (reason != nullptr) {
@@ -110,6 +111,9 @@ std::unique_ptr<VideoDecoder> makeDecoder(ID3D11Device *device, VideoCodec codec
     }
     if (!backend.has_value()) {
         return nullptr;
+    }
+    if (chosen != nullptr) {
+        *chosen = *backend;
     }
     switch (*backend) {
     case DecoderBackend::MediaFoundation: return makeMfDecoder();

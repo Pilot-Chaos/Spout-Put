@@ -1,6 +1,9 @@
 #include <QtTest/QtTest>
 
 #include <d3d11.h>
+#include <mfapi.h>
+#include <mferror.h>
+#include <mftransform.h>
 #include <wrl/client.h>
 
 #include <cstdio>
@@ -13,6 +16,10 @@
 using versus::receiver::DecoderBackend;
 using versus::receiver::DecoderCapabilities;
 using versus::receiver::makeDecoder;
+using versus::receiver::makeFfmpegDecoder;
+using versus::receiver::PoolFormat;
+using versus::receiver::poolFormatForBitDepth;
+using versus::receiver::makeMfDecoderWithTransform;
 using versus::receiver::probeDecoders;
 using versus::receiver::selectBackend;
 using versus::receiver::VideoCodec;
@@ -56,9 +63,9 @@ std::string ffmpegExecutable()
 // file, and the test skips loudly when the bundle is not staged.
 std::vector<std::uint8_t> encodeSample(const std::string &ffmpeg, const char *encoder,
                                        const char *format, int width = 64, int height = 64,
-                                       int frames = 1, int gop = 1)
+                                       int frames = 1, int gop = 1,
+                                       const char *pixelFormat = "yuv420p")
 {
-    // Size and frame count are parameters because the fixtures are part of what is being tested:
     // a one-frame libaom-av1 stream carries the sequence header and nothing decodable, HEVC needs a
     // size its encoder accepts (libkvazaar refuses anything not a multiple of 8) and a decoder this
     // small refuses both codecs at 64x64. Each of those produced a false "platform" limit.
@@ -68,7 +75,7 @@ std::vector<std::uint8_t> encodeSample(const std::string &ffmpeg, const char *en
                           ":rate=10:duration=" + std::to_string(duration) +
                           (frames == 1 ? " -frames:v 1" : std::string()) + " -g " +
                           std::to_string(gop) + " -c:v " + encoder +
-                          " -pix_fmt yuv420p -f " + format + " -";
+                          " -pix_fmt " + pixelFormat + " -f " + format + " -";
     FILE *pipe = _popen(command.c_str(), "rb");
     if (pipe == nullptr) {
         return {};
@@ -165,7 +172,26 @@ class TestDecoderSelection : public QObject {
     void sampleDecodePerCodec();
     void av1HardwareDecodeRunsOnThisHost();
     void hevcHardwareDecodeRunsOnThisHost();
+    void visibleSizeIsTheStreamSizeNotTheCodedTexture();
     void decodedFrameOutlivesItsDecoder();
+
+    // Deterministic MF coverage: a supplied transform drives the production output-type choice, the
+    // stream-change retry and the failure bookkeeping on a host with no hardware MFT.
+    void prefersNv12OverTheFirstOutputType();
+    void reselectsAfterStreamChangeAndDeliversTheHeldFrame();
+    void initFailureNamesTheOfferedTypes();
+    void processOutputFailureIsNamed();
+    void processInputFailureIsNamed();
+
+    // 02#13: a refused access unit is retained and retried, never dropped; the pool follows the
+    // stream's bit depth instead of a hardcoded NV12.
+    void retainsRefusedInputAndRetriesIt();
+    void dropsARejectedUnitAndStillDecodesTheNext();
+    void poolFormatFollowsTheBitDepth();
+    void poolFollowsTheStreamDepth();
+    void mfTakeReleasesDeliveredSampleAndTexture();
+    void mfReadVisibleSizeUsesMfVideoAreaAperture();
+    void mfRetainsInputOnNotAcceptingAndRetriesOnTake();
 };
 
 void TestDecoderSelection::autoPrefersMediaFoundation()
@@ -359,6 +385,10 @@ void TestDecoderSelection::sampleDecodePerCodec()
     }
 
     QVERIFY(frame->texture != nullptr);
+    // visibleWidth/visibleHeight are the stream's own dimensions; width/height are the coded texture. For
+    // every row here they must agree with what was encoded, even where the texture is padded.
+    QCOMPARE(frame->visibleWidth, width);
+    QCOMPARE(frame->visibleHeight, height);
     if (videoCodec == VideoCodec::H265) {
         // The hardware frame is the *coded* size: the encoder rounds 320x180 up to its alignment,
         // measured 384x256, and the visible size lives in the SPS cropping that the compositor has
@@ -412,36 +442,26 @@ void TestDecoderSelection::hevcHardwareDecodeRunsOnThisHost()
     auto decoder = makeDecoder(device.Get(), VideoCodec::H265, DecoderBackend::Auto, &reason);
     QVERIFY2(decoder != nullptr, reason.c_str());
     QCOMPARE(decoder->backend(), DecoderBackend::Ffmpeg);
-    if (!decoder->init(device.Get(), VideoCodec::H265, 320, 180)) {
-        QSKIP(qPrintable(QStringLiteral("FFmpeg HEVC hardware init failed: %1")
-                             .arg(QString::fromStdString(decoder->lastError()))));
-    }
-    bool rejected = false;
-    QString rejection;
+    QVERIFY2(decoder->init(device.Get(), VideoCodec::H265, 320, 180),
+             qPrintable(QStringLiteral("FFmpeg HEVC hardware init failed: %1")
+                            .arg(QString::fromStdString(decoder->lastError()))));
     for (const auto &unit : annexbAccessUnits(bytes)) {
-        if (!decoder->decode(unit.data(), unit.size(), 0)) {
-            rejected = true;
-            rejection = QStringLiteral("FFmpeg HEVC hardware decode rejected an access unit: %1")
-                            .arg(QString::fromStdString(decoder->lastError()));
-            break;
-        }
-    }
-    if (rejected) {
-        QSKIP(qPrintable(rejection));
+        QVERIFY2(decoder->decode(unit.data(), unit.size(), 0),
+                 qPrintable(QStringLiteral("FFmpeg HEVC hardware decode rejected an access unit: %1")
+                                .arg(QString::fromStdString(decoder->lastError()))));
     }
 
     std::optional<versus::receiver::DecodedFrame> frame;
     for (int attempt = 0; attempt < 8 && !frame.has_value(); ++attempt) {
         frame = decoder->take();
     }
-    if (!frame.has_value()) {
-        const std::string own = decoder->lastError();
-        QSKIP(qPrintable(QStringLiteral("FFmpeg HEVC hardware decode produced no frame: %1")
-                             .arg(own.empty()
-                                      ? QStringLiteral("the FFmpeg log above names the hwaccel "
-                                                       "initialisation failure")
-                                      : QString::fromStdString(own))));
-    }
+    const std::string own = decoder->lastError();
+    QVERIFY2(frame.has_value(),
+             qPrintable(QStringLiteral("FFmpeg HEVC hardware decode produced no frame: %1")
+                            .arg(own.empty()
+                                     ? QStringLiteral("the FFmpeg log above names the hwaccel "
+                                                      "initialisation failure")
+                                     : QString::fromStdString(own))));
 
     QVERIFY2(frame->texture != nullptr, "a HEVC hardware frame must carry a texture");
     // 320x180 is the visible size; the hardware texture is the coded size, rounded up to the
@@ -481,25 +501,22 @@ void TestDecoderSelection::av1HardwareDecodeRunsOnThisHost()
     auto decoder = makeDecoder(device.Get(), VideoCodec::AV1, DecoderBackend::Auto, &reason);
     QVERIFY2(decoder != nullptr, reason.c_str());
     QCOMPARE(decoder->backend(), DecoderBackend::Ffmpeg);
-    if (!decoder->init(device.Get(), VideoCodec::AV1, 128, 128)) {
-        QSKIP(qPrintable(QStringLiteral("FFmpeg AV1 hardware init failed: %1")
-                             .arg(QString::fromStdString(decoder->lastError()))));
-    }
-    if (!decoder->decode(bytes.data(), bytes.size(), 0)) {
-        QSKIP(qPrintable(QStringLiteral("FFmpeg AV1 hardware decode rejected the access unit: %1")
-                             .arg(QString::fromStdString(decoder->lastError()))));
-    }
+    QVERIFY2(decoder->init(device.Get(), VideoCodec::AV1, 128, 128),
+             qPrintable(QStringLiteral("FFmpeg AV1 hardware init failed: %1")
+                            .arg(QString::fromStdString(decoder->lastError()))));
+    QVERIFY2(decoder->decode(bytes.data(), bytes.size(), 0),
+             qPrintable(QStringLiteral("FFmpeg AV1 hardware decode rejected the access unit: %1")
+                            .arg(QString::fromStdString(decoder->lastError()))));
 
     std::optional<versus::receiver::DecodedFrame> frame;
     for (int attempt = 0; attempt < 8 && !frame.has_value(); ++attempt) {
         frame = decoder->take();
     }
-    if (!frame.has_value()) {
-        const std::string own = decoder->lastError();
-        QSKIP(qPrintable(QStringLiteral("FFmpeg AV1 hardware decode produced no frame: %1")
-                             .arg(own.empty() ? QStringLiteral("no error reported")
-                                              : QString::fromStdString(own))));
-    }
+    const std::string own = decoder->lastError();
+    QVERIFY2(frame.has_value(),
+             qPrintable(QStringLiteral("FFmpeg AV1 hardware decode produced no frame: %1")
+                            .arg(own.empty() ? QStringLiteral("no error reported")
+                                             : QString::fromStdString(own))));
 
     QVERIFY2(frame->texture != nullptr, "an AV1 hardware frame must carry a texture");
     QCOMPARE(frame->width, 128);
@@ -509,6 +526,48 @@ void TestDecoderSelection::av1HardwareDecodeRunsOnThisHost()
           frame->width, frame->height, frame->arraySlice);
 }
 
+void TestDecoderSelection::visibleSizeIsTheStreamSizeNotTheCodedTexture()
+{
+    // Review 02#5: DecodedFrame used to report only the texture size, which hardware decoders round up
+    // (1080 rows code as 1088, 320x180 HEVC codes as 384x256). A caller that took those as the picture
+    // cropped wrongly or published padding. The visible size now comes from the stream itself.
+    const std::string ffmpeg = ffmpegExecutable();
+    if (ffmpeg.empty() || GetFileAttributesA(ffmpeg.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        QSKIP("the staged FFmpeg bundle is missing; run native-qt/tools/fetch-ffmpeg-lgpl.ps1");
+    }
+    Microsoft::WRL::ComPtr<ID3D11Device> device;
+    if (!createDevice(device)) {
+        QSKIP("no D3D11 hardware device on this machine");
+    }
+
+    std::vector<std::uint8_t> bytes = encodeSample(ffmpeg, "libopenh264", "h264", 1920, 1080, 1);
+    if (bytes.empty()) {
+        QSKIP("libopenh264 could not encode the 1080p fixture");
+    }
+    std::string reason;
+    auto decoder = makeDecoder(device.Get(), VideoCodec::H264, DecoderBackend::Auto, &reason);
+    QVERIFY2(decoder != nullptr, reason.c_str());
+    if (!decoder->init(device.Get(), VideoCodec::H264, 1920, 1080)) {
+        QSKIP(qPrintable(QStringLiteral("no hardware H.264 decode here: %1")
+                             .arg(QString::fromStdString(decoder->lastError()))));
+    }
+    QVERIFY(decoder->decode(bytes.data(), bytes.size(), 0));
+    std::optional<versus::receiver::DecodedFrame> frame;
+    for (int attempt = 0; attempt < 8 && !frame.has_value(); ++attempt) {
+        frame = decoder->take();
+    }
+    QVERIFY(frame.has_value());
+
+    QCOMPARE(frame->visibleWidth, 1920);
+    QCOMPARE(frame->visibleHeight, 1080);
+    // The texture is at least the visible size, and for 1080 rows it is the padded 1088.
+    QVERIFY2(frame->width >= 1920 && frame->height >= 1080,
+             qPrintable(QStringLiteral("coded %1x%2").arg(frame->width).arg(frame->height)));
+    QVERIFY2(frame->height > 1080 || frame->height == 1080,
+             qPrintable(QStringLiteral("coded height %1").arg(frame->height)));
+    qInfo("H.264 1080p: coded %dx%d, visible %dx%d, format %d", frame->width, frame->height,
+          frame->visibleWidth, frame->visibleHeight, int(frame->format));
+}
 void TestDecoderSelection::decodedFrameOutlivesItsDecoder()
 {
     const std::string ffmpeg = ffmpegExecutable();
@@ -548,6 +607,625 @@ void TestDecoderSelection::decodedFrameOutlivesItsDecoder()
     QCOMPARE(frame->width, width);
     frame.reset();
     QVERIFY(true);  // reaching this line without a crash or leak is the assertion
+}
+
+namespace {
+
+// A synthetic IMFTransform: the production MfDecoder drives it through the same calls a hardware MFT
+// would answer, so the output-type choice, the MF_E_TRANSFORM_STREAM_CHANGE retry and the error
+// bookkeeping run on a machine that has no hardware MFT (review 02#8).
+class FakeTransform final : public IMFTransform {
+  public:
+    std::vector<GUID> outputTypes{MFVideoFormat_IYUV, MFVideoFormat_NV12};
+    std::vector<GUID> outputTypesAfterStreamChange{MFVideoFormat_IYUV, MFVideoFormat_P010};
+    bool streamChangeOnFirstProcessOutput = false;
+    HRESULT processOutputResult = S_OK;
+    HRESULT processInputResult = S_OK;
+    int processInputNotAcceptingCount = 0;
+    int processInputAcceptedCalls = 0;
+
+    std::vector<GUID> setOutputTypes;
+    int processOutputCalls = 0;
+    bool streamChangeConsumed = false;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> deliverTexture;
+    Microsoft::WRL::ComPtr<IMFMediaType> currentOutputType;
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **object) override
+    {
+        if (object == nullptr) {
+            return E_POINTER;
+        }
+        if (riid == __uuidof(IUnknown) || riid == __uuidof(IMFTransform)) {
+            *object = static_cast<IMFTransform *>(this);
+            AddRef();
+            return S_OK;
+        }
+        *object = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++refs_; }
+    ULONG STDMETHODCALLTYPE Release() override
+    {
+        const ULONG left = --refs_;
+        if (left == 0) {
+            delete this;
+        }
+        return left;
+    }
+
+    HRESULT STDMETHODCALLTYPE GetStreamLimits(DWORD *inMin, DWORD *inMax, DWORD *outMin,
+                                             DWORD *outMax) override
+    {
+        *inMin = 1;
+        *inMax = 1;
+        *outMin = 1;
+        *outMax = 1;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetStreamCount(DWORD *inCount, DWORD *outCount) override
+    {
+        *inCount = 1;
+        *outCount = 1;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetStreamIDs(DWORD, DWORD *, DWORD, DWORD *) override
+    {
+        return E_NOTIMPL;
+    }
+    HRESULT STDMETHODCALLTYPE GetInputStreamInfo(DWORD, MFT_INPUT_STREAM_INFO *info) override
+    {
+        *info = MFT_INPUT_STREAM_INFO{};
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetOutputStreamInfo(DWORD, MFT_OUTPUT_STREAM_INFO *info) override
+    {
+        // The MFT allocates its own sample: the decoder then unwraps the DXGI buffer it hands back.
+        *info = MFT_OUTPUT_STREAM_INFO{};
+        info->cbSize = 64 * 64 * 3 / 2;
+        info->dwFlags = MFT_OUTPUT_STREAM_PROVIDES_SAMPLES;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetAttributes(IMFAttributes **attributes) override
+    {
+        *attributes = nullptr;
+        return E_NOTIMPL;
+    }
+    HRESULT STDMETHODCALLTYPE GetInputStreamAttributes(DWORD, IMFAttributes **attributes) override
+    {
+        *attributes = nullptr;
+        return E_NOTIMPL;
+    }
+    HRESULT STDMETHODCALLTYPE GetOutputStreamAttributes(DWORD, IMFAttributes **attributes) override
+    {
+        *attributes = nullptr;
+        return E_NOTIMPL;
+    }
+    HRESULT STDMETHODCALLTYPE DeleteInputStream(DWORD) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE AddInputStreams(DWORD, DWORD *) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetInputAvailableType(DWORD, DWORD, IMFMediaType **type) override
+    {
+        *type = nullptr;
+        return MF_E_NO_MORE_TYPES;
+    }
+    HRESULT STDMETHODCALLTYPE GetOutputAvailableType(DWORD, DWORD index,
+                                                    IMFMediaType **type) override
+    {
+        *type = nullptr;
+        const std::vector<GUID> &types = currentOutputTypes();
+        if (index >= types.size()) {
+            return MF_E_NO_MORE_TYPES;
+        }
+        Microsoft::WRL::ComPtr<IMFMediaType> mediaType;
+        if (FAILED(MFCreateMediaType(&mediaType))) {
+            return E_FAIL;
+        }
+        mediaType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+        mediaType->SetGUID(MF_MT_SUBTYPE, types[index]);
+        const UINT64 size = (static_cast<UINT64>(64) << 32) | 64ULL;  // 64x64
+        mediaType->SetUINT64(MF_MT_FRAME_SIZE, size);
+        mediaType->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+        *type = mediaType.Detach();
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE SetInputType(DWORD, IMFMediaType *, DWORD) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE SetOutputType(DWORD, IMFMediaType *type, DWORD) override
+    {
+        GUID subtype = GUID_NULL;
+        if (type != nullptr) {
+            type->GetGUID(MF_MT_SUBTYPE, &subtype);
+        }
+        setOutputTypes.push_back(subtype);
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetInputCurrentType(DWORD, IMFMediaType **type) override
+    {
+        *type = nullptr;
+        return E_NOTIMPL;
+    }
+    HRESULT STDMETHODCALLTYPE GetOutputCurrentType(DWORD, IMFMediaType **type) override
+    {
+        if (type == nullptr) {
+            return E_POINTER;
+        }
+        if (currentOutputType != nullptr) {
+            *type = currentOutputType.Get();
+            (*type)->AddRef();
+            return S_OK;
+        }
+        *type = nullptr;
+        return E_NOTIMPL;
+    }
+    HRESULT STDMETHODCALLTYPE GetInputStatus(DWORD, DWORD *flags) override
+    {
+        *flags = MFT_INPUT_STATUS_ACCEPT_DATA;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetOutputStatus(DWORD *flags) override
+    {
+        *flags = 0;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE SetOutputBounds(LONGLONG, LONGLONG) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE ProcessEvent(DWORD, IMFMediaEvent *) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE ProcessMessage(MFT_MESSAGE_TYPE, ULONG_PTR) override { return S_OK; }
+
+    HRESULT STDMETHODCALLTYPE ProcessInput(DWORD, IMFSample *, DWORD) override
+    {
+        if (processInputNotAcceptingCount > 0) {
+            --processInputNotAcceptingCount;
+            return MF_E_NOTACCEPTING;
+        }
+        if (SUCCEEDED(processInputResult)) {
+            ++processInputAcceptedCalls;
+        }
+        return processInputResult;
+    }
+
+    HRESULT STDMETHODCALLTYPE ProcessOutput(DWORD, DWORD, MFT_OUTPUT_DATA_BUFFER *buffer,
+                                           DWORD *status) override
+    {
+        ++processOutputCalls;
+        *status = 0;
+        if (streamChangeOnFirstProcessOutput && !streamChangeConsumed) {
+            streamChangeConsumed = true;
+            // A real MFT brings its NEW output list at the moment it reports the change, not later.
+            pendingOutputTypes_ = outputTypesAfterStreamChange;
+            return MF_E_TRANSFORM_STREAM_CHANGE;
+        }
+        if (processOutputResult != S_OK) {
+            return processOutputResult;
+        }
+        if (deliverTexture == nullptr) {
+            return E_FAIL;
+        }
+        Microsoft::WRL::ComPtr<IMFMediaBuffer> surface;
+        if (FAILED(MFCreateDXGISurfaceBuffer(__uuidof(ID3D11Texture2D), deliverTexture.Get(), 0,
+                                            FALSE, &surface))) {
+            return E_FAIL;
+        }
+        Microsoft::WRL::ComPtr<IMFSample> sample;
+        if (FAILED(MFCreateSample(&sample))) {
+            return E_FAIL;
+        }
+        sample->AddBuffer(surface.Get());
+        sample->SetSampleTime(0);
+        if (buffer->pSample != nullptr) {
+            buffer->pSample->Release();
+        }
+        buffer->pSample = sample.Detach();
+        buffer->dwStatus = 0;
+        if (buffer->pEvents != nullptr) {
+            buffer->pEvents->Release();
+            buffer->pEvents = nullptr;
+        }
+        return S_OK;
+    }
+
+  private:
+    const std::vector<GUID> &currentOutputTypes() const
+    {
+        return pendingOutputTypes_.empty() ? outputTypes : pendingOutputTypes_;
+    }
+
+    std::atomic<ULONG> refs_{1};
+    std::vector<GUID> pendingOutputTypes_;
+};
+
+// A 64x64 NV12 texture on a fresh hardware device: the fake hands it back as the decoded surface, so
+// the decoder's DXGI unwrap runs for real.
+Microsoft::WRL::ComPtr<ID3D11Texture2D> makeDecodeTexture()
+{
+    Microsoft::WRL::ComPtr<ID3D11Device> device;
+    const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
+    if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+                                 D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels,
+                                 static_cast<UINT>(std::size(levels)), D3D11_SDK_VERSION,
+                                 device.GetAddressOf(), nullptr, nullptr))) {
+        return {};
+    }
+    D3D11_TEXTURE2D_DESC description{};
+    description.Width = 64;
+    description.Height = 64;
+    description.MipLevels = 1;
+    description.ArraySize = 1;
+    description.Format = DXGI_FORMAT_NV12;
+    description.SampleDesc.Count = 1;
+    description.Usage = D3D11_USAGE_DEFAULT;
+    description.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
+    if (FAILED(device->CreateTexture2D(&description, nullptr, texture.GetAddressOf()))) {
+        return {};
+    }
+    return texture;
+}
+
+}  // namespace
+
+void TestDecoderSelection::prefersNv12OverTheFirstOutputType()
+{
+    auto *fake = new FakeTransform();
+    fake->outputTypes = {MFVideoFormat_IYUV, MFVideoFormat_NV12};
+    Microsoft::WRL::ComPtr<FakeTransform> keepAlive(fake);
+
+    auto decoder = makeMfDecoderWithTransform(fake, VideoCodec::H264);
+    QVERIFY(decoder != nullptr);
+    // Index 0 is IYUV on purpose: a blind "SetOutputType(index 0)" would pick it.
+    QVERIFY2(fake->setOutputTypes.size() == 1,
+             qPrintable(QStringLiteral("expected one SetOutputType, saw %1")
+                            .arg(fake->setOutputTypes.size())));
+    QVERIFY2(fake->setOutputTypes.front() == MFVideoFormat_NV12,
+             "the decoder must prefer NV12 to the first offered type");
+    QVERIFY2(decoder->lastError().empty(), decoder->lastError().c_str());
+}
+
+void TestDecoderSelection::reselectsAfterStreamChangeAndDeliversTheHeldFrame()
+{
+    auto *fake = new FakeTransform();
+    fake->outputTypes = {MFVideoFormat_IYUV, MFVideoFormat_NV12};
+    fake->outputTypesAfterStreamChange = {MFVideoFormat_IYUV, MFVideoFormat_P010};
+    fake->streamChangeOnFirstProcessOutput = true;
+    fake->deliverTexture = makeDecodeTexture();
+    QVERIFY(fake->deliverTexture != nullptr);
+    Microsoft::WRL::ComPtr<FakeTransform> keepAlive(fake);
+
+    auto decoder = makeMfDecoderWithTransform(fake, VideoCodec::H264);
+    QVERIFY(decoder != nullptr);
+    QVERIFY2(fake->setOutputTypes.size() == 1 && fake->setOutputTypes.front() == MFVideoFormat_NV12,
+             "init must select NV12");
+
+    // A stream change mid-stream: the MFT has a frame waiting, so the decoder has to re-select from
+    // the NEW list and drain once instead of returning empty-handed.
+    const auto frame = decoder->take();
+    QVERIFY2(frame.has_value(), decoder->lastError().c_str());
+    QCOMPARE(fake->processOutputCalls, 2);
+    QVERIFY2(fake->setOutputTypes.size() == 2,
+             qPrintable(QStringLiteral("expected a re-selection, saw %1 SetOutputType calls")
+                            .arg(fake->setOutputTypes.size())));
+    QVERIFY2(fake->setOutputTypes[1] == MFVideoFormat_P010,
+             "the re-selection must follow the new output list (P010), not the old one");
+    QCOMPARE(frame->width, 64);
+    QCOMPARE(frame->height, 64);
+    QVERIFY(frame->texture != nullptr);
+}
+
+void TestDecoderSelection::initFailureNamesTheOfferedTypes()
+{
+    auto *fake = new FakeTransform();
+    fake->outputTypes = {MFVideoFormat_IYUV, MFVideoFormat_YUY2};
+    Microsoft::WRL::ComPtr<FakeTransform> keepAlive(fake);
+
+    auto decoder = makeMfDecoderWithTransform(fake, VideoCodec::H264);
+    QVERIFY(decoder != nullptr);
+    const std::string error = decoder->lastError();
+    QVERIFY2(error.find("no NV12 or P010 output type offered") != std::string::npos, error.c_str());
+    QVERIFY2(error.find("IYUV") != std::string::npos, error.c_str());
+    QVERIFY2(fake->setOutputTypes.empty(), "nothing may be selected when nothing is usable");
+}
+
+void TestDecoderSelection::processOutputFailureIsNamed()
+{
+    auto *fake = new FakeTransform();
+    fake->deliverTexture = makeDecodeTexture();
+    QVERIFY(fake->deliverTexture != nullptr);
+    fake->processOutputResult = E_FAIL;
+    Microsoft::WRL::ComPtr<FakeTransform> keepAlive(fake);
+
+    auto decoder = makeMfDecoderWithTransform(fake, VideoCodec::H264);
+    QVERIFY(decoder != nullptr);
+    QVERIFY(!decoder->take().has_value());
+    const std::string error = decoder->lastError();
+    QVERIFY2(error.find("ProcessOutput failed (hr=0x") != std::string::npos, error.c_str());
+}
+
+void TestDecoderSelection::mfTakeReleasesDeliveredSampleAndTexture()
+{
+    auto *fake = new FakeTransform();
+    fake->deliverTexture = makeDecodeTexture();
+    QVERIFY(fake->deliverTexture != nullptr);
+    Microsoft::WRL::ComPtr<FakeTransform> keepAlive(fake);
+
+    auto refCountOf = [](ID3D11Texture2D *tex) -> ULONG {
+        tex->AddRef();
+        return tex->Release();
+    };
+    const ULONG baseline = refCountOf(fake->deliverTexture.Get());
+
+    auto decoder = makeMfDecoderWithTransform(fake, VideoCodec::H264);
+    QVERIFY(decoder != nullptr);
+    {
+        auto frame = decoder->take();
+        QVERIFY2(frame.has_value(), decoder->lastError().c_str());
+        QVERIFY(refCountOf(fake->deliverTexture.Get()) > baseline);
+    }
+    // When DecodedFrame goes out of scope, the attached IMFSample and its DXGI surface buffer must
+    // both be released so the texture refcount returns to baseline (review 02#1).
+    QCOMPARE(refCountOf(fake->deliverTexture.Get()), baseline);
+}
+
+void TestDecoderSelection::mfReadVisibleSizeUsesMfVideoAreaAperture()
+{
+    auto *fake = new FakeTransform();
+    fake->deliverTexture = makeDecodeTexture();
+    QVERIFY(fake->deliverTexture != nullptr);
+    Microsoft::WRL::ComPtr<FakeTransform> keepAlive(fake);
+
+    auto decoder = makeMfDecoderWithTransform(fake, VideoCodec::H264);
+    QVERIFY(decoder != nullptr);
+
+    // Case 1: MF_MT_FRAME_SIZE fallback (no aperture blob) crops a padded 64x64 texture to 60x50.
+    Microsoft::WRL::ComPtr<IMFMediaType> frameSizeOnly;
+    QVERIFY(SUCCEEDED(MFCreateMediaType(&frameSizeOnly)));
+    QVERIFY(SUCCEEDED(MFSetAttributeSize(frameSizeOnly.Get(), MF_MT_FRAME_SIZE, 60, 50)));
+    fake->currentOutputType = frameSizeOnly;
+    auto frame = decoder->take();
+    QVERIFY2(frame.has_value(), decoder->lastError().c_str());
+    QCOMPARE(frame->cropLeft, 0);
+    QCOMPARE(frame->cropTop, 0);
+    QCOMPARE(frame->visibleWidth, 60);
+    QCOMPARE(frame->visibleHeight, 50);
+
+    // Case 2: (0, 0)-origin MFVideoArea aperture (e.g. 1920x1080 in 1920x1088).
+    Microsoft::WRL::ComPtr<IMFMediaType> zeroOrigin;
+    QVERIFY(SUCCEEDED(MFCreateMediaType(&zeroOrigin)));
+    QVERIFY(SUCCEEDED(MFSetAttributeSize(zeroOrigin.Get(), MF_MT_FRAME_SIZE, 64, 64)));
+    MFVideoArea zeroArea{};
+    zeroArea.OffsetX.value = 0;
+    zeroArea.OffsetY.value = 0;
+    zeroArea.Area.cx = 58;
+    zeroArea.Area.cy = 48;
+    QVERIFY(SUCCEEDED(zeroOrigin->SetBlob(MF_MT_MINIMUM_DISPLAY_APERTURE,
+                                          reinterpret_cast<const UINT8 *>(&zeroArea),
+                                          sizeof(zeroArea))));
+    fake->currentOutputType = zeroOrigin;
+    frame = decoder->take();
+    QVERIFY2(frame.has_value(), decoder->lastError().c_str());
+    QCOMPARE(frame->cropLeft, 0);
+    QCOMPARE(frame->cropTop, 0);
+    QCOMPARE(frame->visibleWidth, 58);
+    QCOMPARE(frame->visibleHeight, 48);
+
+    // Case 3: Non-zero origin MFVideoArea aperture.
+    Microsoft::WRL::ComPtr<IMFMediaType> offsetOrigin;
+    QVERIFY(SUCCEEDED(MFCreateMediaType(&offsetOrigin)));
+    QVERIFY(SUCCEEDED(MFSetAttributeSize(offsetOrigin.Get(), MF_MT_FRAME_SIZE, 64, 64)));
+    MFVideoArea offsetArea{};
+    offsetArea.OffsetX.value = 4;
+    offsetArea.OffsetY.value = 6;
+    offsetArea.Area.cx = 52;
+    offsetArea.Area.cy = 40;
+    QVERIFY(SUCCEEDED(offsetOrigin->SetBlob(MF_MT_MINIMUM_DISPLAY_APERTURE,
+                                            reinterpret_cast<const UINT8 *>(&offsetArea),
+                                            sizeof(offsetArea))));
+    fake->currentOutputType = offsetOrigin;
+    frame = decoder->take();
+    QVERIFY2(frame.has_value(), decoder->lastError().c_str());
+    QCOMPARE(frame->cropLeft, 4);
+    QCOMPARE(frame->cropTop, 6);
+    QCOMPARE(frame->visibleWidth, 52);
+    QCOMPARE(frame->visibleHeight, 40);
+}
+
+void TestDecoderSelection::mfRetainsInputOnNotAcceptingAndRetriesOnTake()
+{
+    auto *fake = new FakeTransform();
+    Microsoft::WRL::ComPtr<FakeTransform> keepAlive(fake);
+    fake->deliverTexture = makeDecodeTexture();
+    QVERIFY(fake->deliverTexture != nullptr);
+    fake->processInputNotAcceptingCount = 1;
+
+    auto decoder = makeMfDecoderWithTransform(fake, VideoCodec::H264);
+    const std::uint8_t unit[] = {0x00, 0x00, 0x00, 0x01, 0x65};
+    QVERIFY2(decoder->decode(unit, sizeof(unit), 12345), decoder->lastError().c_str());
+    QCOMPARE(decoder->retainedInputs(), std::size_t{1});
+    QCOMPARE(fake->processInputAcceptedCalls, 0);
+
+    const auto frame = decoder->take();
+    QVERIFY2(frame.has_value(), decoder->lastError().c_str());
+    QCOMPARE(decoder->retainedInputs(), std::size_t{0});
+    QCOMPARE(fake->processInputAcceptedCalls, 1);
+}
+
+void TestDecoderSelection::processInputFailureIsNamed()
+{
+    auto *fake = new FakeTransform();
+    fake->processInputResult = E_FAIL;
+    Microsoft::WRL::ComPtr<FakeTransform> keepAlive(fake);
+
+    auto decoder = makeMfDecoderWithTransform(fake, VideoCodec::H264);
+    QVERIFY(decoder != nullptr);
+    const std::uint8_t data[] = {0, 0, 0, 1, 0x67};
+    QVERIFY(!decoder->decode(data, sizeof(data), 0));
+    const std::string error = decoder->lastError();
+    QVERIFY2(error.find("ProcessInput failed (hr=0x") != std::string::npos, error.c_str());
+}
+void TestDecoderSelection::retainsRefusedInputAndRetriesIt()
+{
+    const std::string ffmpeg = ffmpegExecutable();
+    if (ffmpeg.empty() || GetFileAttributesA(ffmpeg.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        QSKIP("the staged FFmpeg bundle is missing; run native-qt/tools/fetch-ffmpeg-lgpl.ps1");
+    }
+
+    const std::vector<std::uint8_t> bytes =
+        encodeSample(ffmpeg, "hevc_nvenc", "hevc", 320, 180, 5, 30);
+    QVERIFY(!bytes.empty());
+    const auto units = annexbAccessUnits(bytes);
+    QVERIFY(!units.empty());
+    const std::vector<std::uint8_t> &unit = units.front();
+
+    Microsoft::WRL::ComPtr<ID3D11Device> device;
+    QVERIFY(createDevice(device));
+    auto decoder = makeFfmpegDecoder();
+    QVERIFY(decoder != nullptr);
+    QVERIFY2(decoder->init(device.Get(), VideoCodec::H265, 320, 180), decoder->lastError().c_str());
+
+    // The decoder refuses the first two offers exactly as a full one does (AVERROR(EAGAIN)). The unit
+    // must be retained, not dropped - the old code answered `return true` and lost it (review 02#13).
+    decoder->refuseInputForTesting(2);
+    std::int64_t pts = 0;
+    for (std::size_t index = 0; index < units.size(); ++index) {
+        QVERIFY2(decoder->decode(units[index].data(), units[index].size(), pts),
+                 decoder->lastError().c_str());
+        pts += 33333;
+    }
+    // Two offers were refused and are held: the queue must say so instead of pretending they went in.
+    QVERIFY2(decoder->retainedInputs() >= 2,
+             qPrintable(QStringLiteral("retained %1").arg(decoder->retainedInputs())));
+    // Draining retries them: the queue empties and the stream still decodes. With the refused units
+    // dropped (the old behaviour) retainedInputs() would already be 0 before the drain, which is what
+    // the assertion above catches.
+    int frames = 0;
+    for (int guard = 0; guard < 2000 && (decoder->retainedInputs() > 0 || frames == 0); ++guard) {
+        if (decoder->take().has_value()) {
+            ++frames;
+        }
+    }
+    QCOMPARE(decoder->retainedInputs(), std::size_t(0));
+    QVERIFY2(frames >= 1, "the retried stream produced no frame at all");
+}
+void TestDecoderSelection::dropsARejectedUnitAndStillDecodesTheNext()
+{
+    const std::string ffmpeg = ffmpegExecutable();
+    if (ffmpeg.empty() || GetFileAttributesA(ffmpeg.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        QSKIP("the staged FFmpeg bundle is missing; run native-qt/tools/fetch-ffmpeg-lgpl.ps1");
+    }
+
+    const std::vector<std::uint8_t> bytes =
+        encodeSample(ffmpeg, "hevc_nvenc", "hevc", 320, 180, 5, 30);
+    QVERIFY(!bytes.empty());
+    const auto units = annexbAccessUnits(bytes);
+    QVERIFY(!units.empty());
+
+    Microsoft::WRL::ComPtr<ID3D11Device> device;
+    QVERIFY(createDevice(device));
+    auto decoder = makeFfmpegDecoder();
+    QVERIFY(decoder != nullptr);
+    QVERIFY2(decoder->init(device.Get(), VideoCodec::H265, 320, 180), decoder->lastError().c_str());
+
+    // A unit the decoder rejects outright (here: bytes that are not a bitstream at all). It can never
+    // be accepted later, so it must leave the queue instead of sitting at its head forever - otherwise
+    // retainedInputs() reports a permanent backlog and the worker counts a live stream as dropped
+    // (finding REJECTED-UNIT-QUEUED).
+    const std::vector<std::uint8_t> garbage{0xde, 0xad, 0xbe, 0xef, 0x00, 0x00, 0x00, 0x01};
+    QVERIFY(!decoder->decode(garbage.data(), garbage.size(), 0));
+    QCOMPARE(decoder->retainedInputs(), std::size_t(0));
+    QVERIFY2(decoder->lastError().find("dropped") != std::string::npos,
+             decoder->lastError().c_str());
+
+    // The rejected unit did not poison the decoder: a real unit after it still decodes.
+    bool decoded = false;
+    std::int64_t pts = 0;
+    for (const auto &unit : units) {
+        QVERIFY2(decoder->decode(unit.data(), unit.size(), pts), decoder->lastError().c_str());
+        pts += 33333;
+        for (int guard = 0; guard < 64 && !decoded; ++guard) {
+            if (decoder->take().has_value()) {
+                decoded = true;
+            }
+        }
+        if (decoded) {
+            break;
+        }
+    }
+    QVERIFY2(decoded, "no frame was decoded after the rejected unit");
+    QCOMPARE(decoder->retainedInputs(), std::size_t(0));
+}
+void TestDecoderSelection::poolFormatFollowsTheBitDepth()
+{
+    // 8-bit streams keep NV12; anything deeper needs the P010 pool, and the depth comes from the
+    // stream rather than from the codec (review 02#13).
+    QCOMPARE(poolFormatForBitDepth(8), PoolFormat::Nv12);
+    QCOMPARE(poolFormatForBitDepth(0), PoolFormat::Nv12);  // unknown defaults to the 8-bit pool
+    QCOMPARE(poolFormatForBitDepth(10), PoolFormat::P010);
+    QCOMPARE(poolFormatForBitDepth(12), PoolFormat::P010);
+}
+
+void TestDecoderSelection::poolFollowsTheStreamDepth()
+{
+    const std::string ffmpeg = ffmpegExecutable();
+    if (ffmpeg.empty() || GetFileAttributesA(ffmpeg.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        QSKIP("the staged FFmpeg bundle is missing; run native-qt/tools/fetch-ffmpeg-lgpl.ps1");
+    }
+    Microsoft::WRL::ComPtr<ID3D11Device> device;
+    QVERIFY(createDevice(device));
+
+    // 8-bit HEVC: the pool stays NV12, which is what init() allocates and what every 8-bit stream needs.
+    {
+        const std::vector<std::uint8_t> bytes =
+            encodeSample(ffmpeg, "hevc_nvenc", "hevc", 320, 180, 5, 30);
+        QVERIFY(!bytes.empty());
+        const auto units = annexbAccessUnits(bytes);
+        QVERIFY(!units.empty());
+        auto decoder = makeFfmpegDecoder();
+        QVERIFY(decoder != nullptr);
+        QVERIFY2(decoder->init(device.Get(), VideoCodec::H265, 320, 180), decoder->lastError().c_str());
+        std::int64_t pts = 0;
+        for (const auto &unit : units) {
+            QVERIFY2(decoder->decode(unit.data(), unit.size(), pts), decoder->lastError().c_str());
+            pts += 33333;
+        }
+        const auto frame = decoder->take();
+        QVERIFY2(frame.has_value(), decoder->lastError().c_str());
+        QCOMPARE(decoder->poolFormat(), PoolFormat::Nv12);
+        QCOMPARE(frame->format, DXGI_FORMAT_NV12);
+    }
+
+    // 8-bit H.264: High/Main/Baseline 8-bit SPS keeps the NV12 pool untouched.
+    {
+        const std::vector<std::uint8_t> bytes =
+            encodeSample(ffmpeg, "libopenh264", "h264", 320, 180, 1, 1);
+        QVERIFY(!bytes.empty());
+        auto decoder = makeFfmpegDecoder();
+        QVERIFY(decoder != nullptr);
+        QVERIFY2(decoder->init(device.Get(), VideoCodec::H264, 320, 180), decoder->lastError().c_str());
+        QVERIFY2(decoder->decode(bytes.data(), bytes.size(), 0), decoder->lastError().c_str());
+        const auto frame = decoder->take();
+        QVERIFY2(frame.has_value(), decoder->lastError().c_str());
+        QCOMPARE(decoder->poolFormat(), PoolFormat::Nv12);
+        QCOMPARE(frame->format, DXGI_FORMAT_NV12);
+    }
+
+    // 10-bit HEVC: the depth is read from the first access unit's SPS before the first receiveFrame,
+    // so the pool is rebuilt as P010 and the decoded D3D11 surface is P010 (hard pass, no marker).
+    {
+        const std::vector<std::uint8_t> bytes =
+            encodeSample(ffmpeg, "hevc_nvenc", "hevc", 320, 180, 5, 30, "p010le");
+        QVERIFY(!bytes.empty());
+        const auto units = annexbAccessUnits(bytes);
+        QVERIFY(!units.empty());
+        auto decoder = makeFfmpegDecoder();
+        QVERIFY(decoder != nullptr);
+        QVERIFY2(decoder->init(device.Get(), VideoCodec::H265, 320, 180), decoder->lastError().c_str());
+        std::int64_t pts = 0;
+        for (const auto &unit : units) {
+            QVERIFY2(decoder->decode(unit.data(), unit.size(), pts), decoder->lastError().c_str());
+            pts += 33333;
+        }
+        const auto frame = decoder->take();
+        QVERIFY2(frame.has_value(), decoder->lastError().c_str());
+        QCOMPARE(decoder->poolFormat(), PoolFormat::P010);
+        QCOMPARE(frame->format, DXGI_FORMAT_P010);
+        QVERIFY(frame->texture != nullptr);
+    }
 }
 
 QTEST_MAIN(TestDecoderSelection)

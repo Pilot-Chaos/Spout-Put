@@ -344,6 +344,12 @@ class VideoEncoder {
     // pipe throughput). Owned by the app; unset records nothing. Must outlive this.
     void setPipelineDiag(versus::diag::PipelineDiag *diag);
 
+    // Test-only seam, no production caller: starts the external FFmpeg IO workers again while a set
+    // is already running. That is the operation that used to abort the process silently (assigning
+    // over a joinable std::thread calls std::terminate), so a test can pin the invariant
+    // deterministically. Returns false when no external pipeline is live.
+    bool restartExternalIoWorkersForTesting();
+
     // Test-only bridge to Impl::convertBGRAtoNV12 for the fused kernel oracle;
     // Impl is private, so the test's free function cannot construct it.
     static void testOnlyConvertBGRAtoNV12(const uint8_t *bgra,

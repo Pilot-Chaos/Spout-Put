@@ -41,6 +41,8 @@ class MainWindow : public QMainWindow {
     struct RuntimeOptions {
         bool persistedSettingsEnabled = true;
         bool systemIntegrationsEnabled = true;
+        // Redirects the diagnostics JSON snapshots (and "Open Log Folder") at a test-owned folder.
+        QString diagnosticsLogFolderOverride;
     };
 
     struct ParsedStreamTarget {
@@ -58,6 +60,9 @@ class MainWindow : public QMainWindow {
         QWidget *parent = nullptr);
     ~MainWindow() override;
     static ParsedStreamTarget parseStreamTargetInput(const QString &input);
+    // The id a Stream/URL field should show: a pasted VDO.Ninja URL is kept whole, everything else is
+    // the sanitized stream id the wire uses.
+    static QString sanitizeStreamTargetForUi(const QString &input);
     static versus::webrtc::IceMode iceModeFromUiValue(const QString &value);
 
   public slots:
@@ -104,6 +109,10 @@ class MainWindow : public QMainWindow {
     void loadPersistedSettings();
     bool resetPersistedSettingsToDefaults();
     void showFirewallWarningIfNeeded();
+    QString diagnosticsLogFolderPath() const;
+    QString startDiagnosticsJsonSessionPath();
+    bool writeDiagnosticsJsonSnapshot(const char *reason, bool startNewSession = false);
+    void onRecordDiagnosticsJsonToggled(bool checked);
     void maybeQuitAfterPendingOperations();
     void savePersistedSettings();
     void connectPersistedSettingSignals();
@@ -136,6 +145,7 @@ class MainWindow : public QMainWindow {
     void applyIdentityToUi(const presets::IdentitySettings &identity);
     void applyQualityToUi(const presets::QualitySettings &quality);
     void persistActivePresetSlots();
+    void normalizeStreamIdInput();
     void refreshQualityPresetChips();
     void applyQualityPreset(int slot);
     void saveQualityPreset(int slot);
@@ -300,6 +310,8 @@ class MainWindow : public QMainWindow {
     ReceiveTab *receiveTab_ = nullptr;
     versus::receiver::ReceiveSettings receiveSettings_;
     void saveReceiveSettings();
+    // Stops every receive card through the tab's supervisor: the clear-frame teardown, in one place.
+    void stopReceiveWorkers();
 
     QSystemTrayIcon *trayIcon_ = nullptr;
     QIcon trayBaseIcon_;
@@ -313,9 +325,11 @@ class MainWindow : public QMainWindow {
     QAction *openShareLinkTrayAction_ = nullptr;
     QAction *resetDefaultsAction_ = nullptr;
     QAction *minimizeToTrayOnCloseAction_ = nullptr;
+    QAction *recordDiagnosticsJsonAction_ = nullptr;
 
     // Stats timer
     QTimer *statsTimer_ = nullptr;
+    QTimer *diagnosticsTimer_ = nullptr;
     QTimer *previewTimer_ = nullptr;
     QTimer *stopWatchdogTimer_ = nullptr;
     QTimer *ffmpegProbeTimer_ = nullptr;
@@ -334,6 +348,10 @@ class MainWindow : public QMainWindow {
     bool forceQuitEnabled_ = false;
     bool forceQuitRequested_ = false;
     bool minimizeToTrayOnClose_ = true;
+    // Session-only, never persisted: the Help menu toggle decides whether snapshots are written.
+    bool recordDiagnosticsJson_ = false;
+    QString activeDiagnosticsJsonPath_;
+    quint64 diagnosticsSessionSeq_ = 0;
     bool loadingPersistedSettings_ = false;
     bool roomModeLqPreference_ = true;
     // The operator's stored send-pacing intent, kept apart from the checkbox's

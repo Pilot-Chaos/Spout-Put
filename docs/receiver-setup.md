@@ -59,7 +59,8 @@ source; without it the source kind does not exist and nothing on this page appli
 ## 4. The helper script (optional)
 
 `receiver/streamlabs-scene-helper.ps1` talks to Streamlabs Desktop's local JSON-RPC API over the
-named pipe `\\.\pipe\slobs` (falling back to loopback TCP `127.0.0.1:28194`). It reads the scene and
+named pipe `\\.\pipe\slobs`. There is no automatic fallback: pass `-Tcp 127.0.0.1:28194` to use
+loopback TCP instead, which is what a build without the named pipe needs. It reads the scene and
 source lists, then either prints what it would do or does it.
 
 ```powershell
@@ -141,5 +142,6 @@ script rather than a button inside the app.
   Streamlabs pipe; do not confuse the two ports).
 - `receiver/obs/setup-spout-put.lua` — the older Browser Source + shader path for watching a
   VDO.Ninja viewer URL directly in OBS. It is not part of the receiver path described here.
-- `.research/0.3-receiver/scene-injection.md` — the evidence behind the Streamlabs API calls, the
+- `.research/0.3-receiver/scene-injection.md` (gitignored local research, present only in a working
+copy) — the evidence behind the Streamlabs API calls, the
   kind string and the composite-mode values.

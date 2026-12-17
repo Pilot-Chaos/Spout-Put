@@ -11,9 +11,13 @@ using versus::receiver::PackedAlphaAnnounceTracker;
 using versus::receiver::PackedAlphaKind;
 using versus::receiver::PackedAlphaMeta;
 using versus::receiver::encodePackedAlphaAck;
+using versus::receiver::encodePackedAlphaHello;
 using versus::receiver::encodePackedAlphaSend;
 using versus::receiver::encodePackedAlphaWithdraw;
 using versus::receiver::findVideoMid;
+using versus::receiver::kSpoutPutPackedAlphaHelloToken;
+using versus::receiver::kSpoutPutPackedAlphaToken;
+using versus::receiver::kVdoPackedAlphaToken;
 using versus::receiver::parsePackedAlpha;
 
 namespace {
@@ -41,16 +45,25 @@ PackedAlphaMeta sampleMeta()
 
 }  // namespace
 
-// The packed-sbs-v1 handshake as upstream documents it (VDO.Ninja examples/packed-alpha.md).
-// The token value is load-bearing: a sender compares it for exact equality, and an unknown value
-// does not grant readiness. Everything optional therefore lives inside alpha_meta, never as a new
-// top-level field or a new token value.
+// The packed-sbs alpha handshake. Two tokens matter now: Spout Put emits its own namespaced token
+// ("spoutput-alpha-layer-v1"), which shares no "packed"/"sbs" fragment with VDO.Ninja's spelling - a
+// browser that treats the exact string "packed-sbs-v1", or any substring of it, as "prepare the alpha
+// renderer" must not match us - and it still accepts VDO.Ninja's spelling on receive so a future
+// VDO.Ninja publisher is not excluded. Inside the v1 contract everything optional still lives inside
+// alpha_meta, never as a new top-level field.
 class TestPackedAlphaProtocol : public QObject {
     Q_OBJECT
 
   private slots:
     void sendTokenExactValue();
     void ackTokenExactValue();
+    void helloCarriesTheSpoutPutNamespace();
+    void helloRejectsOtherValues();
+    void announcementsCarryTheSpoutPutToken();
+    void theEmittedTokensShareNoPackedSbsFragment();
+    void receiveAcceptsTheVdoNinjaToken();
+    void ackEchoesTheReceivedToken();
+    void rejectsUnknownTokens();
     void withdrawUsesEmptyValue();
     void metaCarriesEveryField();
     void unknownMetaFieldsIgnored();
@@ -78,7 +91,8 @@ void TestPackedAlphaProtocol::sendTokenExactValue()
     const QJsonDocument document = QJsonDocument::fromJson(bytes);
     QVERIFY(document.isObject());
     const QJsonObject object = document.object();
-    QCOMPARE(object.value(QStringLiteral("alpha_send")).toString(), QStringLiteral("packed-sbs-v1"));
+    QCOMPARE(object.value(QStringLiteral("alpha_send")).toString(),
+             QStringLiteral("spoutput-alpha-layer-v1"));
     QCOMPARE(object.value(QStringLiteral("alpha_mid")).toString(), QStringLiteral("video"));
     // Extras live in alpha_meta only, so an old receiver sees exactly the two fields it knows.
     QCOMPARE(object.keys().size(), 3);
@@ -91,8 +105,136 @@ void TestPackedAlphaProtocol::ackTokenExactValue()
     const QJsonDocument document = QJsonDocument::fromJson(bytes);
     QVERIFY(document.isObject());
     const QJsonObject object = document.object();
-    QCOMPARE(object.value(QStringLiteral("alpha_receive")).toString(), QStringLiteral("packed-sbs-v1"));
+    QCOMPARE(object.value(QStringLiteral("alpha_receive")).toString(),
+             QStringLiteral("spoutput-alpha-layer-v1"));
     QCOMPARE(object.value(QStringLiteral("alpha_mid")).toString(), QStringLiteral("0"));
+}
+
+void TestPackedAlphaProtocol::helloCarriesTheSpoutPutNamespace()
+{
+    // One field, no mid and no meta: the hello is a capability question, not an announcement.
+    const QByteArray bytes = QByteArray::fromStdString(encodePackedAlphaHello());
+    const QJsonDocument document = QJsonDocument::fromJson(bytes);
+    QVERIFY(document.isObject());
+    const QJsonObject object = document.object();
+    QCOMPARE(object.keys(), QStringList{QStringLiteral("alpha_hello")});
+    QCOMPARE(object.value(QStringLiteral("alpha_hello")).toString(),
+             QStringLiteral("spoutput-alpha-layer-v1"));
+    QCOMPARE(QString::fromLatin1(kSpoutPutPackedAlphaHelloToken),
+             QStringLiteral("spoutput-alpha-layer-v1"));
+
+    const auto parsed = parsePackedAlpha(encodePackedAlphaHello());
+    QVERIFY(parsed.has_value());
+    QCOMPARE(parsed->kind, PackedAlphaKind::Hello);
+    QCOMPARE(QString::fromStdString(parsed->token), QStringLiteral("spoutput-alpha-layer-v1"));
+    QVERIFY2(parsed->mid.empty(), "a hello carries no mid");
+}
+
+void TestPackedAlphaProtocol::helloRejectsOtherValues()
+{
+    // VDO.Ninja's announcement token is not a hello: only the Spout Put spelling asks for packed-sbs.
+    // A publisher that never sends this message is never gated in, which is the point of the hello.
+    QVERIFY(!parsePackedAlpha(R"({"alpha_hello":"packed-sbs-v1"})").has_value());
+    QVERIFY(!parsePackedAlpha(R"({"alpha_hello":"spoutput-alpha-layer-v2"})").has_value());
+    QVERIFY(!parsePackedAlpha(R"({"alpha_hello":""})").has_value());
+    QVERIFY(!parsePackedAlpha(R"({"alpha_hello":1})").has_value());
+    QVERIFY(!parsePackedAlpha(R"({"alpha_hello":null})").has_value());
+}
+
+void TestPackedAlphaProtocol::announcementsCarryTheSpoutPutToken()
+{
+    // The namespacing guarantee: nothing Spout Put emits ever spells VDO.Ninja's token, so a VDO.Ninja
+    // client that receives a stray message cannot take it as "prepare the alpha renderer".
+    const std::string vdoToken = "\"packed-sbs-v1\"";
+    const std::string ourToken = "\"spoutput-alpha-layer-v1\"";
+
+    const std::string send = encodePackedAlphaSend("video", sampleMeta());
+    QVERIFY2(send.find(ourToken) != std::string::npos, send.c_str());
+    QVERIFY2(send.find(vdoToken) == std::string::npos, send.c_str());
+
+    const std::string ack = encodePackedAlphaAck("video");
+    QVERIFY2(ack.find(ourToken) != std::string::npos, ack.c_str());
+    QVERIFY2(ack.find(vdoToken) == std::string::npos, ack.c_str());
+
+    // The two constants are genuinely different spellings, not the same value under two names - and the
+    // emitted one shares no fragment with VDO.Ninja's (see theEmittedTokensShareNoPackedSbsFragment).
+    QVERIFY(QString::fromLatin1(kSpoutPutPackedAlphaToken) !=
+            QString::fromLatin1(kVdoPackedAlphaToken));
+}
+
+void TestPackedAlphaProtocol::theEmittedTokensShareNoPackedSbsFragment()
+{
+    // The token is not a variant of VDO.Ninja's, it is a different name: no "packed", no "sbs", and not
+    // the exact string either. That is what makes a browser-side includes() check on "packed-sbs" (as
+    // well as the exact comparison VDO.Ninja documents) unable to match a Spout Put message - and the
+    // hello carries the same spelling, so asking for the layer cannot trip it either.
+    const auto valueOf = [](const std::string &message, const char *key) {
+        const QJsonObject object = QJsonDocument::fromJson(QByteArray::fromStdString(message)).object();
+        return object.value(QString::fromLatin1(key)).toString();
+    };
+    const QStringList emitted{
+        valueOf(encodePackedAlphaSend("video", sampleMeta()), "alpha_send"),
+        valueOf(encodePackedAlphaAck("video"), "alpha_receive"),
+        valueOf(encodePackedAlphaHello(), "alpha_hello"),
+        QString::fromLatin1(kSpoutPutPackedAlphaToken),
+        QString::fromLatin1(kSpoutPutPackedAlphaHelloToken),
+    };
+    for (const QString &token : emitted) {
+        QVERIFY2(!token.isEmpty(), "an emitted token must never be empty");
+        QVERIFY2(!token.contains(QStringLiteral("packed-sbs")),
+                 qPrintable(QStringLiteral("token embeds VDO.Ninja's 'packed-sbs': %1").arg(token)));
+        QVERIFY2(!token.contains(QStringLiteral("packed"), Qt::CaseInsensitive),
+                 qPrintable(QStringLiteral("token embeds 'packed': %1").arg(token)));
+        QVERIFY2(!token.contains(QStringLiteral("sbs"), Qt::CaseInsensitive),
+                 qPrintable(QStringLiteral("token embeds 'sbs': %1").arg(token)));
+        QVERIFY2(token != QString::fromLatin1(kVdoPackedAlphaToken),
+                 qPrintable(QStringLiteral("token equals VDO.Ninja's token: %1").arg(token)));
+    }
+    QCOMPARE(QString::fromLatin1(kSpoutPutPackedAlphaToken),
+             QStringLiteral("spoutput-alpha-layer-v1"));
+}
+
+void TestPackedAlphaProtocol::receiveAcceptsTheVdoNinjaToken()
+{
+    // Cross-publisher compatibility: a VDO.Ninja publisher that speaks this layout must not be excluded,
+    // so its token is still an announcement here - and the parsed message records which token arrived.
+    const auto parsed =
+        parsePackedAlpha(R"({"alpha_send":"packed-sbs-v1","alpha_mid":"video",)"
+                         R"("alpha_meta":{"v":1,"gen":4,"layout":"sbs-h"}})");
+    QVERIFY(parsed.has_value());
+    QCOMPARE(parsed->kind, PackedAlphaKind::Send);
+    QCOMPARE(QString::fromStdString(parsed->token), QString::fromLatin1(kVdoPackedAlphaToken));
+    QCOMPARE(QString::fromStdString(parsed->meta.layout), QStringLiteral("sbs-h"));
+    QCOMPARE(parsed->meta.gen, 4);
+
+    const auto ours = parsePackedAlpha(R"({"alpha_send":"spoutput-alpha-layer-v1","alpha_mid":"video"})");
+    QVERIFY(ours.has_value());
+    QCOMPARE(QString::fromStdString(ours->token), QString::fromLatin1(kSpoutPutPackedAlphaToken));
+}
+
+void TestPackedAlphaProtocol::ackEchoesTheReceivedToken()
+{
+    // An acknowledgement must speak the announcer's spelling back, or a publisher that compares its own
+    // token for equality would not count it.
+    const std::string vdoAck = encodePackedAlphaAck("video", kVdoPackedAlphaToken);
+    const auto parsedVdo = parsePackedAlpha(vdoAck);
+    QVERIFY(parsedVdo.has_value());
+    QCOMPARE(parsedVdo->kind, PackedAlphaKind::Ack);
+    QCOMPARE(QString::fromStdString(parsedVdo->token), QString::fromLatin1(kVdoPackedAlphaToken));
+
+    const auto parsedOurs = parsePackedAlpha(encodePackedAlphaAck("video"));
+    QVERIFY(parsedOurs.has_value());
+    QCOMPARE(parsedOurs->kind, PackedAlphaKind::Ack);
+    QCOMPARE(QString::fromStdString(parsedOurs->token), QString::fromLatin1(kSpoutPutPackedAlphaToken));
+}
+
+void TestPackedAlphaProtocol::rejectsUnknownTokens()
+{
+    QVERIFY(!parsePackedAlpha(R"({"alpha_send":"spoutput-alpha-layer-v2","alpha_mid":"video"})").has_value());
+    QVERIFY(!parsePackedAlpha(R"({"alpha_receive":"packed-sbs-v9","alpha_mid":"video"})").has_value());
+    // The two accepted spellings are the only ones.
+    QVERIFY(parsePackedAlpha(R"({"alpha_receive":"packed-sbs-v1","alpha_mid":"video"})").has_value());
+    QVERIFY(parsePackedAlpha(R"({"alpha_receive":"spoutput-alpha-layer-v1","alpha_mid":"video"})").has_value());
 }
 
 void TestPackedAlphaProtocol::withdrawUsesEmptyValue()

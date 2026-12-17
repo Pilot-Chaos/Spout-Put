@@ -156,6 +156,8 @@ class TestRtpReorder : public QObject {
 
   private slots:
     void parseReadsHeaderFields();
+    void restoredRtxCounterCountsOnlyAcceptedPackets();
+    void parseRtpPacketRecordsThePayloadOffsetAndPadding();
     void parseRejectsShortPacket();
 
     void reordersPacketsWithinTheBuffer();
@@ -163,6 +165,8 @@ class TestRtpReorder : public QObject {
     void dropsLatePacketAfterExpiry();
     void countsDuplicateSequenceNumbers();
     void appliesBufferMsChange();
+    void zeroBufferWaitsForTheMarkerOfTheSameFrame();
+    void zeroBufferStillExpiresWhenANewerFrameArrives();
 
     void reportsNackForGap();
     void clearsNackWhenPacketArrives();
@@ -216,6 +220,47 @@ class TestRtpReorder : public QObject {
     void reorderedKeyframePiecesWaitForTheBuffer();
 };
 
+void TestRtpReorder::parseRtpPacketRecordsThePayloadOffsetAndPadding()
+{
+    // Review 02#7: RtpPacket::data is the whole packet, header included. Recording where the payload
+    // starts (and where the sender's padding ends) is what lets a payload parser take a wire packet and a
+    // hand-built one through the same path instead of reading the RTP version byte as a codec header.
+    const std::uint8_t header[] = {0x80, 0x60, 0x00, 0x2A, 0x00, 0x00, 0x23, 0x28,
+                                   0xDE, 0xAD, 0xBE, 0xEF};
+    const std::uint8_t payload[] = {0x10, 0x0A, 0x03, 0x41, 0x42, 0x43};
+    std::vector<std::uint8_t> wire(std::begin(header), std::end(header));
+    wire.insert(wire.end(), std::begin(payload), std::end(payload));
+
+    const auto packet = versus::receiver::parseRtpPacket(wire.data(), wire.size(), 0);
+    QVERIFY(packet.has_value());
+    QCOMPARE(packet->payloadOffset, std::size_t{12});
+    QCOMPARE(packet->paddingBytes, std::size_t{0});
+    QCOMPARE(packet->payloadSize(), std::size_t{sizeof(payload)});
+    QCOMPARE(std::vector<std::uint8_t>(packet->payloadBegin(),
+                                       packet->payloadBegin() +
+                                           static_cast<std::ptrdiff_t>(packet->payloadSize())),
+             std::vector<std::uint8_t>(std::begin(payload), std::end(payload)));
+
+    // With the P bit set, the last byte counts the trailing padding (itself included) and the payload
+    // view stops short of it.
+    std::vector<std::uint8_t> padded(std::begin(header), std::end(header));
+    padded[0] = 0xA0;  // V=2 | P=1
+    padded.insert(padded.end(), std::begin(payload), std::end(payload));
+    padded.insert(padded.end(), {0x00, 0x00, 0x00, 0x04});
+    const auto paddedPacket = versus::receiver::parseRtpPacket(padded.data(), padded.size(), 0);
+    QVERIFY(paddedPacket.has_value());
+    QCOMPARE(paddedPacket->paddingBytes, std::size_t{4});
+    QCOMPARE(paddedPacket->payloadSize(), std::size_t{sizeof(payload)});
+
+    // A 3-byte header-plus-extension packet offsets further, not at a fixed 12.
+    std::vector<std::uint8_t> extended(wire);
+    extended[0] = 0x90;  // V=2 | X=1
+    extended.insert(extended.begin() + 12, {0xBE, 0xDE, 0x00, 0x01, 0x11, 0x22, 0x33, 0x44});
+    const auto extendedPacket = versus::receiver::parseRtpPacket(extended.data(), extended.size(), 0);
+    QVERIFY(extendedPacket.has_value());
+    QCOMPARE(extendedPacket->payloadOffset, std::size_t{20});
+    QCOMPARE(extendedPacket->payloadSize(), std::size_t{sizeof(payload)});
+}
 void TestRtpReorder::parseReadsHeaderFields()
 {
     const std::vector<std::uint8_t> payload{0x65, 0x01, 0x02};
@@ -275,6 +320,48 @@ void TestRtpReorder::splitsFramesOnMarkerBit()
     QCOMPARE(sequencesOf(frames[1]), (std::vector<std::uint16_t>{3, 4}));
     QCOMPARE(frames[0].timestamp, 900u);
     QCOMPARE(frames[1].timestamp, 1800u);
+}
+
+void TestRtpReorder::zeroBufferWaitsForTheMarkerOfTheSameFrame()
+{
+    RtpReorderBuffer buffer;
+    buffer.setBufferMs(0);
+
+    // A multi-packet frame whose packets arrive a millisecond apart. With a zero buffer the second
+    // packet is already 1 ms past the first, and treating that as "expired" dropped the frame
+    // mid-frame, counted it lost and asked for a keyframe (review 02#12).
+    buffer.push(packet(1, 900, false, {0x41, 0x01}, kH264PayloadType, 0));
+    buffer.push(packet(2, 900, false, {0x41, 0x02}, kH264PayloadType, 1));
+    QVERIFY2(buffer.takeFrames().empty(), "an incomplete frame must wait for its own marker");
+
+    // The first packet of a stream latches one keyframe request; that is separate from frame loss.
+
+    buffer.push(packet(3, 900, true, {0x41, 0x03}, kH264PayloadType, 2));
+    const auto frames = buffer.takeFrames();
+    QCOMPARE(frames.size(), std::size_t(1));
+    QCOMPARE(sequencesOf(frames[0]), (std::vector<std::uint16_t>{1, 2, 3}));
+    QVERIFY(frames[0].complete);
+    QCOMPARE(frames[0].timestamp, 900u);
+    QCOMPARE(buffer.framesLost(), std::uint64_t(0));
+}
+
+void TestRtpReorder::zeroBufferStillExpiresWhenANewerFrameArrives()
+{
+    RtpReorderBuffer buffer;
+    buffer.setBufferMs(0);
+
+    // The head of the next frame is the signal that the old one is not coming: with a zero buffer a
+    // newer frame must still expire the incomplete one, or a lost packet would hold the queue forever.
+    buffer.push(packet(1, 900, false, {0x41, 0x01}, kH264PayloadType, 0));
+    buffer.push(packet(3, 1800, true, {0x41, 0x03}, kH264PayloadType, 1));
+    // The newer frame is the signal that the old one is not coming: the incomplete head is released
+    // as lost. (The newer frame itself then waits for its own head, which is the anchor rule.)
+    const auto frames = buffer.takeFrames();
+    QCOMPARE(frames.size(), std::size_t(1));
+    QVERIFY(!frames[0].complete);
+    QCOMPARE(sequencesOf(frames[0]), (std::vector<std::uint16_t>{1}));
+    QCOMPARE(frames[0].timestamp, 900u);
+    QCOMPARE(buffer.framesLost(), std::uint64_t(1));
 }
 
 void TestRtpReorder::dropsLatePacketAfterExpiry()
@@ -382,6 +469,39 @@ void TestRtpReorder::clearsNackWhenPacketArrives()
     QVERIFY(frames[0].complete);
 }
 
+void TestRtpReorder::restoredRtxCounterCountsOnlyAcceptedPackets()
+{
+    // Review 02#16: rtxPacketsRestored_ was incremented before accept(), so a late or duplicate RTX
+    // packet inflated it. The counter means "restored into a frame", which is what a loss statistic
+    // reads it as.
+    RtpReorderBuffer buffer;
+    buffer.setBufferMs(100);
+    buffer.setRtxPayloadType(kH264RtxPayloadType, kH264PayloadType);
+
+    buffer.push(packet(1, 900, false, {0x41, 0x01}));
+    buffer.push(packet(3, 900, true, {0x41, 0x03}));
+    QCOMPARE(buffer.takeNackSequenceNumbers(), (std::vector<std::uint16_t>{2}));
+
+    // The genuine retransmission is counted once.
+    buffer.pushRtx(rtxPacket(77, 900, false, 2, {0x41, 0x02}));
+    QCOMPARE(buffer.rtxPacketsRestored(), std::uint64_t{1});
+
+    // A duplicate of the same original sequence number. Which rejection counter it lands in depends on
+    // how far the window has moved (after the marker the frame is closed, so it reads as late), so the
+    // assertion is the contract that matters: it is rejected, and it is not counted as restored.
+    buffer.pushRtx(rtxPacket(78, 900, false, 2, {0x41, 0x02}));
+    QCOMPARE(buffer.lateDropped() + buffer.duplicatesDropped(), std::uint64_t{1});
+    QCOMPARE(buffer.rtxPacketsRestored(), std::uint64_t{1});
+
+    // A late one, for a frame that has already been taken: same rule.
+    const auto frames = buffer.takeFrames();
+    QCOMPARE(frames.size(), std::size_t{1});
+    QVERIFY(frames[0].complete);
+    buffer.push(packet(5, 1000, true, {0x41, 0x05}));
+    buffer.pushRtx(rtxPacket(79, 900, false, 1, {0x41, 0x01}));
+    QCOMPARE(buffer.lateDropped() + buffer.duplicatesDropped(), std::uint64_t{2});
+    QCOMPARE(buffer.rtxPacketsRestored(), std::uint64_t{1});
+}
 void TestRtpReorder::restoresOriginalSequenceFromRtx()
 {
     RtpReorderBuffer buffer;

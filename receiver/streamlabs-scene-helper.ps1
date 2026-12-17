@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Adds one Spout2 Capture source per published Spout sender to a Streamlabs Desktop scene.
 
@@ -166,8 +166,20 @@ function ConvertFrom-OptionTokens {
                     'scene' { $Options.Scene = $value }
                     'pipe' { $Options.Pipe = $value }
                     'tcp' { $Options.Tcp = $value }
-                    { $_ -in @('timeout', 'timeoutms') } { $Options.TimeoutMs = [int]$value }
-                    { $_ -in @('connect-timeout', 'connecttimeout') } { $Options.ConnectTimeoutMs = [int]$value }
+                    { $_ -in @('timeout', 'timeoutms') } {
+                        $parsed = 0
+                        if (-not [int]::TryParse($value, [ref]$parsed)) {
+                            throw [HelperError]::new('Usage', "-$name must be an integer, got '$value'")
+                        }
+                        $Options.TimeoutMs = $parsed
+                    }
+                    { $_ -in @('connect-timeout', 'connecttimeout') } {
+                        $parsed = 0
+                        if (-not [int]::TryParse($value, [ref]$parsed)) {
+                            throw [HelperError]::new('Usage', "-$name must be an integer, got '$value'")
+                        }
+                        $Options.ConnectTimeoutMs = $parsed
+                    }
                 }
             }
             default { throw [HelperError]::new('Usage', "unknown option: $token") }
@@ -771,7 +783,9 @@ function Invoke-HelperCore {
                 }
             }
         }
-        & $Log 'info' ('Done. Scene "{0}" now carries {1} pinned Spout2 Capture source(s).' -f $state.SceneName, @($actions | Where-Object { $_.action -ne 'skip' }).Count)
+        $appliedCount = @($actions | Where-Object { $_.action -ne 'skip' }).Count
+        $totalCount = @($actions).Count
+        & $Log 'info' ('Done. Applied {0} change(s); scene "{1}" now carries {2} requested pinned Spout2 Capture source(s).' -f $appliedCount, $state.SceneName, $totalCount)
         return $state
     } catch [HelperError] {
         $state.ExitCode = Convert-KindToExitCode $_.Exception.Kind

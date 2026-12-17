@@ -46,6 +46,11 @@ class ReceiveTab : public QWidget {
     // max(global, per-card) for one card, through the same rule the settings use.
     [[nodiscard]] int effectiveBufferMs(int index, int globalMs) const;
 
+    // The global floor every card runs with, exposed so a test reads the control instead of poking at
+    // widgets.
+    [[nodiscard]] int globalBufferMs() const;
+    void setGlobalBufferMs(int ms);
+
     // Render endpoints the combo lists. The tab is the seam: cards never enumerate devices, which
     // keeps the UI free of a link dependency on the audio renderer.
     void refreshAudioDevices();
@@ -66,6 +71,12 @@ class ReceiveTab : public QWidget {
     void deactivateAll();
     // Runs the auto-start cards once, after the settings are loaded and a supervisor exists.
     void applyAutoStart();
+    // Pushes the settings that a running worker accepts live (render endpoint, gain, mute, buffer) and
+    // records the ones that need a restart, so a re-activation cannot resurrect stale values.
+    void applyRunningSettings(int index);
+    // Ensures every UI card owns a supervisor slot, so slot i is UI card i. A supervisor card's config
+    // is fixed at addCard(), so a changed link gets a fresh slot instead of silently keeping the old.
+    void ensureSupervisorCards();
 
   signals:
     // A card was activated or stopped. Nothing is connected yet: this is the seam Task 12 wires to
@@ -84,6 +95,7 @@ class ReceiveTab : public QWidget {
     QWidget *cardsHost_ = nullptr;
     QVBoxLayout *cardsLayout_ = nullptr;
     QSpinBox *countSpin_ = nullptr;
+    QSpinBox *globalBufferSpin_ = nullptr;
     QLabel *warningLabel_ = nullptr;
     // Cards are built once and reused (the preset-bar reasoning): the vector only grows, while
     // configuredCount_ is what the user asked for and what cardCount() reports.
@@ -99,6 +111,9 @@ class ReceiveTab : public QWidget {
     // and log path the supervisor is actually using.
     QHash<int, versus::receiver::ReceiveCardConfig> runningConfigs_;
     QHash<int, int> supervisorSlots_;
+    // Supervisor slot -> UI card index. The supervisor names its cards by slot, and a slot is only the
+    // UI index by coincidence: rendering by slot is how card 2 used to update card 0.
+    QHash<int, int> uiIndexForSlot_;
     void ensureSupervisor();
     void connectSupervisor();
     void applySupervisorState(int index, versus::receiver::ReceiveCardState state, const QString &detail);

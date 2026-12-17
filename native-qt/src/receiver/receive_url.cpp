@@ -69,6 +69,83 @@ std::string percentDecode(std::string_view value)
     return out;
 }
 
+// A bare `wss=` value is a host or host:port and nothing else. Without this, wsUrlHost() happily
+// returns a host for "foo/bar" or "foo@bar" (it strips the path and the userinfo), so a malformed
+// handshake target parsed cleanly and only failed later as an opaque connect error (review 02#15).
+bool bareHandshakeHostIsValid(const std::string &value)
+{
+    if (value.empty() || value.size() > 253) {
+        return false;
+    }
+    // Anything that belongs to a URL's path, query, fragment or userinfo, plus whitespace and the
+    // Windows path separator, means this is not a bare host.
+    if (value.find_first_of("/?#@\\ \t\r\n") != std::string::npos) {
+        return false;
+    }
+    // A bracketed IPv6 literal carries colons of its own, so the brackets decide where the host ends
+    // before any port separator is looked for.
+    std::string host = value;
+    std::size_t portStart = std::string::npos;
+    if (!value.empty() && value.front() == '[') {
+        const std::size_t close = value.find(']');
+        if (close == std::string::npos || close == 1) {
+            return false;
+        }
+        host = value.substr(0, close + 1);
+        if (close + 1 < value.size()) {
+            if (value[close + 1] != ':') {
+                return false;
+            }
+            portStart = close + 2;
+        }
+        for (const char ch : value.substr(1, close - 1)) {
+            const bool hex = (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') ||
+                             (ch >= 'A' && ch <= 'F') || ch == ':' || ch == '.';
+            if (!hex) {
+                return false;
+            }
+        }
+    } else if (const std::size_t colon = value.find(':'); colon != std::string::npos) {
+        host = value.substr(0, colon);
+        portStart = colon + 1;
+    }
+    if (portStart != std::string::npos) {
+        const std::string port = value.substr(portStart);
+        if (port.empty() || port.size() > 5) {
+            return false;
+        }
+        for (const char digit : port) {
+            if (digit < '0' || digit > '9') {
+                return false;
+            }
+        }
+        const int number = std::stoi(port);
+        if (number < 1 || number > 65535) {
+            return false;
+        }
+    }
+    if (host.empty()) {
+        return false;
+    }
+    // An IPv6 literal must be bracketed and non-empty; its contents were checked above.
+    if (host.front() == '[') {
+        return host.back() == ']' && host.size() > 2;
+    }
+    if (host.front() == '.' || host.back() == '.' || host.find("..") != std::string::npos) {
+        return false;
+    }
+    for (const char ch : host) {
+        const bool allowed = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                             (ch >= '0' && ch <= '9') || ch == '.' || ch == '-';
+        if (!allowed) {
+            return false;
+        }
+    }
+    // A label may not start or end with a hyphen.
+    return host.front() != '-' && host.back() != '-' &&
+           host.find(".-") == std::string::npos && host.find("-.") == std::string::npos;
+}
+
 // Host part of an absolute ws(s):// URL, lowercased, without userinfo or port.
 std::string wsUrlHost(const std::string &url)
 {
@@ -262,6 +339,9 @@ std::optional<ReceiveUrl> parseReceiveUrl(std::string_view input)
             }
             url.wss = wss;
         } else if (schemeEnd == std::string::npos) {
+            if (!bareHandshakeHostIsValid(wss)) {
+                return std::nullopt;
+            }
             // A bare host is the documented short form; anything with a scheme we do not speak is
             // refused instead of being rewritten into "wss://https://…", which would only fail
             // later as an opaque connect error.

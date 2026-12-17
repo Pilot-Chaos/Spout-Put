@@ -30,14 +30,21 @@ class TestReceiverLog : public QObject {
     void redactsFragmentPassword();
     void redactsMixedQueryAndFragment();
     void redactsAPasswordContainingAQuestionMark();
+    void redactsQuestionMarkDelimitedQuerySecret();
     void treatsQuestionMarkInsideFragmentAsSeparator();
     void redactsStunAndTurnUriCredentials();
     void keepsAtSignInPath();
     void keepsAtSignInQueryValue();
+    // Review 01#2: whitespace-padded keys, salt, and a leading-whitespace ICE URI.
+    void masksWhitespacePaddedSecretKeys();
+    void masksSalt();
+    void dropsCredentialsFromAWhitespacePrefixedTurnUri();
     void formatsOnlyCarriedFields();
+    void openFailureYieldsAUsableLogger();
     void rotatingLoggerWritesTheLine();
     void wideLocalAppDataKeepsTheCardLog();
     void wideParentLogPathOpensTheExactFile();
+    void runIdCannotEscapeTheLogDirectory();
 };
 
 void TestReceiverLog::logDirectoryIsUnderSpoutPutLogs()
@@ -105,6 +112,21 @@ void TestReceiverLog::redactsPasswordParameters()
     // The alias the service also accepts must be treated the same way.
     const std::string alias = redactUrl("https://vdo.ninja/?view=abc123&pw=hunter2");
     QVERIFY2(alias.find("hunter2") == std::string::npos, alias.c_str());
+}
+
+void TestReceiverLog::redactsQuestionMarkDelimitedQuerySecret()
+{
+    // parseReceiveUrl() accepts '?' as a separator inside the query as well as the fragment, so
+    // redactUrl() must mask secrets after a second '?' in the query without breaking literal '?'
+    // characters inside a password value.
+    const std::string passwordUrl = redactUrl("https://vdo.ninja/?view=abc123?password=topsecret");
+    QVERIFY2(passwordUrl.find("topsecret") == std::string::npos, passwordUrl.c_str());
+    QVERIFY2(passwordUrl.find("view=abc123?password=***") != std::string::npos,
+             passwordUrl.c_str());
+
+    const std::string saltUrl = redactUrl("https://vdo.ninja/?view=abc123?salt=my-salt&room=r1");
+    QVERIFY2(saltUrl.find("my-salt") == std::string::npos, saltUrl.c_str());
+    QVERIFY2(saltUrl.find("room=r1") != std::string::npos, saltUrl.c_str());
 }
 
 void TestReceiverLog::redactsAPasswordContainingAQuestionMark()
@@ -232,6 +254,33 @@ void TestReceiverLog::formatsOnlyCarriedFields()
     QVERIFY2(!shortLine.contains(QStringLiteral("error_code=")), qPrintable(shortLine));
 }
 
+void TestReceiverLog::openFailureYieldsAUsableLogger()
+{
+    // t196: a sink that cannot open used to make the factory return nullptr, and installing that as
+    // spdlog's default logger crashed the first caller inside logger::log_. The factory now answers
+    // with a sink-less logger plus the reason, so the failure is survivable and still nameable.
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString blocker = QDir(dir.path()).filePath(QStringLiteral("blocker"));
+    QFile file(blocker);
+    QVERIFY(file.open(QIODevice::WriteOnly));
+    file.write("not a directory");
+    file.close();
+
+    // The parent "directory" is a regular file, so neither create_directories nor the sink can
+    // produce the log file.
+    const std::string path =
+        (QDir(blocker).filePath(QStringLiteral("card-0-impossible.log"))).toStdString();
+    std::string error;
+    auto logger = makeReceiverLogger(path, "receiver.card0", &error);
+    QVERIFY2(logger != nullptr, "the factory must never return a null logger");
+    QVERIFY2(!error.empty(), "the open failure must be named");
+
+    // Usable: every call site works and nothing is written.
+    logger->warn("{}", "discarded");
+    logger->flush();
+    QVERIFY2(!QFile::exists(QString::fromStdString(path)), qPrintable(QString::fromStdString(path)));
+}
 void TestReceiverLog::rotatingLoggerWritesTheLine()
 {
     QTemporaryDir dir;
@@ -280,17 +329,16 @@ void TestReceiverLog::wideLocalAppDataKeepsTheCardLog()
 
     const std::string directory = receiverLogDirectory();
     const std::string path = receiverLogPath(0, "wide-run");
-    auto logger = makeReceiverLogger(path, "receiver.card0");
-    const bool created = logger != nullptr;
-    if (logger != nullptr) {
-        logger->info("{}", "wide-line");
-        logger->flush();
-    }
+    std::string openError;
+    auto logger = makeReceiverLogger(path, "receiver.card0", &openError);
+    logger->info("{}", "wide-line");
+    logger->flush();
 
     // Restore before asserting, so a failure cannot leak a bogus profile into later slots.
     ::SetEnvironmentVariableW(L"LOCALAPPDATA", previous.empty() ? nullptr : previous.c_str());
 
-    QVERIFY2(created, "the rotating sink refused the non-ASCII path");
+    QVERIFY2(logger != nullptr, "the factory must never return a null logger");
+    QVERIFY2(openError.empty(), qPrintable(QString::fromStdString(openError)));
     QVERIFY2(QString::fromStdString(directory).contains(QString::fromUtf8("テスト")),
              qPrintable(QString::fromStdString(directory)));
 
@@ -346,6 +394,59 @@ void TestReceiverLog::wideParentLogPathOpensTheExactFile()
              qPrintable(QString::fromStdString(uniquePath)));
     QVERIFY2(QString::fromStdString(uniquePath).endsWith(QStringLiteral("-second-instance.log")),
              qPrintable(QString::fromStdString(uniquePath)));
+}
+void TestReceiverLog::masksWhitespacePaddedSecretKeys()
+{
+    // parseReceiveUrl trims ASCII whitespace around a key, so "" password=secret"" IS the password.
+    // Redaction that does not trim prints it in the clear.
+    const std::string url = "https://vdo.ninja/?view=abc& password=hunter2&label=live";
+    const std::string redacted = versus::receiver::redactUrl(url);
+    QVERIFY2(redacted.find("hunter2") == std::string::npos, redacted.c_str());
+    QVERIFY2(redacted.find("view=abc") != std::string::npos, redacted.c_str());
+    QVERIFY2(redacted.find("label=live") != std::string::npos, redacted.c_str());
+
+    // Tab and CRLF count as ASCII whitespace too.
+    for (const auto &separator : {"\t", "\r\n"}) {
+        const std::string padded =
+            std::string("https://vdo.ninja/?") + separator + "token=abc123&x=1";
+        const std::string masked = versus::receiver::redactUrl(padded);
+        QVERIFY2(masked.find("abc123") == std::string::npos, masked.c_str());
+    }
+}
+
+void TestReceiverLog::masksSalt()
+{
+    // The salt is what the derived stream id is built on: printing it is printing the password.
+    const std::string redacted =
+        versus::receiver::redactUrl("https://vdo.ninja/?view=abc&salt=pepper&room=r1");
+    QVERIFY2(redacted.find("pepper") == std::string::npos, redacted.c_str());
+    QVERIFY2(redacted.find("room=r1") != std::string::npos, redacted.c_str());
+}
+
+void TestReceiverLog::dropsCredentialsFromAWhitespacePrefixedTurnUri()
+{
+    // A pasted ICE server URL can start with whitespace; without trimming, the scheme check misses
+    // turn: and the userinfo survives.
+    const std::string redacted = versus::receiver::redactUrl("   turn:alice:s3cret@relay.example:3478");
+    QVERIFY2(redacted.find("s3cret") == std::string::npos, redacted.c_str());
+    QVERIFY2(redacted.find("alice") == std::string::npos, redacted.c_str());
+    QVERIFY2(redacted.find("relay.example:3478") != std::string::npos, redacted.c_str());
+}
+void TestReceiverLog::runIdCannotEscapeTheLogDirectory()
+{
+    // Review 01#8: the run id is caller-supplied state that becomes a file name, so "../.." must not
+    // aim the log outside receiver/logs. The safe alphabet survives; every separator becomes '_' and a
+    // "." / ".." id is refused outright.
+    const QString directory = QString::fromStdString(versus::receiver::receiverLogDirectory());
+    for (const char *runId : {"../../evil", "..", ".", "C:\\Windows\\evil", "a/b\\c"}) {
+        const QString path = QString::fromStdString(versus::receiver::receiverLogPath(3, runId));
+        QVERIFY2(!path.contains(QStringLiteral("../")), qPrintable(path));
+        QCOMPARE(QFileInfo(path).absolutePath(), QDir(directory).absolutePath());
+        QVERIFY2(QFileInfo(path).fileName().startsWith(QStringLiteral("card-3-")), qPrintable(path));
+    }
+    // A legitimate id is untouched.
+    const QString plain = QString::fromStdString(versus::receiver::receiverLogPath(0, "8f14e45f"));
+    QCOMPARE(QFileInfo(plain).fileName(), QStringLiteral("card-0-8f14e45f.log"));
 }
 QTEST_GUILESS_MAIN(TestReceiverLog)
 #include "test_receiver_log.moc"

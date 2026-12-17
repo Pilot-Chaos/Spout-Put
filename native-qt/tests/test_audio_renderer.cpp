@@ -110,9 +110,14 @@ class TestAudioRenderer : public QObject {
     void sinkVolumeScalesSamples();
     void sinkFadeReachesZeroMonotonically();
     void sinkUnderrunFillsZerosAndCountsOncePerFill();
+    void sinkPrebufferDelaysPlayoutUntilTheCushionIsFilled();
     void sinkOverflowDropsOldestAndKeepsNewest();
     void sinkRmsFollowsGainAndMute();
+    void sinkRestartRestoresAudioAfterFade();
+    void prepareForReopenRestoresTheRenderer();
+    void reconnectKeepsTheEndpointClockFrequency();
     void clockOffsetsFromPositionAndLatency();
+    void clockUsesTheReportedFrequency();
     void clockBudgetBoundary();
     void clockRateCorrectionDeadbandAndClamp();
     void renderDevicesAreWellFormed();
@@ -208,6 +213,42 @@ void TestAudioRenderer::sinkUnderrunFillsZerosAndCountsOncePerFill()
     QCOMPARE(maxAbs(out), 0.25f);
 }
 
+void TestAudioRenderer::sinkPrebufferDelaysPlayoutUntilTheCushionIsFilled()
+{
+    AudioSink sink(48000, 2, 48000);
+    sink.setPrebufferFrames(960);  // 20 ms at 48 kHz
+    const auto block = constantBlock(480, 0.5f);
+    std::vector<float> out(480 * 2, 1.0f);
+
+    // Half the cushion queued: the sink is deliberately silent and must not report a stall.
+    sink.push(block.data(), 480);
+    sink.fill(out.data(), 480);
+    QCOMPARE(maxAbs(out), 0.0f);
+    QCOMPARE(sink.underruns(), std::uint64_t{0});
+    QCOMPARE(sink.framesRendered(), std::uint64_t{480});
+
+    // Cushion reached: real samples play, and two periods drain it.
+    sink.push(block.data(), 480);
+    sink.fill(out.data(), 480);
+    QCOMPARE(maxAbs(out), 0.5f);
+    sink.fill(out.data(), 480);
+    QCOMPARE(maxAbs(out), 0.5f);
+    QCOMPARE(sink.underruns(), std::uint64_t{0});
+
+    // Genuine starvation: one underrun, then the silent refill until the cushion is back.
+    sink.fill(out.data(), 480);
+    QCOMPARE(maxAbs(out), 0.0f);
+    QCOMPARE(sink.underruns(), std::uint64_t{1});
+    sink.push(block.data(), 480);
+    sink.fill(out.data(), 480);
+    QCOMPARE(maxAbs(out), 0.0f);
+    QCOMPARE(sink.underruns(), std::uint64_t{1});
+    sink.push(block.data(), 480);
+    sink.fill(out.data(), 480);
+    QCOMPARE(maxAbs(out), 0.5f);
+    QCOMPARE(sink.underruns(), std::uint64_t{1});
+}
+
 void TestAudioRenderer::sinkOverflowDropsOldestAndKeepsNewest()
 {
     AudioSink sink(48000, 2, 96);
@@ -247,28 +288,131 @@ void TestAudioRenderer::sinkRmsFollowsGainAndMute()
              qPrintable(QString("muted rms %1").arg(sink.levelRms(), 0, 'f', 5)));
 }
 
+void TestAudioRenderer::sinkRestartRestoresAudioAfterFade()
+{
+    AudioSink sink;
+    const auto block = constantBlock(480, 0.5f);
+    sink.push(block.data(), 480);
+    sink.beginFadeOut(20);
+    QCOMPARE(sink.fadeFrames(), std::size_t{960});
+
+    // Drain past the ramp, which is where close() leaves the sink: exact zeros and a one-way fade.
+    std::vector<float> drained(480 * 2, 1.0f);
+    for (int pass = 0; pass < 3; ++pass) {
+        sink.fill(drained.data(), 480);
+    }
+    QCOMPARE(sink.currentGain(), 0.0f);
+    QCOMPARE(maxAbs(drained), 0.0f);
+
+    sink.push(block.data(), 480);  // queued against the old endpoint: must not survive
+    sink.restart();
+    QCOMPARE(sink.currentGain(), 1.0f);
+    QCOMPARE(sink.queuedFrames(), std::size_t{0});
+    QCOMPARE(sink.underruns(), std::uint64_t{0});
+
+    sink.push(block.data(), 480);
+    std::vector<float> out(480 * 2, 0.0f);
+    sink.fill(out.data(), 480);
+    QCOMPARE(maxAbs(out), 0.5f);
+}
+
+void TestAudioRenderer::prepareForReopenRestoresTheRenderer()
+{
+    AudioRenderer renderer;
+    QCOMPARE(renderer.clockFrequency(), std::uint32_t{48000});
+
+    // What a device change does today: ReceiverWorker::setAudio() closes (fade to zero, 220 ms) and
+    // opens again. Without the reopen reset the sink stays at zero gain forever.
+    AudioSink &sink = renderer.sinkForTesting();
+    sink.beginFadeOut(220);
+    QCOMPARE(sink.fadeFrames(), std::size_t{10560});  // 220 ms at 48 kHz
+    std::vector<float> drained(480 * 2, 1.0f);
+    for (int pass = 0; pass < 30; ++pass) {
+        sink.fill(drained.data(), 480);
+    }
+    QCOMPARE(sink.currentGain(), 0.0f);
+
+    // open() and reconnect() both call this before handing the endpoint to the render loop.
+    renderer.prepareForReopen();
+    QCOMPARE(sink.currentGain(), 1.0f);
+    QCOMPARE(renderer.offsetMs(), 0);
+    QCOMPARE(renderer.clockFrequency(), std::uint32_t{48000});
+
+    const auto block = constantBlock(480, 0.5f);
+    sink.push(block.data(), 480);
+    std::vector<float> out(480 * 2, 0.0f);
+    sink.fill(out.data(), 480);
+    QCOMPARE(maxAbs(out), 0.5f);
+}
+
+void TestAudioRenderer::reconnectKeepsTheEndpointClockFrequency()
+{
+    // 03#8: reconnect() releases the device, resets the sink/clock (prepareForReopen) and only then
+    // opens the replacement endpoint, so the frequency that endpoint's IAudioClock reports survives.
+    // The old order reset after the open and clobbered a byte-rate (384000) back to 48000. This calls
+    // the real reconnect sequence; only the endpoint open is substituted.
+    AudioRenderer renderer;
+    QCOMPARE(renderer.clockFrequency(), std::uint32_t{RenderClock::kSampleRate});
+    QCOMPARE(renderer.reconnects(), std::uint64_t{0});
+
+    QVERIFY2(renderer.reconnectForTesting(384000), "the replacement endpoint must open");
+    QCOMPARE(renderer.reconnects(), std::uint64_t{1});
+    QCOMPARE(renderer.clockFrequency(), std::uint32_t{384000});
+
+    // A second reconnect queries its own endpoint: the new rate wins, not the previous one and not
+    // the 48 kHz default the reset wrote before the query.
+    QVERIFY(renderer.reconnectForTesting(44100));
+    QCOMPARE(renderer.reconnects(), std::uint64_t{2});
+    QCOMPARE(renderer.clockFrequency(), std::uint32_t{44100});
+
+    // An endpoint that never opened is not a reconnect: no bookkeeping runs, so nothing is counted
+    // and the previous endpoint's frequency is left alone.
+    QVERIFY(!renderer.reconnectForTesting(0));
+    QCOMPARE(renderer.reconnects(), std::uint64_t{2});
+    QCOMPARE(renderer.clockFrequency(), std::uint32_t{44100});
+}
+
 void TestAudioRenderer::clockOffsetsFromPositionAndLatency()
 {
     RenderClock clock;
-    clock.onWrite(48000, 0, 0, 1.1);
+    clock.onWrite(48000, 48000, 0, 0, 1.1);
     QCOMPARE(clock.offsetMs(), 100);
     QVERIFY(!clock.withinBudget());
 
     // 30 ms of stream latency pushes the same media position the other way.
     RenderClock latency;
-    latency.onWrite(48000, 0, 300000, 1.0);  // 300000 * 100 ns = 30 ms
+    latency.onWrite(48000, 48000, 0, 300000, 1.0);  // 300000 * 100 ns = 30 ms
     QCOMPARE(latency.offsetMs(), -30);
     QVERIFY(latency.withinBudget());
+}
+
+void TestAudioRenderer::clockUsesTheReportedFrequency()
+{
+    // IAudioClock::GetPosition is in the clock's own units. A shared-mode render client on this class
+    // of driver reports the byte rate (384000 for 48 kHz stereo float), and dividing that by 48000
+    // made the render position 8x too long.
+    RenderClock byteRate;
+    byteRate.onWrite(384000, 384000, 0, 0, 1.0);
+    QCOMPARE(byteRate.offsetMs(), 0);
+
+    RenderClock sampleRate;
+    sampleRate.onWrite(48000, 48000, 0, 0, 1.0);
+    QCOMPARE(sampleRate.offsetMs(), 0);
+
+    // A zero frequency is not a legal clock; fall back to the stream rate instead of dividing by 0.
+    RenderClock missing;
+    missing.onWrite(48000, 0, 0, 0, 1.0);
+    QCOMPARE(missing.offsetMs(), 0);
 }
 
 void TestAudioRenderer::clockBudgetBoundary()
 {
     RenderClock clock;
-    clock.onWrite(48000, 0, 0, 1.04);
+    clock.onWrite(48000, 48000, 0, 0, 1.04);
     QCOMPARE(clock.offsetMs(), 40);
     QVERIFY(clock.withinBudget());
 
-    clock.onWrite(48000, 0, 0, 1.041);
+    clock.onWrite(48000, 48000, 0, 0, 1.041);
     QCOMPARE(clock.offsetMs(), 41);
     QVERIFY(!clock.withinBudget());
 }
@@ -276,30 +420,32 @@ void TestAudioRenderer::clockBudgetBoundary()
 void TestAudioRenderer::clockRateCorrectionDeadbandAndClamp()
 {
     RenderClock clock;
-    clock.onWrite(48000, 0, 0, 1.0);
+    clock.onWrite(48000, 48000, 0, 0, 1.0);
     QCOMPARE(clock.rateCorrection(), 1.0);
 
-    clock.onWrite(48000, 0, 0, 1.010);  // inside the 15 ms deadband
+    clock.onWrite(48000, 48000, 0, 0, 1.010);  // inside the 15 ms deadband
     QCOMPARE(clock.rateCorrection(), 1.0);
 
-    clock.onWrite(48000, 0, 0, 1.015);  // still inside: the deadband is inclusive
+    clock.onWrite(48000, 48000, 0, 0, 1.015);  // still inside: the deadband is inclusive
     QCOMPARE(clock.rateCorrection(), 1.0);
 
-    clock.onWrite(48000, 0, 0, 1.016);  // 16 ms: one millisecond outside starts the trim
-    QVERIFY(clock.rateCorrection() < 1.0);
-    QVERIFY(clock.rateCorrection() >= 0.995);
-
-    clock.onWrite(48000, 0, 0, 1.100);  // audio ahead -> slow the stream down
-    QVERIFY(clock.rateCorrection() < 1.0);
-    QVERIFY(clock.rateCorrection() >= 0.995);
-
-    clock.onWrite(48000, 0, 0, 0.900);
+    // The sign must correct the error, not feed it: a positive offset means the render position is
+    // behind the media, so the engine runs faster. The old code slowed down here.
+    clock.onWrite(48000, 48000, 0, 0, 1.016);  // 16 ms: one millisecond outside starts the trim
     QVERIFY(clock.rateCorrection() > 1.0);
     QVERIFY(clock.rateCorrection() <= 1.005);
 
+    clock.onWrite(48000, 48000, 0, 0, 1.100);  // renderer behind media -> speed up
+    QVERIFY(clock.rateCorrection() > 1.0);
+    QVERIFY(clock.rateCorrection() <= 1.005);
+
+    clock.onWrite(48000, 48000, 0, 0, 0.900);  // renderer ahead of media -> slow down
+    QVERIFY(clock.rateCorrection() < 1.0);
+    QVERIFY(clock.rateCorrection() >= 0.995);
+
     // A 5 s offset must still clamp at the documented 0.5 %.
-    clock.onWrite(48000, 0, 0, 6.0);
-    QVERIFY2(std::abs(clock.rateCorrection() - 0.995) < 1e-9,
+    clock.onWrite(48000, 48000, 0, 0, 6.0);
+    QVERIFY2(std::abs(clock.rateCorrection() - 1.005) < 1e-9,
              qPrintable(QString("clamp %1").arg(clock.rateCorrection(), 0, 'f', 6)));
 }
 
@@ -336,6 +482,9 @@ void TestAudioRenderer::windowHasTheFlagsStreamlabsRequires()
     QCOMPARE(exStyles & WS_EX_TOOLWINDOW, 0);
     const LONG_PTR styles = GetWindowLongPtrW(hwnd, GWL_STYLE);
     QCOMPARE(styles & WS_CHILD, 0);
+    // Owned by a hidden window: the shell gives taskbar buttons only to unowned top-level
+    // windows, while OBS ignores ownership when it lists capture targets.
+    QVERIFY(GetWindow(hwnd, GW_OWNER) != nullptr);
 
     RECT rect{};
     QVERIFY(GetClientRect(hwnd, &rect));

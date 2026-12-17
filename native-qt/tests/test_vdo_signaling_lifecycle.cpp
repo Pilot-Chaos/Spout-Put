@@ -15,6 +15,7 @@
 #include <string>
 #include <sstream>
 #include <thread>
+#include <vector>
 
 #include <spdlog/sinks/basic_file_sink.h>
 #include <spdlog/spdlog.h>
@@ -22,6 +23,15 @@
 #include "signaling_lifecycle/fake_websocket_control.h"
 #include "versus/diagnostics/utf8_paths.h"
 #include "versus/signaling/vdo_signaling.h"
+
+namespace versus::signaling {
+
+// Defined in vdo_signaling.cpp. It runs a hook from inside the payload parse, i.e. after the credential
+// snapshot was taken, which is the one point where the snapshot and unlocked field reads differ. The
+// gate compiles that source directly instead of exposing a test header.
+void setParseCredentialHookForTesting(std::function<void()> hook);
+
+}  // namespace versus::signaling
 
 namespace {
 
@@ -605,6 +615,271 @@ int runSendThrowIsContained() {
     return passScenario(scenario);
 }
 
+int runViewerCandidateTypeRemote() {
+    const std::string scenario = "viewer-candidate-type-remote";
+    rtc::signaling_lifecycle_test::reset();
+
+    VdoSignaling signaling;
+    signaling.disableEncryption();
+    if (!signaling.connect("ws://lifecycle.test/viewer-candidate")) {
+        return failScenario(scenario, "connect-failed");
+    }
+    // The viewer role: ICE travels viewer->publisher tagged "remote" (spec 5), which is exactly what
+    // ViewerSignalingPort::configureCredentials sets before the answer.
+    signaling.setCandidateType("remote");
+
+    versus::signaling::SignalCandidate candidate;
+    candidate.uuid = "publisher-uuid";
+    candidate.candidate = "candidate:1 1 udp 2113937151 192.0.2.10 40000 typ host";
+    candidate.mid = "video";
+    candidate.mlineIndex = 0;
+    if (!signaling.sendCandidate(candidate)) {
+        return failScenario(scenario, "send-candidate-failed");
+    }
+
+    const std::size_t count = rtc::signaling_lifecycle_test::sentMessageCount();
+    if (count == 0) {
+        return failScenario(scenario, "nothing-was-sent");
+    }
+    bool sawRemote = false;
+    bool sawLocal = false;
+    for (std::size_t index = 0; index < count; ++index) {
+        const std::string message = rtc::signaling_lifecycle_test::sentMessage(index);
+        sawRemote = sawRemote || message.find("\"type\":\"remote\"") != std::string::npos;
+        sawLocal = sawLocal || message.find("\"type\":\"local\"") != std::string::npos;
+    }
+    signaling.disconnect();
+    rtc::signaling_lifecycle_test::joinCallbacks();
+
+    if (!sawRemote) {
+        return failScenario(scenario, "candidate-type-was-not-remote");
+    }
+    if (sawLocal) {
+        return failScenario(scenario, "candidate-type-was-local");
+    }
+    return passScenario(scenario);
+}
+
+int runViewerAnswerOmitsAnEmptyStreamId() {
+    const std::string scenario = "viewer-answer-empty-stream-id";
+    rtc::signaling_lifecycle_test::reset();
+
+    VdoSignaling signaling;
+    signaling.disableEncryption();  // plaintext JSON, so the wire keys are readable
+    if (!signaling.connect("ws://lifecycle.test/viewer-answer")) {
+        return failScenario(scenario, "connect-failed");
+    }
+
+    // No session stream id at all, and the answer names none either: a viewer answering an offer has
+    // nothing of its own to name, so the answer must carry no streamID key (review 02#11).
+    versus::signaling::SignalAnswer answer;
+    answer.uuid = "publisher-uuid";
+    answer.session = "session-1";
+    answer.sdp = "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=-\r\n";
+    if (!signaling.sendAnswer(answer)) {
+        return failScenario(scenario, "empty-send-answer-failed");
+    }
+    const std::size_t firstCount = rtc::signaling_lifecycle_test::sentMessageCount();
+    if (firstCount == 0) {
+        return failScenario(scenario, "nothing-was-sent");
+    }
+    const std::string emptyIdMessage = rtc::signaling_lifecycle_test::sentMessage(firstCount - 1);
+    if (emptyIdMessage.find("\"streamID\"") != std::string::npos) {
+        return failScenario(scenario, "empty-id-was-fabricated");
+    }
+    // The message really is the answer, or "no streamID" would be true of anything.
+    if (emptyIdMessage.find("\"type\":\"answer\"") == std::string::npos) {
+        return failScenario(scenario, "not-an-answer-message");
+    }
+
+    // A non-empty id the caller supplies is still named, unhashed when encryption is disabled.
+    versus::signaling::SignalAnswer named = answer;
+    named.streamId = "abc321";
+    if (!signaling.sendAnswer(named)) {
+        return failScenario(scenario, "named-send-answer-failed");
+    }
+    const std::size_t secondCount = rtc::signaling_lifecycle_test::sentMessageCount();
+    if (secondCount <= firstCount) {
+        return failScenario(scenario, "named-answer-not-sent");
+    }
+    const std::string namedMessage = rtc::signaling_lifecycle_test::sentMessage(secondCount - 1);
+    if (namedMessage.find("\"streamID\":\"abc321\"") == std::string::npos) {
+        return failScenario(scenario, "named-id-was-not-emitted");
+    }
+
+    signaling.disconnect();
+    rtc::signaling_lifecycle_test::joinCallbacks();
+    return passScenario(scenario);
+}
+
+// The credential snapshot (review 02#3 residual: the high had no proving test). dispatchMessage()
+// copies the whole credential set under credentialMutex and parses the message from that copy, so the
+// password and salt one message is decrypted with always come from the same configuration. The hook
+// installed here mutates the live credentials from inside the parse: with the snapshot the message
+// still decrypts, because the parser holds the copy. Revert the call site to unlocked field reads and
+// this scenario fails - the parser would then hold references into the Impl fields, and the rotated
+// password and salt would be the pair it decrypts with, so the offer never arrives.
+int runViewerCredentialSnapshot() {
+    const std::string scenario = "viewer-credential-snapshot";
+    rtc::signaling_lifecycle_test::reset();
+
+    VdoSignaling signaling;
+    signaling.setPassword("snapshot-password");
+    signaling.setSalt("snapshot-salt");
+    if (!signaling.connect("ws://lifecycle.test/credential-snapshot")) {
+        return failScenario(scenario, "connect-failed");
+    }
+
+    // An outbound offer is exactly the inbound payload a peer has to decrypt: the wire form carries
+    // description and vector encrypted with the credentials that were live when it was built.
+    const versus::signaling::SignalOffer offer{
+        "publisher-uuid",
+        "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=-\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\n",
+        "session-snapshot",
+        "stream-snapshot",
+    };
+    if (!signaling.sendOffer(offer)) {
+        return failScenario(scenario, "offer-not-sent");
+    }
+    const std::size_t firstCount = rtc::signaling_lifecycle_test::sentMessageCount();
+    if (firstCount == 0) {
+        return failScenario(scenario, "nothing-was-sent");
+    }
+    const std::string encryptedMessage = rtc::signaling_lifecycle_test::sentMessage(firstCount - 1);
+    if (encryptedMessage.find("\"description\"") == std::string::npos ||
+        encryptedMessage.find("\"vector\"") == std::string::npos) {
+        return failScenario(scenario, "payload-was-not-encrypted");
+    }
+
+    std::mutex offerMutex;
+    std::vector<std::string> receivedSdps;
+    signaling.onOffer([&](const versus::signaling::SignalOffer &received) {
+        std::lock_guard<std::mutex> lock(offerMutex);
+        receivedSdps.push_back(received.sdp);
+    });
+
+    const std::string playIdBefore = signaling.plannedPlayStreamId("guest7");
+    std::atomic<int> hookRuns{0};
+    versus::signaling::setParseCredentialHookForTesting([&]() {
+        hookRuns.fetch_add(1, std::memory_order_acq_rel);
+        signaling.setPassword("rotated-password");
+        signaling.setSalt("rotated-salt");
+    });
+
+    if (!rtc::signaling_lifecycle_test::emitTextOnLatest(encryptedMessage)) {
+        return failScenario(scenario, "message-not-delivered");
+    }
+    if (!waitUntil([&]() { return hookRuns.load(std::memory_order_acquire) > 0; }, 1500ms)) {
+        return failScenario(scenario, "parse-never-ran-with-the-hook");
+    }
+    if (!waitUntil(
+            [&]() {
+                std::lock_guard<std::mutex> lock(offerMutex);
+                return !receivedSdps.empty();
+            },
+            1500ms)) {
+        return failScenario(scenario, "snapshot-parse-lost-the-encrypted-offer");
+    }
+    {
+        std::lock_guard<std::mutex> lock(offerMutex);
+        if (receivedSdps.front() != offer.sdp) {
+            return failScenario(scenario, "offer-sdp-did-not-survive-the-parse");
+        }
+    }
+    // The green above is the snapshot only if the hook really rotated the live credentials.
+    if (signaling.plannedPlayStreamId("guest7") == playIdBefore) {
+        return failScenario(scenario, "hook-did-not-change-the-live-credentials");
+    }
+    std::cout << "LIFECYCLE_BRANCH:credential-snapshot:parsed-with-the-pre-rotation-pair" << std::endl;
+
+    // Control: a message built under the rotated pair still decrypts, so the mutation is live and an
+    // implementation that ignored the credentials entirely could not pass this either.
+    if (!signaling.sendOffer(offer)) {
+        return failScenario(scenario, "rotated-offer-not-sent");
+    }
+    const std::size_t secondCount = rtc::signaling_lifecycle_test::sentMessageCount();
+    if (secondCount <= firstCount) {
+        return failScenario(scenario, "rotated-offer-not-recorded");
+    }
+    if (!rtc::signaling_lifecycle_test::emitTextOnLatest(
+            rtc::signaling_lifecycle_test::sentMessage(secondCount - 1))) {
+        return failScenario(scenario, "rotated-message-not-delivered");
+    }
+    if (!waitUntil(
+            [&]() {
+                std::lock_guard<std::mutex> lock(offerMutex);
+                return receivedSdps.size() >= 2;
+            },
+            1500ms)) {
+        return failScenario(scenario, "rotated-credentials-were-not-honoured");
+    }
+
+    versus::signaling::setParseCredentialHookForTesting({});
+    rtc::signaling_lifecycle_test::joinCallbacks();
+    signaling.disconnect();
+    rtc::signaling_lifecycle_test::reset();
+    return passScenario(scenario);
+}
+
+// CRASH-1: a receive link without a wss= parameter handed an EMPTY endpoint to connect(), and
+// rtc::WebSocket::open("") throws; the escaping throw terminated the worker (0xC0000409). An empty
+// endpoint must be refused by name, before any socket exists (so the real library never judges the
+// empty URL), with the reason logged, and the refusal must not poison the client.
+int runConnectEmptyServerRefused() {
+    const std::string scenario = "connect-empty-server-refused";
+    rtc::signaling_lifecycle_test::reset();
+
+    QTemporaryDir logDir;
+    if (!logDir.isValid()) {
+        return failScenario(scenario, "temp-log-dir-unavailable");
+    }
+    const std::string logPath = (logDir.path() + QStringLiteral("/signaling.log")).toStdString();
+    auto sink = std::make_shared<spdlog::sinks::basic_file_sink_mt>(
+        versus::diagnostics::spdlogFilename(logPath), true);
+    auto capture = std::make_shared<spdlog::logger>("empty-server-capture", sink);
+    auto previous = spdlog::default_logger();
+    spdlog::set_default_logger(capture);
+
+    VdoSignaling signaling;
+    bool connected = true;
+    bool threw = false;
+    try {
+        connected = signaling.connect("");
+    } catch (...) {
+        threw = true;
+    }
+    spdlog::default_logger()->flush();
+    spdlog::set_default_logger(previous);
+
+    const std::size_t sockets = rtc::signaling_lifecycle_test::socketCount();
+    std::ifstream logFile(logPath);
+    const std::string logged((std::istreambuf_iterator<char>(logFile)), std::istreambuf_iterator<char>());
+    signaling.disconnect();
+
+    if (threw) {
+        return failScenario(scenario, "empty-endpoint-threw-out-of-connect");
+    }
+    if (connected) {
+        return failScenario(scenario, "empty-endpoint-reported-success");
+    }
+    if (sockets != 0) {
+        return failScenario(scenario, "a-socket-was-created-for-an-empty-endpoint");
+    }
+    if (logged.find("no handshake server was named") == std::string::npos) {
+        return failScenario(scenario, "empty-endpoint-reason-not-logged");
+    }
+    std::cout << "LIFECYCLE_BRANCH:empty-server:refused-by-name" << std::endl;
+
+    // A refusal must not poison the client: the next healthy connect still works.
+    if (!signaling.connect("ws://lifecycle.test/empty-server-retry")) {
+        return failScenario(scenario, "refusal-poisoned-the-client");
+    }
+    signaling.disconnect();
+    rtc::signaling_lifecycle_test::joinCallbacks();
+    rtc::signaling_lifecycle_test::reset();
+    return passScenario(scenario);
+}
+
 int runChild(const QString &scenario) {
     if (scenario == QStringLiteral("cancel-pending-connect") ||
         scenario == QStringLiteral("close-during-connect")) {
@@ -658,6 +933,18 @@ int runChild(const QString &scenario) {
     }
     if (scenario == QStringLiteral("viewer-socket-close-clears")) {
         return runViewerSocketCloseClears();
+    }
+    if (scenario == QStringLiteral("viewer-answer-empty-stream-id")) {
+        return runViewerAnswerOmitsAnEmptyStreamId();
+    }
+    if (scenario == QStringLiteral("viewer-candidate-type-remote")) {
+        return runViewerCandidateTypeRemote();
+    }
+    if (scenario == QStringLiteral("connect-empty-server-refused")) {
+        return runConnectEmptyServerRefused();
+    }
+    if (scenario == QStringLiteral("viewer-credential-snapshot")) {
+        return runViewerCredentialSnapshot();
     }
     if (scenario == QStringLiteral("viewer-log-mask")) {
         return runViewerLogMask();
@@ -754,6 +1041,7 @@ int runSupervisor() {
     for (const QString &scenario : {
              QStringLiteral("cancel-pending-connect"),
              QStringLiteral("close-during-connect"),
+             QStringLiteral("connect-empty-server-refused"),
              QStringLiteral("same-thread-disconnect"),
              QStringLiteral("external-destruction-waits"),
              QStringLiteral("pre-admission-destruction-waits"),
@@ -763,8 +1051,11 @@ int runSupervisor() {
              QStringLiteral("send-throw-is-contained"),
              QStringLiteral("viewer-pending-reset"),
              QStringLiteral("viewer-socket-close-clears"),
+             QStringLiteral("viewer-credential-snapshot"),
              QStringLiteral("viewer-log-mask"),
              QStringLiteral("viewer-concurrent-close"),
+             QStringLiteral("viewer-candidate-type-remote"),
+             QStringLiteral("viewer-answer-empty-stream-id"),
          }) {
         const ChildResult result = supervise(scenario, 4000);
         record(

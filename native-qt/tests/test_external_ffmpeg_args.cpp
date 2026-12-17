@@ -43,6 +43,7 @@ class TestExternalFfmpegArgs : public QObject {
     void testRateControlCurveAcrossTheRange();
     void testTransportAndRateControlFlagsAreUnchanged();
     void testIvfPacketLengthCannotWrapAt32Bits();
+    void testAmfEncodersEmitCodecSpecificLowLatencyAndHeaderFlags();
 };
 
 namespace {
@@ -509,6 +510,42 @@ void TestExternalFfmpegArgs::testIvfPacketLengthCannotWrapAt32Bits() {
         QVERIFY2(total > std::size_t(12),
                  "a wrapped length must never pass the reader's buffer-size check");
     }
+}
+
+void TestExternalFfmpegArgs::testAmfEncodersEmitCodecSpecificLowLatencyAndHeaderFlags() {
+    for (const std::string &encoderName : {"h264_amf", "hevc_amf", "av1_amf"}) {
+        const std::vector<std::string> args =
+            buildExternalFfmpegArgs(requestFor(encoderName, 12000, 18000));
+        QCOMPARE(optionValue(args, "-usage"), QStringLiteral("lowlatency"));
+        QCOMPARE(optionValue(args, "-quality"), QStringLiteral("balanced"));
+        QCOMPARE(optionValue(args, "-rc"), QStringLiteral("cbr"));
+        QCOMPARE(optionValue(args, "-enforce_hrd"), QStringLiteral("1"));
+        QCOMPARE(optionValue(args, "-async_depth"), QStringLiteral("1"));
+    }
+
+    const std::vector<std::string> av1Args =
+        buildExternalFfmpegArgs(requestFor("av1_amf", 12000, 18000));
+    QCOMPARE(optionValue(av1Args, "-bf"), QStringLiteral("0"));
+    QCOMPARE(optionValue(av1Args, "-forced_idr"), QStringLiteral("1"));
+    QCOMPARE(optionValue(av1Args, "-header_insertion_mode"), QStringLiteral("frame"));
+    QVERIFY(!hasOption(av1Args, "-aud"));
+    QVERIFY(!hasOption(av1Args, "-header_spacing"));
+    QCOMPARE(optionValue(av1Args, "-f"), QStringLiteral("ivf"));
+
+    const std::vector<std::string> hevcArgs =
+        buildExternalFfmpegArgs(requestFor("hevc_amf", 12000, 18000));
+    QCOMPARE(optionValue(hevcArgs, "-forced_idr"), QStringLiteral("1"));
+    QCOMPARE(optionValue(hevcArgs, "-aud"), QStringLiteral("1"));
+    QCOMPARE(optionValue(hevcArgs, "-header_insertion_mode"), QStringLiteral("idr"));
+    QVERIFY(!hasOption(hevcArgs, "-bf"));
+
+    const std::vector<std::string> h264Args =
+        buildExternalFfmpegArgs(requestFor("h264_amf", 12000, 18000));
+    QCOMPARE(optionValue(h264Args, "-bf"), QStringLiteral("0"));
+    QCOMPARE(optionValue(h264Args, "-forced_idr"), QStringLiteral("1"));
+    QCOMPARE(optionValue(h264Args, "-aud"), QStringLiteral("1"));
+    QCOMPARE(optionValue(h264Args, "-header_spacing"), QStringLiteral("1"));
+    QVERIFY(!hasOption(h264Args, "-header_insertion_mode"));
 }
 
 QTEST_MAIN(TestExternalFfmpegArgs)

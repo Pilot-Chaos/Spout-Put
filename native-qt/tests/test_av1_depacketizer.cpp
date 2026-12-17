@@ -98,6 +98,11 @@ class TestAv1Depacketizer : public QObject {
     void flushEmitsThePendingUnit();
     void rejectedUnitRequestsAKeyframe();
     void resetForgetsPendingState();
+    void poisonsTheRestOfTheTemporalUnit();
+    void headerOnlyPacketAfterAValidObuDropsTheUnit();
+    void wirePacketsAreReadThroughTheirPayloadOffset();
+    void paddingIsNotPartOfThePayload();
+    void paddingOnlyPacketOnNewTimestampFinalizesPreviousAndPoisonsNew();
 };
 
 void TestAv1Depacketizer::singleObuWithSizeField()
@@ -319,5 +324,155 @@ void TestAv1Depacketizer::resetForgetsPendingState()
     QVERIFY(accessUnit.has_value());
 }
 
+void TestAv1Depacketizer::poisonsTheRestOfTheTemporalUnit()
+{
+    // Review 02#6: a unit that fails mid-way must not leak its tail. The old rejectPending() cleared all
+    // state, so a trailing packet of the same timestamp (Z=0, no marker yet) started a fresh unit and the
+    // partial tail was emitted as a valid access unit.
+    Av1Depacketizer depacketizer;
+    RtpPacket first;
+    first.sequenceNumber = 700;
+    first.timestamp = 9100;
+    first.marker = false;
+    first.data = bytes({0x10, 0x0A, 0x03, 0x41, 0x42, 0x43});  // one valid OBU, unit continues
+    depacketizer.push(first);
+
+    RtpPacket malformed = first;
+    malformed.sequenceNumber = 701;
+    malformed.data = bytes({0x90, 0x41});  // Z=1 with no fragment in progress: rejected mid-unit
+    depacketizer.push(malformed);
+    QCOMPARE(depacketizer.droppedAccessUnits(), std::uint64_t{1});
+
+    RtpPacket tail = first;
+    tail.sequenceNumber = 702;
+    tail.data = bytes({0x10, 0x18, 0x11, 0x22});  // same timestamp, no marker: the old code emitted this
+    depacketizer.push(tail);
+    QVERIFY2(!depacketizer.pop().has_value(), "a poisoned unit must not emit its tail");
+
+    // The marker packet ends the poisoned unit; the next timestamp is a clean unit and decodes normally.
+    RtpPacket endOfUnit = first;
+    endOfUnit.sequenceNumber = 703;
+    endOfUnit.marker = true;
+    endOfUnit.data = bytes({0x10, 0x0A, 0x03, 0x41, 0x42, 0x43});
+    depacketizer.push(endOfUnit);
+    QVERIFY(!depacketizer.pop().has_value());
+
+    RtpPacket next;
+    next.sequenceNumber = 704;
+    next.timestamp = 9101;
+    next.marker = true;
+    next.data = bytes({0x10, 0x0A, 0x03, 0x41, 0x42, 0x43});
+    depacketizer.push(next);
+    const auto recovered = depacketizer.pop();
+    QVERIFY(recovered.has_value());
+    QCOMPARE(recovered->timestamp, std::uint32_t{9101});
+    QCOMPARE(QString::fromStdString(hex(recovered->data)), QStringLiteral("0A 03 41 42 43"));
+    QCOMPARE(depacketizer.droppedAccessUnits(), std::uint64_t{1});
+}
+
+void TestAv1Depacketizer::headerOnlyPacketAfterAValidObuDropsTheUnit()
+{
+    // Same finding, second half: a 1-byte header-only packet used to return early when W == 1, so a unit
+    // that already held an OBU emitted it on the marker instead of dropping the unit.
+    Av1Depacketizer depacketizer;
+    RtpPacket first;
+    first.sequenceNumber = 710;
+    first.timestamp = 9200;
+    first.marker = false;
+    first.data = bytes({0x10, 0x0A, 0x03, 0x41, 0x42, 0x43});
+    depacketizer.push(first);
+
+    RtpPacket headerOnly = first;
+    headerOnly.sequenceNumber = 711;
+    headerOnly.marker = true;
+    headerOnly.data = bytes({0x10});  // declares an empty OBU: the unit cannot be assembled
+    depacketizer.push(headerOnly);
+
+    QVERIFY(!depacketizer.pop().has_value());
+    QVERIFY(depacketizer.droppedAccessUnits() >= 1);
+}
+
+void TestAv1Depacketizer::wirePacketsAreReadThroughTheirPayloadOffset()
+{
+    // Review 02#7: RtpPacket::data is the whole packet, header included, but push() read data[0] as the
+    // AV1 aggregation header - so a packet straight off the wire began with 0x80 (V=2) and was rejected as
+    // Z=1. The offset is now explicit, and this asserts push() honours it. parseRtpPacket(), which is what
+    // fills it, is asserted in test_rtp_reorder.cpp because that target links it.
+    const std::vector<std::uint8_t> payload = bytes({0x10, 0x0A, 0x03, 0x41, 0x42, 0x43});
+    RtpPacket packet;
+    packet.sequenceNumber = 720;
+    packet.timestamp = 9300;
+    packet.marker = true;
+    packet.data = {0x80, 0xE0, 0x00, 0x2C, 0x00, 0x00, 0x23, 0x2C, 0xDE, 0xAD, 0xBE, 0xEF};
+    packet.data.insert(packet.data.end(), payload.begin(), payload.end());
+    packet.payloadOffset = 12;
+
+    Av1Depacketizer depacketizer;
+    depacketizer.push(packet);
+    const auto accessUnit = depacketizer.pop();
+    QVERIFY2(accessUnit.has_value(),
+             "a packet with a 12-byte RTP header must be parsed from its payload, not from byte 0");
+    QCOMPARE(QString::fromStdString(hex(accessUnit->data)), QStringLiteral("0A 03 41 42 43"));
+}
+
+void TestAv1Depacketizer::paddingIsNotPartOfThePayload()
+{
+    // RFC 3550 padding: the P bit is set and the last byte counts the trailing bytes, itself included. The
+    // padding must not reach the OBU accumulator, or every padded packet would fail its size field.
+    const std::vector<std::uint8_t> payload = bytes({0x10, 0x0A, 0x03, 0x41, 0x42, 0x43});
+    RtpPacket packet;
+    packet.sequenceNumber = 721;
+    packet.timestamp = 9301;
+    packet.marker = true;
+    packet.data = {0xA0, 0x60, 0x00, 0x2D, 0x00, 0x00, 0x23, 0x2D, 0xDE, 0xAD, 0xBE, 0xEF};
+    packet.data.insert(packet.data.end(), payload.begin(), payload.end());
+    packet.data.insert(packet.data.end(), {0x00, 0x00, 0x00, 0x04});  // 4 padding bytes, last one counts them
+    packet.payloadOffset = 12;
+    packet.paddingBytes = 4;
+
+    Av1Depacketizer depacketizer;
+    depacketizer.push(packet);
+    const auto accessUnit = depacketizer.pop();
+    QVERIFY(accessUnit.has_value());
+    QCOMPARE(QString::fromStdString(hex(accessUnit->data)), QStringLiteral("0A 03 41 42 43"));
+}
+
+void TestAv1Depacketizer::paddingOnlyPacketOnNewTimestampFinalizesPreviousAndPoisonsNew()
+{
+    // A valid markerless unit at T1 followed by an empty/padding-only packet at T2 must finalize
+    // T1 (not drop it) and poison T2 so trailing packets of T2 cannot emit a partial unit.
+    Av1Depacketizer depacketizer;
+    RtpPacket t1;
+    t1.sequenceNumber = 800;
+    t1.timestamp = 10000;
+    t1.marker = false;
+    t1.data = bytes({0x10, 0x0A, 0x03, 0x41, 0x42, 0x43});
+    depacketizer.push(t1);
+
+    RtpPacket emptyT2;
+    emptyT2.sequenceNumber = 801;
+    emptyT2.timestamp = 13000;
+    emptyT2.marker = false;
+    emptyT2.data = {0xA0, 0x60, 0x00, 0x2D, 0x00, 0x00, 0x23, 0x2D, 0xDE, 0xAD, 0xBE, 0xEF,
+                    0x00, 0x00, 0x00, 0x04};
+    emptyT2.payloadOffset = 12;
+    emptyT2.paddingBytes = 4;  // payloadLength == 0
+    depacketizer.push(emptyT2);
+
+    const auto finalizedT1 = depacketizer.pop();
+    QVERIFY2(finalizedT1.has_value(), "T1 must be finalized before rejecting empty T2");
+    QCOMPARE(finalizedT1->timestamp, std::uint32_t{10000});
+    QCOMPARE(depacketizer.droppedAccessUnits(), std::uint64_t{1});
+
+    // A trailing packet for poisoned T2 must be dropped without emitting or double-counting.
+    RtpPacket tailT2;
+    tailT2.sequenceNumber = 802;
+    tailT2.timestamp = 13000;
+    tailT2.marker = true;
+    tailT2.data = bytes({0x10, 0x0A, 0x02, 0x44, 0x45});
+    depacketizer.push(tailT2);
+    QVERIFY(!depacketizer.pop().has_value());
+    QCOMPARE(depacketizer.droppedAccessUnits(), std::uint64_t{1});
+}
 QTEST_MAIN(TestAv1Depacketizer)
 #include "test_av1_depacketizer.moc"

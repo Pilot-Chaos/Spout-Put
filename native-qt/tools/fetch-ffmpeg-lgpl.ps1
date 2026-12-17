@@ -53,10 +53,18 @@ $checksumsUrl = "https://github.com/BtbN/FFmpeg-Builds/releases/download/$Releas
 if ((Test-Path $OutputRoot) -and -not $Force) {
     $existingFfmpeg = Join-Path $OutputRoot "bin\ffmpeg.exe"
     $existingManifest = Join-Path $OutputRoot "bundle-manifest.json"
-    if ((Test-Path $existingFfmpeg) -and (Test-Path $existingManifest)) {
+    # The headers are not optional: decoder.cmake skips versus-receiver-decoder when
+    # include\libavcodec\avcodec.h is absent, so a staging directory from before the headers were
+    # added would "already be staged" and silently disable the in-process decoder. Check all
+    # three, so the early exit can only happen for a complete bundle.
+    $existingHeaders = Join-Path $OutputRoot "include\libavcodec\avcodec.h"
+    if ((Test-Path $existingFfmpeg) -and (Test-Path $existingManifest) -and (Test-Path $existingHeaders)) {
         Write-Host "FFmpeg bundle already staged: $OutputRoot"
         Write-Host "Use -Force to refresh it."
         exit 0
+    }
+    if (-not (Test-Path $existingHeaders)) {
+        Write-Step "Staged bundle is missing include\libavcodec\avcodec.h; re-extracting"
     }
 }
 
@@ -175,7 +183,7 @@ $manifest = [ordered]@{
     has_libvpx_vp9 = $true
     gpl_enabled = $false
     nonfree_enabled = $false
-    notes = "Bundled for Spout Put VP9 alpha. Spout Put invokes ffmpeg.exe as a child process."
+    notes = "Bundled for Spout Put. The app runs ffmpeg.exe as a child process for the external-FFmpeg encode path; the receiver worker links none of these libraries and loads libavcodec/libavutil and their runtime DLLs with LoadLibraryEx from <bin>/ffmpeg/bin (with <bin> fallback), which is why include/ is staged beside bin/."
 }
 $manifestJson = $manifest | ConvertTo-Json -Depth 5
 Set-Content -Path (Join-Path $OutputRoot "bundle-manifest.json") -Value $manifestJson -Encoding UTF8

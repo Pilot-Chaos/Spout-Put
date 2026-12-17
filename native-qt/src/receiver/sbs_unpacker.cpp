@@ -23,70 +23,71 @@ cbuffer UnpackConstants : register(b0) {
     int bitDepth;       // 8 or 10
     int limitedRange;   // 0 or 1
     int layout;         // 0 = SBS 2W x H, 1 = opaque W x H
-    int pad1;
+    int flags;          // 1 = coalesced 1x4 column strip, 2 = gain 1 / lift 0
     float gain;
     float lift;
-    float pad2;
-    float pad3;
+    // Pre-scaled taps: the matrix and the range offset folded into /255, so the store feeds the
+    // UNORM rounding directly. The host picks the set from (limitedRange, matrix).
+    float lumaScale;
+    float lumaOffset;
+    float uBlue;
+    float vRed;
+    float uGreen;
+    float vGreen;
+    float alphaBias;
+    float invAlphaRange;
+    float pad0;
+    float pad1;
 };
 
-// NV12 keeps luma and chroma in one resource; these are the plane views the caller creates.
-Texture2D<float> lumaPlane : register(t0);
-Texture2D<float2> chromaPlane : register(t1);
+// Integer plane views (R8_UINT/R8G8_UINT for NV12, R16_UINT/R16G16_UINT for P010) preserve exact
+// integer codes directly without UNORM->floor(sample*255+0.5) roundtrips.
+Texture2DArray<uint> lumaPlane : register(t0);
+Texture2DArray<uint2> chromaPlane : register(t1);
 RWTexture2D<float4> outputBgra : register(u0);
-
-// The raw code of one sample: R8_UNORM stores code/255, R16_UNORM stores word/65535.
-float rawCode(float sample) {
-    return bitDepth == 8 ? floor(sample * 255.0 + 0.5) : floor(sample * 65535.0 + 0.5);
-}
 
 // 8-bit-equivalent luma: the 10-bit limited codes (64..940) map onto 16..235, which is the space the
 // taps are defined for. A frame the encoder shifted from 8 bits inverts exactly.
-float lumaCode8(float sample) {
-    const float code = rawCode(sample);
+float lumaCode8(uint sample) {
     if (bitDepth == 8) {
-        return code;
+        return (float)sample;
     }
-    // P010 is left-aligned: the 10-bit code is the high 10 bits of the 16-bit word.
-    const float code10 = floor(code / 64.0 + 0.5);
+    const float code10 = (float)(sample >> 6);
     return limitedRange != 0 ? (code10 - 64.0) * (219.0 / 876.0) + 16.0
                              : code10 * (255.0 / 1023.0);
 }
 
 // 8-bit-equivalent chroma: the 10-bit neutral is 512 and one 8-bit step is four codes.
-float chromaCode8(float sample) {
-    const float code = rawCode(sample);
+float chromaCode8(uint sample) {
     if (bitDepth == 8) {
-        return code;
+        return (float)sample;
     }
-    const float code10 = floor(code / 64.0 + 0.5);
+    const float code10 = (float)(sample >> 6);
     return (code10 - 512.0) * 0.25 + 128.0;
 }
 
-[numthreads(16, 8, 1)]
-void UnpackSbs(uint3 id : SV_DispatchThreadID) {
-    const int x = (int)id.x;
-    const int y = (int)id.y;
-    if (x >= displayWidth || y >= displayHeight) {
-        return;
+// Alpha for one colour/mask pair. gain 1 / lift 0 (flag 2) is the default: the coverage curve is
+// multiplied by zero there, so skipping it is bit-identical, not an approximation.
+float pixelAlpha(int maskColumn, int y) {
+    const float mask = lumaCode8(lumaPlane.Load(int4(maskColumn, y, 0, 0)));
+    const float alpha0 = saturate((mask - alphaBias) * invAlphaRange);
+    if ((flags & 2) != 0) {
+        return alpha0;
     }
+    const float t = saturate(alpha0 / 0.25);
+    const float coverage = t * t * (3.0 - 2.0 * t);
+    return saturate(alpha0 * gain + lift * coverage);
+}
 
-    // Opaque: every column is colour and the picture is fully present, so there is no mask read, no
-    // split clamp and no coverage. SBS: colour at x, mask at x + splitColumn, and the colour read is
-    // kept fully inside the colour half (at split 0.40 that is what stops the mask being read as
-    // colour).
-    const bool opaque = layout != 0;
-    const int colourColumn = opaque ? x : min(x, splitColumn - 1);
+// One output pixel: colour at colourColumn, alpha from the mask half (or 1 for opaque).
+void writePixel(int x, int y, int colourColumn, uint2 chroma) {
+    const float u = chromaCode8(chroma.x) - 128.0;
+    const float v = chromaCode8(chroma.y) - 128.0;
 
     float alpha = 1.0;
-    if (!opaque) {
+    if (layout == 0) {
         const int maskColumn = min(x + splitColumn, packedWidth - 1);
-        const float mask = lumaCode8(lumaPlane.Load(int3(maskColumn, y, 0)));
-        const float alpha0 = limitedRange != 0 ? saturate((mask - 16.0) / 219.0)
-                                               : saturate(mask / 255.0);
-        const float t = saturate(alpha0 / 0.25);
-        const float coverage = t * t * (3.0 - 2.0 * t);
-        alpha = saturate(alpha0 * gain + lift * coverage);
+        alpha = pixelAlpha(maskColumn, y);
         if (alpha <= 0.0) {
             // Straight alpha: a fully transparent pixel is black, never the colour underneath.
             outputBgra[int2(x, y)] = float4(0.0, 0.0, 0.0, 0.0);
@@ -94,32 +95,96 @@ void UnpackSbs(uint3 id : SV_DispatchThreadID) {
         }
     }
 
-    const float luma = lumaCode8(lumaPlane.Load(int3(colourColumn, y, 0)));
-    const float2 chroma = chromaPlane.Load(int3(colourColumn >> 1, y >> 1, 0));
-    const float u = chromaCode8(chroma.x) - 128.0;
-    const float v = chromaCode8(chroma.y) - 128.0;
-
-    // A B8G8R8A8_UNORM view still exposes the LOGICAL RGBA channels: .x is red, which lands in byte
-    // 2 of the resource's memory order (B,G,R,A). Storing (blue, green, red) here would swap the
-    // outer channels, so the store is written in RGBA order and the memory order takes care of
-    // itself.
-    float red = 0.0;
-    float green = 0.0;
-    float blue = 0.0;
-    if (limitedRange != 0) {
-        const float l = (luma - 16.0) * 1.164383;
-        blue = l + 2.017232 * u;
-        green = l - 0.812968 * v - 0.391762 * u;
-        red = l + 1.596027 * v;
-    } else {
-        blue = luma + 1.772 * u;
-        green = luma - 0.344136 * u - 0.714136 * v;
-        red = luma + 1.402 * v;
-    }
-    outputBgra[int2(x, y)] = float4(saturate(red / 255.0), saturate(green / 255.0),
-                                    saturate(blue / 255.0), alpha);
+    const float luma = lumaCode8(lumaPlane.Load(int4(colourColumn, y, 0, 0)));
+    const float base = luma * lumaScale + lumaOffset;
+    outputBgra[int2(x, y)] = float4(saturate(base + v * vRed),
+                                    saturate(base - v * vGreen - u * uGreen),
+                                    saturate(base + u * uBlue), alpha);
 }
+
+[numthreads(32, 4, 1)]
+void UnpackSbs(uint3 id : SV_DispatchThreadID) {
+    const int x = (int)id.x;
+    const int y = (int)id.y;
+    if (x >= displayWidth || y >= displayHeight) {
+        return;
+    }
+    const int colourColumn = layout != 0 ? x : min(x, splitColumn - 1);
+    const uint2 chroma = chromaPlane.Load(int4(colourColumn >> 1, y >> 1, 0, 0));
+    writePixel(x, y, colourColumn, chroma);
+}
+
+void emitLoadedPixel(int x, int y, uint maskC, uint lumaC, float rC, float gC, float bC) {
+    const float alpha = saturate(((float)maskC - alphaBias) * invAlphaRange);
+    if (alpha <= 0.0) {
+        outputBgra[int2(x, y)] = float4(0.0, 0.0, 0.0, 0.0);
+        return;
+    }
+    const float base = (float)lumaC * lumaScale + lumaOffset;
+    outputBgra[int2(x, y)] = float4(saturate(base + rC),
+                                    saturate(base + gC),
+                                    saturate(base + bC), alpha);
+}
+
+// Coalesced 1x4 column-strip fast path for standard 8-bit SBS (split 0.5, even dimensions,
+// gain 1 / lift 0). Issues both chroma pairs and all four color/mask loads upfront so the
+// GPU hides texture latency, shares one chroma fetch + UV math across each vertical pair, and
+// retains 100%-coalesced full-width row stores without shared-memory barriers.
+[numthreads(16, 8, 1)]
+void UnpackSbsStrip(uint3 id : SV_DispatchThreadID) {
+    const int x = (int)id.x;
+    const int yBase = (int)id.y * 4;
+    if (x >= displayWidth || yBase >= displayHeight) {
+        return;
+    }
+    const int cx = x >> 1;
+    const int cy = yBase >> 1;
+    const int maskX = x + splitColumn;
+    const bool hasBottom = (yBase + 2) < displayHeight;
+
+    const uint2 rawC0 = chromaPlane.Load(int4(cx, cy, 0, 0));
+    const uint m0 = lumaPlane.Load(int4(maskX, yBase, 0, 0));
+    const uint l0 = lumaPlane.Load(int4(x, yBase, 0, 0));
+    const uint m1 = lumaPlane.Load(int4(maskX, yBase + 1, 0, 0));
+    const uint l1 = lumaPlane.Load(int4(x, yBase + 1, 0, 0));
+
+    uint2 rawC1 = uint2(128, 128);
+    uint m2 = 0, l2 = 0, m3 = 0, l3 = 0;
+    if (hasBottom) {
+        rawC1 = chromaPlane.Load(int4(cx, cy + 1, 0, 0));
+        m2 = lumaPlane.Load(int4(maskX, yBase + 2, 0, 0));
+        l2 = lumaPlane.Load(int4(x, yBase + 2, 0, 0));
+        m3 = lumaPlane.Load(int4(maskX, yBase + 3, 0, 0));
+        l3 = lumaPlane.Load(int4(x, yBase + 3, 0, 0));
+    }
+
+    const float u0 = (float)rawC0.x - 128.0;
+    const float v0 = (float)rawC0.y - 128.0;
+    const float r0 = v0 * vRed;
+    const float g0 = -v0 * vGreen - u0 * uGreen;
+    const float b0 = u0 * uBlue;
+    emitLoadedPixel(x, yBase, m0, l0, r0, g0, b0);
+    emitLoadedPixel(x, yBase + 1, m1, l1, r0, g0, b0);
+
+    if (hasBottom) {
+        const float u1 = (float)rawC1.x - 128.0;
+        const float v1 = (float)rawC1.y - 128.0;
+        const float r1 = v1 * vRed;
+        const float g1 = -v1 * vGreen - u1 * uGreen;
+        const float b1 = u1 * uBlue;
+        emitLoadedPixel(x, yBase + 2, m2, l2, r1, g1, b1);
+        emitLoadedPixel(x, yBase + 3, m3, l3, r1, g1, b1);
+    }
+}
+
 )HLSL";
+
+// Bit 0: coalesced 1x4 column-strip fast path (split 0.5, even 8-bit SBS, gain 1 / lift 0).
+// Bit 1: gain 1 / lift 0, so the coverage curve is multiplied by zero and can be skipped exactly.
+enum UnpackFlags : int {
+    StripBlocks = 1,
+    SimpleAlpha = 2,
+};
 
 struct UnpackConstants {
     int packedWidth = 0;
@@ -129,23 +194,65 @@ struct UnpackConstants {
     int bitDepth = 8;
     int limitedRange = 1;
     int layout = 0;
-    int pad1 = 0;
+    int flags = 0;
     float gain = 1.0f;
     float lift = 0.0f;
-    float pad2 = 0.0f;
-    float pad3 = 0.0f;
+    float lumaScale = 1.0f;
+    float lumaOffset = 0.0f;
+    float uBlue = 0.0f;
+    float vRed = 0.0f;
+    float uGreen = 0.0f;
+    float vGreen = 0.0f;
+    float alphaBias = 16.0f;
+    float invAlphaRange = 1.0f / 219.0f;
+    float pad0 = 0.0f;
+    float pad1 = 0.0f;
 };
-static_assert(sizeof(UnpackConstants) == 48, "the cbuffer is three float4 rows");
+static_assert(sizeof(UnpackConstants) == 80, "the cbuffer is five float4 rows");
 
+// The BT.601 inverse taps and the limited-range offset folded into the /255 the UNORM store expects.
+// Doing that division on the host removes a divide per channel from every pixel.
+void fillCoefficients(UnpackConstants &constants, bool limitedRange)
+{
+    if (limitedRange) {
+        constants.lumaScale = static_cast<float>(1.164383 / 255.0);
+        constants.lumaOffset = static_cast<float>(-16.0 * 1.164383 / 255.0);
+        constants.uBlue = static_cast<float>(2.017232 / 255.0);
+        constants.vRed = static_cast<float>(1.596027 / 255.0);
+        constants.uGreen = static_cast<float>(0.391762 / 255.0);
+        constants.vGreen = static_cast<float>(0.812968 / 255.0);
+        constants.alphaBias = 16.0f;
+        constants.invAlphaRange = static_cast<float>(1.0 / 219.0);
+    } else {
+        constants.lumaScale = static_cast<float>(1.0 / 255.0);
+        constants.lumaOffset = 0.0f;
+        constants.uBlue = static_cast<float>(1.772 / 255.0);
+        constants.vRed = static_cast<float>(1.402 / 255.0);
+        constants.uGreen = static_cast<float>(0.344136 / 255.0);
+        constants.vGreen = static_cast<float>(0.714136 / 255.0);
+        constants.alphaBias = 0.0f;
+        constants.invAlphaRange = static_cast<float>(1.0 / 255.0);
+    }
+}
+
+
+// The HRESULT in an error string, so a view that D3D11 refused names why (E_INVALIDARG for a missing
+// bind flag, DXGI_ERROR_DEVICE_REMOVED for a lost device) instead of a bare "failed".
+std::string hexHresult(HRESULT hr)
+{
+    char text[16]{};
+    std::snprintf(text, sizeof(text), "%08X", static_cast<unsigned int>(hr));
+    return text;
+}
 
 DXGI_FORMAT lumaFormat(UnpackBitDepth bitDepth)
 {
-    return bitDepth == UnpackBitDepth::Ten ? DXGI_FORMAT_R16_UNORM : DXGI_FORMAT_R8_UNORM;
+    return bitDepth == UnpackBitDepth::Ten ? DXGI_FORMAT_R16_UINT : DXGI_FORMAT_R8_UINT;
 }
 
 DXGI_FORMAT chromaFormat(UnpackBitDepth bitDepth)
 {
-    return bitDepth == UnpackBitDepth::Ten ? DXGI_FORMAT_R16G16_UNORM : DXGI_FORMAT_R8G8_UNORM;
+    return bitDepth == UnpackBitDepth::Ten ? DXGI_FORMAT_R16G16_UINT : DXGI_FORMAT_R8G8_UINT;
 }
 
 DXGI_FORMAT packedFormat(UnpackBitDepth bitDepth)
@@ -155,8 +262,22 @@ DXGI_FORMAT packedFormat(UnpackBitDepth bitDepth)
 
 }  // namespace
 
+// Field-by-field, not memcmp: the struct has no padding today, but comparing object representation
+// is exactly the kind of thing that breaks silently when a member is added.
+bool sameConstants(const UnpackConstants &left, const UnpackConstants &right)
+{
+    return left.packedWidth == right.packedWidth && left.displayWidth == right.displayWidth &&
+           left.displayHeight == right.displayHeight && left.splitColumn == right.splitColumn &&
+           left.bitDepth == right.bitDepth && left.limitedRange == right.limitedRange &&
+           left.layout == right.layout && left.flags == right.flags && left.gain == right.gain &&
+           left.lift == right.lift && left.lumaScale == right.lumaScale &&
+           left.lumaOffset == right.lumaOffset && left.uBlue == right.uBlue &&
+           left.vRed == right.vRed && left.uGreen == right.uGreen && left.vGreen == right.vGreen &&
+           left.alphaBias == right.alphaBias && left.invAlphaRange == right.invAlphaRange;
+}
+
 bool unpackGeometryFits(const D3D11_TEXTURE2D_DESC &desc, const UnpackGeometry &geometry,
-                        UnpackBitDepth bitDepth)
+                        UnpackBitDepth bitDepth, UINT slice)
 {
     // The frame must be a 2W x H SBS frame. Coded padding is a property of the texture, not of the
     // geometry: a 1080-row frame fits a 1088-row surface, but a geometry whose display height is
@@ -166,6 +287,11 @@ bool unpackGeometryFits(const D3D11_TEXTURE2D_DESC &desc, const UnpackGeometry &
         return false;
     }
     if (desc.Format != packedFormat(bitDepth)) {
+        return false;
+    }
+    // Exactly one slice is addressed: a plain 2D texture is ArraySize 1 (slice 0 only), and a
+    // decoder's array texture must name the live picture rather than defaulting to 0.
+    if (slice >= desc.ArraySize) {
         return false;
     }
     if (static_cast<int>(desc.Width) < geometry.packedWidth ||
@@ -183,9 +309,119 @@ struct SbsUnpacker::Impl {
     ID3D11Device *device = nullptr;
     Microsoft::WRL::ComPtr<ID3D11DeviceContext> context;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> shader;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> stripShader;
     Microsoft::WRL::ComPtr<ID3D11Buffer> constants;
     bool ready = false;
     std::string lastError;
+
+    // Plane views for one texture slice. Holding the texture is the owner check: while the entry
+    // lives the texture cannot be freed, so the same pointer cannot come back as a different
+    // resource and the key (pointer, slice, depth) is unambiguous.
+    struct InputViews {
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
+        UINT slice = 0;
+        UnpackBitDepth depth = UnpackBitDepth::Eight;
+        Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> luma;
+        Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> chroma;
+    };
+    struct OutputView {
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
+        Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> uav;
+    };
+
+    // Decoder array pools allocate 20+ slices in flight while output cycles a 3-texture ring plus one.
+    static constexpr std::size_t kInputCacheCapacity = 32;
+    static constexpr std::size_t kOutputCacheCapacity = 4;
+    std::vector<InputViews> inputCache;
+    std::vector<OutputView> outputCache;
+
+    // The 80-byte payload the constant buffer already holds. Uploading identical bytes every frame
+    // is a Map/Unmap pair the GPU does not need.
+    UnpackConstants uploaded;
+    bool uploadedValid = false;
+
+    UnpackStats stats;
+
+    InputViews *viewsFor(ID3D11Texture2D *texture, UINT slice, UnpackBitDepth depth)
+    {
+        for (InputViews &entry : inputCache) {
+            if (entry.texture.Get() == texture && entry.slice == slice && entry.depth == depth) {
+                ++stats.viewCacheHits;
+                return &entry;
+            }
+        }
+        if (inputCache.size() >= kInputCacheCapacity) {
+            inputCache.erase(inputCache.begin());
+        }
+        inputCache.emplace_back();
+        InputViews &entry = inputCache.back();
+        entry.texture = texture;
+        entry.slice = slice;
+        entry.depth = depth;
+
+        // The plane views are the documented D3D11 way to address NV12/P010 planes: an R8/R16 luma
+        // view and an R8G8/R16G16 chroma view, because an SRV cannot take the packed format itself.
+        // TEXTURE2DARRAY pinned to one slice works for both a 2D texture (ArraySize 1) and the
+        // decoder's array, which is what removes the per-frame copy.
+        D3D11_SHADER_RESOURCE_VIEW_DESC lumaDesc{};
+        lumaDesc.Format = lumaFormat(depth);
+        lumaDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
+        lumaDesc.Texture2DArray.MostDetailedMip = 0;
+        lumaDesc.Texture2DArray.MipLevels = 1;
+        lumaDesc.Texture2DArray.FirstArraySlice = slice;
+        lumaDesc.Texture2DArray.ArraySize = 1;
+        if (const HRESULT hr = device->CreateShaderResourceView(texture, &lumaDesc,
+                                                                entry.luma.GetAddressOf());
+            FAILED(hr)) {
+            inputCache.pop_back();
+            lastError = "luma SRV creation failed (0x" + hexHresult(hr) + ")";
+            return nullptr;
+        }
+        D3D11_SHADER_RESOURCE_VIEW_DESC chromaDesc{};
+        chromaDesc.Format = chromaFormat(depth);
+        chromaDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
+        chromaDesc.Texture2DArray.MostDetailedMip = 0;
+        chromaDesc.Texture2DArray.MipLevels = 1;
+        chromaDesc.Texture2DArray.FirstArraySlice = slice;
+        chromaDesc.Texture2DArray.ArraySize = 1;
+        if (const HRESULT hr = device->CreateShaderResourceView(texture, &chromaDesc,
+                                                                entry.chroma.GetAddressOf());
+            FAILED(hr)) {
+            inputCache.pop_back();
+            lastError = "chroma SRV creation failed (0x" + hexHresult(hr) + ")";
+            return nullptr;
+        }
+        stats.viewsCreated += 2;
+        return &entry;
+    }
+
+    OutputView *uavFor(ID3D11Texture2D *texture)
+    {
+        for (OutputView &entry : outputCache) {
+            if (entry.texture.Get() == texture) {
+                ++stats.viewCacheHits;
+                return &entry;
+            }
+        }
+        if (outputCache.size() >= kOutputCacheCapacity) {
+            outputCache.erase(outputCache.begin());
+        }
+        outputCache.emplace_back();
+        OutputView &entry = outputCache.back();
+        entry.texture = texture;
+        D3D11_UNORDERED_ACCESS_VIEW_DESC outputDesc{};
+        outputDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        outputDesc.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
+        if (const HRESULT hr = device->CreateUnorderedAccessView(texture, &outputDesc,
+                                                                entry.uav.GetAddressOf());
+            FAILED(hr)) {
+            outputCache.pop_back();
+            lastError = "output UAV creation failed (0x" + hexHresult(hr) + ")";
+            return nullptr;
+        }
+        ++stats.viewsCreated;
+        return &entry;
+    }
 };
 
 SbsUnpacker::SbsUnpacker() : d_(std::make_unique<Impl>()) {}
@@ -214,19 +450,28 @@ bool SbsUnpacker::init(ID3D11Device *workerDevice)
         return false;
     }
 
-    Microsoft::WRL::ComPtr<ID3DBlob> bytecode;
-    Microsoft::WRL::ComPtr<ID3DBlob> errors;
-    const HRESULT compiled = D3DCompile(kUnpackShaderSource, std::strlen(kUnpackShaderSource),
-                                        "sbs_unpack.hlsl", nullptr, nullptr, "UnpackSbs", "cs_5_0",
-                                        0, 0, bytecode.GetAddressOf(), errors.GetAddressOf());
-    if (FAILED(compiled) || bytecode == nullptr) {
-        d_->lastError = "shader compile failed";
-        return false;
-    }
-    if (FAILED(d_->device->CreateComputeShader(bytecode->GetBufferPointer(),
-                                              bytecode->GetBufferSize(), nullptr,
-                                              d_->shader.GetAddressOf()))) {
-        d_->lastError = "compute shader creation failed";
+    const auto compileKernel = [&](const char *entry,
+                                   Microsoft::WRL::ComPtr<ID3D11ComputeShader> &target) {
+        Microsoft::WRL::ComPtr<ID3DBlob> bytecode;
+        Microsoft::WRL::ComPtr<ID3DBlob> errors;
+        const HRESULT compiled = D3DCompile(
+            kUnpackShaderSource, std::strlen(kUnpackShaderSource), "sbs_unpack.hlsl", nullptr,
+            nullptr, entry, "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0,
+            bytecode.GetAddressOf(), errors.GetAddressOf());
+        if (FAILED(compiled) || bytecode == nullptr) {
+            d_->lastError = std::string("shader compile failed for ") + entry;
+            return false;
+        }
+        if (FAILED(d_->device->CreateComputeShader(bytecode->GetBufferPointer(),
+                                                   bytecode->GetBufferSize(), nullptr,
+                                                   target.GetAddressOf()))) {
+            d_->lastError = std::string("compute shader creation failed for ") + entry;
+            return false;
+        }
+        return true;
+    };
+    if (!compileKernel("UnpackSbs", d_->shader) ||
+        !compileKernel("UnpackSbsStrip", d_->stripShader)) {
         return false;
     }
 
@@ -260,6 +505,13 @@ const std::string &SbsUnpacker::lastError() const
 }
 
 bool SbsUnpacker::unpack(ID3D11Texture2D *packed, const UnpackGeometry &geometry,
+                         UnpackBitDepth bitDepth, const UnpackParams &params,
+                         ID3D11Texture2D *outputBgra)
+{
+    return unpack(packed, 0, geometry, bitDepth, params, outputBgra);
+}
+
+bool SbsUnpacker::unpack(ID3D11Texture2D *packed, UINT packedSlice, const UnpackGeometry &geometry,
                          UnpackBitDepth bitDepth, const UnpackParams &params,
                          ID3D11Texture2D *outputBgra)
 {
@@ -297,41 +549,24 @@ bool SbsUnpacker::unpack(ID3D11Texture2D *packed, const UnpackGeometry &geometry
 
     D3D11_TEXTURE2D_DESC packedDesc{};
     packed->GetDesc(&packedDesc);
-    if (!unpackGeometryFits(packedDesc, geometry, bitDepth)) {
+    if (packedSlice >= packedDesc.ArraySize) {
+        d_->lastError = "slice " + std::to_string(packedSlice) + " is outside a texture with " +
+                        std::to_string(packedDesc.ArraySize) + " slice(s)";
+        return false;
+    }
+    if (!unpackGeometryFits(packedDesc, geometry, bitDepth, packedSlice)) {
         d_->lastError = "geometry does not fit the packed texture";
         return false;
     }
 
-    // The plane views are the documented D3D11 way to address NV12/P010 planes: an R8/R16 luma view
-    // and an R8G8/R16G16 chroma view, because a UAV or SRV cannot take the packed format itself.
-    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> lumaView;
-    D3D11_SHADER_RESOURCE_VIEW_DESC lumaDesc{};
-    lumaDesc.Format = lumaFormat(bitDepth);
-    lumaDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-    lumaDesc.Texture2D.MipLevels = 1;
-    if (FAILED(d_->device->CreateShaderResourceView(packed, &lumaDesc,
-                                                    lumaView.GetAddressOf()))) {
-        d_->lastError = "luma SRV creation failed";
+    // Views are cached per (texture, slice, depth) and per output texture; the entry holds the
+    // resource, which is also the owner check.
+    Impl::InputViews *input = d_->viewsFor(packed, packedSlice, bitDepth);
+    if (input == nullptr) {
         return false;
     }
-    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> chromaView;
-    D3D11_SHADER_RESOURCE_VIEW_DESC chromaDesc{};
-    chromaDesc.Format = chromaFormat(bitDepth);
-    chromaDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-    chromaDesc.Texture2D.MipLevels = 1;
-    if (FAILED(d_->device->CreateShaderResourceView(packed, &chromaDesc,
-                                                    chromaView.GetAddressOf()))) {
-        d_->lastError = "chroma SRV creation failed";
-        return false;
-    }
-
-    Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> outputView;
-    D3D11_UNORDERED_ACCESS_VIEW_DESC outputDesc{};
-    outputDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-    outputDesc.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
-    if (FAILED(d_->device->CreateUnorderedAccessView(outputBgra, &outputDesc,
-                                                     outputView.GetAddressOf()))) {
-        d_->lastError = "output UAV creation failed";
+    Impl::OutputView *output = d_->uavFor(outputBgra);
+    if (output == nullptr) {
         return false;
     }
 
@@ -345,23 +580,53 @@ bool SbsUnpacker::unpack(ID3D11Texture2D *packed, const UnpackGeometry &geometry
     constants.layout = geometry.layout == UnpackLayout::Opaque ? 1 : 0;
     constants.gain = static_cast<float>(params.gain);
     constants.lift = static_cast<float>(params.lift);
+    fillCoefficients(constants, params.limitedRange);
 
-    D3D11_MAPPED_SUBRESOURCE mapped{};
-    if (FAILED(d_->context->Map(d_->constants.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
-        d_->lastError = "constant buffer map failed";
-        return false;
+    const bool simpleAlpha = params.gain == 1.0 && params.lift == 0.0;
+    const bool stripFastPath =
+        bitDepth == UnpackBitDepth::Eight && geometry.layout == UnpackLayout::SideBySide &&
+        simpleAlpha && constants.splitColumn == geometry.displayWidth &&
+        (geometry.displayWidth % 2) == 0 && (geometry.displayHeight % 2) == 0;
+    constants.flags = (stripFastPath ? StripBlocks : 0) | (simpleAlpha ? SimpleAlpha : 0);
+
+    // The buffer is DYNAMIC, so it keeps its contents between dispatches: only a payload that
+    // actually changed needs the Map(WRITE_DISCARD)/Unmap pair.
+    if (!d_->uploadedValid || !sameConstants(d_->uploaded, constants)) {
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (FAILED(d_->context->Map(d_->constants.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+            d_->lastError = "constant buffer map failed";
+            return false;
+        }
+        std::memcpy(mapped.pData, &constants, sizeof(constants));
+        d_->context->Unmap(d_->constants.Get(), 0);
+        d_->uploaded = constants;
+        d_->uploadedValid = true;
+        ++d_->stats.constantUploads;
     }
-    std::memcpy(mapped.pData, &constants, sizeof(constants));
-    d_->context->Unmap(d_->constants.Get(), 0);
 
-    ID3D11ShaderResourceView *views[2] = {lumaView.Get(), chromaView.Get()};
-    ID3D11UnorderedAccessView *uavs[1] = {outputView.Get()};
-    d_->context->CSSetShader(d_->shader.Get(), nullptr, 0);
+    ID3D11ShaderResourceView *views[2] = {input->luma.Get(), input->chroma.Get()};
+    ID3D11UnorderedAccessView *uavs[1] = {output->uav.Get()};
+    ID3D11ComputeShader *kernel = stripFastPath ? d_->stripShader.Get() : d_->shader.Get();
+    const UINT groupsX =
+        stripFastPath ? (static_cast<UINT>(geometry.displayWidth) + 15u) / 16u
+                      : (static_cast<UINT>(geometry.displayWidth) + 31u) / 32u;
+    const UINT groupsY =
+        stripFastPath ? (static_cast<UINT>((geometry.displayHeight + 3) / 4) + 7u) / 8u
+                      : (static_cast<UINT>(geometry.displayHeight) + 3u) / 4u;
+    d_->context->CSSetShader(kernel, nullptr, 0);
     d_->context->CSSetConstantBuffers(0, 1, d_->constants.GetAddressOf());
     d_->context->CSSetShaderResources(0, 2, views);
     d_->context->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
-    d_->context->Dispatch(static_cast<UINT>((geometry.displayWidth + 15) / 16),
-                          static_cast<UINT>((geometry.displayHeight + 7) / 8), 1);
+    d_->context->Dispatch(groupsX, groupsY, 1);
+    ++d_->stats.dispatches;
+    if (stripFastPath) {
+        ++d_->stats.quadDispatches;
+    } else {
+        ++d_->stats.perPixelDispatches;
+    }
+    if (simpleAlpha) {
+        ++d_->stats.simpleAlphaDispatches;
+    }
 
     // Unbind before anything reads the output or the packed texture back: a still-bound UAV makes
     // the next SRV or CopyResource on the same resource return E_INVALIDARG.
@@ -374,6 +639,21 @@ bool SbsUnpacker::unpack(ID3D11Texture2D *packed, const UnpackGeometry &geometry
     return true;
 }
 
+UnpackStats SbsUnpacker::stats() const
+{
+    return d_->stats;
+}
+
+void SbsUnpacker::resetStats()
+{
+    d_->stats = {};
+}
+
+void SbsUnpacker::clearViewCache()
+{
+    d_->inputCache.clear();
+    d_->outputCache.clear();
+}
 bool SbsUnpacker::unpackToBgra(const std::vector<std::uint8_t> &bytes,
                                const UnpackGeometry &geometry, UnpackBitDepth bitDepth,
                                const UnpackParams &params, std::vector<std::uint8_t> &bgraOut)
@@ -388,12 +668,21 @@ bool SbsUnpacker::unpackToBgra(const std::vector<std::uint8_t> &bytes,
         d_->lastError = "no packed bytes";
         return false;
     }
+    if (const char *geometryIssue = sbsGeometryError(geometry.layout, geometry.packedWidth,
+                                                     geometry.packedHeight, geometry.displayWidth,
+                                                     geometry.displayHeight)) {
+        d_->lastError = geometryIssue;
+        return false;
+    }
     const std::size_t sampleBytes = bitDepth == UnpackBitDepth::Ten ? 2u : 1u;
     const std::size_t lumaBytes =
         static_cast<std::size_t>(geometry.packedWidth) * static_cast<std::size_t>(geometry.packedHeight) * sampleBytes;
-    // One interleaved U,V pair per column: two 8-bit bytes or two 16-bit words per pixel.
+    // 4:2:0 chroma: one interleaved U,V pair per column, so a chroma row is packedWidth *
+    // sampleBytes bytes (2 bytes per pair for NV12, 4 for P010) and there are ceil(height/2) of
+    // them. A tight decoder buffer is exactly this size; requiring twice it rejected every valid
+    // one.
     const std::size_t chromaBytes =
-        static_cast<std::size_t>(geometry.packedWidth) * 2u * sampleBytes *
+        static_cast<std::size_t>(geometry.packedWidth) * sampleBytes *
         static_cast<std::size_t>((geometry.packedHeight + 1) / 2);
     if (bytes.size() < lumaBytes + chromaBytes) {
         d_->lastError = "packed bytes smaller than the geometry";
@@ -415,7 +704,9 @@ bool SbsUnpacker::unpackToBgra(const std::vector<std::uint8_t> &bytes,
     init.SysMemPitch = static_cast<UINT>(geometry.packedWidth * sampleBytes);
 
     Microsoft::WRL::ComPtr<ID3D11Texture2D> packed;
-    if (FAILED(d_->device->CreateTexture2D(&packedDesc, &init, packed.GetAddressOf()))) {
+    if (const HRESULT hr = d_->device->CreateTexture2D(&packedDesc, &init, packed.GetAddressOf());
+        FAILED(hr)) {
+        d_->lastError = "packed texture creation failed (0x" + hexHresult(hr) + ")";
         return false;
     }
 
@@ -430,7 +721,9 @@ bool SbsUnpacker::unpackToBgra(const std::vector<std::uint8_t> &bytes,
     outputDesc.BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE;
 
     Microsoft::WRL::ComPtr<ID3D11Texture2D> output;
-    if (FAILED(d_->device->CreateTexture2D(&outputDesc, nullptr, output.GetAddressOf()))) {
+    if (const HRESULT hr = d_->device->CreateTexture2D(&outputDesc, nullptr, output.GetAddressOf());
+        FAILED(hr)) {
+        d_->lastError = "output texture creation failed (0x" + hexHresult(hr) + ")";
         return false;
     }
 
@@ -443,13 +736,17 @@ bool SbsUnpacker::unpackToBgra(const std::vector<std::uint8_t> &bytes,
     stagingDesc.BindFlags = 0;
     stagingDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> staging;
-    if (FAILED(d_->device->CreateTexture2D(&stagingDesc, nullptr, staging.GetAddressOf()))) {
+    if (const HRESULT hr = d_->device->CreateTexture2D(&stagingDesc, nullptr, staging.GetAddressOf());
+        FAILED(hr)) {
+        d_->lastError = "readback staging texture creation failed (0x" + hexHresult(hr) + ")";
         return false;
     }
     d_->context->CopyResource(staging.Get(), output.Get());
 
     D3D11_MAPPED_SUBRESOURCE mapped{};
-    if (FAILED(d_->context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped))) {
+    if (const HRESULT hr = d_->context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped);
+        FAILED(hr)) {
+        d_->lastError = "readback Map failed (0x" + hexHresult(hr) + ")";
         return false;
     }
     // The staging row pitch is not the frame's: it is whatever the driver chose, so it is read from

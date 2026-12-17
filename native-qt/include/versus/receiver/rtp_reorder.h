@@ -31,6 +31,21 @@ struct RtpPacket {
     bool marker = false;
     std::int64_t arrivalMs = 0;
     std::vector<std::uint8_t> data;
+    // Where the payload starts in `data`, and how many trailing padding bytes the sender declared. Both
+    // are zero for a packet built by hand (the depacketizer tests do that), so "data[0] is the payload"
+    // is only true when payloadOffset is 0 - a payload reader must skip payloadOffset and drop
+    // paddingBytes, which is what Av1Depacketizer::push does. parseRtpPacket() fills both from the
+    // header, so a packet straight off the wire is never mistaken for a headerless one.
+    std::size_t payloadOffset = 0;
+    std::size_t paddingBytes = 0;
+    // The payload view a codec parser should read: `data` minus header and padding.
+    [[nodiscard]] std::vector<std::uint8_t>::const_iterator payloadBegin() const {
+        return data.begin() + static_cast<std::ptrdiff_t>(payloadOffset);
+    }
+    [[nodiscard]] std::size_t payloadSize() const {
+        const std::size_t end = payloadOffset + paddingBytes;
+        return end <= data.size() ? data.size() - end : 0;
+    }
 };
 
 // Parses the fixed RTP header. Returns nullopt for anything shorter than a 12-byte header or for a
@@ -105,7 +120,9 @@ class RtpReorderBuffer {
     // unwrapped 64-bit value so a wrapped frame is later, not earlier.
     std::int64_t unwrapTimestamp(std::uint32_t timestamp);
 
-    void accept(RtpPacket packet);
+    // True when the packet was stored: false for a late or duplicate one. pushRtx() counts a restored
+    // packet only on true, so the counter means "restored into a frame", not "seen on the wire".
+    bool accept(RtpPacket packet);
     void noteGap(std::int64_t from, std::int64_t to);
     void collect(std::int64_t nowMs);
     bool isComplete(const FrameState &state) const;

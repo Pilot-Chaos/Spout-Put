@@ -67,6 +67,8 @@ void announceError(const std::string &detail)
 
 int volume = 100;
 int bufferMs = 0;
+// Set by --frames-dropped; the stats event reports it so diagnostics can be proved end to end.
+int gFramesDropped = 0;
 
 // Echoes the settings this worker currently applies; the supervisor tests read them back.
 void announceStats()
@@ -76,9 +78,19 @@ void announceStats()
     event.stats.fps = 30.0;
     event.stats.bitrateKbps = 4000;
     event.stats.framesDecoded = 42;
-    event.stats.framesDropped = 0;
+    // --frames-dropped lets a test read late_drops back out of the diagnostics; the default keeps
+    // every existing slot on a lossless worker.
+    event.stats.framesDropped = static_cast<std::uint64_t>(gFramesDropped);
     event.stats.audioLevelRms = static_cast<double>(volume) / 100.0;
     event.stats.bufferMs = bufferMs;
+    // The decoder facts a live worker reports; fixed here so the supervisor's diagnostics can be
+    // proved to carry them end to end.
+    event.stats.codec = "H.264";
+    event.stats.decoderBackend = "Media Foundation";
+    event.stats.codedWidth = 1920;
+    event.stats.codedHeight = 1088;
+    event.stats.displayWidth = 1920;
+    event.stats.displayHeight = 1080;
     writeEvent(event);
 }
 
@@ -128,6 +140,9 @@ int main(int argc, char *argv[])
         }
         if (std::strncmp(argv[i], "--marker=", 9) == 0) {
             crashMarkerPath = argv[i] + 9;
+        }
+        if (std::strncmp(argv[i], "--frames-dropped=", 17) == 0) {
+            gFramesDropped = std::atoi(argv[i] + 17);
         }
     }
 
@@ -242,9 +257,11 @@ int main(int argc, char *argv[])
             return 0;
         }
         if (command->kind == WorkerCommandKind::SetBuffer && mode == "crash-on-command" &&
-            command->bufferMs == 999) {
+            (command->bufferMs == 999 || command->bufferMs == 250)) {
             // A worker that dies when asked to change its buffer, so a test can trigger the restart
-            // path after the card is already Live.
+            // path after the card is already Live. 250 is the protocol ceiling: the supervisor clamps
+            // to it, so a caller asking for 999 arrives here as 250 and must still trip the crash -
+            // otherwise the reap-path slot would depend on an out-of-range value being forwarded.
             return kCrashExitCode;
         }
         if (command->kind == WorkerCommandKind::Start && !live) {

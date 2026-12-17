@@ -301,6 +301,9 @@ class GpuAlphaPacker {
     // The NV12 byte count the last successful pack produced, which the diag line
     // checks against the encoder's wire geometry.
     std::size_t lastBytesOut() const { return lastBytesOut_; }
+    // Diagnostic counters for source SRV caching and constant-buffer dirty checks.
+    unsigned long long residentViewCreations() const { return residentViewCreations_; }
+    unsigned long long constantBufferUploads() const { return constantBufferUploads_; }
 
   private:
     enum class DispatchMode {
@@ -372,6 +375,7 @@ class GpuAlphaPacker {
                          DispatchMode mode,
                          bool needSourceBuffer);
     bool ensureSourceBuffer(int sourceHeight, std::size_t sourceStride);
+    bool ensureByteOutputTarget();
     // Builds and uploads the per-column and per-row bilinear taps for a
     // destination extent, with blitBgraAspectFit's own axis arithmetic.
     bool buildAxisMap(int sourceExtent,
@@ -421,6 +425,8 @@ class GpuAlphaPacker {
     // source is read as a texture and the byte path is untouched. Two shaders
     // from one source rather than two sources: the arithmetic cannot drift.
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> textureShader_;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> quadByteShader_;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> quadTextureShader_;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> opaqueByteShader_;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> opaqueTextureShader_;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> nv12ScaleShader_;
@@ -430,12 +436,22 @@ class GpuAlphaPacker {
     // unambiguous.
     Microsoft::WRL::ComPtr<ID3D11Buffer> sourceBuffer_;
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> sourceView_;
-    // t0 on the resident-source path: a float4 view over the receiver-owned BGRA
-    // texture. Overwritten by each resident pack and unused by the byte path.
-    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> residentView_;
-    // Plane SRVs for NV12 texture sources (R8_UNORM luma at t0, R8G8_UNORM chroma at t3).
-    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> nv12LumaView_;
-    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> nv12ChromaView_;
+    // Bounded SRV caches keyed by source texture across capture pool slots.
+    static constexpr std::size_t kMaxCachedSourceViews = 8;
+    struct CachedSourceView {
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
+        Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> view;
+    };
+    struct CachedNv12Views {
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
+        Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> luma;
+        Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> chroma;
+    };
+    std::vector<CachedSourceView> residentViewCache_;
+    std::vector<CachedNv12Views> nv12ViewCache_;
+    ID3D11ShaderResourceView *activeResidentView_ = nullptr;
+    ID3D11ShaderResourceView *activeNv12LumaView_ = nullptr;
+    ID3D11ShaderResourceView *activeNv12ChromaView_ = nullptr;
     // The letterbox taps, one int4 per output column and one per output row.
     // Always bound: the identity case is a map, not a branch in the shader.
     Microsoft::WRL::ComPtr<ID3D11Buffer> xAxisBuffer_;
@@ -539,6 +555,10 @@ class GpuAlphaPacker {
     int64_t lastDispatchUs_ = 0;
     int64_t lastReadbackUs_ = 0;
     std::size_t lastBytesOut_ = 0;
+    std::array<uint8_t, 80> lastConstantsBytes_{};
+    bool constantsValid_ = false;
+    unsigned long long residentViewCreations_ = 0;
+    unsigned long long constantBufferUploads_ = 0;
     // See contextMutex(). Held by every pack that submits and by every readback,
     // so a pack cannot interleave with the capture thread's receive.
     std::mutex contextMutex_;

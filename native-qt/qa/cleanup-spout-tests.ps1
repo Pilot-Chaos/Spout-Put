@@ -7,6 +7,7 @@ FFmpeg staging into build/bin/ffmpeg.
 .DESCRIPTION
 Only these image names are ever considered:
   * test_spout_capture.exe
+  * test_spout_receiver_sender.exe
   * spout_test_sender.exe
   * ffmpeg_encoder_stall_helper.exe
   * ffmpeg_probe_hang_helper.exe
@@ -52,6 +53,7 @@ $ErrorActionPreference = 'Stop'
 
 $TargetNames = @(
     'test_spout_capture.exe',
+    'test_spout_receiver_sender.exe',
     'spout_test_sender.exe',
     'ffmpeg_encoder_stall_helper.exe',
     'ffmpeg_probe_hang_helper.exe'

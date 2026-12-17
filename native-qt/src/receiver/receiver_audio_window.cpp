@@ -90,11 +90,17 @@ void ReceiverAudioWindow::Impl::run()
     const bool classUsable = classRegistered || GetLastError() == ERROR_CLASS_ALREADY_EXISTS;
 
     HWND window = nullptr;
+    HWND owner = nullptr;
     if (classUsable) {
+        // A hidden owner keeps the capture window out of the taskbar: the shell only gives a
+        // button to unowned top-level windows, while OBS's check_window_valid ignores ownership
+        // and still lists this window (Streamlabs Application Audio Capture's target list).
+        owner = CreateWindowExW(0, classWide.c_str(), L"", WS_POPUP, 0, 0, 0, 0, nullptr,
+                                nullptr, instance, nullptr);
         // WS_POPUP | WS_VISIBLE: visible to IsWindowVisible and EnumWindows, no border, so the
         // client rect is exactly 1x1 and the window rect is the requested off-screen position.
         window = CreateWindowExW(0, classWide.c_str(), titleWide.c_str(), WS_POPUP | WS_VISIBLE,
-                                 kWindowX, kWindowY, kWindowSize, kWindowSize, nullptr, nullptr,
+                                 kWindowX, kWindowY, kWindowSize, kWindowSize, owner, nullptr,
                                  instance, nullptr);
     }
     threadId = GetCurrentThreadId();
@@ -113,6 +119,9 @@ void ReceiverAudioWindow::Impl::run()
         }
         DestroyWindow(window);
         windowHandle.store(nullptr);
+    }
+    if (owner != nullptr) {
+        DestroyWindow(owner);
     }
 
     if (classRegistered) {

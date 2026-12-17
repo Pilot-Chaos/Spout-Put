@@ -95,6 +95,8 @@ class TestLocalControlServer : public QObject {
     void testDiagnosticsCarriesReceiveCards();
     void testDiagnosticsWithoutAReceiverListsAnEmptyArray();
     void testIssueReportKeepsItsShape();
+    void testExportDiagnosticsCarriesTheReceiveEntries();
+    void testPreservesEmbeddedReceiveDiagnostics();
     void testLegacyAuthAliasesStillWork();
 };
 
@@ -780,12 +782,18 @@ void TestLocalControlServer::testIssueReportKeepsItsShape() {
     log.write("[info] hello\n[error] boom\n");
     log.close();
 
+    const QString workerLogPath = dir.filePath("worker-0.log");
+    QFile workerLog(workerLogPath);
+    QVERIFY(workerLog.open(QIODevice::WriteOnly));
+    workerLog.write("[info] worker-started\n");
+    workerLog.close();
+
     versus::control::LocalControlServer server;
     server.setDiagnosticsProvider([]() {
         return QByteArray(R"({"ok":true,"schema":"spout-put-diagnostics-v1"})");
     });
-    server.setReceiveDiagnosticsProvider([]() {
-        return QJsonArray{QJsonObject{{"card", 0}, {"state", "live"}}};
+    server.setReceiveDiagnosticsProvider([workerLogPath]() {
+        return QJsonArray{QJsonObject{{"card", 0}, {"state", "live"}, {"log_path", workerLogPath}}};
     });
     versus::control::LocalControlServerConfig config;
     config.token = "test-token";
@@ -812,15 +820,78 @@ void TestLocalControlServer::testIssueReportKeepsItsShape() {
         QVERIFY2(report.contains(key), key);
     }
     QVERIFY2(!report.contains("receive"), "the receive list lives inside diagnostics, not beside it");
-    // issue_report embeds the send-side document exactly as before: receive[] is added by the
-    // /diagnostics route, not by rewriting what the report already wrote.
     QCOMPARE(report.value("diagnostics").toObject().value("schema").toString(),
              QString("spout-put-diagnostics-v1"));
-    QVERIFY(!report.value("diagnostics").toObject().contains("receive"));
+    const QJsonArray receive = report.value("diagnostics").toObject().value("receive").toArray();
+    QCOMPARE(receive.size(), 1);
+    QCOMPARE(receive.at(0).toObject().value("state").toString(), QString("live"));
+    const QJsonArray receiverLogs = report.value("receiver_logs").toArray();
+    QCOMPARE(receiverLogs.size(), 1);
+    QVERIFY(receiverLogs.at(0).toObject().value("lines").toArray().last().toString().contains(
+        QString("worker-started")));
     // log_tail is the JSON array of lines the report always wrote, not a string.
     const QJsonArray tail = report.value("log_tail").toArray();
     QVERIFY(!tail.isEmpty());
     QVERIFY(tail.last().toString().contains(QString("boom")));
+}
+
+void TestLocalControlServer::testPreservesEmbeddedReceiveDiagnostics() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+
+    const QString logPath = dir.filePath("parent.log");
+    QFile log(logPath);
+    QVERIFY(log.open(QIODevice::WriteOnly));
+    log.write("[info] gui-parent\n");
+    log.close();
+
+    const QString workerLogPath = dir.filePath("gui-worker-0.log");
+    QFile workerLog(workerLogPath);
+    QVERIFY(workerLog.open(QIODevice::WriteOnly));
+    workerLog.write("[info] gui-worker-line\n");
+    workerLog.close();
+
+    // GUI mode: VersusApp embeds receive[] directly in diagnosticsProvider_, and
+    // receiveDiagnosticsProvider_ is left unset. None of the endpoints may wipe it to [].
+    versus::control::LocalControlServer server;
+    server.setDiagnosticsProvider([workerLogPath]() {
+        QJsonObject doc{
+            {"ok", true},
+            {"schema", "spout-put-diagnostics-v1"},
+            {"receive", QJsonArray{QJsonObject{
+                            {"card", 0}, {"state", "live"}, {"log_path", workerLogPath}}}},
+        };
+        return QJsonDocument(doc).toJson(QJsonDocument::Compact);
+    });
+    versus::control::LocalControlServerConfig config;
+    config.token = "test-token";
+    config.discoveryPath = dir.filePath("control.json");
+    config.reportDir = dir.filePath("reports");
+    config.logPath = logPath;
+    QVERIFY(server.start(config));
+
+    const QJsonObject diag = responseObject(httpRequest(server.port(), authGet("/diagnostics")));
+    QCOMPARE(diag.value("receive").toArray().size(), 1);
+    QCOMPARE(diag.value("receive").toArray().at(0).toObject().value("state").toString(),
+             QString("live"));
+
+    const QJsonObject exportResp = responseObject(
+        httpRequest(server.port(), authPost("/commands", R"({"command":"export_diagnostics"})")));
+    QVERIFY(exportResp.value("ok").toBool());
+    QFile exported(exportResp.value("path").toString());
+    QVERIFY(exported.open(QIODevice::ReadOnly));
+    const QJsonObject bundle = QJsonDocument::fromJson(exported.readAll()).object();
+    QCOMPARE(bundle.value("receive").toArray().size(), 1);
+    QCOMPARE(bundle.value("logs").toObject().value("receivers").toArray().size(), 1);
+
+    const QJsonObject reportResp = responseObject(
+        httpRequest(server.port(), authPost("/commands", R"({"command":"issue_report"})")));
+    QVERIFY(reportResp.value("ok").toBool());
+    QFile reportFile(reportResp.value("path").toString());
+    QVERIFY(reportFile.open(QIODevice::ReadOnly));
+    const QJsonObject report = QJsonDocument::fromJson(reportFile.readAll()).object();
+    QCOMPARE(report.value("diagnostics").toObject().value("receive").toArray().size(), 1);
+    QCOMPARE(report.value("receiver_logs").toArray().size(), 1);
 }
 void TestLocalControlServer::testLegacyAuthAliasesStillWork() {
     // The pre-rename credentials stay accepted: a script written before the Spout Put rename must not
@@ -847,6 +918,48 @@ void TestLocalControlServer::testLegacyAuthAliasesStillWork() {
                                           "Host: 127.0.0.1\r\n"
                                           "X-Game-Capture-Token: wrong\r\n\r\n");
     QCOMPARE(statusCode(httpRequest(server.port(), neither)), 401);
+}
+void TestLocalControlServer::testExportDiagnosticsCarriesTheReceiveEntries()
+{
+    // Review 04#9: the export used to pass the app document straight through, so receive[] - and with
+    // it every per-worker log tail - was missing from a bundle built while a receiver was running.
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString logPath = dir.filePath("parent.log");
+    QFile log(logPath);
+    QVERIFY(log.open(QIODevice::WriteOnly));
+    log.write("[info] hello\n");
+    log.close();
+
+    versus::control::LocalControlServer server;
+    server.setDiagnosticsProvider(
+        []() { return QByteArray(R"({"ok":true,"schema":"spout-put-diagnostics-v1"})"); });
+    server.setReceiveDiagnosticsProvider([]() {
+        return QJsonArray{QJsonObject{{"card", 0},
+                                      {"state", "live"},
+                                      {"log_path", "receiver-0.log"},
+                                      {"redacted_url", "https://vdo.ninja/?view=probe123"}}};
+    });
+    versus::control::LocalControlServerConfig config;
+    config.token = "test-token";
+    config.discoveryPath = dir.filePath("control.json");
+    config.reportDir = dir.filePath("reports");
+    config.logPath = logPath;
+    QVERIFY(server.start(config));
+
+    const QByteArray exportBody = R"({"command":"export_diagnostics"})";
+    const QByteArray response = httpRequest(server.port(), authPost("/commands", exportBody));
+    QCOMPARE(statusCode(response), 200);
+    const QString path = responseObject(response).value("path").toString();
+    QVERIFY(!path.isEmpty());
+    QFile written(path);
+    QVERIFY2(written.open(QIODevice::ReadOnly), qPrintable(path));
+    const QJsonObject bundle = QJsonDocument::fromJson(written.readAll()).object();
+    QVERIFY2(bundle.contains("receive"), bundle.keys().join(',').toUtf8().constData());
+    const QJsonArray receive = bundle.value("receive").toArray();
+    QCOMPARE(receive.size(), 1);
+    QCOMPARE(receive.at(0).toObject().value("log_path").toString(),
+             QString("receiver-0.log"));
 }
 QTEST_MAIN(TestLocalControlServer)
 #include "test_local_control_server.moc"

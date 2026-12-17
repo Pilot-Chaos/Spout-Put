@@ -455,12 +455,30 @@ std::string effectivePassword(const std::string &password, bool encryptionDisabl
     return jsEncodeURIComponent(password);
 }
 
+// Test seam for the credential snapshot: dispatchMessage() copies the whole credential set under
+// credentialMutex and parses from that copy, so the password and the salt a message is decrypted with
+// always come from the same configuration. A revert to unlocked field reads hands this parser
+// references into the live Impl fields instead, and a hook that mutates them here then changes what
+// the message decrypts to. Empty in production: one uncontended lock per inbound message.
+std::mutex g_credentialParseHookMutex;
+std::function<void()> g_credentialParseHook;
+
 bool parseSignalPayloadJson(const json &msg,
                             const std::string &password,
                             const std::string &salt,
                             bool encryptionDisabled,
                             ParsedSignalMessage &parsed) {
     parsed = ParsedSignalMessage{};
+    {
+        std::function<void()> credentialHook;
+        {
+            std::lock_guard<std::mutex> lock(g_credentialParseHookMutex);
+            credentialHook = g_credentialParseHook;
+        }
+        if (credentialHook) {
+            credentialHook();
+        }
+    }
 
     const std::string request = jsonStringValue(msg, {"request"});
     const std::string requestLower = asciiLower(request);
@@ -711,6 +729,11 @@ class ActiveSocketCallbackLease {
 
 }  // namespace
 
+void setParseCredentialHookForTesting(std::function<void()> hook) {
+    std::lock_guard<std::mutex> lock(g_credentialParseHookMutex);
+    g_credentialParseHook = std::move(hook);
+}
+
 struct VdoSignaling::Impl {
     std::shared_ptr<SocketCallbackLifecycle> socketLifecycle =
         std::make_shared<SocketCallbackLifecycle>();
@@ -763,6 +786,68 @@ struct VdoSignaling::Impl {
     void clearPendingViewerStreamId() {
         std::lock_guard<std::mutex> lock(credentialMutex);
         viewerStreamId.clear();
+    }
+
+    // Everything a message needs from the credential set, copied under the lock in one go. A caller builds
+    // its message from the copy and sends it unlocked: holding credentialMutex across sendMessage would
+    // invert against socketLifecycle->mutex, and reading the fields one by one off the WebSocket thread
+    // let a password from the new configuration hash against a salt from the old one (review 02#14).
+    struct Credentials {
+        std::string roomId;
+        std::string streamId;
+        std::string password;
+        std::string salt = versus::receiver::detail::kDefaultSalt;
+        std::string candidateType = "local";
+        bool encryptionDisabled = false;
+    };
+
+    Credentials credentials() const {
+        std::lock_guard<std::mutex> lock(credentialMutex);
+        Credentials snapshot;
+        snapshot.roomId = roomId;
+        snapshot.streamId = streamId;
+        snapshot.password = password;
+        snapshot.salt = salt;
+        snapshot.candidateType = candidateType;
+        snapshot.encryptionDisabled = encryptionDisabled;
+        return snapshot;
+    }
+
+    // Writers. Each one also forgets the pending play, because a play id derived from the old credentials
+    // must not suppress the next request for the same stream.
+    void setCredentials(const std::string &newPassword, const std::string &newSalt,
+                        bool disableEncryption) {
+        std::lock_guard<std::mutex> lock(credentialMutex);
+        password = newPassword;
+        salt = newSalt;
+        encryptionDisabled = disableEncryption;
+        viewerStreamId.clear();
+    }
+
+    void setRoomState(const std::string &newRoomId, const std::string &newPassword,
+                      const std::string &newSalt, bool disableEncryption) {
+        std::lock_guard<std::mutex> lock(credentialMutex);
+        roomId = newRoomId;
+        password = newPassword;
+        salt = newSalt;
+        encryptionDisabled = disableEncryption;
+        viewerStreamId.clear();
+    }
+
+    void setStreamState(const std::string &newStreamId) {
+        std::lock_guard<std::mutex> lock(credentialMutex);
+        streamId = newStreamId;
+    }
+
+    void clearRoomAndStream() {
+        std::lock_guard<std::mutex> lock(credentialMutex);
+        roomId.clear();
+        streamId.clear();
+    }
+
+    void clearRoom() {
+        std::lock_guard<std::mutex> lock(credentialMutex);
+        roomId.clear();
     }
     std::map<std::string, PeerInfo> peers;
 
@@ -828,8 +913,9 @@ struct VdoSignaling::Impl {
             return;
         }
 
+        const Credentials creds = credentials();
         ParsedSignalMessage parsed;
-        if (parseSignalPayloadJson(msg, password, salt, encryptionDisabled, parsed)) {
+        if (parseSignalPayloadJson(msg, creds.password, creds.salt, creds.encryptionDisabled, parsed)) {
             if (parsed.hasPeerCleanup) {
                 if (onPeerCleanup) {
                     onPeerCleanup(parsed.uuid, parsed.session);
@@ -928,24 +1014,46 @@ struct VdoSignaling::Impl {
         }
     }
 
-    std::string hashedRoom(const std::string &room) const {
-        if (encryptionDisabled) {
+    static std::string hashedRoomFor(const Credentials &creds, const std::string &room) {
+        if (creds.encryptionDisabled) {
             return room;
         }
-        auto pass = effectivePassword(password, encryptionDisabled);
-        return hashHex(room + pass + salt, 16);
+        auto pass = effectivePassword(creds.password, creds.encryptionDisabled);
+        return hashHex(room + pass + creds.salt, 16);
     }
 
-    std::string hashedStreamId(const std::string &streamId) {
-        if (encryptionDisabled) {
+    static std::string hashedStreamIdFor(const Credentials &creds, const std::string &streamId) {
+        if (creds.encryptionDisabled) {
             return streamId;
         }
-        auto pass = effectivePassword(password, encryptionDisabled);
+        auto pass = effectivePassword(creds.password, creds.encryptionDisabled);
         if (pass.empty()) {
             return streamId;
         }
-        std::string hashSuffix = hashHex(pass + salt, 6);
+        std::string hashSuffix = hashHex(pass + creds.salt, 6);
         return streamId + hashSuffix;
+    }
+
+    // The streamID one outbound message carries, derived from ONE credential snapshot: sanitized,
+    // falling back to the session's id when the message names none, then hashed unless encryption is
+    // disabled. A sender that already holds a snapshot (every send path does) passes it in, so the SDP
+    // encryption and the streamID of the same message can never be derived from two different password
+    // and salt pairs when a setPassword() lands between two reads (t18 round 2).
+    static std::string wireStreamIdFor(const Credentials &creds, const std::string &streamId) {
+        std::string sanitized = sanitizeId(streamId, 64);
+        if (sanitized.empty()) {
+            sanitized = creds.streamId;
+        }
+        return hashedStreamIdFor(creds, sanitized);
+    }
+
+    // Convenience wrappers for callers that only need one derived value.
+    std::string hashedRoom(const std::string &room) const {
+        return hashedRoomFor(credentials(), room);
+    }
+
+    std::string hashedStreamId(const std::string &streamId) const {
+        return hashedStreamIdFor(credentials(), streamId);
     }
 };
 
@@ -959,6 +1067,13 @@ std::string viewerPlayStreamId(std::string_view plainStreamId, std::string_view 
     // One derivation for both directions: desaltStreamId strips exactly this suffix, so the viewer
     // cannot ask for one id and read the listing back under another.
     return versus::receiver::playStreamId(plainStreamId, password, salt, encryptionDisabled);
+}
+
+std::string answerStreamId(std::string_view requested, std::string_view sessionStreamId) {
+    if (!requested.empty()) {
+        return std::string(requested);
+    }
+    return std::string(sessionStreamId);
 }
 
 std::string buildPlayMessage(std::string_view playStreamId)
@@ -982,10 +1097,21 @@ bool VdoSignaling::tryParseSignalPayload(const std::string &payload, ParsedSigna
         parsed = ParsedSignalMessage{};
         return false;
     }
-    return parseSignalPayloadJson(msg, impl_->password, impl_->salt, impl_->encryptionDisabled, parsed);
+    // Snapshot once: the WebSocket thread must not read three fields that another thread may be
+    // rewriting between the reads (review 02#14).
+    const Impl::Credentials creds = impl_->credentials();
+    return parseSignalPayloadJson(msg, creds.password, creds.salt, creds.encryptionDisabled, parsed);
 }
 
 bool VdoSignaling::connect(const std::string &server, const std::function<bool()> &shouldCancel) {
+    // An empty endpoint must never reach libdatachannel: rtc::WebSocket::open("") throws, and a throw
+    // escaping this call terminated the worker process (CRASH-1, exception code 0xC0000409). Refuse it
+    // here by name. Defaulting the handshake host belongs to the caller that knows the link, so this
+    // layer has exactly one rule and no second default.
+    if (server.empty()) {
+        spdlog::error("[Signaling] Refusing to connect: no handshake server was named");
+        return false;
+    }
     if (shouldCancel && shouldCancel()) return false;
     const auto socketLifecycle = impl_->socketLifecycle;
     bool hasActiveSocket = false;
@@ -1101,7 +1227,19 @@ bool VdoSignaling::connect(const std::string &server, const std::function<bool()
         socketLifecycle->activeSocket = socket;
     }
 
-    socket->open(server);
+    try {
+        socket->open(server);
+    } catch (const std::exception &error) {
+        // The library throws for a URL it refuses (scheme, host). A card that cannot connect is a named
+        // failure; an exception escaping to the worker main would abort the whole process (CRASH-1).
+        spdlog::error("[Signaling] WebSocket refused to open {}: {}", server, error.what());
+        disconnect();
+        return false;
+    } catch (...) {
+        spdlog::error("[Signaling] WebSocket refused to open {}", server);
+        disconnect();
+        return false;
+    }
     auto start = std::chrono::steady_clock::now();
     while (!impl_->connected.load()) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -1155,8 +1293,7 @@ void VdoSignaling::disconnect() {
         socketRef->close();
     }
     socketsToDestroy.clear();
-    impl_->roomId.clear();
-    impl_->streamId.clear();
+    impl_->clearRoomAndStream();
 }
 
 bool VdoSignaling::isConnected() const {
@@ -1164,23 +1301,25 @@ bool VdoSignaling::isConnected() const {
 }
 
 bool VdoSignaling::joinRoom(const RoomConfig &config) {
-    impl_->roomId = sanitizeId(config.room, 30);
-    if (impl_->roomId.empty()) {
+    const std::string roomId = sanitizeId(config.room, 30);
+    if (roomId.empty()) {
         return false;
     }
-    impl_->salt = config.salt.empty() ? std::string(versus::receiver::detail::kDefaultSalt) : config.salt;
+    const std::string salt =
+        config.salt.empty() ? std::string(versus::receiver::detail::kDefaultSalt) : config.salt;
     impl_->label = config.label;
-    impl_->password = config.password;
     // One predicate for the disabled-password tokens, shared with the receive-URL parser: "no" is
     // accepted here exactly as it is accepted there. A caller that already disabled encryption (a
     // parsed password=false link) keeps that decision, even with an empty password.
-    impl_->encryptionDisabled = config.encryptionDisabled || passwordIsDisabled(config.password);
-    // The play was sent on the previous socket, so it cannot suppress the next request.
-    impl_->clearPendingViewerStreamId();
+    // setRoomState also forgets the pending play: it was sent on the previous socket, so it cannot
+    // suppress the next request.
+    impl_->setRoomState(roomId, config.password, salt,
+                        config.encryptionDisabled || passwordIsDisabled(config.password));
 
+    const Impl::Credentials creds = impl_->credentials();
     json msg;
     msg["request"] = "joinroom";
-    msg["roomid"] = impl_->hashedRoom(impl_->roomId);
+    msg["roomid"] = Impl::hashedRoomFor(creds, creds.roomId);
     return impl_->sendMessage(msg, "join-room");
 }
 
@@ -1188,19 +1327,21 @@ void VdoSignaling::leaveRoom() {
     json msg;
     msg["leave"] = true;
     impl_->sendMessage(msg);
-    impl_->roomId.clear();
+    impl_->clearRoom();
 }
 
 bool VdoSignaling::publish(const std::string &streamId, const std::string &label) {
-    impl_->streamId = sanitizeId(streamId.empty() ? generateStreamId() : streamId, 64);
-    if (impl_->streamId.empty()) {
-        impl_->streamId = generateStreamId();
+    std::string newStreamId = sanitizeId(streamId.empty() ? generateStreamId() : streamId, 64);
+    if (newStreamId.empty()) {
+        newStreamId = generateStreamId();
     }
+    impl_->setStreamState(newStreamId);
     impl_->label = label;
 
-    std::string hashedId = impl_->hashedStreamId(impl_->streamId);
+    const Impl::Credentials creds = impl_->credentials();
+    const std::string hashedId = Impl::hashedStreamIdFor(creds, creds.streamId);
     spdlog::info("[Signaling] Publishing: streamBytes={} labelBytes={} encryptionDisabled={}",
-                 impl_->streamId.size(), impl_->label.size(), impl_->encryptionDisabled);
+                 creds.streamId.size(), impl_->label.size(), creds.encryptionDisabled);
 
     json msg;
     msg["request"] = "seed";
@@ -1261,12 +1402,13 @@ bool VdoSignaling::requestStream(const std::string &plainStreamId) {
 }
 
 std::string VdoSignaling::plannedRoomId() const {
-    return impl_->hashedRoom(impl_->roomId);
+    const Impl::Credentials creds = impl_->credentials();
+    return Impl::hashedRoomFor(creds, creds.roomId);
 }
 
 std::string VdoSignaling::plannedPlayStreamId(std::string_view plainStreamId) const {
-    return viewerPlayStreamId(plainStreamId, impl_->password, impl_->salt,
-                              impl_->encryptionDisabled);
+    const Impl::Credentials creds = impl_->credentials();
+    return viewerPlayStreamId(plainStreamId, creds.password, creds.salt, creds.encryptionDisabled);
 }
 
 void VdoSignaling::stopStream() {
@@ -1284,25 +1426,25 @@ bool VdoSignaling::sendOffer(const SignalOffer &offer) {
     desc["type"] = "offer";
     desc["sdp"] = offer.sdp;
 
-    std::string streamIdToSend = offer.streamId.empty() ? impl_->streamId : offer.streamId;
-    if (!impl_->encryptionDisabled) {
-        streamIdToSend = impl_->hashedStreamId(streamIdToSend);
-    }
-
+    const Impl::Credentials creds = impl_->credentials();
     json msg;
     msg["UUID"] = offer.uuid;
     msg["session"] = offer.session;
-    msg["streamID"] = streamIdToSend;
-    if (impl_->encryptionDisabled) {
+    // The wire id is sanitized before it is hashed: publish() sanitizes, so an id pasted with
+    // punctuation ("rasta.face") used to go out verbatim while the stream was seeded under
+    // "rasta_face", and the viewer asked for a stream nobody published (628a769). Derived from this
+    // message's own `creds`, the same snapshot that encrypts the SDP below.
+    msg["streamID"] = Impl::wireStreamIdFor(creds, offer.streamId);
+    if (creds.encryptionDisabled) {
         spdlog::info("[Signaling] Sending offer WITHOUT encryption");
         msg["description"] = desc;
     } else {
         std::string encrypted;
         std::string vector;
-        auto pass = effectivePassword(impl_->password, impl_->encryptionDisabled);
+        auto pass = effectivePassword(creds.password, creds.encryptionDisabled);
         spdlog::info("[Signaling] Encrypting offer with key derived from: pass='{}' + salt='{}'",
-                     pass.empty() ? "(empty)" : "(set)", impl_->salt);
-        if (aesEncryptCbc(desc.dump(), pass + impl_->salt, encrypted, vector)) {
+                     pass.empty() ? "(empty)" : "(set)", creds.salt);
+        if (aesEncryptCbc(desc.dump(), pass + creds.salt, encrypted, vector)) {
             msg["description"] = encrypted;
             msg["vector"] = vector;
             spdlog::info("[Signaling] Sending encrypted offer, vector={}", vector);
@@ -1315,26 +1457,30 @@ bool VdoSignaling::sendOffer(const SignalOffer &offer) {
 }
 
 bool VdoSignaling::sendAnswer(const SignalAnswer &answer) {
+    const Impl::Credentials creds = impl_->credentials();
     json desc;
     desc["type"] = "answer";
     desc["sdp"] = answer.sdp;
 
-    std::string streamIdToSend = answer.streamId.empty() ? impl_->streamId : answer.streamId;
-    if (!impl_->encryptionDisabled) {
-        streamIdToSend = impl_->hashedStreamId(streamIdToSend);
-    }
+    // No fabricated id: when neither the caller nor the session names a stream, the key is omitted
+    // rather than filled with hashedStreamId("") (review 02#11). A named id goes through the same
+    // sanitize-then-hash path as every other outbound message (628a769).
+    const std::string streamIdToSend = answerStreamId(answer.streamId, creds.streamId);
 
     json msg;
     msg["UUID"] = answer.uuid;
     msg["session"] = answer.session;
-    msg["streamID"] = streamIdToSend;
-    if (impl_->encryptionDisabled) {
+    if (!streamIdToSend.empty()) {
+        // Same `creds` snapshot that encrypts the SDP below, so one message never mixes two pairs.
+        msg["streamID"] = Impl::wireStreamIdFor(creds, streamIdToSend);
+    }
+    if (creds.encryptionDisabled) {
         msg["description"] = desc;
     } else {
         std::string encrypted;
         std::string vector;
-        auto pass = effectivePassword(impl_->password, impl_->encryptionDisabled);
-        if (aesEncryptCbc(desc.dump(), pass + impl_->salt, encrypted, vector)) {
+        auto pass = effectivePassword(creds.password, creds.encryptionDisabled);
+        if (aesEncryptCbc(desc.dump(), pass + creds.salt, encrypted, vector)) {
             msg["description"] = encrypted;
             msg["vector"] = vector;
         } else {
@@ -1346,6 +1492,7 @@ bool VdoSignaling::sendAnswer(const SignalAnswer &answer) {
 }
 
 bool VdoSignaling::sendCandidate(const SignalCandidate &candidate) {
+    const Impl::Credentials creds = impl_->credentials();
     json candidatePayload;
     candidatePayload["candidate"] = candidate.candidate;
     candidatePayload["sdpMid"] = candidate.mid;
@@ -1354,13 +1501,13 @@ bool VdoSignaling::sendCandidate(const SignalCandidate &candidate) {
     json msg;
     msg["UUID"] = candidate.uuid;
     msg["session"] = candidate.session;
-    msg["type"] = candidate.type.empty() ? impl_->candidateType : candidate.type;
+    msg["type"] = candidate.type.empty() ? creds.candidateType : candidate.type;
     msg["candidate"] = candidatePayload;
-    if (!impl_->encryptionDisabled) {
+    if (!creds.encryptionDisabled) {
         std::string encrypted;
         std::string vector;
-        auto pass = effectivePassword(impl_->password, impl_->encryptionDisabled);
-        if (aesEncryptCbc(candidatePayload.dump(), pass + impl_->salt, encrypted, vector)) {
+        auto pass = effectivePassword(creds.password, creds.encryptionDisabled);
+        if (aesEncryptCbc(candidatePayload.dump(), pass + creds.salt, encrypted, vector)) {
             msg["candidate"] = encrypted;
             msg["vector"] = vector;
         } else {
@@ -1372,51 +1519,67 @@ bool VdoSignaling::sendCandidate(const SignalCandidate &candidate) {
 }
 
 void VdoSignaling::setCandidateType(const std::string &type) {
+    std::lock_guard<std::mutex> lock(impl_->credentialMutex);
     impl_->candidateType = type;
 }
 
 void VdoSignaling::setPassword(const std::string &password) {
+    // One rule with the parser and joinRoom: the tokens that mean "this link has no password" are the
+    // same everywhere, so setPassword("no") must not hash the literal string.
+    // Single lock so concurrent setPassword/setSalt calls cannot overwrite each other.
+    std::lock_guard<std::mutex> lock(impl_->credentialMutex);
     impl_->password = password;
-    // One rule with the parser and joinRoom: the tokens that mean "this link has no password" are
-    // the same everywhere, so setPassword("no") must not hash the literal string.
     impl_->encryptionDisabled = passwordIsDisabled(password);
-    // The pending play id was derived from the old credentials; keeping it would suppress the next
-    // request for the same stream even though its play id has changed.
-    impl_->clearPendingViewerStreamId();
+    impl_->viewerStreamId.clear();
 }
 
 void VdoSignaling::setSalt(const std::string &salt) {
-    impl_->salt = salt.empty() ? std::string(versus::receiver::detail::kDefaultSalt) : salt;
-    impl_->clearPendingViewerStreamId();
+    const std::string value =
+        salt.empty() ? std::string(versus::receiver::detail::kDefaultSalt) : salt;
+    std::lock_guard<std::mutex> lock(impl_->credentialMutex);
+    impl_->salt = value;
+    impl_->viewerStreamId.clear();
 }
 
 void VdoSignaling::disableEncryption() {
+    std::lock_guard<std::mutex> lock(impl_->credentialMutex);
     impl_->encryptionDisabled = true;
-    impl_->clearPendingViewerStreamId();
+    impl_->viewerStreamId.clear();
 }
 
 std::string VdoSignaling::getViewUrl() const {
-    if (impl_->streamId.empty()) {
+    const Impl::Credentials creds = impl_->credentials();
+    if (creds.streamId.empty()) {
         return "";
     }
-    std::string url = "https://vdo.ninja/?view=" + urlEncode(impl_->streamId);
-    if (!impl_->roomId.empty()) {
-        url += "&room=" + urlEncode(impl_->roomId) + "&solo";
+    std::string url = "https://vdo.ninja/?view=" + urlEncode(creds.streamId);
+    if (!creds.roomId.empty()) {
+        url += "&room=" + urlEncode(creds.roomId) + "&solo";
     }
-    if (impl_->encryptionDisabled) {
+    if (creds.encryptionDisabled) {
         url += "&password=false";
-    } else if (!impl_->password.empty()) {
-        url += "&password=" + urlEncode(impl_->password);
+    } else if (!creds.password.empty()) {
+        url += "&password=" + urlEncode(creds.password);
     }
     return url;
 }
 
 std::string VdoSignaling::getStreamId() const {
-    return impl_->streamId;
+    return impl_->credentials().streamId;
 }
 
 std::string VdoSignaling::getRoomId() const {
-    return impl_->roomId;
+    return impl_->credentials().roomId;
+}
+
+std::string VdoSignaling::sanitizeStreamId(const std::string &streamId) {
+    return sanitizeId(streamId, 64);
+}
+
+std::string VdoSignaling::wireStreamIdFor(const std::string &streamId) const {
+    // Thin wrapper for a caller that holds no snapshot yet (the ported test): it takes exactly one here,
+    // so the fallback id and the hash still come from the same password and salt.
+    return Impl::wireStreamIdFor(impl_->credentials(), streamId);
 }
 
 void VdoSignaling::onConnected(ConnectedCallback cb) { impl_->onConnected = std::move(cb); }

@@ -4,13 +4,20 @@
 #include <rtc/peerconnection.hpp>
 #include <rtc/track.hpp>
 
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <memory>
+#include <mutex>
+#include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "versus/receiver/viewer_session.h"
 
 using versus::receiver::ReceiveCodec;
+using versus::receiver::VdoSignalingPort;
 using versus::receiver::ViewerCodec;
 using versus::receiver::ViewerConfig;
 using versus::receiver::ViewerSession;
@@ -23,15 +30,55 @@ namespace {
 // the server would. No socket, no room, no VDO.Ninja.
 class FakeSignaling final : public ViewerSignalingPort {
   public:
-    void setCallbacks(Callbacks callbacks) override { callbacks_ = std::move(callbacks); }
+    void setCallbacks(Callbacks callbacks) override
+    {
+        // A copy is kept on purpose: a signalling thread that queued an event before the session stopped
+        // still holds the callback it was given, even after stop() cleared the live set. fireStale*
+        // reproduces exactly that delivery.
+        if (callbacks.onOffer) {
+            staleCallbacks_ = callbacks;
+        } else {
+            // An empty set is stop()'s "the session is done talking to the port". A test that holds the
+            // signalling thread inside a track callback cannot wait for stop() to return (libdatachannel
+            // holds that callback under its own mutex), so it waits for this marker instead: stop()
+            // clears the port only after it has already marked the session Closed.
+            clearedCallbacks.fetch_add(1);
+        }
+        callbacks_ = std::move(callbacks);
+    }
+
+    void fireStaleOffer(const std::string &uuid, const std::string &session, const std::string &sdp)
+    {
+        if (staleCallbacks_.onOffer) {
+            staleCallbacks_.onOffer(uuid, session, sdp);
+        }
+    }
+
+    void fireStaleError(const std::string &reason)
+    {
+        if (staleCallbacks_.onError) {
+            staleCallbacks_.onError(reason);
+        }
+    }
 
     bool connect(const std::string &server) override
     {
         calls.push_back("connect:" + server);
+        if (throwOnConnect) {
+            // A signalling client that refuses the endpoint by throwing. rtc::WebSocket::open("") is
+            // exactly that, and the escaping throw terminated the worker (CRASH-1).
+            throw std::runtime_error("Invalid WebSocket URL");
+        }
         return connectResult;
     }
 
     void disconnect() override { calls.push_back("disconnect"); }
+
+    void configureCredentials(const ViewerConfig &config) override
+    {
+        calls.push_back("credentials:" + config.salt + ":" + config.password +
+                        (config.passwordDisabled ? ":disabled" : ""));
+    }
 
     bool joinRoom(const ViewerConfig &config) override
     {
@@ -61,9 +108,9 @@ class FakeSignaling final : public ViewerSignalingPort {
     {
         (void)uuid;
         (void)session;
-        (void)mid;
-        (void)mline;
         candidates.push_back(candidate);
+        candidateMids.push_back(mid);
+        candidateMlines.push_back(mline);
         return true;
     }
 
@@ -92,12 +139,17 @@ class FakeSignaling final : public ViewerSignalingPort {
     }
 
     Callbacks callbacks_;
+    Callbacks staleCallbacks_;
+    std::atomic<int> clearedCallbacks{0};
     std::vector<std::string> calls;
     std::vector<std::string> candidates;
+    std::vector<std::string> candidateMids;
+    std::vector<int> candidateMlines;
     std::string answeredUuid;
     std::string answeredSession;
     std::string answeredSdp;
     bool connectResult = true;
+    bool throwOnConnect = false;
     bool joinResult = true;
     bool requestResult = true;
     bool answerResult = true;
@@ -148,6 +200,53 @@ std::string makeOfferSdpWithAudio(bool audioFirst, int opusPayloadType = 111)
     }
 }
 
+// Adds the RFC 2198 RED payload type VDO.Ninja's publisher offers next to Opus (real offers carry
+// both; libdatachannel's generated fixture has no RED). The sender only sends RED when the answer
+// advertises it, so an answer that echoes this line is what produced the noise.
+std::string withRedAudio(std::string offer, int primaryPayloadType = 111, int redPayloadType = 63)
+{
+    const std::size_t start = offer.find("m=audio ");
+    if (start == std::string::npos) {
+        return offer;
+    }
+    const std::size_t lineEnd = offer.find("\r\n", start);
+    if (lineEnd == std::string::npos) {
+        return offer;
+    }
+    std::string prepared = offer.substr(start, lineEnd - start) + " " +
+                          std::to_string(redPayloadType) + "\r\n" +
+                          "a=rtpmap:" + std::to_string(redPayloadType) + " red/48000/2\r\n" +
+                          "a=fmtp:" + std::to_string(redPayloadType) + " " +
+                          std::to_string(primaryPayloadType) + "/" +
+                          std::to_string(primaryPayloadType) + "\r\n";
+    offer.replace(start, lineEnd - start, prepared);
+    return offer;
+}
+
+// The six-channel Opus codec VDO.Ninja's publisher offers next to stereo Opus. The answer must not
+// echo it while the worker has only a single-stream 2-channel decoder, or the publisher selects it
+// and the card goes silent.
+std::string withMultiopusAudio(std::string offer, int primaryPayloadType = 111,
+                               int multiopusPayloadType = 112)
+{
+    const std::size_t start = offer.find("m=audio ");
+    if (start == std::string::npos) {
+        return offer;
+    }
+    const std::size_t lineEnd = offer.find("\r\n", start);
+    if (lineEnd == std::string::npos) {
+        return offer;
+    }
+    std::string prepared = offer.substr(start, lineEnd - start) + " " +
+                          std::to_string(multiopusPayloadType) + "\r\n" +
+                          "a=rtpmap:" + std::to_string(multiopusPayloadType) +
+                          " multiopus/48000/6\r\n" +
+                          "a=fmtp:" + std::to_string(multiopusPayloadType) +
+                          " minptime=10;num_streams=4;coupled_streams=2;channel_mapping=0,4,1,2,3,5\r\n";
+    offer.replace(start, lineEnd - start, prepared);
+    return offer;
+}
+
 // The m= section of an SDP for the given media type, or empty when it has none.
 std::string sdpSection(const std::string &sdp, const std::string &mediaType)
 {
@@ -178,17 +277,60 @@ class TestViewerSession : public QObject {
 
   private slots:
     void mapsMimeTypesAndSdp();
+    void videoCodecLooksOnlyAtTheVideoSection();
     void drivesTheSignalingSequence();
     void answersALocalOfferAsRecvOnly();
-    void announcesAndAcknowledgesTheAlphaToken();
+    void acknowledgesThePublisherAnnouncement();
+    void theCapabilityHelloIsSentOncePerConnection();
+    void anAnnouncementInTheVdoNinjaTokenIsStillAcknowledged();
+    void aHelloFromThePublisherIsNotAcknowledged();
+    void startsASoloStreamLinkWithoutJoiningARoom();
+    void localCandidatesCarryTheirOwnMline();
+    void aDestroyedSessionIgnoresLateCallbacks();
     void namesAFailedSignalingConnection();
     void closeBeforeOpenIsSafe();
+    void anEmptyWssConnectsToTheDefaultHandshakeServer();
+    void anEmptyWssThatIsRefusedFailsStartWithoutCrashing();
+    void aThrowingSignallingClientFailsStartInsteadOfTerminating();
+    void stopDuringAnOfferLeavesNoAnswerAndNoPeer();
+    void aStaleOfferAfterStopBuildsNoPeerAndCannotResurrect();
+    void theProductionPortCopiesCallbacksBeforeInvokingThem();
+    void theProductionPortDestroysItsClientBeforeItsCallbackTable();
     void installsRtcpBeforeTheMediaHandler();
     void answersAnOfferWithAudioRecvOnly();
+    void answersAnOfferWithoutTheRedPayloadType();
+    void answersAnOfferWithoutTheMultiopusPayloadType();
     void audioFirstOfferIsNotMisclassified();
     void videoOnlyOfferHasNoAudioSection();
     void routesTracksByMediaType();
 };
+
+void TestViewerSession::videoCodecLooksOnlyAtTheVideoSection()
+{
+    // An rtpmap belongs to the section it sits in. The audio section names HEVC here on purpose: a
+    // global scan took it and left the video m-line answered as HEVC (review 02#10).
+    const std::string offer =
+        "v=0\r\n"
+        "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n"
+        "a=rtpmap:111 HEVC/90000\r\n"
+        "m=video 9 UDP/TLS/RTP/SAVPF 96\r\n"
+        "a=rtpmap:96 H264/90000\r\n";
+    QCOMPARE(versus::receiver::viewerCodecFromSdp(offer), ViewerCodec::H264);
+
+    // The genuine HEVC spelling inside m=video is still accepted.
+    const std::string hevc =
+        "v=0\r\n"
+        "m=video 9 UDP/TLS/RTP/SAVPF 98\r\n"
+        "a=rtpmap:98 HEVC/90000\r\n";
+    QCOMPARE(versus::receiver::viewerCodecFromSdp(hevc), ViewerCodec::H265);
+
+    // And the h265 spelling too, so both names the RFC allows stay covered.
+    const std::string h265 =
+        "v=0\r\n"
+        "m=video 9 UDP/TLS/RTP/SAVPF 99\r\n"
+        "a=rtpmap:99 H265/90000\r\n";
+    QCOMPARE(versus::receiver::viewerCodecFromSdp(h265), ViewerCodec::H265);
+}
 
 void TestViewerSession::mapsMimeTypesAndSdp()
 {
@@ -238,10 +380,11 @@ void TestViewerSession::drivesTheSignalingSequence()
     std::string error;
     QVERIFY2(session.start(&error), error.c_str());
     QVERIFY(error.empty());
-    QCOMPARE(signaling.calls.size(), std::size_t(3));
+    QCOMPARE(signaling.calls.size(), std::size_t(4));
     QCOMPARE(signaling.calls[0], std::string("connect:wss://wss.vdo.ninja"));
-    QCOMPARE(signaling.calls[1], std::string("join:myroom:secret:vdo.ninja"));
-    QCOMPARE(signaling.calls[2], std::string("request:abc123"));
+    QCOMPARE(signaling.calls[1], std::string("credentials:vdo.ninja:secret"));
+    QCOMPARE(signaling.calls[2], std::string("join:myroom:secret:vdo.ninja"));
+    QCOMPARE(signaling.calls[3], std::string("request:abc123"));
     QCOMPARE(session.state(), ViewerState::WaitingOffer);
 
     // The connect callback moves a connecting session to waiting-for-offer, not to live.
@@ -260,7 +403,9 @@ void TestViewerSession::answersALocalOfferAsRecvOnly()
     QVERIFY(!offer.empty());
     signaling.fireOffer("peer-uuid", "session-1", offer);
 
-    QCOMPARE(session.state(), ViewerState::WaitingOffer);
+    // Live, not WaitingOffer: setRemoteDescription fires onTrack synchronously, so the video track
+    // is retained before the answer is even sent.
+    QCOMPARE(session.state(), ViewerState::Live);
     QCOMPARE(session.codec(), ViewerCodec::H264);
     QVERIFY2(session.videoTrack() != nullptr,
              "the recvonly video track must exist for the receive path to have a track");
@@ -282,15 +427,12 @@ void TestViewerSession::answersALocalOfferAsRecvOnly()
              "the viewer must not add a local camera track");
 }
 
-void TestViewerSession::announcesAndAcknowledgesTheAlphaToken()
+void TestViewerSession::acknowledgesThePublisherAnnouncement()
 {
     FakeSignaling signaling;
     ViewerSession session(&signaling, config());
     std::string error;
     QVERIFY2(session.start(&error), error.c_str());
-
-    // Nothing to announce before an offer names the video MID.
-    QVERIFY(session.onDataChannelOpen().empty());
 
     signaling.fireOffer("peer-uuid", "session-1", makeOfferSdp());
     QVERIFY(!session.videoMid().empty());
@@ -301,26 +443,201 @@ void TestViewerSession::announcesAndAcknowledgesTheAlphaToken()
         return true;
     });
 
-    const std::string announced = session.onDataChannelOpen();
-    QVERIFY(!announced.empty());
+    // The PUBLISHER announces; the viewer must still not announce (a viewer that did was talking the
+    // handshake backwards and left alphaAcknowledged() false forever). It does ask once for packed-sbs:
+    // without that capability hello a gated publisher never announces at all (t29/t30).
+    session.onDataChannelOpen();
     QCOMPARE(sent.size(), std::size_t(1));
-    QCOMPARE(sent.front(), announced);
-    const auto parsed = versus::receiver::parsePackedAlpha(announced);
-    QVERIFY(parsed.has_value());
-    QCOMPARE(parsed->kind, versus::receiver::PackedAlphaKind::Send);
-    QCOMPARE(parsed->mid, session.videoMid());
+    QCOMPARE(sent[0], versus::receiver::encodePackedAlphaHello());
+    QCOMPARE(sent[0], std::string("{\"alpha_hello\":\"spoutput-alpha-layer-v1\"}"));
+    QVERIFY2(sent[0].find("\"alpha_send\"") == std::string::npos,
+             "the hello must not be an alpha_send: the viewer never announces");
 
     QVERIFY(!session.alphaAcknowledged());
-    const std::string ack =
-        session.handleDataChannelMessage(versus::receiver::encodePackedAlphaAck(session.videoMid()));
-    QVERIFY(ack.empty());  // an ack needs no reply
+    versus::receiver::PackedAlphaMeta meta;
+    meta.displayW = 1280;
+    meta.displayH = 720;
+    meta.packedW = 2560;
+    meta.packedH = 720;
+    const std::string announcement =
+        versus::receiver::encodePackedAlphaSend(session.videoMid(), meta);
+    const std::string ack = session.handleDataChannelMessage(announcement);
+    // The viewer replies alpha_receive, and only then is the handshake acknowledged. The ack echoes the
+    // token that arrived, so our own namespace comes back.
+    QCOMPARE(ack, versus::receiver::encodePackedAlphaAck(session.videoMid()));
+    QCOMPARE(sent.size(), std::size_t(2));
+    QCOMPARE(sent[1], ack);
     QVERIFY(session.alphaAcknowledged());
+    QCOMPARE(session.announcedDisplayWidth(), 1280);
+    QCOMPARE(session.announcedDisplayHeight(), 720);
 
-    // An acknowledgement for a different MID grants nothing.
+    // An announcement for a different MID is not ours: no ack, no state change.
     ViewerSession other(&signaling, config());
     QVERIFY(other.start(&error));
     signaling.fireOffer("peer-uuid", "session-2", makeOfferSdp());
+    other.onDataChannelOpen();
+    QVERIFY(other.handleDataChannelMessage(versus::receiver::encodePackedAlphaSend("other-mid", meta))
+                .empty());
     QVERIFY(!other.alphaAcknowledged());
+}
+
+void TestViewerSession::theCapabilityHelloIsSentOncePerConnection()
+{
+    FakeSignaling signaling;
+    std::vector<std::string> sent;
+    ViewerSession session(&signaling, config());
+    session.setDataChannelSenderForTesting([&sent](std::string_view text) {
+        sent.push_back(std::string(text));
+        return true;
+    });
+    std::string error;
+    QVERIFY2(session.start(&error), error.c_str());
+
+    // A data channel can report open twice for the same transport. The hello is the publisher's trigger,
+    // so the second report must not ask again.
+    session.onDataChannelOpen();
+    session.onDataChannelOpen();
+    QCOMPARE(sent.size(), std::size_t(1));
+    QCOMPARE(sent[0], versus::receiver::encodePackedAlphaHello());
+
+    // A replacement transport is a new connection: a fresh session asks again, so a reconnected
+    // publisher still learns that this receiver takes packed-sbs.
+    std::vector<std::string> reconnected;
+    ViewerSession second(&signaling, config());
+    second.setDataChannelSenderForTesting([&reconnected](std::string_view text) {
+        reconnected.push_back(std::string(text));
+        return true;
+    });
+    QVERIFY2(second.start(&error), error.c_str());
+    second.onDataChannelOpen();
+    QCOMPARE(reconnected.size(), std::size_t(1));
+    QCOMPARE(reconnected[0], versus::receiver::encodePackedAlphaHello());
+}
+
+void TestViewerSession::anAnnouncementInTheVdoNinjaTokenIsStillAcknowledged()
+{
+    // VDO.Ninja's own spelling is accepted on receive so a future VDO.Ninja publisher is not excluded,
+    // and the ack echoes it back: a publisher that compares its own token would not count our ack.
+    FakeSignaling signaling;
+    std::vector<std::string> sent;
+    ViewerSession session(&signaling, config());
+    session.setDataChannelSenderForTesting([&sent](std::string_view text) {
+        sent.push_back(std::string(text));
+        return true;
+    });
+    std::string error;
+    QVERIFY2(session.start(&error), error.c_str());
+    signaling.fireOffer("peer-uuid", "session-1", makeOfferSdp());
+    QVERIFY(!session.videoMid().empty());
+
+    const std::string announcement =
+        "{\"alpha_send\":\"packed-sbs-v1\",\"alpha_mid\":\"" + session.videoMid() +
+        "\",\"alpha_meta\":{\"v\":1,\"gen\":3,\"layout\":\"sbs-h\",\"displayW\":1440,"
+        "\"displayH\":1080,\"packedW\":2880,\"packedH\":1080}}";
+    const std::string ack = session.handleDataChannelMessage(announcement);
+    QVERIFY2(!ack.empty(), "a VDO.Ninja announcement must still be acknowledged");
+    QCOMPARE(ack, versus::receiver::encodePackedAlphaAck(session.videoMid(),
+                                                        versus::receiver::kVdoPackedAlphaToken));
+    QVERIFY2(ack.find("\"alpha_receive\":\"packed-sbs-v1\"") != std::string::npos, ack.c_str());
+    QVERIFY(session.alphaAcknowledged());
+    QCOMPARE(session.announcedDisplayWidth(), 1440);
+    QCOMPARE(session.announcedDisplayHeight(), 1080);
+}
+
+void TestViewerSession::aHelloFromThePublisherIsNotAcknowledged()
+{
+    // The hello is the receiver's message. A publisher sending one is not announcing anything, so it
+    // must not produce an ack or flip the acknowledged flag.
+    FakeSignaling signaling;
+    std::vector<std::string> sent;
+    ViewerSession session(&signaling, config());
+    session.setDataChannelSenderForTesting([&sent](std::string_view text) {
+        sent.push_back(std::string(text));
+        return true;
+    });
+    std::string error;
+    QVERIFY2(session.start(&error), error.c_str());
+    signaling.fireOffer("peer-uuid", "session-1", makeOfferSdp());
+    const std::size_t before = sent.size();
+
+    QVERIFY(session.handleDataChannelMessage(versus::receiver::encodePackedAlphaHello()).empty());
+    QCOMPARE(sent.size(), before);
+    QVERIFY(!session.alphaAcknowledged());
+}
+
+
+void TestViewerSession::startsASoloStreamLinkWithoutJoiningARoom()
+{
+    FakeSignaling signaling;
+    ViewerConfig solo = config();
+    solo.room.clear();  // a solo stream link: streamId and password, no room
+
+    ViewerSession session(&signaling, solo);
+    std::string error;
+    QVERIFY2(session.start(&error), error.c_str());
+    QCOMPARE(session.state(), ViewerState::WaitingOffer);
+
+    // Credentials are applied whether or not there is a room, and no join is attempted.
+    bool sawCredentials = false;
+    bool sawJoin = false;
+    bool sawPlay = false;
+    for (const std::string &call : signaling.calls) {
+        sawCredentials = sawCredentials || call.starts_with("credentials:");
+        sawJoin = sawJoin || call.starts_with("join:");
+        sawPlay = sawPlay || call.starts_with("request:");
+    }
+    QVERIFY2(sawCredentials, "the salted play id needs the credentials even without a room");
+    QVERIFY2(!sawJoin, "a solo stream link must not attempt a room join");
+    QVERIFY(sawPlay);
+}
+
+
+void TestViewerSession::localCandidatesCarryTheirOwnMline()
+{
+    FakeSignaling signaling;
+    ViewerSession session(&signaling, config());
+    std::string error;
+    QVERIFY2(session.start(&error), error.c_str());
+
+    // Audio first, so the video m-line is index 1 and a hardcoded 0 would point video candidates at
+    // the audio section (review 02#11).
+    const std::string offer = makeOfferSdpWithAudio(true);
+    QVERIFY(!offer.empty());
+    signaling.fireOffer("peer-uuid", "session-1", offer);
+
+    // Drive the same path the gather callback uses, for both mids. A hardcoded 0 sends the video
+    // candidate to the audio section, which is what this pins (review 02#11).
+    const std::size_t gathered = signaling.candidateMlines.size();
+    session.sendLocalCandidateForTesting("video", "candidate:1 1 udp 1 192.0.2.1 40000 typ host");
+    session.sendLocalCandidateForTesting("audio", "candidate:2 1 udp 1 192.0.2.2 40000 typ host");
+    QCOMPARE(signaling.candidateMlines.size(), gathered + 2);
+    QCOMPARE(signaling.candidateMids[gathered], std::string("video"));
+    QCOMPARE(signaling.candidateMlines[gathered], 1);  // audio is declared first, so video is m-line 1
+    QCOMPARE(signaling.candidateMlines[gathered + 1], 0);
+}
+
+void TestViewerSession::aDestroyedSessionIgnoresLateCallbacks()
+{
+    FakeSignaling signaling;
+    {
+        ViewerSession session(&signaling, config());
+        std::string error;
+        QVERIFY2(session.start(&error), error.c_str());
+        signaling.fireOffer("peer-uuid", "session-1", makeOfferSdpWithAudio(false));
+        QVERIFY(session.state() == ViewerState::Live || session.state() == ViewerState::WaitingOffer);
+    }
+    // The session is gone, but a signalling thread can still deliver what it already queued. With raw
+    // `this` captures this dereferenced freed memory; with the weak_ptr it must be inert (review 02#9).
+    // No-UB proof: the session counts every callback that reaches its state machinery. With raw `this`
+    // the stale callbacks enter and the counter moves (the freed read happens afterwards); with the
+    // weak_ptr guard they return before it. The port must stay untouched either way.
+    const int entriesBefore = ViewerSession::callbackEntryCountForTesting();
+    signaling.answeredSdp.clear();
+    signaling.fireStaleOffer("peer-uuid", "session-2", makeOfferSdp());
+    signaling.fireStaleError("late error");
+    QCOMPARE(ViewerSession::callbackEntryCountForTesting(), entriesBefore);
+    QVERIFY2(signaling.answeredSdp.empty(),
+             "a callback delivered after destruction must not reach the session");
 }
 
 void TestViewerSession::namesAFailedSignalingConnection()
@@ -363,6 +680,261 @@ void TestViewerSession::closeBeforeOpenIsSafe()
     QVERIFY(signaling.calls.empty());
 }
 
+// A stop() that lands while the offer's answer is being built must leave nothing behind. The peer is
+// already installed by then, so stop() owns it; the answer path that resumes afterwards must not
+// answer, resurrect the state, retain the track or leak the peer (review 02#5).
+// CRASH-1: a receive link without a wss= parameter leaves ViewerConfig::wss empty. That empty string
+// used to reach connect(), and from there rtc::WebSocket::open(""), which throws - the escaping throw
+// terminated the worker with 0xC0000409. start() substitutes the app default endpoint instead, before
+// the port is called, and a wss the link does name is passed through untouched.
+void TestViewerSession::anEmptyWssConnectsToTheDefaultHandshakeServer()
+{
+    FakeSignaling signaling;
+    ViewerConfig noServer = config();
+    noServer.wss.clear();
+    ViewerSession defaulted(&signaling, noServer);
+    std::string error;
+    QVERIFY2(defaulted.start(&error), error.c_str());
+    QCOMPARE(signaling.calls.size(), std::size_t(4));
+    QCOMPARE(signaling.calls[0], std::string("connect:wss://wss.vdo.ninja:443"));
+
+    // A named wss is not rewritten: the default applies to the empty case only.
+    FakeSignaling named;
+    ViewerConfig namedConfig = config();
+    namedConfig.wss = "ws://127.0.0.1:9";
+    ViewerSession explicitServer(&named, namedConfig);
+    QVERIFY2(explicitServer.start(&error), error.c_str());
+    QCOMPARE(named.calls[0], std::string("connect:ws://127.0.0.1:9"));
+}
+
+// The same empty wss, with a server that refuses: the session must fail by name instead of crashing,
+// and the port must still have been given the default endpoint rather than the empty string.
+void TestViewerSession::anEmptyWssThatIsRefusedFailsStartWithoutCrashing()
+{
+    FakeSignaling refusing;
+    refusing.connectResult = false;
+    ViewerConfig noServer = config();
+    noServer.wss.clear();
+    ViewerSession session(&refusing, noServer);
+
+    std::string error;
+    QVERIFY2(!session.start(&error), "a refused connection must fail the start");
+    QCOMPARE(session.state(), ViewerState::Failed);
+    QVERIFY2(error.find("signalling server could not be reached") != std::string::npos, error.c_str());
+    QCOMPARE(session.lastError(), error);
+    QCOMPARE(refusing.calls.size(), std::size_t(1));
+    QCOMPARE(refusing.calls[0], std::string("connect:wss://wss.vdo.ninja:443"));
+}
+
+// The other half of CRASH-1: a signalling client whose connect() throws must cost the card, not the
+// worker process. Without the catch this test binary would abort (std::terminate).
+void TestViewerSession::aThrowingSignallingClientFailsStartInsteadOfTerminating()
+{
+    FakeSignaling throwing;
+    throwing.throwOnConnect = true;
+    ViewerSession session(&throwing, config());
+
+    std::string error;
+    QVERIFY2(!session.start(&error), "a throwing connect must fail the start");
+    QCOMPARE(session.state(), ViewerState::Failed);
+    QVERIFY2(error.find("refused the connection") != std::string::npos, error.c_str());
+    QVERIFY2(error.find("Invalid WebSocket URL") != std::string::npos, error.c_str());
+    QCOMPARE(session.lastError(), error);
+}
+
+void TestViewerSession::stopDuringAnOfferLeavesNoAnswerAndNoPeer()
+{
+    FakeSignaling signaling;
+    const int peersBefore = ViewerSession::livePeerCountForTesting();
+    ViewerSession session(&signaling, config());
+    std::string error;
+    QVERIFY2(session.start(&error), error.c_str());
+
+    std::mutex gate;
+    std::condition_variable gateCv;
+    bool trackEntered = false;
+    std::atomic<bool> stopReturned{false};
+    session.setOnVideoTrack([&] {
+        {
+            std::lock_guard<std::mutex> lock(gate);
+            trackEntered = true;
+        }
+        gateCv.notify_all();
+        // This runs inside libdatachannel's onTrack dispatch, which holds the peer's callback mutex, so
+        // stop() cannot pass peer->onTrack(nullptr) until this returns. Waiting for the cleared port is
+        // safe: stop() clears it only after it has already marked the session Closed, i.e. it is parked
+        // at the peer teardown by the time this is observed.
+        std::unique_lock<std::mutex> lock(gate);
+        for (int attempt = 0; attempt < 5000 && signaling.clearedCallbacks.load() == 0; ++attempt) {
+            gateCv.wait_for(lock, std::chrono::milliseconds(1));
+        }
+    });
+    std::thread stopper([&] {
+        {
+            std::unique_lock<std::mutex> lock(gate);
+            gateCv.wait_for(lock, std::chrono::seconds(5), [&] { return trackEntered; });
+        }
+        session.stop();
+        stopReturned.store(true);
+    });
+
+    signaling.fireOffer("peer-uuid", "session-1", makeOfferSdp());
+    stopper.join();
+
+    QVERIFY2(stopReturned.load(), "stop() never returned");
+    QCOMPARE(session.state(), ViewerState::Closed);
+    QVERIFY2(signaling.answeredSdp.empty(),
+             "a session stopped mid-offer answered the offer it was already building");
+    bool answered = false;
+    for (const std::string &call : signaling.calls) {
+        answered = answered || call == "answer";
+    }
+    QVERIFY2(!answered, "the offer answered after stop()");
+    QVERIFY2(session.videoTrack() == nullptr, "the stopped session kept the track the offer retained");
+    QCOMPARE(ViewerSession::livePeerCountForTesting(), peersBefore);
+
+    // Double stop after the raced one, and no signalling on the local-candidate path.
+    session.stop();
+    QCOMPARE(session.state(), ViewerState::Closed);
+    int disconnects = 0;
+    for (const std::string &call : signaling.calls) {
+        disconnects += call == "disconnect" ? 1 : 0;
+    }
+    QCOMPARE(disconnects, 1);
+    const std::size_t candidatesBefore = signaling.candidates.size();
+    session.sendLocalCandidateForTesting("video", "candidate:9 1 udp 1 192.0.2.9 40000 typ host");
+    QCOMPARE(signaling.candidates.size(), candidatesBefore);
+}
+
+// A signalling event queued before stop() still reaches the session's offer path. That path must not
+// build a peer for it, must not turn Closed back into Live or Failed, and must not answer (review
+// 02#5). The peer counter is the zombie check; the state assertions are the resurrection check.
+void TestViewerSession::aStaleOfferAfterStopBuildsNoPeerAndCannotResurrect()
+{
+    FakeSignaling signaling;
+    const int peersBefore = ViewerSession::livePeerCountForTesting();
+    ViewerSession session(&signaling, config());
+    std::string error;
+    QVERIFY2(session.start(&error), error.c_str());
+
+    signaling.fireOffer("peer-uuid", "session-1", makeOfferSdp());
+    QCOMPARE(session.state(), ViewerState::Live);
+    // The counter really moves, or "no peer left behind" would hold for a dead counter too.
+    QCOMPARE(ViewerSession::livePeerCountForTesting(), peersBefore + 1);
+
+    session.stop();
+    QCOMPARE(session.state(), ViewerState::Closed);
+    QCOMPARE(ViewerSession::livePeerCountForTesting(), peersBefore);
+
+    // The port kept the callbacks it was given before stop(), which is exactly what a signalling thread
+    // that queued an offer is still holding.
+    signaling.answeredSdp.clear();
+    signaling.fireStaleOffer("peer-uuid", "session-2", makeOfferSdp());
+    QCOMPARE(session.state(), ViewerState::Closed);
+    QVERIFY2(signaling.answeredSdp.empty(), "the stopped session answered a stale offer");
+    QVERIFY2(session.videoTrack() == nullptr, "a stale offer retained a track in a stopped session");
+    QCOMPARE(ViewerSession::livePeerCountForTesting(), peersBefore);
+
+    // A stale error is the other resurrection: Closed must not become Failed.
+    signaling.fireStaleError("late error");
+    QCOMPARE(session.state(), ViewerState::Closed);
+    QVERIFY2(session.lastError().empty(), session.lastError().c_str());
+}
+
+// The production port is the object the WebSocket thread calls into while the session thread replaces
+// the callback set. Every dispatch copies its slot under the port's mutex and invokes the copy
+// unlocked, so a replacement never waits behind a running callback and the running callback finishes
+// as the one it started as (review 02#4). No socket is involved: the port delivers the event itself.
+void TestViewerSession::theProductionPortCopiesCallbacksBeforeInvokingThem()
+{
+    const auto port = versus::receiver::makeVdoSignalingPort();
+    auto *concrete = dynamic_cast<VdoSignalingPort *>(port.get());
+    QVERIFY2(concrete != nullptr, "makeVdoSignalingPort must build a VdoSignalingPort");
+
+    std::mutex gate;
+    std::condition_variable gateCv;
+    bool entered = false;
+    bool release = false;
+    int oldCalls = 0;
+    int newCalls = 0;
+    concrete->setCallbacks(ViewerSignalingPort::Callbacks{
+        [&] {
+            std::unique_lock<std::mutex> lock(gate);
+            ++oldCalls;
+            entered = true;
+            gateCv.notify_all();
+            gateCv.wait(lock, [&] { return release; });
+        },
+        {},
+        {},
+        {}});
+
+    std::thread delivery([&] { concrete->deliverConnectedForTesting(); });
+    bool sawCallback = false;
+    {
+        std::unique_lock<std::mutex> lock(gate);
+        sawCallback = gateCv.wait_for(lock, std::chrono::seconds(5), [&] { return entered; });
+    }
+
+    // Replace the table while that callback is still running. A dispatch that invoked the slot while
+    // holding the mutex could not reach setCallbacks() before the callback returned.
+    std::atomic<bool> replaced{false};
+    std::thread replacer([&] {
+        concrete->setCallbacks(ViewerSignalingPort::Callbacks{
+            [&] {
+                std::lock_guard<std::mutex> lock(gate);
+                ++newCalls;
+            },
+            {},
+            {},
+            {}});
+        replaced.store(true);
+    });
+    for (int attempt = 0; attempt < 5000 && !replaced.load(); ++attempt) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    const bool replacedWhileTheCallbackRan = replaced.load();
+    {
+        std::lock_guard<std::mutex> lock(gate);
+        release = true;
+    }
+    gateCv.notify_all();
+    delivery.join();
+    replacer.join();
+
+    QVERIFY2(sawCallback, "the delivered event never ran the registered callback");
+    QVERIFY2(replacedWhileTheCallbackRan,
+             "setCallbacks() waited for the running callback: the slot was invoked under the mutex");
+    QCOMPARE(oldCalls, 1);
+    QCOMPARE(newCalls, 0);  // the running dispatch invoked the copy it took, not the replacement
+
+    // The next delivery uses the replacement, so the replacement really is what the port serves.
+    concrete->deliverConnectedForTesting();
+    QCOMPARE(newCalls, 1);
+    QCOMPARE(oldCalls, 1);
+}
+
+// Destruction runs in reverse declaration order, so the client must be declared after the table: its
+// teardown is what waits for a callback already admitted on the WebSocket thread, and that teardown has
+// to complete while the table it copies from is still alive (review 02#4). No socket can be injected
+// into this binary, so the teardown itself cannot be driven; the order it depends on can be.
+void TestViewerSession::theProductionPortDestroysItsClientBeforeItsCallbackTable()
+{
+    std::weak_ptr<int> witness;
+    {
+        const auto port = versus::receiver::makeVdoSignalingPort();
+        auto *concrete = dynamic_cast<VdoSignalingPort *>(port.get());
+        QVERIFY2(concrete != nullptr, "makeVdoSignalingPort must build a VdoSignalingPort");
+        QVERIFY2(concrete->callbacksOutliveClientForTesting(),
+                 "the callback table must be declared before the signalling client");
+
+        auto sentinel = std::make_shared<int>(7);
+        witness = sentinel;
+        concrete->setCallbacks(ViewerSignalingPort::Callbacks{[sentinel] {}, {}, {}, {}});
+    }
+    QVERIFY2(witness.expired(), "the callback table outlived the port that owns it");
+}
+
 void TestViewerSession::installsRtcpBeforeTheMediaHandler()
 {
     // A real receive track, created locally by adding one to a peer connection: no network needed.
@@ -400,7 +972,7 @@ void TestViewerSession::answersAnOfferWithAudioRecvOnly()
     QVERIFY(!offer.empty());
     signaling.fireOffer("peer-uuid", "session-1", offer);
 
-    QCOMPARE(session.state(), ViewerState::WaitingOffer);
+    QCOMPARE(session.state(), ViewerState::Live);
     QCOMPARE(session.codec(), ViewerCodec::H264);
     QVERIFY(!signaling.answeredSdp.empty());
 
@@ -415,11 +987,71 @@ void TestViewerSession::answersAnOfferWithAudioRecvOnly()
 
     QCOMPARE(session.audioPayloadType(), 111);
     QCOMPARE(session.audioMid(), std::string("audio"));
-    // The session added a local recvonly video track for the offer's mid, and that track IS the
-    // receive track (onTrack does not fire for an m-line we already hold a track for). No audio track
-    // exists until the audio m-line is answered by a real peer, so that seam is still null.
-    QVERIFY2(session.videoTrack() != nullptr, "the recvonly video track should be the receive track");
-    QVERIFY(session.audioTrack() == nullptr);
+    // Both receive tracks come from onTrack: the session no longer creates its own, so the track the
+    // connection itself tracks is the one we hold and its SSRC cache fills.
+    QVERIFY2(session.videoTrack() != nullptr, "the video track must be surfaced");
+    QVERIFY2(session.audioTrack() != nullptr, "the Opus audio track must be surfaced");
+}
+
+void TestViewerSession::answersAnOfferWithoutTheRedPayloadType()
+{
+    FakeSignaling signaling;
+    ViewerSession session(&signaling, config());
+    std::string error;
+    QVERIFY2(session.start(&error), error.c_str());
+
+    const std::string offer = withRedAudio(makeOfferSdpWithAudio(false));
+    QVERIFY2(offer.find("red/48000/2") != std::string::npos,
+             "the offer fixture must carry RED or this slot proves nothing");
+    signaling.fireOffer("peer-uuid", "session-1", offer);
+
+    QCOMPARE(session.state(), ViewerState::Live);
+    QVERIFY(!signaling.answeredSdp.empty());
+
+    // The worker has no RED depacketizer: libdatachannel's audio depacketizer passes the payload
+    // through untouched, so an answer that echoes RED makes the publisher send RFC 2198 blocks that
+    // libopus then decodes as an Opus packet (loud, chopped noise). Plain Opus must be answered.
+    const std::string answerAudio = sdpSection(signaling.answeredSdp, "audio");
+    QVERIFY2(!answerAudio.empty(), signaling.answeredSdp.c_str());
+    QVERIFY2(answerAudio.find("red/48000/2") == std::string::npos, answerAudio.c_str());
+    QVERIFY2(answerAudio.find("opus/48000") != std::string::npos, answerAudio.c_str());
+
+    // The RED payload type must also be gone from the m=audio format list, not just its rtpmap.
+    const std::size_t mlineStart = answerAudio.find("m=audio ");
+    QVERIFY(mlineStart != std::string::npos);
+    const std::size_t mlineEnd = answerAudio.find("\r\n", mlineStart);
+    const std::string mline = answerAudio.substr(mlineStart, mlineEnd - mlineStart);
+    QVERIFY2(mline.find(" 63") == std::string::npos, mline.c_str());
+    // The Opus payload type must survive the rewrite.
+    QVERIFY2(mline.find("111") != std::string::npos, mline.c_str());
+}
+
+void TestViewerSession::answersAnOfferWithoutTheMultiopusPayloadType()
+{
+    FakeSignaling signaling;
+    ViewerSession session(&signaling, config());
+    std::string error;
+    QVERIFY2(session.start(&error), error.c_str());
+
+    const std::string offer = withMultiopusAudio(makeOfferSdpWithAudio(false));
+    QVERIFY2(offer.find("multiopus/48000/6") != std::string::npos,
+             "the offer fixture must carry multiopus or this slot proves nothing");
+    signaling.fireOffer("peer-uuid", "session-1", offer);
+
+    QCOMPARE(session.state(), ViewerState::Live);
+    const std::string answerAudio = sdpSection(signaling.answeredSdp, "audio");
+    QVERIFY2(!answerAudio.empty(), signaling.answeredSdp.c_str());
+    // The worker has no multistream decoder: a 6-channel publisher would select PT 112 and go silent,
+    // so the answer must present stereo Opus only and let the sender fall back.
+    QVERIFY2(answerAudio.find("multiopus/48000/6") == std::string::npos, answerAudio.c_str());
+    QVERIFY2(answerAudio.find("opus/48000") != std::string::npos, answerAudio.c_str());
+
+    const std::size_t mlineStart = answerAudio.find("m=audio ");
+    QVERIFY(mlineStart != std::string::npos);
+    const std::size_t mlineEnd = answerAudio.find("\r\n", mlineStart);
+    const std::string mline = answerAudio.substr(mlineStart, mlineEnd - mlineStart);
+    QVERIFY2(mline.find(" 112") == std::string::npos, mline.c_str());
+    QVERIFY2(mline.find("111") != std::string::npos, mline.c_str());
 }
 
 void TestViewerSession::audioFirstOfferIsNotMisclassified()
@@ -434,8 +1066,8 @@ void TestViewerSession::audioFirstOfferIsNotMisclassified()
     // The offer really does carry audio before video, or this slot proves nothing.
     QVERIFY(offer.find("\nm=audio") < offer.find("\nm=video"));
     signaling.fireOffer("peer-uuid", "session-1", offer);
+    QCOMPARE(session.state(), ViewerState::Live);
 
-    QCOMPARE(session.state(), ViewerState::WaitingOffer);
     QCOMPARE(session.codec(), ViewerCodec::H264);
     QVERIFY2(!session.videoMid().empty(), "the video MID is still found with audio first");
     QCOMPARE(session.audioPayloadType(), 111);

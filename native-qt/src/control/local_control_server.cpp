@@ -58,6 +58,8 @@ QByteArray reasonPhrase(int status) {
             return "Conflict";
         case 500:
             return "Internal Server Error";
+        case 503:
+            return "Service Unavailable";
         default:
             return "Error";
     }
@@ -456,12 +458,7 @@ void LocalControlServer::routeRequest(QTcpSocket *socket, const HttpRequest &req
             sendError(socket, 500, "Diagnostics provider unavailable");
             return;
         }
-        // receive[] is added to the document the app already produces; nothing else in it is touched,
-        // so a consumer of the send-side diagnostics sees exactly what it saw before plus one key.
-        QJsonObject document = QJsonDocument::fromJson(diagnosticsProvider_()).object();
-        document["receive"] =
-            receiveDiagnosticsProvider_ ? receiveDiagnosticsProvider_() : QJsonArray{};
-        sendJson(socket, 200, QJsonDocument(document).toJson(QJsonDocument::Compact));
+        sendJson(socket, 200, mergedDiagnostics());
         return;
     }
 
@@ -598,9 +595,12 @@ void LocalControlServer::routeRequest(QTcpSocket *socket, const HttpRequest &req
             }
             // The export is a support bundle: receive state plus bounded tails of the parent log
             // and of every worker log the diagnostics name, so one file is enough to send back.
-            const QByteArray bundle = versus::diagnostics::buildSupportBundle(
-                diagnosticsProvider_(), config_.logPath, 500);
-            if (!saveDocument(pathOut, bundle + '\n')) {
+            const QJsonObject bundle =
+                QJsonDocument::fromJson(versus::diagnostics::buildSupportBundle(
+                                            mergedDiagnostics(), config_.logPath, 500))
+                    .object();
+            if (!saveDocument(pathOut,
+                    QJsonDocument(bundle).toJson(QJsonDocument::Indented) + '\n')) {
                 sendError(socket, 500, "Could not write diagnostics file");
                 return;
             }
@@ -686,6 +686,20 @@ QByteArray LocalControlServer::healthJson() const {
     return QJsonDocument(health).toJson(QJsonDocument::Compact);
 }
 
+QByteArray LocalControlServer::mergedDiagnostics()
+{
+    // One document, one place that adds receive[]: the live route, the export and the issue report all
+    // read this, so a worker's entry (and therefore its log tail) cannot be present in one and missing
+    // from another. Preserve an existing receive[] array (e.g. GUI mode via VersusApp) when no
+    // separate receiveDiagnosticsProvider_ is installed.
+    QJsonObject document = QJsonDocument::fromJson(diagnosticsProvider_()).object();
+    if (receiveDiagnosticsProvider_) {
+        document["receive"] = receiveDiagnosticsProvider_();
+    } else if (!document.contains("receive") || !document.value("receive").isArray()) {
+        document["receive"] = QJsonArray{};
+    }
+    return QJsonDocument(document).toJson(QJsonDocument::Compact);
+}
 QByteArray LocalControlServer::schemaJson() const {
     QJsonObject root;
     root["ok"] = true;
@@ -791,7 +805,7 @@ QByteArray LocalControlServer::issueReportJson(const QByteArray &requestBody) {
     // provider threw std::bad_function_call, and calling it twice embedded the whole document (and
     // the parent tail inside it) again under "support".
     if (diagnosticsProvider_) {
-        const QByteArray diagnosticsBytes = diagnosticsProvider_();
+        const QByteArray diagnosticsBytes = mergedDiagnostics();
         const QJsonObject bundle =
             QJsonDocument::fromJson(
                 versus::diagnostics::buildSupportBundle(diagnosticsBytes, config_.logPath, 500))

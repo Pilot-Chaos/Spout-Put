@@ -55,8 +55,12 @@ class TestReceiverSupervisor : public QObject {
     void crashAfterLiveFailsOnceWithHook();
     void errorEventFailsCardOnceAndKillsWorker();
     void failedStateEventFailsCardOnce();
+    void deactivateLeavesAFailedCardFailed();
 
     void deactivateThenActivateStaysLive();
+    void stopKeepsTheCardLiveUntilTheWorkerExits();
+    void deferredStdoutIsDrainedBeforeClassifyingTheExit();
+    void destructorKillsAWorkerThatTheJobObjectNeverCovered();
     void stopDoesNotRunParentClearHook();
     void stopIgnoringWorkerIsKilledWithinGrace();
 
@@ -90,6 +94,11 @@ class TestReceiverSupervisor : public QObject {
     void diagnosticsReportTotalsStatsAndConfiguredLogPath();
     void liveDuringReapDoesNotEmitLive();
     void reapTimeoutFailsWithNamedDetailInsteadOfRestarting();
+
+    // Backlog C (closeout 01#4, 01#5, 01#9).
+    void addCardClampsOutOfRangeNumericFields();
+    void destructorSharesOneDeadlineAcrossLiveCards();
+    void failedIsEmittedAfterTheWorkerIsReapedAndCleared();
 };
 
 void TestReceiverSupervisor::startsStoppedThenReachesLive()
@@ -154,6 +163,24 @@ void TestReceiverSupervisor::errorEventFailsCardOnceAndKillsWorker()
     QCOMPARE(clearedCards, QVector<int>{card});
 }
 
+void TestReceiverSupervisor::deactivateLeavesAFailedCardFailed()
+{
+    // Review 01#8: Stop on a card that already failed used to relabel it Stopped, erasing the named
+    // failure (and logging a stop nobody asked for). Failed is terminal; deactivate is a no-op there.
+    ReceiverSupervisor supervisor(fakeWorkerPath(), {QStringLiteral("--mode=failed-exit")});
+    const int card = supervisor.addCard(cardConfig());
+    supervisor.activate(card);
+
+    QTRY_COMPARE_WITH_TIMEOUT(supervisor.state(card), ReceiveCardState::Failed, 15000);
+    QVERIFY2(supervisor.stateDetail(card).contains(QStringLiteral("decoder unavailable")),
+             qPrintable(supervisor.stateDetail(card)));
+    const QString failedDetail = supervisor.stateDetail(card);
+
+    supervisor.deactivate(card);
+    QTest::qWait(200);
+    QCOMPARE(supervisor.state(card), ReceiveCardState::Failed);
+    QCOMPARE(supervisor.stateDetail(card), failedDetail);
+}
 void TestReceiverSupervisor::failedStateEventFailsCardOnce()
 {
     ReceiverSupervisor supervisor(fakeWorkerPath(), {QStringLiteral("--mode=failed-exit")});
@@ -170,8 +197,62 @@ void TestReceiverSupervisor::failedStateEventFailsCardOnce()
     QTest::qWait(300);
     QCOMPARE(clearedCards.size(), 1);
     QCOMPARE(clearedCards.at(0), card);
+    // Review 01#3: the worker's own words must survive, and no crash-loop restart may be counted.
+    // finished() can arrive before its stdout, so without the drain this becomes "restarting after
+    // exit code 0" and then "worker exited again within 60 s".
+    QCOMPARE(supervisor.restartCount(card), 0);
+    QCOMPARE(supervisor.totalRestartCount(card), 0);
+    QVERIFY2(supervisor.stateDetail(card).contains(QStringLiteral("decoder unavailable")),
+             qPrintable(supervisor.stateDetail(card)));
 }
 
+void TestReceiverSupervisor::stopKeepsTheCardLiveUntilTheWorkerExits()
+{
+    // Review 01#1: the card must not read Stopped (nor drop its pid) while the worker is still running
+    // its clear-frame hold, or a caller that reacts to Stopped tears down the job and kills the worker
+    // mid-clear. ignore-stop makes the worker outlive the Stop long enough to observe.
+    ReceiverSupervisor supervisor(fakeWorkerPath(), {QStringLiteral("--mode=ignore-stop")});
+    const int card = supervisor.addCard(cardConfig());
+    supervisor.activate(card);
+    QTRY_COMPARE_WITH_TIMEOUT(supervisor.state(card), ReceiveCardState::Live, 15000);
+
+    supervisor.deactivate(card);
+    // Synchronously after the call: still Live, still running. The transition belongs to handleFinished.
+    QCOMPARE(supervisor.state(card), ReceiveCardState::Live);
+    QVERIFY(supervisor.workerRunning(card));
+
+    // The grace path kills it once the hold expires, and only then does the card become Stopped.
+    QTRY_COMPARE_WITH_TIMEOUT(supervisor.state(card), ReceiveCardState::Stopped, 10000);
+    QTRY_VERIFY_WITH_TIMEOUT(!supervisor.workerRunning(card), 5000);
+}
+void TestReceiverSupervisor::deferredStdoutIsDrainedBeforeClassifyingTheExit()
+{
+    // Review 01#3, deterministically. Windows can deliver QProcess::finished before
+    // readyReadStandardOutput, so a worker that reports "failed" and exits at once would be classified
+    // from a stale state as an unexpected crash - restarted, counted, and its reason overwritten by the
+    // crash-loop text. The seam holds the readyRead-driven read back so the reporting line is provably
+    // still queued when finished() arrives; only the drain inside handleFinished can see it.
+    ReceiverSupervisor supervisor(fakeWorkerPath(), {QStringLiteral("--mode=failed-exit")});
+    QVector<int> clearedCards;
+    supervisor.setClearFrameHook([&clearedCards](int cardIndex) { clearedCards.append(cardIndex); });
+    const int card = supervisor.addCard(cardConfig());
+    supervisor.setStdoutDeferredForTesting(card, true);
+    supervisor.activate(card);
+
+    QTRY_COMPARE_WITH_TIMEOUT(supervisor.state(card), ReceiveCardState::Failed, 15000);
+    QTRY_VERIFY_WITH_TIMEOUT(!supervisor.workerRunning(card), 5000);
+    QTest::qWait(300);
+
+    // The worker's own words, not a crash classification: no restart was counted, and the detail is the
+    // one it reported rather than "worker exited (code ...)".
+    QCOMPARE(supervisor.restartCount(card), 0);
+    QCOMPARE(supervisor.totalRestartCount(card), 0);
+    QVERIFY2(supervisor.stateDetail(card).contains(QStringLiteral("decoder unavailable")),
+             qPrintable(supervisor.stateDetail(card)));
+    QVERIFY2(!supervisor.stateDetail(card).contains(QStringLiteral("restarting")),
+             qPrintable(supervisor.stateDetail(card)));
+    QCOMPARE(clearedCards.size(), 1);
+}
 void TestReceiverSupervisor::deactivateThenActivateStaysLive()
 {
     ReceiverSupervisor supervisor(fakeWorkerPath(), {QStringLiteral("--mode=live")});
@@ -728,7 +809,9 @@ void TestReceiverSupervisor::statsAreCachedAndWorkerPidClearsOnStop()
 
     supervisor.deactivate(card);
     QTRY_COMPARE_WITH_TIMEOUT(supervisor.state(card), ReceiveCardState::Stopped, 15000);
-    QCOMPARE(supervisor.workerPid(card), quint64{0});
+    // Stopped now means "the worker finished its clear hold", which can be a tick before the process
+    // handle closes; the pid clears with the exit (review 01#1).
+    QTRY_COMPARE_WITH_TIMEOUT(supervisor.workerPid(card), quint64{0}, 5000);
 }
 
 void TestReceiverSupervisor::diagnosticsReportTotalsStatsAndConfiguredLogPath()
@@ -740,7 +823,9 @@ void TestReceiverSupervisor::diagnosticsReportTotalsStatsAndConfiguredLogPath()
     QVERIFY(dir.isValid());
     const QString explicitLog = dir.filePath(QStringLiteral("explicit-card.log"));
 
-    ReceiverSupervisor supervisor(fakeWorkerPath(), {QStringLiteral("--mode=live")});
+    ReceiverSupervisor supervisor(
+        fakeWorkerPath(),
+        {QStringLiteral("--mode=live"), QStringLiteral("--frames-dropped=7")});
     ReceiveCardConfig config = cardConfig();
     config.logPath = explicitLog.toStdString();
     config.redactedUrl = "https://vdo.ninja/?view=abc123&password=hunter2";
@@ -763,6 +848,17 @@ void TestReceiverSupervisor::diagnosticsReportTotalsStatsAndConfiguredLogPath()
     QCOMPARE(entry["fps"].get<double>(), 30.0);
     QCOMPARE(entry["bitrate_kbps"].get<int>(), 4000);
     QCOMPARE(entry["buffer_ms"].get<int>(), 60);
+    // review 01#5: late_drops used to be published as a permanent 0 even though the worker counted the
+    // drops. The fake worker reports 7 through --frames-dropped, so 0 can only mean "not wired".
+    QCOMPARE(entry["late_drops"].get<int>(), 7);
+    // The decoder facts the worker reports now reach the diagnostics too; before this they were
+    // written as empty strings and zeros because the stats event carried no such fields.
+    QCOMPARE(entry["codec"].get<std::string>(), std::string("H.264"));
+    QCOMPARE(entry["decoder_backend"].get<std::string>(), std::string("Media Foundation"));
+    QCOMPARE(entry["coded_width"].get<int>(), 1920);
+    QCOMPARE(entry["coded_height"].get<int>(), 1088);
+    QCOMPARE(entry["display_width"].get<int>(), 1920);
+    QCOMPARE(entry["display_height"].get<int>(), 1080);
     QCOMPARE(entry["reconnects"].get<int>(), 0);
     supervisor.deactivate(card);
 }
@@ -832,5 +928,153 @@ void TestReceiverSupervisor::reapTimeoutFailsWithNamedDetailInsteadOfRestarting(
     QCOMPARE(supervisor.state(card), ReceiveCardState::Failed);
     QCOMPARE(countLines(lines, QStringLiteral("CMD:start")), 1);
 }
+void TestReceiverSupervisor::destructorKillsAWorkerThatTheJobObjectNeverCovered()
+{
+    // Review 01#7: the destructor decided from the supervisor-wide jobObjectValid flag, so a card whose
+    // AssignProcessToJobObject failed - job object valid, card->inJob false - was never killed by the
+    // handle and never killed by the destructor either, and the worker outlived the parent.
+    quint64 pid = 0;
+    // A running QProcess destroyed at scope exit makes Qt print "QProcess: Destroyed while process"
+    // and kill it behind the supervisor's back: the kill happens, but late and without the wait
+    // this supervisor promises. Failing on that warning is what makes this slot red on the old
+    // destructor branch.
+    QTest::failOnWarning(QRegularExpression(QStringLiteral("QProcess: Destroyed while process")));
+    {
+        ReceiverSupervisor supervisor(fakeWorkerPath(), {QStringLiteral("--mode=live")});
+        // The worker is never assigned to the job object: the same state a failed
+        // AssignProcessToJobObject/OpenProcess leaves behind, with the job object itself valid.
+        supervisor.skipJobAssignmentForTesting(true);
+        const int card = supervisor.addCard(cardConfig());
+        supervisor.activate(card);
+        QTRY_COMPARE_WITH_TIMEOUT(supervisor.state(card), ReceiveCardState::Live, 15000);
+        pid = supervisor.workerPid(card);
+        QVERIFY(pid != 0);
+        QVERIFY2(!supervisor.processInJob(card),
+                 "the seam must leave the worker outside the job, or the destructor's kill is moot");
+    }
+
+#ifdef _WIN32
+    // No handle means the process object is gone entirely - the good case. A live worker still
+    // has one, and then it must be signalled within the kill window.
+    HANDLE process = OpenProcess(SYNCHRONIZE, FALSE, static_cast<DWORD>(pid));
+    if (process != nullptr) {
+        const DWORD waited = WaitForSingleObject(process, 2000);
+        CloseHandle(process);
+        QVERIFY2(waited == WAIT_OBJECT_0, "the worker was still running after the supervisor died");
+    }
+#else
+    QSKIP("process liveness is only checked on Windows");
+#endif
+}
+
+void TestReceiverSupervisor::addCardClampsOutOfRangeNumericFields()
+{
+    // S01#9: addCard stores the config startProcess sends with Start/SetAudio/SetBuffer. A hand-edited
+    // setting outside the worker protocol's range used to be forwarded as-is, and the worker refuses
+    // the command - so the card came up with no audio, or with a buffer nobody asked for.
+    ReceiverSupervisor supervisor(fakeWorkerPath(), {QStringLiteral("--mode=live")});
+    ReceiveCardConfig config = cardConfig();
+    config.volume = -40;
+    config.bufferMs = 9999;
+    config.splitFraction = 0.95;
+    const int low = supervisor.addCard(config);
+    QCOMPARE(supervisor.cardConfig(low).volume, 0);
+    QCOMPARE(supervisor.cardConfig(low).bufferMs, 250);
+    QCOMPARE(supervisor.cardConfig(low).splitFraction, 0.60);
+
+    config.volume = 400;
+    config.bufferMs = -5;
+    config.splitFraction = 0.10;
+    const int high = supervisor.addCard(config);
+    QCOMPARE(supervisor.cardConfig(high).volume, 100);
+    QCOMPARE(supervisor.cardConfig(high).bufferMs, 0);
+    QCOMPARE(supervisor.cardConfig(high).splitFraction, 0.40);
+
+    // And the clamped values are what startProcess actually sends: the fake worker echoes the audio
+    // gain and the buffer it applied. The defaults it starts from are rms 1.0 and 0 ms, so 0.0 and
+    // 250 can only come from the two commands carrying the clamped config.
+    QSignalSpy stats(&supervisor, &ReceiverSupervisor::cardStats);
+    supervisor.activate(low);
+    QTRY_COMPARE_WITH_TIMEOUT(supervisor.state(low), ReceiveCardState::Live, 15000);
+
+    const auto saw = [&stats, low](auto matches) {
+        for (const auto &arguments : stats) {
+            if (arguments.at(0).toInt() == low && matches(arguments.at(1).value<WorkerStats>())) {
+                return true;
+            }
+        }
+        return false;
+    };
+    QTRY_VERIFY_WITH_TIMEOUT(saw([](const WorkerStats &s) { return s.audioLevelRms == 0.0; }), 5000);
+    QVERIFY2(saw([](const WorkerStats &s) { return s.audioLevelRms == 0.0; }),
+             "the clamped volume 0 must reach the worker as set_audio");
+    QTRY_VERIFY_WITH_TIMEOUT(saw([](const WorkerStats &s) { return s.bufferMs == 250; }), 5000);
+    QVERIFY2(saw([](const WorkerStats &s) { return s.bufferMs == 250; }),
+             "the clamped buffer 250 must reach the worker as set_buffer");
+    supervisor.deactivate(low);
+}
+
+void TestReceiverSupervisor::destructorSharesOneDeadlineAcrossLiveCards()
+{
+    // S01#4: the destructor used to wait kStopGraceMs (2000 ms) *per* live card, so three workers were
+    // ~6 s of blocked GUI thread on close. The wait is one shared deadline now, and cards that were
+    // never told to stop are not waited for at all - the job handle kills them.
+    QTest::failOnWarning(QRegularExpression(QStringLiteral("QProcess: Destroyed while process")));
+    QElapsedTimer timer;
+    {
+        ReceiverSupervisor supervisor(fakeWorkerPath(), {QStringLiteral("--mode=ignore-stop")});
+        for (int i = 0; i < 3; ++i) {
+            const int card = supervisor.addCard(cardConfig());
+            supervisor.activate(card);
+            QTRY_COMPARE_WITH_TIMEOUT(supervisor.state(card), ReceiveCardState::Live, 15000);
+            QVERIFY2(supervisor.workerRunning(card), "each card must own a live worker");
+        }
+        timer.start();
+    }
+    // A per-card grace would be 6000 ms here; one shared deadline stays well under it.
+    QVERIFY2(timer.elapsed() < 3000,
+             qPrintable(QStringLiteral("the destructor stalled %1 ms on 3 live cards")
+                            .arg(timer.elapsed())));
+}
+
+void TestReceiverSupervisor::failedIsEmittedAfterTheWorkerIsReapedAndCleared()
+{
+    // S01#5: failCard() used to emit cardStateChanged(Failed) before killing the worker, so a slot that
+    // reacted to the signal still saw a running worker and had not been told to clear the frame. The
+    // ordering is only observable from inside the signal, which is what this slot does.
+    ReceiverSupervisor supervisor(fakeWorkerPath(), {QStringLiteral("--mode=error-alive")});
+    bool hookRan = false;
+    supervisor.setClearFrameHook([&hookRan](int) { hookRan = true; });
+
+    int card = -1;
+    bool sawFailed = false;
+    bool workerRunningAtFailed = true;
+    quint64 pidAtFailed = 1;
+    bool hookRanAtFailed = false;
+    connect(&supervisor, &ReceiverSupervisor::cardStateChanged, this,
+            [&](int index, ReceiveCardState state, const QString &) {
+                if (state != ReceiveCardState::Failed || index != card || sawFailed) {
+                    return;
+                }
+                // The first Failed emission is the contract: by then the worker must be gone and the
+                // hook must have run. A later duplicate cannot repair a premature first one.
+                sawFailed = true;
+                workerRunningAtFailed = supervisor.workerRunning(card);
+                pidAtFailed = supervisor.workerPid(card);
+                hookRanAtFailed = hookRan;
+            });
+
+    card = supervisor.addCard(cardConfig());
+    supervisor.activate(card);
+    QTRY_COMPARE_WITH_TIMEOUT(supervisor.state(card), ReceiveCardState::Failed, 15000);
+
+    QVERIFY2(sawFailed, "the card never reported Failed");
+    QVERIFY2(!workerRunningAtFailed,
+             "Failed was emitted while the worker was still running: kill/reap must come first");
+    QCOMPARE(pidAtFailed, quint64{0});
+    QVERIFY2(hookRanAtFailed,
+             "Failed was emitted before clearFrameHook ran: the frame was not cleared yet");
+}
+
 QTEST_GUILESS_MAIN(TestReceiverSupervisor)
 #include "test_receiver_supervisor.moc"

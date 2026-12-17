@@ -1,4 +1,5 @@
 #include "versus/video/spout_capture.h"
+#include "versus/receiver/spout_sender_names.h"
 #include "versus/video/frame_waiter.h"
 
 #include <algorithm>
@@ -273,14 +274,10 @@ std::vector<WindowInfo> SpoutCapture::getSenders() {
         return senders;
     }
 
-    const int count = std::max(0, spout->GetSenderCount());
-    senders.reserve(static_cast<size_t>(count));
-    for (int i = 0; i < count; ++i) {
-        char name[256]{};
-        if (!spout->GetSender(i, name, static_cast<int>(sizeof(name)))) {
-            continue;
-        }
-        WindowInfo info = makeSenderInfo(spout, name);
+    const std::vector<std::string> names = versus::receiver::readSpoutSenderNames();
+    senders.reserve(names.size());
+    for (const std::string &name : names) {
+        WindowInfo info = makeSenderInfo(spout, name.c_str());
         if (!info.id.empty()) {
             senders.push_back(std::move(info));
         }
@@ -466,9 +463,6 @@ bool SpoutCapture::startCapture(const std::string &senderName, int, int, int fps
             return true;
         };
         auto findReconnectTarget = [&](SenderMetadata &metadata) {
-            // GetSenderCount cleans orphaned Spout sender names before we query.
-            receiver->GetSenderCount();
-
             if (impl_->activeSenderName != requestedSenderName &&
                 getSenderMetadata(impl_->activeSenderName, metadata)) {
                 return true;
@@ -477,14 +471,9 @@ bool SpoutCapture::startCapture(const std::string &senderName, int, int, int fps
                 return true;
             }
 
-            const int count = std::max(0, receiver->GetSenderCount());
             SenderMetadata bestMatch;
             int bestSuffix = -1;
-            for (int i = 0; i < count; ++i) {
-                char name[256]{};
-                if (!receiver->GetSender(i, name, static_cast<int>(sizeof(name)))) {
-                    continue;
-                }
+            for (const std::string &name : versus::receiver::readSpoutSenderNames()) {
                 int suffix = 0;
                 SenderMetadata candidate;
                 if (parseSpoutDuplicateSuffix(name, requestedSenderName, suffix) &&

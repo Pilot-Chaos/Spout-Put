@@ -55,6 +55,8 @@ enum class SendRefusal {
     NameRejected, // Spout registered `<name>_1`; the card's pinned source would stay empty
     ForeignDevice, // the texture lives on another device; the copy would be invalid
     BadRectangle,  // null texture, or a rectangle that is not positive
+    NotRegistered, // the name never appeared in Spout's sender list, so no consumer can find it
+    SendFailed,    // SpoutDX::SendTexture kept returning false: the sender never registered
 };
 
 class SpoutReceiverSender {

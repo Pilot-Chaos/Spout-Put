@@ -3,6 +3,11 @@
 # Component fragment: native-qt/CMakeLists.txt globs cmake/receiver/*.cmake, so this file owns both
 # targets and both tests and the shared list is never edited.
 
+if(NOT WIN32)
+    message(STATUS "Receiver SBS unpack component skipped: Windows only")
+    return()
+endif()
+
 add_library(versus-sbs-unpack STATIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src/receiver/unpack_reference.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/receiver/sbs_unpacker.cpp)

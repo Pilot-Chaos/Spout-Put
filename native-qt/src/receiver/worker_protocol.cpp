@@ -2,7 +2,15 @@
 
 #include <nlohmann/json.hpp>
 
+#include <cstdint>
+#include <limits>
+
 namespace versus::receiver {
+namespace {
+// The buffer ceiling the worker clamps to; a request above it is a protocol violation, not a request.
+constexpr int kMaxBufferMs = 250;
+}  // namespace
+
 
 namespace {
 
@@ -30,7 +38,51 @@ int intField(const json &object, const char *key, int fallback)
     if (it == object.end() || !it->is_number_integer()) {
         return fallback;
     }
-    return it->get<int>();
+    // get<int>() on a 64-bit value truncates silently, so a peer sending 2^32+1 would read back as 1.
+    // A value that does not fit is not a smaller value: it is a protocol violation, and the caller's
+    // fallback is the honest answer.
+    if (it->is_number_unsigned()) {
+        const auto wide = it->get<std::uint64_t>();
+        if (wide > static_cast<std::uint64_t>(std::numeric_limits<int>::max())) {
+            return fallback;
+        }
+        return static_cast<int>(wide);
+    }
+    const auto wide = it->get<std::int64_t>();
+    if (wide < static_cast<std::int64_t>(std::numeric_limits<int>::min()) ||
+        wide > static_cast<std::int64_t>(std::numeric_limits<int>::max())) {
+        return fallback;
+    }
+    return static_cast<int>(wide);
+}
+
+// Distinguishes "absent" from "present but invalid": a caller that gets false for a key that exists is
+// looking at a protocol violation, not at a missing field. intField() cannot tell those apart, and a
+// truncated 2^32+1 that reads back as 0 would look exactly like a deliberate zero.
+bool intFieldChecked(const json &object, const char *key, int &out)
+{
+    const auto it = object.find(key);
+    if (it == object.end()) {
+        return false;
+    }
+    if (!it->is_number_integer()) {
+        return false;
+    }
+    if (it->is_number_unsigned()) {
+        const auto wide = it->get<std::uint64_t>();
+        if (wide > static_cast<std::uint64_t>(std::numeric_limits<int>::max())) {
+            return false;
+        }
+        out = static_cast<int>(wide);
+        return true;
+    }
+    const auto wide = it->get<std::int64_t>();
+    if (wide < static_cast<std::int64_t>(std::numeric_limits<int>::min()) ||
+        wide > static_cast<std::int64_t>(std::numeric_limits<int>::max())) {
+        return false;
+    }
+    out = static_cast<int>(wide);
+    return true;
 }
 
 std::uint64_t unsignedField(const json &object, const char *key, std::uint64_t fallback)
@@ -60,6 +112,40 @@ bool boolField(const json &object, const char *key, bool fallback)
     return it->get<bool>();
 }
 
+// The four unpack controls travel on Start and on set_unpack, and both must accept exactly the same
+// values: an absent key keeps the conforming packed-sbs-v1 default, a present-but-out-of-range value is
+// a protocol violation rather than a request to clamp. The split band is the card control's own
+// (0.40-0.60, matching ReceiveSettings); the protocol layer keeps its own constants because it is the
+// lower layer and must not include the settings header.
+bool readUnpackFields(const json &object, WorkerCommand &out)
+{
+    const double split = doubleField(object, "split", 0.5);
+    if (split < 0.40 || split > 0.60) {
+        return false;
+    }
+    const double gain = doubleField(object, "gain", 1.0);
+    if (gain < 0.0 || gain > 4.0) {
+        return false;
+    }
+    const double lift = doubleField(object, "lift", 0.0);
+    if (lift < -1.0 || lift > 1.0) {
+        return false;
+    }
+    out.splitFraction = split;
+    out.limitedRange = boolField(object, "limited_range", true);
+    out.alphaGain = gain;
+    out.alphaLift = lift;
+    return true;
+}
+
+void writeUnpackFields(json &object, const WorkerCommand &command)
+{
+    object["split"] = command.splitFraction;
+    object["limited_range"] = command.limitedRange;
+    object["gain"] = command.alphaGain;
+    object["lift"] = command.alphaLift;
+}
+
 }  // namespace
 
 std::string encodeWorkerCommand(const WorkerCommand &command)
@@ -80,6 +166,13 @@ std::string encodeWorkerCommand(const WorkerCommand &command)
             if (!command.logPath.empty()) {
                 object["log_path"] = command.logPath;
             }
+            // Always sent: the values are the card's, not the worker's guess, and a worker that falls
+            // back to defaults because a field was omitted would silently unpack at the defaults even
+            // after the operator moved a control.
+            writeUnpackFields(object, command);
+            // The card's explicit layout declaration for a publisher that packs SBS without the
+            // packed-sbs-v1 announcement (0.2.82). Always sent, so the worker's config is the card's.
+            object["sender_packs_sbs"] = command.senderPacksSbs;
             break;
         case WorkerCommandKind::Stop:
             object["cmd"] = "stop";
@@ -94,8 +187,12 @@ std::string encodeWorkerCommand(const WorkerCommand &command)
             object["cmd"] = "set_buffer";
             object["ms"] = command.bufferMs;
             break;
+        case WorkerCommandKind::SetUnpack:
+            object["cmd"] = "set_unpack";
+            writeUnpackFields(object, command);
+            break;
     }
-    return object.dump();
+    return object.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
 }
 
 std::string encodeWorkerEvent(const WorkerEvent &event)
@@ -115,13 +212,21 @@ std::string encodeWorkerEvent(const WorkerEvent &event)
             object["frames_dropped"] = event.stats.framesDropped;
             object["audio_level_rms"] = event.stats.audioLevelRms;
             object["buffer_ms"] = event.stats.bufferMs;
+            object["codec"] = event.stats.codec;
+            object["decoder_backend"] = event.stats.decoderBackend;
+            object["coded_width"] = event.stats.codedWidth;
+            object["coded_height"] = event.stats.codedHeight;
+            object["display_width"] = event.stats.displayWidth;
+            object["display_height"] = event.stats.displayHeight;
             break;
         case WorkerEventKind::Error:
             object["event"] = "error";
             object["detail"] = event.detail;
             break;
     }
-    return object.dump();
+    // replace, not strict: a non-ASCII label arrives from a Windows ANSI argv, and a strict dump
+    // of invalid UTF-8 throws - inside startProcess that is a crash, not a degraded label.
+    return object.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
 }
 
 std::optional<WorkerCommand> decodeWorkerCommand(std::string_view line)
@@ -134,6 +239,11 @@ std::optional<WorkerCommand> decodeWorkerCommand(std::string_view line)
     const std::string command = stringField(object, "cmd");
     WorkerCommand decoded;
     if (command == "start") {
+        // Room-only playback is out of scope for 0.3.0; a Start must name a stream id so the
+        // protocol, CLI, and worker all agree on the same contract.
+        if (stringField(object, "stream").empty()) {
+            return std::nullopt;
+        }
         decoded.kind = WorkerCommandKind::Start;
         decoded.streamId = stringField(object, "stream");
         decoded.room = stringField(object, "room");
@@ -143,6 +253,14 @@ std::optional<WorkerCommand> decodeWorkerCommand(std::string_view line)
         decoded.senderName = stringField(object, "sender");
         decoded.wss = stringField(object, "wss");
         decoded.logPath = stringField(object, "log_path");
+        // Optional on both Start and set_unpack: a sender from before these fields keeps today's
+        // packed-sbs-v1 behaviour, and an out-of-range value is refused rather than clamped.
+        if (!readUnpackFields(object, decoded)) {
+            return std::nullopt;
+        }
+        // The layout declaration is Start-only: it decides the initial unpack, and a later
+        // packed-sbs-v1 acknowledgement still overrides it from the announcement.
+        decoded.senderPacksSbs = boolField(object, "sender_packs_sbs", false);
         return decoded;
     }
     if (command == "stop") {
@@ -150,15 +268,40 @@ std::optional<WorkerCommand> decodeWorkerCommand(std::string_view line)
         return decoded;
     }
     if (command == "set_audio") {
+        int volume = 100;
+        if (object.contains("volume") && !intFieldChecked(object, "volume", volume)) {
+            return std::nullopt;
+        }
+        if (volume < 0 || volume > 100) {
+            return std::nullopt;
+        }
         decoded.kind = WorkerCommandKind::SetAudio;
         decoded.audioDeviceId = stringField(object, "device");
-        decoded.volume = intField(object, "volume", 100);
+        decoded.volume = volume;
         decoded.mute = boolField(object, "mute", false);
         return decoded;
     }
     if (command == "set_buffer") {
+        // Milliseconds, and the worker clamps at 250; a value outside that - or one too large to be an
+        // int at all - is a bad request, not a request to clamp.
+        int bufferMs = 0;
+        if (object.contains("ms") && !intFieldChecked(object, "ms", bufferMs)) {
+            return std::nullopt;
+        }
+        if (bufferMs < 0 || bufferMs > kMaxBufferMs) {
+            return std::nullopt;
+        }
         decoded.kind = WorkerCommandKind::SetBuffer;
-        decoded.bufferMs = intField(object, "ms", 0);
+        decoded.bufferMs = bufferMs;
+        return decoded;
+    }
+    if (command == "set_unpack") {
+        // The live path: the same four fields, validated the same way, so a running worker
+        // takes a new split/gain/lift without a restart.
+        decoded.kind = WorkerCommandKind::SetUnpack;
+        if (!readUnpackFields(object, decoded)) {
+            return std::nullopt;
+        }
         return decoded;
     }
     return std::nullopt;
@@ -178,19 +321,63 @@ std::optional<WorkerEvent> decodeWorkerEvent(std::string_view line)
         if (state.empty()) {
             return std::nullopt;
         }
+        // Only the states the supervisor models: an unknown word would paint a card into a state nothing
+        // knows how to leave.
+        if (state != "starting" && state != "live" && state != "stopped" && state != "failed") {
+            return std::nullopt;
+        }
         decoded.kind = WorkerEventKind::State;
         decoded.state = state;
         decoded.detail = stringField(object, "detail");
         return decoded;
     }
     if (kind == "stats") {
+        // A negative here means the worker is reporting an impossible measurement. Refusing the event
+        // keeps nonsense out of the diagnostics instead of publishing "-3 fps" as a fact.
+        const double fps = doubleField(object, "fps", 0.0);
+        int bitrateKbps = 0;
+        if (object.contains("bitrate_kbps") && !intFieldChecked(object, "bitrate_kbps", bitrateKbps)) {
+            return std::nullopt;
+        }
+        const double audioLevelRms = doubleField(object, "audio_level_rms", 0.0);
+        int bufferMs = 0;
+        if (object.contains("buffer_ms") && !intFieldChecked(object, "buffer_ms", bufferMs)) {
+            return std::nullopt;
+        }
+        if (fps < 0.0 || bitrateKbps < 0 || audioLevelRms < 0.0 || bufferMs < 0 || bufferMs > kMaxBufferMs) {
+            return std::nullopt;
+        }
         decoded.kind = WorkerEventKind::Stats;
-        decoded.stats.fps = doubleField(object, "fps", 0.0);
-        decoded.stats.bitrateKbps = intField(object, "bitrate_kbps", 0);
+        decoded.stats.fps = fps;
+        decoded.stats.bitrateKbps = bitrateKbps;
         decoded.stats.framesDecoded = unsignedField(object, "frames_decoded", 0);
         decoded.stats.framesDropped = unsignedField(object, "frames_dropped", 0);
-        decoded.stats.audioLevelRms = doubleField(object, "audio_level_rms", 0.0);
-        decoded.stats.bufferMs = intField(object, "buffer_ms", 0);
+        decoded.stats.audioLevelRms = audioLevelRms;
+        decoded.stats.bufferMs = bufferMs;
+        decoded.stats.codec = stringField(object, "codec");
+        decoded.stats.decoderBackend = stringField(object, "decoder_backend");
+        // Geometry is plain int fields: a negative value is nonsense, so refuse it rather than pass a
+        // negative width into the diagnostics.
+        if (object.contains("coded_width") &&
+            !intFieldChecked(object, "coded_width", decoded.stats.codedWidth)) {
+            return std::nullopt;
+        }
+        if (object.contains("coded_height") &&
+            !intFieldChecked(object, "coded_height", decoded.stats.codedHeight)) {
+            return std::nullopt;
+        }
+        if (object.contains("display_width") &&
+            !intFieldChecked(object, "display_width", decoded.stats.displayWidth)) {
+            return std::nullopt;
+        }
+        if (object.contains("display_height") &&
+            !intFieldChecked(object, "display_height", decoded.stats.displayHeight)) {
+            return std::nullopt;
+        }
+        if (decoded.stats.codedWidth < 0 || decoded.stats.codedHeight < 0 ||
+            decoded.stats.displayWidth < 0 || decoded.stats.displayHeight < 0) {
+            return std::nullopt;
+        }
         return decoded;
     }
     if (kind == "error") {

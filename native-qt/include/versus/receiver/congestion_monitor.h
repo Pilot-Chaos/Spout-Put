@@ -1,6 +1,5 @@
 #pragma once
 
-#include <array>
 #include <cstdint>
 #include <string>
 
@@ -34,6 +33,25 @@ struct CongestionSample {
     bool valid = false;
 };
 
+// The worker's frame counters are cumulative for the whole run, but the congestion judgement only
+// ever looks at one interval of them. A restart resets the counters, so a current value below the
+// previous one means "the interval is the new total", never a negative delta.
+struct CongestionCounters {
+    std::uint64_t framesDecoded = 0;
+    std::uint64_t framesDropped = 0;
+};
+
+// The one sample an interval of those counters justifies, as a pure function so a <24 fps feed can be
+// checked without a running worker.
+//
+// Two rules are baked in, both from S04#10:
+//   * frameDropPercent is per-interval, so a drop that happened once does not keep reporting itself
+//     every later second, and
+//   * decodeMsAverage stays 0.0. The only decode number derivable here is 1000/fps, which calls a
+//     healthy 20 fps feed a slow decoder; the worker reports real decode_ms through its stats.
+[[nodiscard]] CongestionSample congestionSampleForInterval(const CongestionCounters &previous,
+                                                           const CongestionCounters &current);
+
 // Named thresholds, so a log line or a diagnostics report can say why a level was chosen instead of
 // just printing a number a reader has to interpret.
 struct CongestionThresholds {
@@ -49,8 +67,6 @@ struct CongestionThresholds {
 
 class CongestionMonitor {
   public:
-    static constexpr std::size_t kHistory = 30;
-
     CongestionMonitor();
     explicit CongestionMonitor(const CongestionThresholds &thresholds);
 
@@ -76,6 +92,9 @@ class CongestionMonitor {
 
   private:
     void recompute();
+    // The one place the reason sentence is spelled, so reason() cannot disagree with the numbers that
+    // set the level.
+    [[nodiscard]] std::string describe(double enginePercent, bool busy, bool slow) const;
 
     CongestionThresholds thresholds_;
     CongestionLevel level_ = CongestionLevel::Unknown;
@@ -84,6 +103,12 @@ class CongestionMonitor {
     int busyRun_ = 0;
     int slowRun_ = 0;
     int calmRun_ = 0;
+    // Consecutive samples in which a Congested monitor saw only one hot axis (or none). De-escalation
+    // from Congested uses the same bar as escalation, in reverse.
+    int congestedRecoverRun_ = 0;
+    // The explanation captured when the level was set. Latched, because during recovery the current
+    // sample is already calm and would otherwise explain nothing.
+    std::string reason_;
 };
 
 }  // namespace versus::receiver

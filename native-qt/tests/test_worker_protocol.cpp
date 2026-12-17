@@ -45,6 +45,7 @@ class TestWorkerProtocol : public QObject {
 
     void decodesStateEvent();
     void decodesStatsEvent();
+    void refusesNegativeGeometryInStats();
     void decodesErrorEvent();
 
     void encodesStateEvent();
@@ -53,6 +54,15 @@ class TestWorkerProtocol : public QObject {
 
     void ignoresMalformedLines();
     void ignoresUnknownEventKinds();
+    void invalidUtf8LabelIsReplacedNotThrown();
+    void outOfRangeIntegersAreRefusedNotTruncated();
+    void startWithoutStreamOrRoomIsRefused();
+    void outOfRangeCommandsAndEventsAreRefused();
+    void unpackControlsRoundTripWithDefaults();
+    void unpackControlsAbsentKeepTodayBehavior();
+    void unpackControlsOutOfRangeAreRefused();
+    void setUnpackCommandRoundTripsAndRefusesOutOfRange();
+    void startCarriesTheSenderPacksSbsDeclaration();
 };
 
 void TestWorkerProtocol::encodesStartCommand()
@@ -194,7 +204,9 @@ void TestWorkerProtocol::decodesStatsEvent()
 {
     const std::optional<WorkerEvent> event = decodeWorkerEvent(
         R"({"event":"stats","fps":59.94,"bitrate_kbps":5800,"frames_decoded":1200,)"
-        R"("frames_dropped":3,"audio_level_rms":0.125,"buffer_ms":80})");
+        R"("frames_dropped":3,"audio_level_rms":0.125,"buffer_ms":80,)"
+        R"("codec":"H.264","decoder_backend":"Media Foundation",)"
+        R"("coded_width":1920,"coded_height":1088,"display_width":1920,"display_height":1080})");
     QVERIFY(event.has_value());
     QCOMPARE(event->kind, WorkerEventKind::Stats);
     QVERIFY(qAbs(event->stats.fps - 59.94) < 0.001);
@@ -203,6 +215,22 @@ void TestWorkerProtocol::decodesStatsEvent()
     QCOMPARE(event->stats.framesDropped, uint64_t{3});
     QVERIFY(qAbs(event->stats.audioLevelRms - 0.125) < 0.0001);
     QCOMPARE(event->stats.bufferMs, 80);
+    QCOMPARE(QString::fromStdString(event->stats.codec), QStringLiteral("H.264"));
+    QCOMPARE(QString::fromStdString(event->stats.decoderBackend),
+             QStringLiteral("Media Foundation"));
+    QCOMPARE(event->stats.codedWidth, 1920);
+    QCOMPARE(event->stats.codedHeight, 1088);
+    QCOMPARE(event->stats.displayWidth, 1920);
+    QCOMPARE(event->stats.displayHeight, 1080);
+}
+
+void TestWorkerProtocol::refusesNegativeGeometryInStats()
+{
+    // A report that says -1 width is impossible; the supervisor must not publish it as a fact.
+    QVERIFY(!decodeWorkerEvent(
+                 R"({"event":"stats","fps":30,"bitrate_kbps":0,"frames_decoded":0,)"
+                 R"("frames_dropped":0,"audio_level_rms":0,"buffer_ms":0,"coded_width":-1})")
+                 .has_value());
 }
 
 void TestWorkerProtocol::decodesErrorEvent()
@@ -279,6 +307,208 @@ void TestWorkerProtocol::ignoresMalformedLines(){
 void TestWorkerProtocol::ignoresUnknownEventKinds()
 {
     QVERIFY(!decodeWorkerEvent(R"({"event":"bogus","state":"live"})").has_value());
+}
+
+namespace {
+
+// Runs a call and reports whether it completed without throwing, so a throwing dump is a red assertion
+// instead of a terminated test binary.
+template <typename Fn>
+bool noThrow(Fn &&fn)
+{
+    try {
+        fn();
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+}  // namespace
+
+void TestWorkerProtocol::invalidUtf8LabelIsReplacedNotThrown()
+{
+    // Review 01#6: a label comes straight from Windows ANSI argv, so it can hold bytes that are not
+    // UTF-8. A strict dump throws inside the supervisor's startProcess; replacing the byte keeps the
+    // label legible and the process alive.
+    WorkerCommand command;
+    command.kind = WorkerCommandKind::Start;
+    command.streamId = "probe123";
+    command.senderName = std::string("Guest \xFF\xFE 1");
+    std::string line;
+    QVERIFY2(noThrow([&]() { line = encodeWorkerCommand(command); }),
+             "an invalid UTF-8 label must not throw");
+    QVERIFY(!line.empty());
+
+    const auto decoded = decodeWorkerCommand(line);
+    QVERIFY(decoded.has_value());
+    QCOMPARE(decoded->streamId, std::string("probe123"));
+    QVERIFY2(decoded->senderName.find("Guest") != std::string::npos, decoded->senderName.c_str());
+    QVERIFY2(decoded->senderName.find("\xEF\xBF\xBD") != std::string::npos,
+             "the replacement character marks where the bad bytes were");
+}
+
+void TestWorkerProtocol::outOfRangeIntegersAreRefusedNotTruncated()
+{
+    // A 64-bit value that does not fit in int used to be truncated by get<int>(), so 2^32+1 read back as
+    // 1 - a silent, plausible-looking buffer. It is a protocol violation now.
+    QVERIFY2(!decodeWorkerCommand(R"({"cmd":"set_buffer","ms":4294967297})").has_value(),
+             "a value that cannot fit in int must not be truncated into range");
+    QVERIFY(!decodeWorkerCommand(R"({"cmd":"set_audio","volume":-9223372036854775807})").has_value());
+}
+
+void TestWorkerProtocol::startWithoutStreamOrRoomIsRefused()
+{
+    QVERIFY2(!decodeWorkerCommand(R"({"cmd":"start"})").has_value(),
+             "a start that names no stream cannot publish");
+    QVERIFY2(!decodeWorkerCommand(R"({"cmd":"start","room":"studio"})").has_value(),
+             "room-only start is out of scope for 0.3.0");
+    QVERIFY(decodeWorkerCommand(R"({"cmd":"start","stream":"abc"})").has_value());
+}
+
+void TestWorkerProtocol::outOfRangeCommandsAndEventsAreRefused()
+{
+    // Commands outside their documented range, and events that report an impossible measurement or a
+    // state the supervisor does not model, are refused rather than published as facts.
+    QVERIFY(!decodeWorkerCommand(R"({"cmd":"set_audio","volume":101})").has_value());
+    QVERIFY(!decodeWorkerCommand(R"({"cmd":"set_audio","volume":-1})").has_value());
+    QVERIFY(!decodeWorkerCommand(R"({"cmd":"set_buffer","ms":251})").has_value());
+    QVERIFY(decodeWorkerCommand(R"({"cmd":"set_buffer","ms":250})").has_value());
+
+    QVERIFY(!decodeWorkerEvent(R"({"event":"state","state":"zombie"})").has_value());
+    QVERIFY(!decodeWorkerEvent(R"({"event":"state","state":"reconnecting"})").has_value());
+    QVERIFY(decodeWorkerEvent(R"({"event":"state","state":"live"})").has_value());
+    QVERIFY(!decodeWorkerEvent(R"({"event":"stats","fps":-1.0})").has_value());
+    QVERIFY(!decodeWorkerEvent(R"({"event":"stats","bitrate_kbps":-5})").has_value());
+    QVERIFY(!decodeWorkerEvent(R"({"event":"stats","bitrate_kbps":4294967296})").has_value());
+    QVERIFY(!decodeWorkerEvent(R"({"event":"stats","buffer_ms":-1})").has_value());
+    QVERIFY(!decodeWorkerEvent(R"({"event":"stats","buffer_ms":4294967296})").has_value());
+    QVERIFY(decodeWorkerEvent(R"({"event":"stats","fps":30.0,"buffer_ms":60})").has_value());
+}
+
+void TestWorkerProtocol::unpackControlsRoundTripWithDefaults()
+{
+    // Review 04#20: the four unpack controls were persisted in the UI and never sent. They now travel
+    // on Start, and a command built without touching them carries the conforming packed-sbs-v1 values.
+    WorkerCommand command;
+    command.kind = WorkerCommandKind::Start;
+    command.streamId = "probe123";
+    QCOMPARE(command.splitFraction, 0.5);
+    QCOMPARE(command.limitedRange, true);
+    QCOMPARE(command.alphaGain, 1.0);
+    QCOMPARE(command.alphaLift, 0.0);
+
+    command.splitFraction = 0.548;
+    command.limitedRange = false;
+    command.alphaGain = 2.25;
+    command.alphaLift = -0.4;
+    const auto decoded = decodeWorkerCommand(encodeWorkerCommand(command));
+    QVERIFY(decoded.has_value());
+    QCOMPARE(decoded->splitFraction, 0.548);
+    QCOMPARE(decoded->limitedRange, false);
+    QCOMPARE(decoded->alphaGain, 2.25);
+    QCOMPARE(decoded->alphaLift, -0.4);
+}
+
+void TestWorkerProtocol::unpackControlsAbsentKeepTodayBehavior()
+{
+    // A supervisor from before this field set sends no unpack keys at all. That must decode to exactly
+    // what the worker used unconditionally until now, not to zeros.
+    const auto decoded = decodeWorkerCommand(R"({"cmd":"start","stream":"probe123"})");
+    QVERIFY(decoded.has_value());
+    QCOMPARE(decoded->splitFraction, 0.5);
+    QCOMPARE(decoded->limitedRange, true);
+    QCOMPARE(decoded->alphaGain, 1.0);
+    QCOMPARE(decoded->alphaLift, 0.0);
+
+    // One field present, the rest absent: the absent ones keep their defaults.
+    const auto partial = decodeWorkerCommand(
+        R"({"cmd":"start","stream":"probe123","split":0.52,"gain":1.5})");
+    QVERIFY(partial.has_value());
+    QCOMPARE(partial->splitFraction, 0.52);
+    QCOMPARE(partial->alphaGain, 1.5);
+    QCOMPARE(partial->limitedRange, true);
+    QCOMPARE(partial->alphaLift, 0.0);
+}
+
+void TestWorkerProtocol::unpackControlsOutOfRangeAreRefused()
+{
+    // The UI's own ranges are the contract (ReceiveSettings: split 0.40-0.60, gain 0-4, lift -1..1);
+    // anything outside is a protocol violation, not a clamp.
+    QVERIFY(!decodeWorkerCommand(R"({"cmd":"start","stream":"s","split":0.2})").has_value());
+    QVERIFY(!decodeWorkerCommand(R"({"cmd":"start","stream":"s","split":1.4})").has_value());
+    QVERIFY(!decodeWorkerCommand(R"({"cmd":"start","stream":"s","gain":-0.5})").has_value());
+    QVERIFY(!decodeWorkerCommand(R"({"cmd":"start","stream":"s","gain":9.0})").has_value());
+    QVERIFY(!decodeWorkerCommand(R"({"cmd":"start","stream":"s","lift":-2.0})").has_value());
+    QVERIFY(!decodeWorkerCommand(R"({"cmd":"start","stream":"s","lift":3.0})").has_value());
+
+    // The boundaries themselves are accepted.
+    QVERIFY(!decodeWorkerCommand(R"({"cmd":"start","stream":"s","split":0.05})").has_value());
+    QVERIFY(!decodeWorkerCommand(R"({"cmd":"start","stream":"s","split":0.95})").has_value());
+    QVERIFY(decodeWorkerCommand(R"({"cmd":"start","stream":"s","split":0.40})").has_value());
+    QVERIFY(decodeWorkerCommand(R"({"cmd":"start","stream":"s","split":0.60})").has_value());
+    QVERIFY(decodeWorkerCommand(R"({"cmd":"start","stream":"s","gain":0.0})").has_value());
+    QVERIFY(decodeWorkerCommand(R"({"cmd":"start","stream":"s","gain":4.0})").has_value());
+    QVERIFY(decodeWorkerCommand(R"({"cmd":"start","stream":"s","lift":-1.0})").has_value());
+    QVERIFY(decodeWorkerCommand(R"({"cmd":"start","stream":"s","lift":1.0})").has_value());
+}
+
+void TestWorkerProtocol::setUnpackCommandRoundTripsAndRefusesOutOfRange()
+{
+    WorkerCommand command;
+    command.kind = WorkerCommandKind::SetUnpack;
+    command.splitFraction = 0.55;
+    command.limitedRange = false;
+    command.alphaGain = 2.5;
+    command.alphaLift = -0.25;
+
+    const auto decoded = decodeWorkerCommand(encodeWorkerCommand(command));
+    QVERIFY(decoded.has_value());
+    QCOMPARE(decoded->kind, WorkerCommandKind::SetUnpack);
+    QCOMPARE(decoded->splitFraction, 0.55);
+    QCOMPARE(decoded->limitedRange, false);
+    QCOMPARE(decoded->alphaGain, 2.5);
+    QCOMPARE(decoded->alphaLift, -0.25);
+
+    QVERIFY(!decodeWorkerCommand(R"({"cmd":"set_unpack","split":0.39})").has_value());
+    QVERIFY(!decodeWorkerCommand(R"({"cmd":"set_unpack","gain":4.5})").has_value());
+    QVERIFY(!decodeWorkerCommand(R"({"cmd":"set_unpack","lift":1.5})").has_value());
+}
+
+void TestWorkerProtocol::startCarriesTheSenderPacksSbsDeclaration()
+{
+    // The card's explicit layout declaration for a publisher that packs SBS (2W x H) without the
+    // packed-sbs-v1 announcement (the shipped 0.2.82). Start only: the layout is fixed for the
+    // session. Absent decodes false, so a supervisor from before the field keeps today's opaque
+    // behaviour and nothing is guessed from geometry.
+    WorkerCommand command;
+    command.kind = WorkerCommandKind::Start;
+    command.streamId = "packed123";
+    QVERIFY(!command.senderPacksSbs);
+    QCOMPARE(commandObject(command).value(QStringLiteral("sender_packs_sbs")).toBool(), false);
+
+    command.senderPacksSbs = true;
+    const QJsonObject encoded = commandObject(command);
+    QVERIFY2(encoded.value(QStringLiteral("sender_packs_sbs")).toBool(),
+             qPrintable(QString::fromUtf8(QJsonDocument(encoded).toJson(QJsonDocument::Compact))));
+    const auto decoded = decodeWorkerCommand(encodeWorkerCommand(command));
+    QVERIFY(decoded.has_value());
+    QCOMPARE(decoded->kind, WorkerCommandKind::Start);
+    QVERIFY(decoded->senderPacksSbs);
+
+    const auto absent = decodeWorkerCommand(R"({"cmd":"start","stream":"packed123"})");
+    QVERIFY(absent.has_value());
+    QVERIFY(!absent->senderPacksSbs);
+
+    // An explicit false is the same as absent, and the live commands do not carry a Start-time
+    // layout declaration.
+    const auto explicitFalse =
+        decodeWorkerCommand(R"({"cmd":"start","stream":"packed123","sender_packs_sbs":false})");
+    QVERIFY(explicitFalse.has_value());
+    QVERIFY(!explicitFalse->senderPacksSbs);
+    WorkerCommand unpack;
+    unpack.kind = WorkerCommandKind::SetUnpack;
+    QVERIFY(!commandObject(unpack).contains(QStringLiteral("sender_packs_sbs")));
 }
 
 QTEST_GUILESS_MAIN(TestWorkerProtocol)

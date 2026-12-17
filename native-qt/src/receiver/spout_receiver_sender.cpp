@@ -17,8 +17,12 @@
 
 #include "versus/receiver/spout_receiver_sender.h"
 
-#include <SpoutDX.h>
+#include "versus/receiver/spout_sender_names.h"
 
+#include <SpoutDX.h>
+#include <wrl/client.h>
+
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -35,11 +39,16 @@ namespace {
 // or clearing.
 constexpr int kTickMs = 16;
 
+// A SendTexture that keeps failing is a failed card, not a hiccup: the sender thread knows before the
+// caller does (send() only queues), and without this a Live card could have no registered sender at
+// all. 30 consecutive failures is ~0.5 s at 60 fps.
+constexpr int kFatalSendFailures = 30;
+
 }  // namespace
 
 struct SpoutReceiverSender::Impl {
     struct Frame {
-        ID3D11Texture2D *texture = nullptr;
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
         int x = 0;
         int y = 0;
         int width = 0;
@@ -69,6 +78,7 @@ struct SpoutReceiverSender::Impl {
     int clearingWidth = 0;
     int clearingHeight = 0;
     std::chrono::steady_clock::time_point clearUntil;
+    std::chrono::steady_clock::time_point nextClearAt;
 
     // Owned by the sender thread once it starts; released in close() after the join.
     ID3D11Texture2D *zero = nullptr;
@@ -85,9 +95,23 @@ struct SpoutReceiverSender::Impl {
     std::atomic<std::uint64_t> submitted{0};
     std::atomic<std::uint64_t> rejected{0};
 
+    // SendTexture outcomes, which send() cannot see because it only queues the frame.
+    std::uint64_t consecutiveSendFailures = 0;
+    bool sendFailed = false;
+    // GetName() reports the requested name even when the shared-memory sender list never got it, so
+    // the sender is verified against Spout's own read-only list every 30 frames (~2x/s at 60 fps).
+    int registrationChecks = 0;
+    int missingChecks = 0;
+    bool notRegistered = false;
+    // Other Spout consumers (OBS's plugin polls GetSenderCount()) delete a live name when their
+    // getSharedInfo() check fails for one tick. Re-register under the same name instead of failing
+    // the card, so the OBS source reconnects on its next poll.
+    int reRegisterAttempts = 0;
+
     // Runs on the sender thread. Everything that touches SpoutDX or the device context happens here,
     // except the open/close setup, which happens before the thread starts and after it is joined.
     void run();
+    void verifyRegistration();
     bool ensureZeroTexture(int width, int height);
     void recordName();
 };
@@ -150,6 +174,42 @@ void SpoutReceiverSender::Impl::recordName()
     }
 }
 
+void SpoutReceiverSender::Impl::verifyRegistration()
+{
+    if (notRegistered) {
+        return;
+    }
+    ++registrationChecks;
+    if ((registrationChecks % 30) != 0) {
+        return;
+    }
+    const std::vector<std::string> names = readSpoutSenderNames();
+    if (std::find(names.begin(), names.end(), requested) != names.end()) {
+        missingChecks = 0;
+        reRegisterAttempts = 0;
+        return;
+    }
+    // Absent for three consecutive checks (~1.5 s at 60 fps) is a purge, not a torn read.
+    ++missingChecks;
+    if (missingChecks < 3) {
+        return;
+    }
+    if (reRegisterAttempts < 3) {
+        // ReleaseSender zeroes SpoutDX's internal name, so set it again before the next SendTexture
+        // recreates the sender and republishes the registration.
+        ++reRegisterAttempts;
+        sender->ReleaseSender();
+        sender->SetSenderName(requested.c_str());
+        sender->SetSenderFormat(DXGI_FORMAT_B8G8R8A8_UNORM);
+        missingChecks = 0;
+        return;
+    }
+    // Three re-registrations in a row still did not stick: this is a dead card, not a quiet sender.
+    std::lock_guard<std::mutex> lock(mutex);
+    notRegistered = true;
+    refusal = SendRefusal::NotRegistered;
+}
+
 void SpoutReceiverSender::Impl::run()
 {
     for (;;) {
@@ -161,34 +221,65 @@ void SpoutReceiverSender::Impl::run()
 
         {
             std::unique_lock<std::mutex> lock(mutex);
-            wake.wait_for(lock, std::chrono::milliseconds(kTickMs), [this] {
-                return stop || hasPending ||
-                       (clearing && std::chrono::steady_clock::now() < clearUntil);
-            });
-            if (stop) {
-                return;
-            }
-            if (hasPending) {
-                frame = pending;
-                pending = Frame();
-                hasPending = false;
-                haveFrame = true;
-            } else if (clearing && std::chrono::steady_clock::now() < clearUntil) {
-                clearNow = true;
-                clearWidth = clearingWidth;
-                clearHeight = clearingHeight;
+            for (;;) {
+                if (stop) {
+                    return;
+                }
+                if (hasPending) {
+                    frame = std::move(pending);
+                    pending = Frame();
+                    hasPending = false;
+                    haveFrame = true;
+                    break;
+                }
+                const auto now = std::chrono::steady_clock::now();
+                if (clearing) {
+                    if (now >= clearUntil) {
+                        clearing = false;
+                    } else if (now >= nextClearAt) {
+                        clearNow = true;
+                        clearWidth = clearingWidth;
+                        clearHeight = clearingHeight;
+                        nextClearAt = now + std::chrono::milliseconds(kTickMs);
+                        break;
+                    } else {
+                        wake.wait_until(lock, nextClearAt, [this] {
+                            return stop || hasPending || !clearing;
+                        });
+                        continue;
+                    }
+                }
+                wake.wait_for(lock, std::chrono::milliseconds(kTickMs), [this] {
+                    return stop || hasPending || clearing;
+                });
             }
         }
 
         if (haveFrame) {
-            const bool ok = sender->SendTexture(frame.texture, static_cast<unsigned>(frame.x),
+            const bool ok = sender->SendTexture(frame.texture.Get(), static_cast<unsigned>(frame.x),
                                                 static_cast<unsigned>(frame.y),
                                                 static_cast<unsigned>(frame.width),
                                                 static_cast<unsigned>(frame.height));
+            frame.texture.Reset();
             if (ok) {
                 submitted.fetch_add(1);
+                {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    consecutiveSendFailures = 0;
+                    if (refusal == SendRefusal::SendFailed) {
+                        refusal = SendRefusal::None;
+                    }
+                }
+                // Outside the lock: it reads Spout's sender list and may take the mutex itself.
+                verifyRegistration();
             } else {
                 rejected.fetch_add(1);
+                std::lock_guard<std::mutex> lock(mutex);
+                ++consecutiveSendFailures;
+                if (!sendFailed && consecutiveSendFailures >= kFatalSendFailures) {
+                    sendFailed = true;
+                    refusal = SendRefusal::SendFailed;
+                }
             }
             recordName();
             {
@@ -248,6 +339,12 @@ bool SpoutReceiverSender::open(const std::string &name, ID3D11Device *device, in
         d_->hasPending = false;
         d_->published = 0;
         d_->consumedSequence = 0;
+        d_->consecutiveSendFailures = 0;
+        d_->sendFailed = false;
+        d_->registrationChecks = 0;
+        d_->missingChecks = 0;
+        d_->notRegistered = false;
+        d_->reRegisterAttempts = 0;
         d_->clearing = false;
         d_->submitted.store(0);
         d_->rejected.store(0);
@@ -255,6 +352,7 @@ bool SpoutReceiverSender::open(const std::string &name, ID3D11Device *device, in
         d_->running = true;
         d_->thread = std::thread(&Impl::run, d_.get());
     }
+
     return true;
 }
 
@@ -289,6 +387,16 @@ bool SpoutReceiverSender::send(ID3D11Texture2D *texture, int x, int y, int width
     if (d_->mismatch) {
         d_->rejected.fetch_add(1);
         d_->refusal = SendRefusal::NameRejected;
+        return false;
+    }
+    if (d_->sendFailed) {
+        d_->rejected.fetch_add(1);
+        d_->refusal = SendRefusal::SendFailed;
+        return false;
+    }
+    if (d_->notRegistered) {
+        d_->rejected.fetch_add(1);
+        d_->refusal = SendRefusal::NotRegistered;
         return false;
     }
 
@@ -337,12 +445,24 @@ bool SpoutReceiverSender::clear(int width, int height)
             return false;
         }
         // A clear replaces content: nothing that was queued before it may land after it.
+        //
+        // Discarding the pending frame must also release the send() that queued it. send() waits for
+        // consumedSequence == published before it publishes, and only the sender thread advances
+        // consumedSequence - by consuming a frame. A frame dropped here never reaches that thread, so
+        // without this the bookkeeping stays one behind and the next send() waits for a consumption
+        // that cannot happen: the deadlock this guard closes.
+        if (d_->hasPending) {
+            d_->consumedSequence = d_->published;
+            d_->consumed.notify_all();
+        }
         d_->pending = Impl::Frame();
         d_->hasPending = false;
         d_->clearing = true;
         d_->clearingWidth = width;
         d_->clearingHeight = height;
-        d_->clearUntil = std::chrono::steady_clock::now() + std::chrono::milliseconds(kClearHoldMs);
+        const auto now = std::chrono::steady_clock::now();
+        d_->clearUntil = now + std::chrono::milliseconds(kClearHoldMs);
+        d_->nextClearAt = now;
         d_->wake.notify_all();
     }
 
@@ -370,6 +490,7 @@ void SpoutReceiverSender::close()
         }
         d_->stop = true;
         d_->running = false;
+        d_->pending = Impl::Frame();
         d_->hasPending = false;
         d_->clearing = false;
         d_->wake.notify_all();

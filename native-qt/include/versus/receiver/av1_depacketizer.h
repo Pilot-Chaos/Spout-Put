@@ -54,6 +54,8 @@ class Av1Depacketizer {
 
   private:
     // Validates and normalises the accumulated OBU into the pending unit. False means malformed.
+    // True while the packet belongs to a poisoned temporal unit; the caller drops it.
+    [[nodiscard]] bool unitIsPoisoned(const RtpPacket &packet) const;
     bool finalizeObu(Av1AccessUnit &unit);
     void finalizeUnit();
     void rejectPending();
@@ -61,6 +63,13 @@ class Av1Depacketizer {
     std::vector<std::uint8_t> pending_;      // OBU bytes reassembled for the current unit
     std::optional<Av1AccessUnit> pendingUnit_;
     std::vector<Av1AccessUnit> ready_;
+    // The temporal unit a rejected packet belonged to. While it is set, packets for that timestamp are
+    // consumed and dropped (a unit poisoned mid-way must not leak its tail), until the unit ends on its
+    // marker, a new timestamp arrives, or flush()/reset() is called.
+    std::optional<std::uint32_t> poisonedTimestamp_;
+    // The unit currently being accumulated, kept even after pendingUnit_ is cleared so a rejection can
+    // still name the unit it belongs to.
+    std::uint32_t pendingTimestampHint_ = 0;
     bool expectContinuesObu_ = false;        // previous packet's Y bit
     bool obuOpen_ = false;                   // bytes have been accumulated for an OBU
     bool keyframeRequested_ = false;

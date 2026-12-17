@@ -4,6 +4,7 @@
 #include <QAction>
 #include <QApplication>
 #include <QTemporaryDir>
+#include <QAbstractButton>
 #include <QAbstractItemView>
 #include <QPushButton>
 #include <QLabel>
@@ -12,10 +13,17 @@
 #include <QSpinBox>
 #include <QStandardItemModel>
 #include <QCheckBox>
+#include <QMessageBox>
 #include <QToolButton>
 #include <QClipboard>
 #include <QGuiApplication>
 #include <QDir>
+#include <QEventLoop>
+#include <QFile>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QMenu>
+#include <QMenuBar>
 #include <QProgressBar>
 #include <QScrollArea>
 #include <QScrollBar>
@@ -25,15 +33,39 @@
 #include <QSystemTrayIcon>
 
 #include <algorithm>
+#include <memory>
+
+#include <spdlog/sinks/basic_file_sink.h>
+#include <spdlog/spdlog.h>
 
 #include "versus/app/versus_app.h"
+#include "versus/diagnostics/utf8_paths.h"
 #include "versus/ui/collapsible_section.h"
+#include "versus/receiver/receiver_supervisor.h"
 #include "versus/ui/main_window.h"
+#include "versus/ui/receive_card.h"
+#include "versus/ui/receive_tab.h"
 #include "versus/ui/preset_store.h"
 
 namespace presets = versus::ui::presets;
 #include "versus/ui/window_list_widget.h"
 #include "versus/ui/stats_panel.h"
+
+namespace {
+
+// Puts spdlog's default logger back when the slot leaves, including on a failed assertion: the
+// capture installed by MainWindow's diagnostics toggle test must not leak into later slots.
+struct LogCaptureScope {
+    std::shared_ptr<spdlog::logger> previous;
+    ~LogCaptureScope()
+    {
+        if (previous != nullptr) {
+            spdlog::set_default_logger(previous);
+        }
+    }
+};
+
+}  // namespace
 
 namespace versus::ui {
 
@@ -61,6 +93,13 @@ class MainWindowTestAccess {
         window.syncCodecUiState();
     }
 
+    static ReceiveTab *receiveTab(MainWindow &window) { return window.receiveTab_; }
+    static void stopReceiveWorkers(MainWindow &window) { window.stopReceiveWorkers(); }
+    static void saveReceiveSettings(MainWindow &window) { window.saveReceiveSettings(); }
+    static void setMinimizeToTrayOnClose(MainWindow &window, bool enabled)
+    {
+        window.minimizeToTrayOnClose_ = enabled;
+    }
     static bool resetPersistedSettingsToDefaults(MainWindow &window) {
         return window.resetPersistedSettingsToDefaults();
     }
@@ -135,6 +174,42 @@ class MainWindowTestAccess {
         window.applyLiveBitrate(kbps);
     }
 
+    static void resetToDefaults(MainWindow &window) { window.onResetToDefaults(); }
+
+    static void selectOutputProtocol(MainWindow &window, const QString &protocol)
+    {
+        if (window.outputSelect_ == nullptr) {
+            return;
+        }
+        const int index = window.outputSelect_->findData(protocol);
+        if (index >= 0) {
+            window.outputSelect_->setCurrentIndex(index);
+        }
+    }
+
+    static bool resolutionPresetEnabled(const MainWindow &window, const QString &preset)
+    {
+        if (window.resolutionSelect_ == nullptr) {
+            return false;
+        }
+        auto *model = qobject_cast<QStandardItemModel *>(window.resolutionSelect_->model());
+        if (model == nullptr) {
+            return false;
+        }
+        const int index = window.resolutionSelect_->findData(preset);
+        return index >= 0 && model->item(index) != nullptr && model->item(index)->isEnabled();
+    }
+
+    static void applyQualityToUi(MainWindow &window, const presets::QualitySettings &quality) {
+        window.applyQualityToUi(quality);
+    }
+
+    static QString selectedResolutionPreset(const MainWindow &window) {
+        return window.resolutionSelect_ == nullptr
+                   ? QString()
+                   : window.resolutionSelect_->currentData().toString();
+    }
+
     static void applyConnectionPreset(MainWindow &window, int slot) {
         window.applyConnectionPreset(slot);
     }
@@ -145,6 +220,14 @@ class MainWindowTestAccess {
 
     static int activeConnectionSlot(const MainWindow &window) {
         return window.activeConnectionSlot_;
+    }
+
+    static QString activeDiagnosticsJsonPath(const MainWindow &window) {
+        return window.activeDiagnosticsJsonPath_;
+    }
+
+    static bool diagnosticsTimerActive(const MainWindow &window) {
+        return window.diagnosticsTimer_ && window.diagnosticsTimer_->isActive();
     }
 
     static void removeEmptyTrailingSlots(MainWindow &window) {
@@ -327,6 +410,14 @@ private slots:
     void testResolutionGatingClearsForHevcAndUnpacked();
     void testPortraitPresetsStayEnabledUnderH264Packing();
     void testDarkThemeApplied();
+    void testCloseToTrayKeepsReceiveStreamsRunning();
+    void testStopReceiveWorkersTearsStreamsDownThroughTheSupervisor();
+    void testTemporarySettingsIgnorePersistedReceiveCards();
+    void testTemporarySettingsStillGateTheResolutionPresets();
+    void resetRefusedWhileSendLiveKeepsTheReceiveCards();
+    void resetStopsActiveReceiveCardsAndClearsTheStore();
+    void externalOutputForcesH264Gating();
+    void qualityWithAnUnsupportedResolutionFallsBackToTheDefaultPreset();
     void testGoLiveButtonDisabledInitially();
     void testGoLiveButtonEnabledAfterSelection();
     void testResetDefaultsRestoresFreshInstallState();
@@ -352,6 +443,7 @@ private slots:
     void testSavedCodecIsPreserved();
     void testHevcCodecWarnsAboutObs33();
     void testSavedHevcCodecShowsObs33Warning();
+    void testAv1CodecTooltipMentionsAmdVcnFloor();
     void testShareCopyEnabledBeforeLive();
     void testShareCopyWarnsWhenLinkChanges();
     void testInvalidClipboardShowsNotice();
@@ -449,6 +541,8 @@ private slots:
     void testGoingLiveLabelShowsPair();
     void testQualityEncoderFallsBackToAuto();
     void testLiveDisablesQualityChips();
+    void testHelpMenuRecordDiagnosticsJsonWritesToLogFolderSessionOnly();
+    void testStreamIdFieldSanitizesPlainInputAndPreservesUrls();
 
 private:
     QTemporaryDir settingsDir_;
@@ -3870,6 +3964,37 @@ void TestMainWindow::testSavedHevcCodecShowsObs33Warning()
     QVERIFY(note->text().contains(QStringLiteral("OBS 33.0")));
 }
 
+void TestMainWindow::testAv1CodecTooltipMentionsAmdVcnFloor()
+{
+    auto *codec = window_->findChild<QComboBox *>(QStringLiteral("codecSelect"));
+    auto *encoder = window_->findChild<QComboBox *>(QStringLiteral("encoderSelect"));
+    auto *ffmpegStatus = window_->findChild<QLabel *>(QStringLiteral("ffmpegStatusLabel"));
+    QVERIFY(codec != nullptr);
+    QVERIFY(encoder != nullptr);
+    QVERIFY(ffmpegStatus != nullptr);
+
+    const int av1Index = codec->findData(QStringLiteral("av1"));
+    QVERIFY(av1Index >= 0);
+    codec->setCurrentIndex(av1Index);
+    QCoreApplication::processEvents();
+    const QString tooltip = codec->toolTip();
+    QVERIFY2(tooltip.contains(QStringLiteral("VCN 4.0")), qPrintable(tooltip));
+    QVERIFY2(tooltip.contains(QStringLiteral("RX 7000")), qPrintable(tooltip));
+    QVERIFY2(tooltip.contains(QStringLiteral("RX 6000")), qPrintable(tooltip));
+
+    // Explicit AMD H.264 uses the native AMD MFT path and does not require FFmpeg upfront.
+    const int h264Index = codec->findData(QStringLiteral("h264"));
+    const int amfIndex = encoder->findData(QStringLiteral("amf"));
+    QVERIFY(h264Index >= 0);
+    QVERIFY(amfIndex >= 0);
+    codec->setCurrentIndex(h264Index);
+    encoder->setCurrentIndex(amfIndex);
+    QCoreApplication::processEvents();
+    const QString statusText = ffmpegStatus->text();
+    QVERIFY2(statusText.contains(QStringLiteral("Needed for")), qPrintable(statusText));
+    QVERIFY2(!statusText.contains(QStringLiteral("Checking")), qPrintable(statusText));
+}
+
 void TestMainWindow::testShareCopyEnabledBeforeLive()
 {
     auto *stream = window_->findChild<QLineEdit *>(QStringLiteral("streamIdInput"));
@@ -4131,6 +4256,464 @@ void TestMainWindow::testMuteButtonsAreLiveOnly() {
 
     versus::ui::MainWindowTestAccess::setLive(*window_, false);
     QVERIFY(primary->isHidden());
+}
+
+namespace {
+
+QString fakeReceiverWorkerPath()
+{
+    return QDir(QCoreApplication::applicationDirPath())
+        .filePath(QStringLiteral("fake_receiver_worker.exe"));
+}
+
+
+}  // namespace
+
+void TestMainWindow::testCloseToTrayKeepsReceiveStreamsRunning()
+{
+    // Review 04#6: a close that only hides the window must not kill the receive streams. The tray is
+    // unavailable in a test session, which exercises the branch that keeps the window visible.
+    versus::ui::MainWindow window(nullptr);
+    window.show();
+    versus::ui::MainWindowTestAccess::setMinimizeToTrayOnClose(window, true);
+
+    versus::receiver::ReceiverSupervisor supervisor(fakeReceiverWorkerPath(),
+                                                    {QStringLiteral("--mode=live")});
+    auto *tab = versus::ui::MainWindowTestAccess::receiveTab(window);
+    QVERIFY(tab != nullptr);
+    tab->setSupervisorForTesting(&supervisor);
+
+    versus::receiver::ReceiveCardSettings settings;
+    settings.streamId = "https://vdo.ninja/?view=probe123";
+    tab->card(0)->applySettings(settings);
+    QVERIFY(tab->activateCard(0));
+    QTRY_COMPARE_WITH_TIMEOUT(supervisor.state(0), versus::receiver::ReceiveCardState::Live, 8000);
+
+    QCloseEvent event;
+    QApplication::sendEvent(&window, &event);
+    // The window was not destroyed and the worker is still publishing: a hide is not a stop.
+    QVERIFY(window.isVisible());
+    QVERIFY2(supervisor.workerRunning(0),
+             "a close that only hides the window must not stop the receive worker");
+    QCOMPARE(supervisor.state(0), versus::receiver::ReceiveCardState::Live);
+
+    // The explicit teardown does stop it, through the supervisor.
+    versus::ui::MainWindowTestAccess::stopReceiveWorkers(window);
+    QTRY_COMPARE_WITH_TIMEOUT(supervisor.state(0), versus::receiver::ReceiveCardState::Stopped, 15000);
+    QTRY_VERIFY_WITH_TIMEOUT(!supervisor.workerRunning(0), 15000);
+}
+
+void TestMainWindow::testStopReceiveWorkersTearsStreamsDownThroughTheSupervisor()
+{
+    // requestQuit never reaches closeEvent; it calls stopReceiveWorkers() directly, so that helper is
+    // the seam this slot pins.
+    versus::ui::MainWindow window(nullptr);
+    versus::receiver::ReceiverSupervisor supervisor(fakeReceiverWorkerPath(),
+                                                    {QStringLiteral("--mode=live")});
+    auto *tab = versus::ui::MainWindowTestAccess::receiveTab(window);
+    QVERIFY(tab != nullptr);
+    tab->setSupervisorForTesting(&supervisor);
+    tab->setCardCount(1);
+    versus::receiver::ReceiveCardSettings settings;
+    settings.streamId = "https://vdo.ninja/?view=probe123";
+    tab->card(0)->applySettings(settings);
+    QVERIFY(tab->activateCard(0));
+    QTRY_COMPARE_WITH_TIMEOUT(supervisor.state(0), versus::receiver::ReceiveCardState::Live, 8000);
+
+    versus::ui::MainWindowTestAccess::stopReceiveWorkers(window);
+    QTRY_COMPARE_WITH_TIMEOUT(supervisor.state(0), versus::receiver::ReceiveCardState::Stopped, 15000);
+    // The state can arrive a tick before the process handle closes; wait for the exit itself.
+    QTRY_VERIFY_WITH_TIMEOUT(!supervisor.workerRunning(0), 15000);
+}
+
+void TestMainWindow::testTemporarySettingsIgnorePersistedReceiveCards()
+{
+    // Review 04#7: --temporary-settings must not read, start or overwrite the saved receive cards.
+    QSettings settings(QSettings::IniFormat, QSettings::UserScope, "Spout Put", "Spout Put");
+    const QByteArray originalCardCount = settings.value("receive/cardCount").toByteArray();
+    const QByteArray originalCard0 = settings.value("receive/card/0").toByteArray();
+    settings.setValue("receive/cardCount", 1);
+    settings.setValue("receive/card/0", QByteArray("seeded-blob"));
+    settings.sync();
+
+    {
+        versus::ui::MainWindow::RuntimeOptions options;
+        options.persistedSettingsEnabled = false;
+        options.systemIntegrationsEnabled = false;
+        versus::ui::MainWindow window(nullptr, options);
+        auto *tab = versus::ui::MainWindowTestAccess::receiveTab(window);
+        QVERIFY(tab != nullptr);
+        // The seeded card is not loaded: no link, and nothing auto-started.
+        QCOMPARE(tab->card(0)->link(), QString());
+        QVERIFY(!tab->card(0)->isAutoStartEnabled());
+
+        // An edit and an explicit save must leave the stored values untouched.
+        auto *url = tab->card(0)->findChild<QLineEdit *>(QStringLiteral("receiveCard0Url"));
+        QVERIFY(url != nullptr);
+        url->setText(QStringLiteral("https://vdo.ninja/?view=edited"));
+        versus::ui::MainWindowTestAccess::saveReceiveSettings(window);
+        QCOMPARE(settings.value("receive/card/0").toByteArray(), QByteArray("seeded-blob"));
+        QCOMPARE(settings.value("receive/cardCount").toInt(), 1);
+    }
+
+    // Restore whatever the profile had.
+    if (originalCardCount.isNull()) {
+        settings.remove("receive/cardCount");
+    } else {
+        settings.setValue("receive/cardCount", originalCardCount);
+    }
+    if (originalCard0.isNull()) {
+        settings.remove("receive/card/0");
+    } else {
+        settings.setValue("receive/card/0", originalCard0);
+    }
+    settings.sync();
+}
+
+void TestMainWindow::testTemporarySettingsStillGateTheResolutionPresets()
+{
+    // Review 04#7b: the gate used to be wired only inside connectPersistedSettingSignals, so with
+    // persistence off H.264 + SBS never greyed 1440p/4K.
+    versus::ui::MainWindow::RuntimeOptions options;
+    options.persistedSettingsEnabled = false;
+    options.systemIntegrationsEnabled = false;
+    versus::ui::MainWindow window(nullptr, options);
+
+    auto *codec = window.findChild<QComboBox *>(QStringLiteral("codecSelect"));
+    auto *packing = window.findChild<QComboBox *>(QStringLiteral("alphaPackingSelect"));
+    auto *resolution = window.findChild<QComboBox *>(QStringLiteral("resolutionSelect"));
+    auto *label = window.findChild<QLabel *>(QStringLiteral("resolutionGatingLabel"));
+    QVERIFY(codec && packing && resolution && label);
+
+    codec->setCurrentIndex(codec->findData(QStringLiteral("h264")));
+    packing->setCurrentIndex(packing->findData(QStringLiteral("side-by-side-horizontal")));
+    QCoreApplication::processEvents();
+
+    auto *model = qobject_cast<QStandardItemModel *>(resolution->model());
+    QVERIFY(model != nullptr);
+    const int index = resolution->findData(QStringLiteral("2560x1440"));
+    QVERIFY(index >= 0);
+    QVERIFY2(!model->item(index)->isEnabled(),
+             "H.264 + SBS must still grey out 1440p when persistence is off");
+    QVERIFY2(!label->isHidden(), "the warning label must show with persistence off");
+}
+namespace {
+
+
+QString cardLink(const versus::ui::MainWindow &window, int index)
+{
+    if (auto *tab = versus::ui::MainWindowTestAccess::receiveTab(
+            const_cast<versus::ui::MainWindow &>(window))) {
+        if (auto *card = tab->card(index)) {
+            return card->link();
+        }
+    }
+    return {};
+}
+
+}  // namespace
+
+void TestMainWindow::resetRefusedWhileSendLiveKeepsTheReceiveCards()
+{
+    // Review 04#15. The wipe used to live in onResetToDefaults(), before the guard, so a Reset refused
+    // while Send was live still cleared the cards on screen. onResetToDefaults() now delegates every
+    // state change to resetPersistedSettingsToDefaults(), and this drives that function directly: the
+    // dialog it hangs off is Qt's, not the contract's.
+    versus::receiver::ReceiveSettings seeded;
+    versus::receiver::ReceiveCardSettings card;
+    card.streamId = "https://vdo.ninja/?view=keepme";
+    seeded.setCard(0, card);
+    seeded.setCardCount(1);
+    seeded.setGlobalBufferMs(88);
+
+    versus::ui::MainWindow window(nullptr);
+    QCOMPARE(cardLink(window, 0), QStringLiteral("https://vdo.ninja/?view=keepme"));
+
+    versus::ui::MainWindowTestAccess::setLive(window, true);
+    QVERIFY2(!versus::ui::MainWindowTestAccess::resetPersistedSettingsToDefaults(window),
+             "a reset while Send is live must be refused");
+
+    QCOMPARE(cardLink(window, 0), QStringLiteral("https://vdo.ninja/?view=keepme"));
+    QCOMPARE(versus::receiver::ReceiveSettings().card(0).streamId,
+             std::string("https://vdo.ninja/?view=keepme"));
+    QCOMPARE(versus::receiver::ReceiveSettings().globalBufferMs(), 88);
+}
+
+void TestMainWindow::resetStopsActiveReceiveCardsAndClearsTheStore()
+{
+    // The other half of 04#15, and the mutation-red one: a reset that does happen must stop the receive
+    // workers and clear the store. Before this change the function touched neither.
+    versus::ui::MainWindow window(nullptr);
+    versus::receiver::ReceiverSupervisor supervisor(
+        QDir(QCoreApplication::applicationDirPath())
+            .filePath(QStringLiteral("fake_receiver_worker.exe")),
+        {QStringLiteral("--mode=live")});
+    auto *tab = versus::ui::MainWindowTestAccess::receiveTab(window);
+    QVERIFY(tab != nullptr);
+    tab->setSupervisorForTesting(&supervisor);
+    tab->setCardCount(1);
+    versus::receiver::ReceiveCardSettings settings;
+    settings.streamId = "https://vdo.ninja/?view=resetme";
+    tab->card(0)->applySettings(settings);
+    QVERIFY(tab->activateCard(0));
+    QTRY_VERIFY_WITH_TIMEOUT(supervisor.workerRunning(0), 15000);
+
+    versus::receiver::ReceiveSettings seeded;
+    seeded.setCard(0, settings);
+    seeded.setGlobalBufferMs(88);
+
+    QVERIFY2(versus::ui::MainWindowTestAccess::resetPersistedSettingsToDefaults(window),
+             "a reset with Send idle must succeed");
+
+    QTRY_VERIFY_WITH_TIMEOUT(!supervisor.workerRunning(0), 15000);
+    QCOMPARE(supervisor.state(0), versus::receiver::ReceiveCardState::Stopped);
+    QVERIFY2(versus::receiver::ReceiveSettings().card(0).streamId.empty(),
+             "the reset must clear the saved receive cards");
+    QCOMPARE(versus::receiver::ReceiveSettings().globalBufferMs(),
+             versus::receiver::ReceiveSettings::kDefaultGlobalBufferMs);
+}
+
+void TestMainWindow::externalOutputForcesH264Gating()
+{
+    // Review 04#16: the gate read codecSelect_ directly, so HEVC + SBS kept 2560x1440 (packed 5120)
+    // selectable while an SRT output was encoding H.264, whose limit is 4096.
+    versus::ui::MainWindow window(nullptr);
+    auto *packing = versus::ui::MainWindowTestAccess::alphaPackingSelect(window);
+    auto *codec = window.findChild<QComboBox *>(QStringLiteral("codecSelect"));
+    auto *resolution = window.findChild<QComboBox *>(QStringLiteral("resolutionSelect"));
+    QVERIFY(packing && codec && resolution);
+
+    codec->setCurrentIndex(codec->findData(QStringLiteral("h265")));
+    packing->setCurrentIndex(packing->findData(QStringLiteral("side-by-side-horizontal")));
+    resolution->setCurrentIndex(resolution->findData(QStringLiteral("2560x1440")));
+    QCoreApplication::processEvents();
+    QVERIFY2(versus::ui::MainWindowTestAccess::resolutionPresetEnabled(window, QStringLiteral("2560x1440")),
+             "HEVC allows a 5120-wide packed frame, so 1440p must be selectable");
+
+    versus::ui::MainWindowTestAccess::selectOutputProtocol(window, QStringLiteral("srt"));
+    QCoreApplication::processEvents();
+    QVERIFY2(!versus::ui::MainWindowTestAccess::resolutionPresetEnabled(window, QStringLiteral("2560x1440")),
+             "SRT forces H.264, whose 4096 limit cannot take a 5120-wide packed frame");
+    QVERIFY2(resolution->currentData().toString() != QStringLiteral("2560x1440"),
+             "the now-impossible preset must not stay selected");
+
+    // Back to VDO.Ninja: the HEVC limit applies again and the preset returns.
+    versus::ui::MainWindowTestAccess::selectOutputProtocol(window, QStringLiteral("vdo"));
+    QCoreApplication::processEvents();
+    QVERIFY(versus::ui::MainWindowTestAccess::resolutionPresetEnabled(window, QStringLiteral("2560x1440")));
+}
+
+void TestMainWindow::testHelpMenuRecordDiagnosticsJsonWritesToLogFolderSessionOnly() {
+    QTemporaryDir logDir;
+    QVERIFY(logDir.isValid());
+
+    // Capture the app's log lines for this slot: a closing snapshot that fails is only visible as the
+    // spdlog warning "[Diagnostics] Failed to record diagnostics JSON", and that failure is what this
+    // slot exists to catch. The capture is installed before the core exists, so no live thread can see
+    // the default logger being swapped.
+    QTemporaryDir captureDir;
+    QVERIFY(captureDir.isValid());
+    const QString capturePath = captureDir.filePath(QStringLiteral("diagnostics-toggle.log"));
+    LogCaptureScope restoreDefaultLogger{spdlog::default_logger()};
+    auto captureSink = std::make_shared<spdlog::sinks::basic_file_sink_mt>(
+        versus::diagnostics::spdlogFilename(capturePath.toStdString()), /*truncate=*/false);
+    auto capture = std::make_shared<spdlog::logger>("main-window-diagnostics-capture", captureSink);
+    spdlog::set_default_logger(capture);
+
+    versus::app::VersusApp core;
+    versus::ui::MainWindow::RuntimeOptions opts;
+    opts.persistedSettingsEnabled = true;
+    opts.systemIntegrationsEnabled = false;
+    opts.diagnosticsLogFolderOverride = logDir.path();
+
+    auto listJsonFiles = [&]() {
+        return QDir(logDir.path())
+            .entryList(QStringList{QStringLiteral("spout-put-diagnostics-*.json")},
+                       QDir::Files, QDir::Name);
+    };
+    // Each read opens and closes its own handle. The toggle's closing snapshot replaces this file in
+    // place, and an open QFile here is what made Windows reject that replacement.
+    auto readSnapshot = [](const QString &path) {
+        QFile file(path);
+        if (!file.open(QIODevice::ReadOnly)) {
+            return QJsonObject{};
+        }
+        return QJsonDocument::fromJson(file.readAll()).object();
+    };
+
+    {
+        versus::ui::MainWindow win(&core, opts);
+        auto *action = win.findChild<QAction *>(QStringLiteral("recordDiagnosticsJsonAction"));
+        QVERIFY(action != nullptr);
+        QVERIFY(action->isCheckable());
+        QVERIFY2(!action->isChecked(), "recording is off until the operator asks for it");
+        QCOMPARE(listJsonFiles().size(), 0);
+
+        // Reachability: the toggle belongs to the Help menu, not to some other menu or a dead parent.
+        QMenu *helpMenu = nullptr;
+        for (QAction *menuAction : win.menuBar()->actions()) {
+            if (menuAction->menu() != nullptr &&
+                menuAction->text() == QStringLiteral("&Help")) {
+                helpMenu = menuAction->menu();
+            }
+        }
+        QVERIFY(helpMenu != nullptr);
+        QVERIFY2(helpMenu->actions().contains(action), "the toggle must live in the Help menu");
+
+        // Toggling ON writes an initial diagnostics JSON into the log folder.
+        action->setChecked(true);
+        QCoreApplication::processEvents();
+
+        const QStringList afterEnable = listJsonFiles();
+        QCOMPARE(afterEnable.size(), 1);
+        const QString firstPath = QDir(logDir.path()).filePath(afterEnable.first());
+        QCOMPARE(versus::ui::MainWindowTestAccess::activeDiagnosticsJsonPath(win), firstPath);
+
+        const QJsonObject enableSnapshot = readSnapshot(firstPath);
+        QVERIFY2(!enableSnapshot.isEmpty(), "the menu-enabled snapshot must be readable JSON");
+        QCOMPARE(enableSnapshot.value(QStringLiteral("schema")).toString(),
+                 QStringLiteral("spout-put-diagnostics-v1"));
+        const qint64 enableSteadyMs =
+            static_cast<qint64>(enableSnapshot.value(QStringLiteral("generated_steady_ms")).toDouble());
+
+        // Session-only: toggling it on must not write the flag into the settings store.
+        {
+            QSettings settings = presets::uiSettings();
+            settings.sync();
+            QVERIFY2(!settings.contains(QStringLiteral("diagnostics/recordJsonToLogFolder")),
+                     "the toggle is session-only and must never be persisted");
+        }
+
+        // While live + checked, toggling OFF stops the timer, writes the closing snapshot into the
+        // same file and clears the active path. That snapshot is the assertion the earlier version
+        // silently skipped: its file handle was still open, so the write failed and nothing noticed.
+        versus::ui::MainWindowTestAccess::setLive(win, true);
+        // generated_steady_ms is millisecond granularity, so the enable and closing snapshots must not
+        // be allowed to land in the same millisecond: a strict > on equal values is a false fail.
+        QTest::qWait(2);
+        action->setChecked(false);
+        QCoreApplication::processEvents();
+        QVERIFY(!versus::ui::MainWindowTestAccess::diagnosticsTimerActive(win));
+        QVERIFY(versus::ui::MainWindowTestAccess::activeDiagnosticsJsonPath(win).isEmpty());
+
+        QVERIFY2(QFileInfo::exists(firstPath), qPrintable(firstPath));
+        QCOMPARE(listJsonFiles().size(), 1);
+        const QJsonObject closingSnapshot = readSnapshot(firstPath);
+        QVERIFY2(!closingSnapshot.isEmpty(),
+                 "the menu-disabled closing snapshot must be readable JSON");
+        QCOMPARE(closingSnapshot.value(QStringLiteral("schema")).toString(),
+                 QStringLiteral("spout-put-diagnostics-v1"));
+        const qint64 closingSteadyMs =
+            static_cast<qint64>(closingSnapshot.value(QStringLiteral("generated_steady_ms")).toDouble());
+        QVERIFY2(closingSteadyMs > enableSteadyMs,
+                 "the closing snapshot must have rewritten the file, not left the enable snapshot in place");
+
+        // Toggling ON again starts a new file and the timer; the two files are distinct snapshots.
+        QTest::qWait(5);
+        action->setChecked(true);
+        QCoreApplication::processEvents();
+        QVERIFY(versus::ui::MainWindowTestAccess::diagnosticsTimerActive(win));
+        const QStringList afterReenable = listJsonFiles();
+        QCOMPARE(afterReenable.size(), 2);
+        QVERIFY(afterReenable.at(0) != afterReenable.at(1));
+        for (const QString &name : afterReenable) {
+            const QJsonObject snapshot = readSnapshot(QDir(logDir.path()).filePath(name));
+            QVERIFY2(!snapshot.isEmpty(), qPrintable(name));
+            QCOMPARE(snapshot.value(QStringLiteral("schema")).toString(),
+                     QStringLiteral("spout-put-diagnostics-v1"));
+        }
+        versus::ui::MainWindowTestAccess::setLive(win, false);
+    }
+
+    // The closing snapshot succeeded: the app logged it, and no write refused the open-handle path.
+    capture->flush();
+    QFile capturedFile(capturePath);
+    QVERIFY(capturedFile.open(QIODevice::ReadOnly));
+    const QString capturedLog = QString::fromUtf8(capturedFile.readAll());
+    QVERIFY2(capturedLog.contains(QStringLiteral("reason=menu-disabled")),
+             qPrintable(capturedLog));
+    QVERIFY2(!capturedLog.contains(QStringLiteral("Failed to record diagnostics JSON")),
+             qPrintable(capturedLog));
+
+    // A flag a 0.2.x build may have left in the store is ignored: a fresh window starts OFF and writes
+    // nothing, and the stale value is not consumed.
+    {
+        QSettings settings = presets::uiSettings();
+        settings.setValue("diagnostics/recordJsonToLogFolder", true);
+        settings.sync();
+    }
+    const int filesBeforeRestart = listJsonFiles().size();
+    {
+        versus::ui::MainWindow win(&core, opts);
+        auto *action = win.findChild<QAction *>(QStringLiteral("recordDiagnosticsJsonAction"));
+        QVERIFY(action != nullptr);
+        QVERIFY2(!action->isChecked(), "recording is per session: the toggle must come up off");
+        QCOMPARE(listJsonFiles().size(), filesBeforeRestart);
+        QVERIFY(versus::ui::MainWindowTestAccess::resetPersistedSettingsToDefaults(win));
+        QVERIFY(!action->isChecked());
+    }
+}
+
+void TestMainWindow::qualityWithAnUnsupportedResolutionFallsBackToTheDefaultPreset()
+{
+    // Review 04#21: a saved quality can name a size the preset combo cannot represent. Applying it
+    // used to leave whatever the combo already showed, so the UI disagreed with the applied quality;
+    // it now falls back to 1920x1080, the same fallback the load path persists.
+    presets::QualitySettings quality;
+    // Start somewhere only the fallback can leave: the previous value must not survive.
+    quality.resolution = QStringLiteral("1280x720");
+    versus::ui::MainWindowTestAccess::applyQualityToUi(*window_, quality);
+    QCOMPARE(versus::ui::MainWindowTestAccess::selectedResolutionPreset(*window_),
+             QStringLiteral("1280x720"));
+
+    quality.resolution = QStringLiteral("3440x1440");
+    versus::ui::MainWindowTestAccess::applyQualityToUi(*window_, quality);
+    QCOMPARE(versus::ui::MainWindowTestAccess::selectedResolutionPreset(*window_),
+             QStringLiteral("1920x1080"));
+}
+void TestMainWindow::testStreamIdFieldSanitizesPlainInputAndPreservesUrls() {
+    auto *stream = window_->findChild<QLineEdit *>(QStringLiteral("streamIdInput"));
+    auto *copy = window_->findChild<QPushButton *>(QStringLiteral("shareCopyButton"));
+    QVERIFY(stream && copy);
+
+    // Pre-live viewer URL sanitizes plain input immediately as the user types.
+    stream->setText(QStringLiteral("cam.test"));
+    QCoreApplication::processEvents();
+    copy->click();
+    QVERIFY2(QGuiApplication::clipboard()->text().startsWith(
+                 QStringLiteral("https://vdo.ninja/?view=cam_test&")),
+             qPrintable(QGuiApplication::clipboard()->text()));
+
+    // Finishing edits normalizes the text field itself and persists the sanitized ID.
+    emit stream->editingFinished();
+    QCoreApplication::processEvents();
+    QCOMPARE(stream->text(), QStringLiteral("cam_test"));
+    {
+        QSettings settings(QSettings::IniFormat, QSettings::UserScope, "Spout Put", "Spout Put");
+        QCOMPARE(settings.value("stream/target").toString(), QStringLiteral("cam_test"));
+    }
+
+    // Full VDO.Ninja URLs stay intact in the field while the viewer URL sanitizes streamID.
+    const QString vdoUrl = QStringLiteral("https://vdo.ninja/?push=rasta.face&room=r1");
+    stream->setText(vdoUrl);
+    emit stream->editingFinished();
+    QCoreApplication::processEvents();
+    QCOMPARE(stream->text(), vdoUrl);
+    copy->click();
+    QVERIFY2(QGuiApplication::clipboard()->text().startsWith(
+                 QStringLiteral("https://vdo.ninja/?view=rasta_face&room=r1&solo")),
+             qPrintable(QGuiApplication::clipboard()->text()));
+
+    // Legacy persisted values with punctuation sanitize when MainWindow loads settings.
+    {
+        QSettings settings(QSettings::IniFormat, QSettings::UserScope, "Spout Put", "Spout Put");
+        settings.setValue("stream/target", QStringLiteral("rasta.face"));
+        settings.sync();
+    }
+    versus::ui::MainWindow reloaded(nullptr);
+    auto *reloadedStream = reloaded.findChild<QLineEdit *>(QStringLiteral("streamIdInput"));
+    QVERIFY(reloadedStream != nullptr);
+    QCOMPARE(reloadedStream->text(), QStringLiteral("rasta_face"));
 }
 
 QTEST_MAIN(TestMainWindow)

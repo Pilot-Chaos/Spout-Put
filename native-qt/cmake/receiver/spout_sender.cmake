@@ -42,6 +42,6 @@ if(VERSUS_BUILD_TESTS)
     endif()
     add_test(NAME SpoutReceiverSenderTest COMMAND test_spout_receiver_sender)
     # The test publishes real Spout senders, so it must not run from a tree that blocks the sender
-    # registry; the build directory lives outside D:\Projects and the test names its own senders.
+    # registry; the build directory lives outside <outside-restricted-tree> and the test names its own senders.
     versus_set_qt_test_environment(SpoutReceiverSenderTest)
 endif()

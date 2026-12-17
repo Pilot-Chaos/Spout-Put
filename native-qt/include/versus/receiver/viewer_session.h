@@ -2,8 +2,10 @@
 
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
+#include <vector>
 #include <string_view>
 
 #include "versus/receiver/packed_alpha_protocol.h"
@@ -30,6 +32,10 @@ class Track;
 class DataChannel;
 class PeerConnection;
 }  // namespace rtc
+
+namespace versus::signaling {
+class VdoSignaling;
+}  // namespace versus::signaling
 
 namespace versus::receiver {
 
@@ -84,6 +90,9 @@ struct ViewerConfig {
     std::string wss = "wss://wss.vdo.ninja";
     // A link can disable the password; the salted ids must then be derived without hashing.
     bool passwordDisabled = false;
+    // ICE servers for the answer's gathering, exactly as the link's query parameters named them
+    // (`stun:` / `turn:` URIs). Empty means the app default: one public STUN server.
+    std::vector<std::string> iceServers;
 };
 
 // The signalling the session needs, and nothing more. Callbacks arrive on the signalling thread, so
@@ -105,6 +114,9 @@ class ViewerSignalingPort {
     virtual void setCallbacks(Callbacks callbacks) = 0;
     virtual bool connect(const std::string &server) = 0;
     virtual void disconnect() = 0;
+    // Salt, password and password-disabled state, applied before any id is derived. Separate from
+    // joinRoom() because a solo stream link has no room to join but still needs the salted play id.
+    virtual void configureCredentials(const ViewerConfig &config) = 0;
     virtual bool joinRoom(const ViewerConfig &config) = 0;
     virtual bool requestStream(const std::string &streamId) = 0;
     virtual bool sendAnswer(const std::string &uuid, const std::string &session,
@@ -117,6 +129,58 @@ class ViewerSignalingPort {
 
 // The production port: wraps versus::signaling::VdoSignaling, the app's only websocket client.
 [[nodiscard]] std::unique_ptr<ViewerSignalingPort> makeVdoSignalingPort();
+
+// That same port, named. Its declaration lives here because no socket can be injected into this
+// library: a test can only reach the translation below by building the port the worker builds. The
+// two properties that make it safe are part of this declaration, not of its .cpp:
+//
+//  - the callback table is written by the session thread and read by the WebSocket thread, so every
+//    event copies its callback under callbacksMutex_ and invokes the copy unlocked;
+//  - callbacksMutex_ and callbacks_ are declared BEFORE signaling_, so ~VdoSignalingPort() tears the
+//    client down (and waits for the callbacks it may still be delivering) while the table it copies
+//    from is still alive. Members are destroyed in reverse declaration order.
+class VdoSignalingPort final : public ViewerSignalingPort {
+  public:
+    VdoSignalingPort();
+    ~VdoSignalingPort() override;
+
+    void setCallbacks(Callbacks callbacks) override;
+    bool connect(const std::string &server) override;
+    void disconnect() override;
+    void configureCredentials(const ViewerConfig &config) override;
+    bool joinRoom(const ViewerConfig &config) override;
+    bool requestStream(const std::string &streamId) override;
+    bool sendAnswer(const std::string &uuid, const std::string &session,
+                    const std::string &sdp) override;
+    bool sendCandidate(const std::string &uuid, const std::string &session,
+                       const std::string &candidate, const std::string &mid, int mline) override;
+    [[nodiscard]] std::string plannedPlayId(const std::string &streamId) const override;
+
+    // Test seams. Each one delivers an event exactly as the WebSocket thread would, through the same
+    // copy-then-invoke translation the constructor registered on the client, without a transport.
+    void deliverConnectedForTesting();
+    void deliverErrorForTesting(const std::string &reason);
+    void deliverOfferForTesting(const std::string &uuid, const std::string &session,
+                                const std::string &sdp);
+    void deliverCandidateForTesting(const std::string &uuid, const std::string &session,
+                                    const std::string &candidate, const std::string &mid, int mline);
+    // True when the callback table is laid out before the signalling client. That layout IS the
+    // destruction order, which is the only thing that keeps a callback admitted on the WebSocket
+    // thread from running against a destroyed table.
+    [[nodiscard]] bool callbacksOutliveClientForTesting() const;
+
+  private:
+    void dispatchConnected();
+    void dispatchError(const std::string &reason);
+    void dispatchOffer(const std::string &uuid, const std::string &session, const std::string &sdp);
+    void dispatchCandidate(const std::string &uuid, const std::string &session,
+                           const std::string &candidate, const std::string &mid, int mline);
+
+    mutable std::mutex callbacksMutex_;
+    Callbacks callbacks_;
+    // Declared last on purpose: it is destroyed first, so its teardown completes before the table dies.
+    std::unique_ptr<signaling::VdoSignaling> signaling_;
+};
 
 class ViewerSession {
   public:
@@ -149,7 +213,9 @@ class ViewerSession {
     [[nodiscard]] std::string videoMid() const;
     // True once the publisher's announcement was acknowledged; false when it never came.
     [[nodiscard]] bool alphaAcknowledged() const;
-    [[nodiscard]] const PackedAlphaMeta &alphaMeta() const;
+    // The metadata the publisher announced, as a copy: the announcement arrives on the data-channel
+    // thread and this is read from the worker's, so handing out a reference would race.
+    [[nodiscard]] PackedAlphaMeta alphaMeta() const;
     // The decode size the publisher announced, or 0 when it announced none.
     [[nodiscard]] int announcedDisplayWidth() const;
     [[nodiscard]] int announcedDisplayHeight() const;
@@ -160,18 +226,37 @@ class ViewerSession {
     // so an audio-first track is expected and must not be taken for the video track.
     void setOnAudioTrack(std::function<void()> callback);
 
-    // Called when the data channel opens: sends the packed-alpha announcement for videoMid().
-    // Returns the message it sent, empty when there is nothing to announce yet.
-    std::string onDataChannelOpen();
+    // Called when the data channel opens: sends the one capability hello of this connection and
+    // nothing else. The publisher announces packed-sbs only to a peer that asked for it, so a VDO.Ninja
+    // browser peer is never told to prepare its alpha renderer for our stream (t29/t30). The unpack
+    // side is unchanged: an announcement that arrives is still stored and acknowledged.
+    void onDataChannelOpen();
     // Handles one data-channel message; returns an acknowledgement to send, or empty.
     std::string handleDataChannelMessage(std::string_view text);
 
     // Test seam in place of a live data channel: returns false when the send failed.
     void setDataChannelSenderForTesting(std::function<bool(std::string_view)> sender);
 
+    // Test seam over the local-candidate path: sends candidateText for mid exactly as the gather
+    // callback does, so the m-line index is pinned without depending on which m-lines this host
+    // happens to gather.
+    void sendLocalCandidateForTesting(const std::string &mid, const std::string &candidateText);
+
+    // How many times an async callback has entered the session's state machinery. A callback that runs
+    // after the session is destroyed must not move this: the weak_ptr check happens first. Recorded
+    // before destruction and compared after it, this is a no-UB way to prove the guard.
+    [[nodiscard]] static int callbackEntryCountForTesting() noexcept;
+
+    // How many libdatachannel peer connections the session has created and not yet closed. A peer that
+    // stop() raced must be closed by the offer's own path, so a stopped session leaves this at the
+    // value it started from; a zombie peer is exactly one that never comes back down.
+    [[nodiscard]] static int livePeerCountForTesting() noexcept;
+
   private:
     struct Impl;
-    std::unique_ptr<Impl> d_;
+    // Shared, because every libdatachannel and signalling callback holds a weak_ptr to it: a callback
+    // that outlives the session must find an expired owner and do nothing, never touch freed memory.
+    std::shared_ptr<Impl> d_;
 };
 
 // Installs rtc::RtcpReceivingSession on the track, then runs `installMediaHandler`. That order is

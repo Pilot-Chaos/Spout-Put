@@ -43,6 +43,8 @@ class TestReceiveUrl : public QObject {
     void fragmentViewIsTheViewAlias();
     void rejectsUnsupportedHandshakeSchemes_data();
     void rejectsUnsupportedHandshakeSchemes();
+    void bareHandshakeHostIsValidated_data();
+    void bareHandshakeHostIsValidated();
     void rejectsEmptyHostHandshakeUrl();
     void fragmentAliasBeatsQueryAlias();
     void parsedFragmentWithQueryMarkStaysIntact();
@@ -362,6 +364,61 @@ void TestReceiveUrl::parsedFragmentWithQueryMarkStaysIntact()
     QVERIFY(withRoom.has_value());
     QCOMPARE(QString::fromStdString(withRoom->streamId), QStringLiteral("demo"));
     QCOMPARE(QString::fromStdString(withRoom->room), QStringLiteral("myroom"));
+}
+void TestReceiveUrl::bareHandshakeHostIsValidated_data()
+{
+    QTest::addColumn<QString>("wss");
+    QTest::addColumn<bool>("accepted");
+    QTest::addColumn<QString>("expectedWss");
+
+    // Accepted: a hostname, a hostname with a port, an IPv4 literal, a bracketed IPv6 literal.
+    QTest::newRow("host") << QStringLiteral("wss.example.org") << true
+                         << QStringLiteral("wss://wss.example.org");
+    QTest::newRow("host-port") << QStringLiteral("wss.example.org:8443") << true
+                              << QStringLiteral("wss://wss.example.org:8443");
+    QTest::newRow("ipv4-port") << QStringLiteral("127.0.0.1:9000") << true
+                              << QStringLiteral("wss://127.0.0.1:9000");
+    QTest::newRow("ipv6-bracket") << QStringLiteral("[::1]:8443") << true
+                                 << QStringLiteral("wss://[::1]:8443");
+    QTest::newRow("single-label") << QStringLiteral("localhost") << true
+                                 << QStringLiteral("wss://localhost");
+
+    // Refused: everything that is not a bare host:port. Before this check wsUrlHost() stripped the
+    // path or the userinfo and returned a plausible host, so the link parsed and only failed at connect.
+    // Three values never reach the validator, because the URL itself splits them first. Pinning the real
+    // behaviour beats asserting a refusal that the parser's structure makes unreachable.
+    QTest::newRow("empty") << QStringLiteral("") << true << QStringLiteral("");
+    QTest::newRow("query-splits") << QStringLiteral("foo?x=1") << true << QStringLiteral("wss://foo");
+    QTest::newRow("fragment-splits") << QStringLiteral("foo#frag") << true
+                                     << QStringLiteral("wss://foo");
+
+    QTest::newRow("port-only") << QStringLiteral(":9000") << false << QStringLiteral("");
+    QTest::newRow("path") << QStringLiteral("foo/bar") << false << QStringLiteral("");
+    QTest::newRow("userinfo") << QStringLiteral("user@foo") << false << QStringLiteral("");
+    QTest::newRow("space") << QStringLiteral("foo bar") << false << QStringLiteral("");
+    QTest::newRow("backslash") << QStringLiteral("foo\\bar") << false << QStringLiteral("");
+    QTest::newRow("alpha-port") << QStringLiteral("foo:abc") << false << QStringLiteral("");
+    QTest::newRow("port-too-large") << QStringLiteral("foo:99999") << false << QStringLiteral("");
+    QTest::newRow("port-zero") << QStringLiteral("foo:0") << false << QStringLiteral("");
+    QTest::newRow("leading-hyphen") << QStringLiteral("-foo") << false << QStringLiteral("");
+    QTest::newRow("double-dot") << QStringLiteral("foo..bar") << false << QStringLiteral("");
+    QTest::newRow("trailing-dot") << QStringLiteral("foo.") << false << QStringLiteral("");
+    QTest::newRow("unbracketed-ipv6") << QStringLiteral("::1") << false << QStringLiteral("");
+}
+
+void TestReceiveUrl::bareHandshakeHostIsValidated()
+{
+    QFETCH(QString, wss);
+    QFETCH(bool, accepted);
+    QFETCH(QString, expectedWss);
+    const std::string url = "https://vdo.ninja/?view=abc123&wss=" + wss.toStdString();
+    const auto parsed = parseReceiveUrl(url);
+    if (accepted) {
+        QVERIFY2(parsed.has_value(), qPrintable(wss));
+        QCOMPARE(QString::fromStdString(parsed->wss), expectedWss);
+    } else {
+        QVERIFY2(!parsed.has_value(), qPrintable(wss));
+    }
 }
 void TestReceiveUrl::rejectsUnsupportedHandshakeSchemes()
 {

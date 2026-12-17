@@ -4,9 +4,11 @@
 #include <QLabel>
 #include <QScrollArea>
 #include <QSpinBox>
+#include <QTimer>
 #include <QVBoxLayout>
 
 #include <algorithm>
+#include <functional>
 
 #include <QCoreApplication>
 #include <QHash>
@@ -14,6 +16,7 @@
 
 #include "versus/receiver/audio_renderer.h"
 #include "versus/receiver/receive_url.h"
+#include "versus/receiver/receiver_log.h"
 #include "versus/ui/receive_card.h"
 
 namespace versus::ui {
@@ -36,6 +39,16 @@ ReceiveTab::ReceiveTab(QWidget *parent)
     countSpin_->setValue(std::min(receiver::ReceiveSettings::kDefaultCardCount,
                                   receiver::ReceiveSettings::kMaxCardCount));
     headerRow->addWidget(countSpin_);
+    headerRow->addSpacing(12);
+    auto *bufferLabel = new QLabel(QStringLiteral("Global buffer"), this);
+    headerRow->addWidget(bufferLabel);
+    globalBufferSpin_ = new QSpinBox(this);
+    globalBufferSpin_->setObjectName(QStringLiteral("receiveGlobalBuffer"));
+    globalBufferSpin_->setRange(0, receiver::ReceiveSettings::kMaxBufferMs);
+    globalBufferSpin_->setSuffix(QStringLiteral(" ms"));
+    globalBufferSpin_->setToolTip(
+        QStringLiteral("Floor for every card: a card runs with max(global, its own buffer)."));
+    headerRow->addWidget(globalBufferSpin_);
     headerRow->addStretch();
     pageLayout->addLayout(headerRow);
 
@@ -58,8 +71,20 @@ ReceiveTab::ReceiveTab(QWidget *parent)
     scrollArea_->setWidget(cardsHost_);
     pageLayout->addWidget(scrollArea_, 1);
 
-    connect(countSpin_, qOverload<int>(&QSpinBox::valueChanged), this,
-            [this](int count) { setCardCount(count); });
+    connect(countSpin_, qOverload<int>(&QSpinBox::valueChanged), this, [this](int count) {
+        setCardCount(count);
+        emit settingsEdited(-1);
+    });
+    connect(globalBufferSpin_, qOverload<int>(&QSpinBox::valueChanged), this, [this](int ms) {
+        Q_UNUSED(ms);
+        // Push the updated global floor immediately to every running card.
+        for (int index = 0; index < configuredCount_; ++index) {
+            applyRunningSettings(index);
+        }
+        // Through the same signal as every other setting: the window decides whether this run persists,
+        // which is what keeps --temporary-settings from touching the saved buffer.
+        emit settingsEdited(-1);
+    });
 
     refreshAudioDevices();
     ensureCards(countSpin_->value());
@@ -82,9 +107,20 @@ void ReceiveTab::ensureCards(int count)
         auto *card = new ReceiveCard(cards_.size(), cardsHost_);
         // The stretch item stays last, so the cards keep their size at the top of the page.
         cardsLayout_->insertWidget(cardsLayout_->count() - 1, card);
-        connect(card, &ReceiveCard::activateRequested, this, &ReceiveTab::activateRequested);
-        connect(card, &ReceiveCard::stopRequested, this, &ReceiveTab::stopRequested);
-        connect(card, &ReceiveCard::settingsEdited, this, &ReceiveTab::settingsEdited);
+        connect(card, &ReceiveCard::activateRequested, this, [this](int index) {
+            emit activateRequested(index);
+            activateCard(index);
+        });
+        connect(card, &ReceiveCard::stopRequested, this, [this](int index) {
+            emit stopRequested(index);
+            deactivateCard(index);
+        });
+        connect(card, &ReceiveCard::settingsEdited, this, [this](int index) {
+            emit settingsEdited(index);
+            // A field that reaches the worker is pushed while the card runs; the rest is persisted by
+            // MainWindow. A stale value must not come back on the next re-activation.
+            applyRunningSettings(index);
+        });
         card->setAudioDevices(renderDevices_);
         cards_.append(card);
     }
@@ -104,11 +140,19 @@ int ReceiveTab::cardCount() const
 void ReceiveTab::setCardCount(int count)
 {
     const int clamped = std::clamp(count, 0, receiver::ReceiveSettings::kMaxCardCount);
+    const int previous = configuredCount_;
     configuredCount_ = clamped;
     if (countSpin_->value() != clamped) {
         // Do not recurse through valueChanged.
         const QSignalBlocker blocker(countSpin_);
         countSpin_->setValue(clamped);
+    }
+    // Hiding a card is not stopping it: a worker behind a hidden card kept publishing a sender nobody
+    // could see, and no UI path could reach it again. Reducing the count stops those cards first.
+    for (int index = clamped; index < previous && index < cards_.size(); ++index) {
+        if (cards_.at(index) != nullptr) {
+            deactivateCard(index);
+        }
     }
     ensureCards(clamped);
     updateCountWarning();
@@ -116,7 +160,9 @@ void ReceiveTab::setCardCount(int count)
 
 ReceiveCard *ReceiveTab::card(int index) const
 {
-    if (index < 0 || index >= cards_.size()) {
+    // Bounded by the configured count, not by the vector: hidden cards still exist (their widgets are
+    // kept), and handing one out let a caller drive a card the operator cannot see.
+    if (index < 0 || index >= configuredCount_ || index >= cards_.size()) {
         return nullptr;
     }
     return cards_.at(index);
@@ -135,7 +181,6 @@ QString ReceiveTab::maxWarningText() const
 
 void ReceiveTab::updateCountWarning()
 {
-    receiver::ReceiveSettings settings;
     // The warning follows the count on screen, not the stored one: a user dragging the spinner has
     // not saved anything yet.
     const bool above = configuredCount_ > receiver::ReceiveSettings::kDefaultCardCount;
@@ -182,13 +227,17 @@ void ReceiveTab::connectSupervisor() {
     }
     supervisorConnected_ = true;
     connect(supervisor_, &versus::receiver::ReceiverSupervisor::cardStateChanged, this,
-            [this](int index, versus::receiver::ReceiveCardState state, QString detail) {
-                applySupervisorState(index, state, std::move(detail));
+            [this](int index, versus::receiver::ReceiveCardState state, const QString &detail) {
+                applySupervisorState(index, state, detail);
             });
     connect(supervisor_, &versus::receiver::ReceiverSupervisor::cardStats, this,
-            [this](int index, versus::receiver::WorkerStats stats) {
-                if (ReceiveCard *target = card(index)) {
-                    target->setSupervisorDetails(supervisor_->restartCount(index), stats.fps,
+            [this](int slot, versus::receiver::WorkerStats stats) {
+                const int uiIndex = uiIndexForSlot_.value(slot, -1);
+                if (uiIndex < 0) {
+                    return;
+                }
+                if (ReceiveCard *target = card(uiIndex)) {
+                    target->setSupervisorDetails(supervisor_->restartCount(slot), stats.fps,
                                                  stats.bitrateKbps);
                 }
             });
@@ -196,14 +245,19 @@ void ReceiveTab::connectSupervisor() {
 
 void ReceiveTab::applySupervisorState(int index, versus::receiver::ReceiveCardState state,
                                       const QString &detail) {
-    ReceiveCard *target = card(index);
+    // `index` is the supervisor's slot; render on the UI card that owns it.
+    const int uiIndex = uiIndexForSlot_.value(index, -1);
+    if (uiIndex < 0) {
+        return;
+    }
+    ReceiveCard *target = card(uiIndex);
     if (target == nullptr) {
         return;
     }
     QString text = detail;
     if (state == versus::receiver::ReceiveCardState::Live) {
         // Live without a detail would leave the status line with nothing to say about the stream.
-        const auto config = runningConfigs_.find(index);
+        const auto config = runningConfigs_.find(uiIndex);
         if (text.isEmpty() && config != runningConfigs_.end() && !config->senderName.empty()) {
             text = QString::fromStdString(config->senderName);
         }
@@ -227,6 +281,84 @@ void ReceiveTab::applySupervisorState(int index, versus::receiver::ReceiveCardSt
                                  0);
 }
 
+void ReceiveTab::applyRunningSettings(int index) {
+    ReceiveCard *target = card(index);
+    const int slot = supervisorSlots_.value(index, -1);
+    if (target == nullptr || supervisor_ == nullptr || slot < 0) {
+        return;
+    }
+    if (supervisor_->state(slot) != versus::receiver::ReceiveCardState::Live &&
+        supervisor_->state(slot) != versus::receiver::ReceiveCardState::Starting) {
+        return;
+    }
+    const receiver::ReceiveCardSettings settings = target->settings();
+    // Live settings: the worker takes an endpoint, gain, mute and buffer without restarting.
+    supervisor_->applyAudio(slot, settings.audioDeviceId, settings.volume, settings.mute);
+    supervisor_->applyBuffer(slot, effectiveBufferMs(index, globalBufferMs()));
+    // A live edit of a shader control reaches the worker without a restart where the supervisor
+    // can reach it; the recorded config is refreshed below so a re-activation cannot resurrect the
+    // previous values.
+    supervisor_->applyUnpack(slot, settings.splitFraction, settings.limitedRange,
+                             settings.alphaGain, settings.alphaLift);
+    // Recorded so a re-activation builds the config from what the card says now, not from what it said
+    // when the worker was started.
+    if (auto entry = runningConfigs_.find(index); entry != runningConfigs_.end()) {
+        entry->audioDeviceId = settings.audioDeviceId;
+        entry->volume = settings.volume;
+        entry->mute = settings.mute;
+        entry->bufferMs = effectiveBufferMs(index, globalBufferMs());
+        entry->senderName = target->effectiveSpoutName().toStdString();
+        // Layout is fixed for a live session; recording it makes the next activation honest.
+        entry->senderPacksSbs = settings.senderPacksSbs;
+    }
+    // The live worker keeps its layout, but the supervisor's stored config must carry the declaration
+    // so a restart of the worker rebuilds Start from it instead of falling back to opaque.
+    supervisor_->applySenderPacksSbs(slot, settings.senderPacksSbs);
+}
+void ReceiveTab::ensureSupervisorCards() {
+    if (supervisor_ == nullptr) {
+        return;
+    }
+    // Only the cards the user configured: the vector grows to the maximum and the rest are hidden.
+    for (int index = 0; index < configuredCount_; ++index) {
+        if (supervisorSlots_.contains(index)) {
+            continue;
+        }
+        ReceiveCard *target = card(index);
+        if (target == nullptr) {
+            continue;
+        }
+        const receiver::ReceiveCardSettings settings = target->settings();
+        versus::receiver::ReceiveCardConfig config;
+        if (const auto parsed = versus::receiver::parseReceiveUrl(target->link().toStdString())) {
+            config.streamId = parsed->streamId;
+            config.room = parsed->room;
+            config.password = parsed->password;
+            config.passwordDisabled = parsed->passwordDisabled;
+            config.salt = parsed->salt;
+            config.wss = parsed->wss;
+        }
+        config.senderName = target->effectiveSpoutName().toStdString();
+        config.redactedUrl = versus::receiver::redactUrl(target->link().toStdString());
+        config.audioDeviceId = settings.audioDeviceId;
+        config.volume = settings.volume;
+        config.mute = settings.mute;
+        config.bufferMs = effectiveBufferMs(index, globalBufferMs());
+        // The unpack shader controls are the card's, and travel with the config so Start carries them.
+        config.splitFraction = settings.splitFraction;
+        config.limitedRange = settings.limitedRange;
+        config.alphaGain = settings.alphaGain;
+        config.alphaLift = settings.alphaLift;
+        config.senderPacksSbs = settings.senderPacksSbs;
+        // A refused addCard is not fatal here: the card stays at rest and activateCard() reports it.
+        const int slot = supervisor_->addCard(config);
+        if (slot >= 0) {
+            supervisorSlots_.insert(index, slot);
+            uiIndexForSlot_.insert(slot, index);
+            runningConfigs_.insert(index, config);
+        }
+    }
+}
 bool ReceiveTab::activateCard(int index) {
     ReceiveCard *target = card(index);
     if (target == nullptr) {
@@ -235,13 +367,28 @@ bool ReceiveTab::activateCard(int index) {
     const auto parsed = versus::receiver::parseReceiveUrl(target->link().toStdString());
     if (!parsed) {
         // A named failure on the card beats a worker that starts and exits: the operator typed the
-        // link, so the link is what the message has to be about.
+        // link, so the link is what the message has to be about, redacted so secrets never appear
+        // on screen or on stream.
+        const QString redacted =
+            QString::fromStdString(versus::receiver::redactUrl(target->link().toStdString()));
         target->setState(ReceiveCardUiState::Failed,
-                         QStringLiteral("not a VDO.Ninja link: %1").arg(target->link()));
+                         QStringLiteral("not a VDO.Ninja link: %1").arg(redacted));
+        return false;
+    }
+    if (parsed->streamId.empty()) {
+        // Room-only playback is out of scope for 0.3.0: the CLI and the worker protocol already
+        // refuse it by name, and a worker started without a stream id would only sit idle while the
+        // card hung in Starting.
+        const QString redacted =
+            QString::fromStdString(versus::receiver::redactUrl(target->link().toStdString()));
+        target->setState(ReceiveCardUiState::Failed,
+                         QStringLiteral("%1 has no view= stream id (room-only links are not supported in 0.3.0)")
+                             .arg(redacted));
         return false;
     }
 
     ensureSupervisor();
+    ensureSupervisorCards();
     const receiver::ReceiveCardSettings settings = target->settings();
     versus::receiver::ReceiveCardConfig config;
     config.streamId = parsed->streamId;
@@ -251,25 +398,56 @@ bool ReceiveTab::activateCard(int index) {
     config.salt = parsed->salt;
     config.wss = parsed->wss;
     config.senderName = target->effectiveSpoutName().toStdString();
+    config.redactedUrl = versus::receiver::redactUrl(target->link().toStdString());
     config.audioDeviceId = settings.audioDeviceId;
     config.volume = settings.volume;
     config.mute = settings.mute;
-    config.bufferMs = settings.bufferMs;
+    config.bufferMs = effectiveBufferMs(index, globalBufferMs());
+    // The unpack shader controls are the card's, and travel with the config so Start carries them.
+    config.splitFraction = settings.splitFraction;
+    config.limitedRange = settings.limitedRange;
+    config.alphaGain = settings.alphaGain;
+    config.alphaLift = settings.alphaLift;
+    config.senderPacksSbs = settings.senderPacksSbs;
 
-    // One supervisor card per UI card: reuse the slot if this card index already has one, so a stop and
-    // a start again do not leak a second worker.
-    int slot = runningConfigs_.contains(index) ? index : -1;
+    // One supervisor card per UI card: reuse the slot if this card index already has one, updating
+    // its config in place when the link changed so editing a card never leaks ghost slots into
+    // receiveDiagnostics().
+    int slot = supervisorSlots_.value(index, -1);
+    const auto previous = runningConfigs_.find(index);
+    const bool linkChanged =
+        previous != runningConfigs_.end() &&
+        (previous->streamId != config.streamId || previous->room != config.room ||
+         previous->password != config.password ||
+         previous->passwordDisabled != config.passwordDisabled ||
+         previous->salt != config.salt || previous->wss != config.wss ||
+         previous->senderName != config.senderName);
+    if (slot >= 0 && linkChanged) {
+        supervisor_->deactivate(slot);
+        supervisor_->updateCardConfig(slot, config);
+    }
     if (slot < 0) {
-        slot = supervisor_->addCard(config);
-        if (slot < 0) {
+        const int created = supervisor_->addCard(config);
+        if (created < 0) {
             target->setState(ReceiveCardUiState::Failed, QStringLiteral("the supervisor refused the card"));
             return false;
         }
-        runningConfigs_.insert(index, config);
-        supervisorSlots_.insert(index, slot);
+        supervisorSlots_.insert(index, created);
+        uiIndexForSlot_.insert(created, index);
+        slot = created;
+    } else if (!linkChanged) {
+        // The card already owns a slot: push the current config into the supervisor before activating
+        // so edits made while stopped/failed are not lost. The layout opt-in is a Start-time fact, so
+        // the stored config (which buildStartCommand() reads) must carry it now.
+        supervisor_->updateCardConfig(slot, config);
+        supervisor_->applyAudio(slot, config.audioDeviceId, config.volume, config.mute);
+        supervisor_->applyBuffer(slot, config.bufferMs);
+        supervisor_->applyUnpack(slot, config.splitFraction, config.limitedRange,
+                                 config.alphaGain, config.alphaLift);
     }
+    runningConfigs_.insert(index, config);
     target->setState(ReceiveCardUiState::Starting, QString());
-    supervisor_->activate(supervisorSlots_.value(index, slot));
+    supervisor_->activate(slot);
     return true;
 }
 
@@ -282,8 +460,13 @@ void ReceiveTab::deactivateCard(int index) {
         return;
     }
     const int slot = supervisorSlots_.value(index, -1);
+    if (slot >= 0 && supervisor_->workerRunning(slot)) {
+        // The worker publishes its own clear frame and the supervisor reports Stopped when it is gone;
+        // painting Stopped here would hide a worker that is still holding the sender.
+        supervisor_->deactivate(slot);
+        return;
+    }
     if (slot >= 0) {
-        // The worker publishes its own clear frame on a user stop; the tab does not duplicate that.
         supervisor_->deactivate(slot);
     }
     if (ReceiveCard *target = card(index)) {
@@ -306,7 +489,9 @@ void ReceiveTab::applyAutoStart() {
     // waited for a manual click would never honour the saved preference.
     ensureSupervisor();
     autoStartApplied_ = true;
-    for (int index = 0; index < cards_.size(); ++index) {
+    // Configured cards only: a hidden card is deactivated by setCardCount(), and auto-starting it
+    // would run a worker the user cannot see or stop.
+    for (int index = 0; index < configuredCount_; ++index) {
         ReceiveCard *target = card(index);
         if (target != nullptr && target->isAutoStartEnabled()) {
             activateCard(index);
@@ -315,6 +500,11 @@ void ReceiveTab::applyAutoStart() {
 }
 void ReceiveTab::loadFromSettings(const receiver::ReceiveSettings &settings)
 {
+    if (globalBufferSpin_ != nullptr) {
+        const QSignalBlocker blocker(globalBufferSpin_);
+        globalBufferSpin_->setValue(
+            std::clamp(settings.globalBufferMs(), 0, receiver::ReceiveSettings::kMaxBufferMs));
+    }
     setCardCount(settings.cardCount());
     for (int index = 0; index < configuredCount_ && index < cards_.size(); ++index) {
         cards_.at(index)->applySettings(settings.card(index));
@@ -327,9 +517,25 @@ void ReceiveTab::saveToSettings(receiver::ReceiveSettings *settings) const
         return;
     }
     settings->setCardCount(configuredCount_);
+    settings->setGlobalBufferMs(globalBufferMs());
     for (int index = 0; index < configuredCount_ && index < cards_.size(); ++index) {
         settings->setCard(index, cards_.at(index)->settings());
     }
+}
+
+int ReceiveTab::globalBufferMs() const
+{
+    return globalBufferSpin_ != nullptr ? globalBufferSpin_->value() : 0;
+}
+
+void ReceiveTab::setGlobalBufferMs(int ms)
+{
+    if (globalBufferSpin_ == nullptr) {
+        return;
+    }
+    // Test and caller seam: clamped by the control's own range, and it goes through the same signal an
+    // edit does, so persistence behaves identically.
+    globalBufferSpin_->setValue(std::clamp(ms, 0, receiver::ReceiveSettings::kMaxBufferMs));
 }
 
 int ReceiveTab::effectiveBufferMs(int index, int globalMs) const

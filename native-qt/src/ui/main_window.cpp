@@ -4,6 +4,7 @@
 
 #include "versus/ui/collapsible_section.h"
 #include "versus/ui/preset_store.h"
+#include "versus/receiver/receiver_supervisor.h"
 #include "versus/ui/receive_tab.h"
 
 #include "versus/receiver/receive_settings.h"
@@ -18,6 +19,7 @@
 #include <QColorDialog>
 #include <QCoreApplication>
 #include <QCryptographicHash>
+#include <QDateTime>
 #include <QDesktopServices>
 #include <QDir>
 #include <QCursor>
@@ -191,9 +193,10 @@ QString codecTooltipFor(versus::video::VideoCodec codec) {
                "Spout Put falls back to H.264 automatically.";
     }
     if (codec == versus::video::VideoCodec::AV1) {
-        return "AV1 publish is experimental. Spout Put will try the selected encoder preference and fall back to "
-               "H.264 if startup or encode stability fails. Alpha-preserving AV1 paths vary by viewer; the current "
-               "OBS VDO.Ninja transparency workflow uses VP9 instead.";
+        return "AV1 publish is experimental. Hardware AV1 encoding on AMD requires VCN 4.0 (RX 7000) or newer; "
+               "VCN 3.x (RX 6000) can decode but not encode AV1. Spout Put will try the selected encoder "
+               "preference and fall back to H.264 if startup or encode stability fails. Alpha-preserving AV1 "
+               "paths vary by viewer; the current OBS VDO.Ninja transparency workflow uses VP9 instead.";
     }
     if (codec == versus::video::VideoCodec::VP9) {
         return "VP9 publish is experimental and software-heavy. Spout Put will fall back to H.264 if startup or "
@@ -743,6 +746,33 @@ MainWindow::ParsedStreamTarget MainWindow::parseStreamTargetInput(const QString 
     return parsed;
 }
 
+QString MainWindow::sanitizeStreamTargetForUi(const QString &input) {
+    const QString trimmed = input.trimmed();
+    if (trimmed.isEmpty()) {
+        return {};
+    }
+
+    // A pasted VDO.Ninja URL is a target, not an id: keep it whole so the parser can read its
+    // push/view parameter. Everything else is the id the wire will carry (e39c868).
+    const bool looksLikeUrl = trimmed.startsWith("http://", Qt::CaseInsensitive) ||
+                              trimmed.startsWith("https://", Qt::CaseInsensitive) ||
+                              trimmed.contains("vdo.ninja/", Qt::CaseInsensitive);
+    if (looksLikeUrl) {
+        return trimmed;
+    }
+    return share::sanitizeStreamId(trimmed);
+}
+
+void MainWindow::normalizeStreamIdInput() {
+    if (!streamIdInput_) {
+        return;
+    }
+    const QString normalized = sanitizeStreamTargetForUi(streamIdInput_->text());
+    if (streamIdInput_->text() != normalized) {
+        streamIdInput_->setText(normalized);
+    }
+}
+
 MainWindow::MainWindow(versus::app::VersusApp *core, QWidget *parent)
     : MainWindow(core, RuntimeOptions{}, parent) {}
 
@@ -775,6 +805,15 @@ MainWindow::MainWindow(
     statsTimer_ = new QTimer(this);
     statsTimer_->setInterval(1000);
     connect(statsTimer_, &QTimer::timeout, this, &MainWindow::onStatsTimer);
+
+    // Periodic diagnostics JSON snapshot timer (matches the headless 5 s cadence while live)
+    diagnosticsTimer_ = new QTimer(this);
+    diagnosticsTimer_->setInterval(5000);
+    connect(diagnosticsTimer_, &QTimer::timeout, this, [this]() {
+        if (recordDiagnosticsJson_ && isLive_ && !stopInProgress_) {
+            writeDiagnosticsJsonSnapshot("gui-periodic");
+        }
+    });
 
     // Preview timer for selected window thumbnail
     previewTimer_ = new QTimer(this);
@@ -837,10 +876,18 @@ MainWindow::MainWindow(
                 reconnectNoticeActive_ = false;
 
                 if (core_ && isLive_) {
+                    if (diagnosticsTimer_) {
+                        diagnosticsTimer_->stop();
+                    }
+                    if (recordDiagnosticsJson_) {
+                        writeDiagnosticsJsonSnapshot("runtime-fatal");
+                    }
                     // Route through the asynchronous stop path: calling stopLive()/
                     // stopCapture() here joins worker threads on the GUI thread, and
                     // runs concurrently with a user-initiated stop otherwise.
                     requestStop();
+                } else if (recordDiagnosticsJson_) {
+                    writeDiagnosticsJsonSnapshot("runtime-fatal");
                 }
                 isLive_ = false;
                 refreshMuteButtons();
@@ -938,12 +985,88 @@ void MainWindow::showFirewallWarningIfNeeded() {
 #endif
 }
 
+QString MainWindow::diagnosticsLogFolderPath() const {
+    if (!runtimeOptions_.diagnosticsLogFolderOverride.isEmpty()) {
+        QDir().mkpath(runtimeOptions_.diagnosticsLogFolderOverride);
+        return QDir(runtimeOptions_.diagnosticsLogFolderOverride).absolutePath();
+    }
+    return defaultLogFolderPath();
+}
+
+QString MainWindow::startDiagnosticsJsonSessionPath() {
+    const QString folder = diagnosticsLogFolderPath();
+    const QString stamp =
+        QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd-HHmmss-zzz"));
+    const QDir dir(folder);
+    QString candidate = dir.filePath(QStringLiteral("spout-put-diagnostics-%1.json").arg(stamp));
+    while (QFileInfo::exists(candidate)) {
+        candidate = dir.filePath(QStringLiteral("spout-put-diagnostics-%1-%2.json")
+                                     .arg(stamp)
+                                     .arg(++diagnosticsSessionSeq_));
+    }
+    activeDiagnosticsJsonPath_ = candidate;
+    return activeDiagnosticsJsonPath_;
+}
+
+bool MainWindow::writeDiagnosticsJsonSnapshot(const char *reason, bool startNewSession) {
+    if (!core_ || !recordDiagnosticsJson_) {
+        return false;
+    }
+    if (startNewSession || activeDiagnosticsJsonPath_.isEmpty()) {
+        startDiagnosticsJsonSessionPath();
+    }
+    const std::string path = activeDiagnosticsJsonPath_.toStdString();
+    const bool ok = core_->writeDiagnosticsJson(path);
+    if (ok) {
+        spdlog::info("[Diagnostics] Recorded diagnostics JSON reason={} path={}",
+                     reason ? reason : "unspecified",
+                     path);
+    } else {
+        spdlog::warn("[Diagnostics] Failed to record diagnostics JSON reason={} path={}",
+                     reason ? reason : "unspecified",
+                     path);
+    }
+    return ok;
+}
+
+void MainWindow::onRecordDiagnosticsJsonToggled(bool checked) {
+    recordDiagnosticsJson_ = checked;
+    if (checked) {
+        writeDiagnosticsJsonSnapshot("menu-enabled", /*startNewSession=*/true);
+        if (isLive_ && !stopInProgress_ && diagnosticsTimer_) {
+            diagnosticsTimer_->start();
+        }
+    } else {
+        if (diagnosticsTimer_) {
+            diagnosticsTimer_->stop();
+        }
+        if (isLive_ && !activeDiagnosticsJsonPath_.isEmpty() && core_) {
+            const std::string path = activeDiagnosticsJsonPath_.toStdString();
+            if (core_->writeDiagnosticsJson(path)) {
+                spdlog::info("[Diagnostics] Recorded diagnostics JSON reason=menu-disabled path={}",
+                             path);
+            } else {
+                spdlog::warn("[Diagnostics] Failed to record diagnostics JSON reason=menu-disabled path={}",
+                             path);
+            }
+        }
+        activeDiagnosticsJsonPath_.clear();
+    }
+}
+
 MainWindow::~MainWindow() {
+    if (diagnosticsTimer_) {
+        diagnosticsTimer_->stop();
+    }
+    if (!forceQuitRequested_ && recordDiagnosticsJson_ && !activeDiagnosticsJsonPath_.isEmpty() && core_) {
+        writeDiagnosticsJsonSnapshot("gui-exit");
+    }
     if (qApp) {
         qApp->removeEventFilter(this);
     }
     if (core_) {
         core_->onRuntimeEvent(nullptr);
+        core_->setReceiverDiagnosticsProvider(nullptr);
     }
     if (!forceQuitRequested_ && startFuture_.isValid()) {
         startFuture_.waitForFinished();
@@ -989,6 +1112,9 @@ void MainWindow::maybeQuitAfterPendingOperations() {
 
 void MainWindow::requestQuit() {
     quitRequested_ = true;
+    // A quit through the menu, the tray or local control never reaches closeEvent, so the receive
+    // workers are stopped here - through the supervisor, which owns the clear-frame path.
+    stopReceiveWorkers();
     if (hasPendingAsyncOperation()) {
         if (forceQuitEnabled_ || quitAfterPendingOps_) {
             forceQuitRequested_ = true;
@@ -1040,7 +1166,8 @@ void MainWindow::loadPersistedSettings() {
     }
 
     if (streamIdInput_) {
-        streamIdInput_->setText(settings.value("stream/target").toString());
+        streamIdInput_->setText(
+            sanitizeStreamTargetForUi(settings.value("stream/target").toString()));
     }
     if (roomInput_) {
         roomInput_->setText(settings.value("stream/room").toString());
@@ -1209,6 +1336,12 @@ void MainWindow::loadPersistedSettings() {
     if (minimizeToTrayOnCloseAction_) {
         minimizeToTrayOnCloseAction_->setChecked(minimizeToTrayOnClose_);
     }
+    // Recording diagnostics JSON is session-only (review of 85466ad): a stale value a previous build
+    // may have written is ignored, so every launch starts with the toggle off and no file written.
+    recordDiagnosticsJson_ = false;
+    if (recordDiagnosticsJsonAction_) {
+        recordDiagnosticsJsonAction_->setChecked(false);
+    }
 
     onBitratePresetChanged(bitrateSelect_ ? bitrateSelect_->currentIndex() : 0);
     outputProfiles_.clear();
@@ -1252,7 +1385,9 @@ void MainWindow::savePersistedSettings() {
     settings.setValue("ui/activeConnectionPreset", activeConnectionSlot_);
     settings.setValue("ui/activeQualityOverride", activeQualityOverride_);
     settings.setValue("window/geometry", saveGeometry());
-    settings.setValue("stream/target", streamIdInput_ ? streamIdInput_->text().trimmed() : QString());
+    settings.setValue(
+        "stream/target",
+        streamIdInput_ ? sanitizeStreamTargetForUi(streamIdInput_->text()) : QString());
     settings.setValue("stream/room", roomInput_ ? roomInput_->text().trimmed() : QString());
     settings.setValue("stream/password", passwordInput_ ? passwordInput_->text() : QString());
     settings.setValue("stream/label", labelInput_ ? labelInput_->text() : QString());
@@ -1335,6 +1470,17 @@ bool MainWindow::resetPersistedSettingsToDefaults() {
         return false;
     }
 
+    // The receive side resets only here, after the guards and after the store was cleared. Doing it in
+    // onResetToDefaults() meant a Reset refused while Send was live still wiped the saved cards and
+    // reloaded the tab. Stopping the workers first matters too: a cleared card set hides live senders
+    // with no UI left to stop them.
+    if (receiveTab_ != nullptr) {
+        receiveTab_->deactivateAll();
+    }
+    receiveSettings_.clear();
+    if (receiveTab_ != nullptr) {
+        receiveTab_->loadFromSettings(receiveSettings_);
+    }
     loadPersistedSettings();
     if (roomSection_) roomSection_->setOpen(true);
     if (audioSection_) audioSection_->setOpen(false);
@@ -1375,10 +1521,6 @@ void MainWindow::onResetToDefaults() {
         return;
     }
 
-    receiveSettings_.clear();
-    if (receiveTab_ != nullptr) {
-        receiveTab_->loadFromSettings(receiveSettings_);
-    }
     if (!resetPersistedSettingsToDefaults()) {
         QMessageBox::warning(
             this,
@@ -1403,6 +1545,9 @@ void MainWindow::connectPersistedSettingSignals() {
 
     if (streamIdInput_) {
         connect(streamIdInput_, &QLineEdit::textChanged, this, saveNow);
+        connect(streamIdInput_, &QLineEdit::editingFinished, this, [this]() {
+            normalizeStreamIdInput();
+        });
     }
     if (roomInput_) {
         connect(roomInput_, &QLineEdit::textChanged, this, saveNow);
@@ -1499,8 +1644,6 @@ void MainWindow::connectPersistedSettingSignals() {
     }
     if (codecSelect_) {
         connect(codecSelect_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, saveNow);
-    connect(codecSelect_, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
-            [this](int) { updateResolutionGating(); });
     }
     if (alphaWorkflowCheck_) {
         connect(alphaWorkflowCheck_, &QCheckBox::toggled, this, saveNow);
@@ -1510,8 +1653,6 @@ void MainWindow::connectPersistedSettingSignals() {
     }
     if (alphaPackingSelect_) {
         connect(alphaPackingSelect_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, saveNow);
-        connect(alphaPackingSelect_, QOverload<int>::of(&QComboBox::currentIndexChanged),
-                this, [this](int) { updateResolutionGating(); });
     }
     if (packedBitrateAutoScaleCheck_) {
         connect(packedBitrateAutoScaleCheck_, &QCheckBox::toggled, this, saveNow);
@@ -1627,9 +1768,17 @@ void MainWindow::setupMenuBar() {
                 .arg(APP_BRAND, APP_VERSION_TEXT));
     });
     helpMenu->addSeparator();
+    recordDiagnosticsJsonAction_ = helpMenu->addAction("Record Diagnostics JSON to Log Folder");
+    recordDiagnosticsJsonAction_->setObjectName("recordDiagnosticsJsonAction");
+    recordDiagnosticsJsonAction_->setCheckable(true);
+    recordDiagnosticsJsonAction_->setChecked(recordDiagnosticsJson_);
+    recordDiagnosticsJsonAction_->setStatusTip(
+        "Periodically save diagnostics JSON snapshots into the log folder while live and on stop/exit (this session only)");
+    connect(recordDiagnosticsJsonAction_, &QAction::toggled, this,
+            &MainWindow::onRecordDiagnosticsJsonToggled);
     auto *openLogsAction = helpMenu->addAction("Open Log Folder");
-    connect(openLogsAction, &QAction::triggered, this, []() {
-        QDesktopServices::openUrl(QUrl::fromLocalFile(defaultLogFolderPath()));
+    connect(openLogsAction, &QAction::triggered, this, [this]() {
+        QDesktopServices::openUrl(QUrl::fromLocalFile(diagnosticsLogFolderPath()));
     });
     helpMenu->addSeparator();
     auto *openVdoAction = helpMenu->addAction("Open VDO.Ninja");
@@ -1876,6 +2025,9 @@ void MainWindow::setupUI() {
     streamIdInput_->setObjectName("streamIdInput");
     streamIdInput_->setAccessibleName("Stream ID or VDO.Ninja URL");
     streamIdInput_->setPlaceholderText("Stream ID or VDO.Ninja URL (push/view)");
+    streamIdInput_->setToolTip(
+        "Stream IDs use letters, numbers, and underscores (other characters normalize to '_'), "
+        "or paste a VDO.Ninja push/view URL.");
     basicForm->addRow("Stream / URL", streamIdInput_);
 
     passwordInput_ = new QLineEdit(this);
@@ -2798,12 +2950,38 @@ void MainWindow::setupUI() {
     receiveTab_ = new ReceiveTab(tabs);
     // receivePage is the object name ReceiveTab sets on itself; overwriting it here would break the
     // name the UI tests look for.
-    receiveTab_->loadFromSettings(receiveSettings_);
+    // --temporary-settings owns no persisted state: the saved cards are not loaded and none
+    // starts on its saved preference.
+    if (runtimeOptions_.persistedSettingsEnabled) {
+        receiveTab_->loadFromSettings(receiveSettings_);
+    }
     connect(receiveTab_, &ReceiveTab::settingsEdited, this,
             [this](int) { saveReceiveSettings(); });
-    // Auto-start runs once, after the saved cards are in the tab: a card whose preference says
-    // start must start without a click.
-    receiveTab_->applyAutoStart();
+    if (runtimeOptions_.persistedSettingsEnabled) {
+        receiveTab_->applyAutoStart();
+    }
+    // The gate falls out of the selected codec and packing, not out of persisted settings: it has to
+    // work under --temporary-settings too, where connectPersistedSettingSignals never runs.
+    if (codecSelect_ != nullptr) {
+        connect(codecSelect_, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
+                [this](int) { updateResolutionGating(); });
+    }
+    if (alphaPackingSelect_ != nullptr) {
+        connect(alphaPackingSelect_, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
+                [this](int) { updateResolutionGating(); });
+    }
+    // The GUI's diagnostics carry receive[] from the tab's supervisor, so a report bundles the worker
+    // entries and their log tails.
+    if (core_ != nullptr) {
+        core_->setReceiverDiagnosticsProvider([this]() {
+            nlohmann::json cards = nlohmann::json::array();
+            auto *supervisor = receiveTab_ != nullptr ? receiveTab_->supervisor() : nullptr;
+            if (supervisor != nullptr) {
+                cards = supervisor->receiveDiagnostics();
+            }
+            return cards;
+        });
+    }
     tabs->addTab(receiveTab_, QStringLiteral("Receive"));
     setCentralWidget(tabs);
     resize(980, 720);
@@ -3365,6 +3543,9 @@ versus::app::StartOptions MainWindow::buildStartOptionsFromUi() const {
     if (resolvedStreamId.isEmpty()) {
         resolvedStreamId = streamTargetRaw;
     }
+    if (!resolvedStreamId.isEmpty()) {
+        resolvedStreamId = share::sanitizeStreamId(resolvedStreamId);
+    }
 
     const QString roomText = roomInput_ ? roomInput_->text().trimmed() : QString();
     const QString passwordText = passwordInput_ ? passwordInput_->text().trimmed() : QString();
@@ -3415,6 +3596,12 @@ void MainWindow::onGoLiveClicked() {
         if (stopWatchdogTimer_) {
             stopWatchdogTimer_->start();
         }
+        if (diagnosticsTimer_) {
+            diagnosticsTimer_->stop();
+        }
+        if (recordDiagnosticsJson_) {
+            writeDiagnosticsJsonSnapshot("stream-stopping");
+        }
 
         QPointer<MainWindow> self(this);
         auto *core = core_;
@@ -3442,6 +3629,10 @@ void MainWindow::onGoLiveClicked() {
                 if (self->statsTimer_) {
                     self->statsTimer_->stop();
                 }
+                if (self->diagnosticsTimer_) {
+                    self->diagnosticsTimer_->stop();
+                }
+                self->activeDiagnosticsJsonPath_.clear();
                 if (self->previewTimer_) {
                     self->previewTimer_->start();
                 }
@@ -3554,7 +3745,7 @@ void MainWindow::onGoLiveClicked() {
 
         const bool requiresFfmpeg =
             muxedOutput || codecUsesExternalFfmpeg(config.codec) || config.forceFfmpegNvenc || config.enableAlpha ||
-            (config.explicitEncoderSelection && (config.preferredHardware == versus::video::HardwareEncoder::QuickSync || config.preferredHardware == versus::video::HardwareEncoder::AMF));
+            (config.explicitEncoderSelection && config.preferredHardware == versus::video::HardwareEncoder::QuickSync);
 
         const QString streamTargetRaw = externalOutput ? QString() : streamIdInput_->text().trimmed();
         const ParsedStreamTarget parsedTarget = parseStreamTargetInput(streamTargetRaw);
@@ -3566,6 +3757,9 @@ void MainWindow::onGoLiveClicked() {
         QString resolvedStreamId = parsedTarget.streamId;
         if (resolvedStreamId.isEmpty()) {
             resolvedStreamId = streamTargetRaw;
+        }
+        if (!resolvedStreamId.isEmpty()) {
+            resolvedStreamId = share::sanitizeStreamId(resolvedStreamId);
         }
 
         versus::app::StartOptions options = buildStartOptionsFromUi();
@@ -3580,6 +3774,9 @@ void MainWindow::onGoLiveClicked() {
             if (passwordInput_ && passwordInput_->text().trimmed().isEmpty() && !parsedTarget.password.isEmpty()) {
                 passwordInput_->setText(parsedTarget.password);
             }
+        } else if (!resolvedStreamId.isEmpty() && streamIdInput_->text() != resolvedStreamId) {
+            // A plain id is shown the way it will be sent, so what the operator sees is what goes live.
+            streamIdInput_->setText(resolvedStreamId);
         }
 
         reconnectNoticeActive_ = false;
@@ -3701,6 +3898,13 @@ void MainWindow::onGoLiveClicked() {
                 self->forceQuitEnabled_ = false;
                 if (!started) {
                     self->isLive_ = false;
+                    if (self->diagnosticsTimer_) {
+                        self->diagnosticsTimer_->stop();
+                    }
+                    if (self->recordDiagnosticsJson_) {
+                        self->writeDiagnosticsJsonSnapshot("stream-start-failed", /*startNewSession=*/true);
+                    }
+                    self->activeDiagnosticsJsonPath_.clear();
                     self->updateStatus(failureStatus.isEmpty() ? "Failed to start stream" : failureStatus, "error");
                     self->setConfigControlsEnabled(true);
                     if (self->previewTimer_) {
@@ -3719,6 +3923,12 @@ void MainWindow::onGoLiveClicked() {
                 self->reconnectNoticeActive_ = false;
                 if (self->statsTimer_) {
                     self->statsTimer_->start();
+                }
+                if (self->recordDiagnosticsJson_) {
+                    self->writeDiagnosticsJsonSnapshot("stream-started", /*startNewSession=*/true);
+                    if (self->diagnosticsTimer_) {
+                        self->diagnosticsTimer_->start();
+                    }
                 }
                 if (self->previewTimer_) {
                     self->previewTimer_->stop();
@@ -4097,6 +4307,9 @@ void MainWindow::switchOutputProtocol() {
     switchingOutput_ = false;
     updateOutputControls();
     syncCodecUiState();
+    // The effective codec just changed: an external output forces H.264, so presets the combo's
+    // codec used to allow are now out of reach.
+    updateResolutionGating();
     savePersistedSettings();
 }
 
@@ -4321,8 +4534,16 @@ void MainWindow::updateResolutionGating()
     // The packed frame is what the encoder is handed: doubling belongs to the geometry helper, and
     // the limit itself comes from versus::video::packedGeometryLimits so 4096 is written once.
     const bool packed = alphaPackingSelected();
-    const versus::video::VideoCodec codec = codecFromUiValue(
-        codecSelect_ != nullptr ? codecSelect_->currentData().toString() : QStringLiteral("h264"));
+    // An external output (SRT/RTMP/WHIP/RTSP) is encoded as H.264 whatever the codec combo says, the
+    // same effective codec syncCodecUiState() uses. Reading the combo directly here greyed presets for
+    // a codec that was not going to run, and left 4K selectable under a forced H.264 output.
+    const bool externalOutput =
+        outputSelect_ != nullptr && outputSelect_->currentData().toString() != QStringLiteral("vdo");
+    const versus::video::VideoCodec codec =
+        externalOutput ? versus::video::VideoCodec::H264
+                       : codecFromUiValue(codecSelect_ != nullptr
+                                              ? codecSelect_->currentData().toString()
+                                              : QStringLiteral("h264"));
     auto *model = qobject_cast<QStandardItemModel *>(resolutionSelect_->model());
     if (model == nullptr) {
         return;
@@ -4422,7 +4643,7 @@ void MainWindow::refreshFfmpegStatus() {
         codecSelect_ &&
         (muxedOutput || codecUsesExternalFfmpeg(selectedCodec) ||
          (encoderSelect_ && (encoderSelect_->currentData().toString() == "ffmpeg_nvenc" ||
-                             (encoderSelect_->currentData().toString() == "qsv" || encoderSelect_->currentData().toString() == "amf"))) ||
+                             encoderSelect_->currentData().toString() == "qsv")) ||
          alphaWorkflowSelected);
     if (!needsFfmpeg) {
         ffmpegStatusLabel_->setText("Needed for VP9/AV1/H.265, FFmpeg NVENC, Intel Quick Sync, or OBS alpha.");
@@ -5392,7 +5613,7 @@ presets::QualitySettings MainWindow::currentQuality() const
 
 void MainWindow::applyIdentityToUi(const presets::IdentitySettings &identity)
 {
-    if (streamIdInput_) streamIdInput_->setText(identity.stream);
+    if (streamIdInput_) streamIdInput_->setText(sanitizeStreamTargetForUi(identity.stream));
     if (roomInput_) roomInput_->setText(identity.room);
     if (passwordInput_) {
         passwordInput_->setText(identity.password);
@@ -5420,6 +5641,13 @@ void MainWindow::applyQualityToUi(const presets::QualitySettings &quality)
         const int index = preset.isEmpty() ? -1 : resolutionSelect_->findData(preset);
         if (index >= 0) {
             resolutionSelect_->setCurrentIndex(index);
+        } else {
+            // A saved quality can name a size the preset combo cannot represent (a legacy or a
+            // hand-edited file). Leaving the combo where it was showed one resolution while the
+            // applied quality named another; fall back to 1920x1080, the same fallback the load
+            // path persists at main_window.cpp:1107, so the UI never disagrees with the preset.
+            resolutionSelect_->setCurrentIndex(
+                std::max(0, resolutionSelect_->findData(QStringLiteral("1920x1080"))));
         }
         updateResolutionGating();
     }
@@ -5978,22 +6206,26 @@ void MainWindow::openClipboardCollabLink()
 
 void MainWindow::saveReceiveSettings()
 {
-    if (receiveTab_ == nullptr) {
+    if (receiveTab_ == nullptr || !runtimeOptions_.persistedSettingsEnabled) {
+        // --temporary-settings must leave the user's saved receive cards exactly as they were.
         return;
     }
     receiveTab_->saveToSettings(&receiveSettings_);
 }
 
-void MainWindow::closeEvent(QCloseEvent *event) {
-    savePersistedSettings();
-    saveReceiveSettings();
-    // A user close is a user stop: workers are torn down through the supervisor, which owns the
-    // job object and the clear-frame path.
+void MainWindow::stopReceiveWorkers() {
     if (receiveTab_ != nullptr) {
         receiveTab_->deactivateAll();
     }
+}
+
+void MainWindow::closeEvent(QCloseEvent *event) {
+    savePersistedSettings();
+    saveReceiveSettings();
 
     if (!runtimeOptions_.systemIntegrationsEnabled) {
+        // No tray configured: this close really is the end of the app.
+        stopReceiveWorkers();
         QMainWindow::closeEvent(event);
         return;
     }
@@ -6038,6 +6270,9 @@ void MainWindow::closeEvent(QCloseEvent *event) {
         }
     }
 
+    // Reaching here means the window is really going away: the workers stop now, and the
+    // supervisor publishes each card's clear frame while it reports Stopped.
+    stopReceiveWorkers();
     QMainWindow::closeEvent(event);
 }
 

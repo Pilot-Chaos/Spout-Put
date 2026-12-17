@@ -12,13 +12,14 @@ constexpr std::uint8_t kObuSizePresentBit = 0x02;
 // A leb128 size field that runs past eight bytes is malformed by construction.
 constexpr int kMaxLeb128Bytes = 8;
 
-bool readLeb128(const std::vector<std::uint8_t> &buffer, std::size_t &position, std::uint64_t &value)
+bool readLeb128(const std::uint8_t *buffer, std::size_t length, std::size_t &position,
+                std::uint64_t &value)
 {
     value = 0;
     int shift = 0;
     int count = 0;
     while (true) {
-        if (position >= buffer.size() || count >= kMaxLeb128Bytes) {
+        if (position >= length || count >= kMaxLeb128Bytes) {
             return false;
         }
         const std::uint8_t byte = buffer[position++];
@@ -52,6 +53,7 @@ void Av1Depacketizer::reset()
     ready_.clear();
     expectContinuesObu_ = false;
     obuOpen_ = false;
+    poisonedTimestamp_.reset();
 }
 
 void Av1Depacketizer::rejectPending()
@@ -64,21 +66,69 @@ void Av1Depacketizer::rejectPending()
     pendingUnit_.reset();
     expectContinuesObu_ = false;
     obuOpen_ = false;
+    // The contract on this class: a rejected packet poisons the temporal unit it belongs to, and the
+    // unit is dropped when it ends. Remembering the timestamp is what makes that true - without it a
+    // trailing packet of the same unit (Z=0, no marker) saw no pending unit, started a fresh one and
+    // emitted the partial tail as a valid access unit.
+    poisonedTimestamp_ = poisonedTimestamp_.has_value() ? poisonedTimestamp_ : pendingTimestampHint_;
+}
+
+bool Av1Depacketizer::unitIsPoisoned(const RtpPacket &packet) const
+{
+    if (!poisonedTimestamp_.has_value()) {
+        return false;
+    }
+    if (*poisonedTimestamp_ != packet.timestamp) {
+        return false;  // a new temporal unit; the poison died with the old one
+    }
+    // Same unit. Drop the packet, and let the unit end here when this packet carries the marker: a
+    // unit that ends is finished, so the next one starts clean.
+    return true;
 }
 
 void Av1Depacketizer::push(const RtpPacket &packet)
 {
-    if (packet.data.empty()) {
-        rejectPending();
-        return;
+    // A new timestamp closes the previous temporal unit before this packet is validated, which is
+    // the documented fallback when the marker packet was lost. It also ends any poison: a poisoned
+    // unit cannot outlive its own timestamp, and an empty/padding-only packet on a new timestamp
+    // must not drop the previous complete unit or poison the wrong timestamp.
+    if (poisonedTimestamp_.has_value() && *poisonedTimestamp_ != packet.timestamp) {
+        poisonedTimestamp_.reset();
     }
-    // A new timestamp closes the previous temporal unit before this packet is parsed, which is the
-    // documented fallback when the marker packet was lost.
     if (pendingUnit_.has_value() && pendingUnit_->timestamp != packet.timestamp) {
         finalizeUnit();
     }
 
-    const std::vector<std::uint8_t> &payload = packet.data;
+    if (unitIsPoisoned(packet)) {
+        // Inside the poisoned unit: consume the packet so its bytes cannot become a tail, and stop
+        // when the unit ends. Nothing more is counted or requested - the one drop already is.
+        if (packet.marker) {
+            poisonedTimestamp_.reset();
+        }
+        pendingTimestampHint_ = packet.timestamp;
+        return;
+    }
+    // Remember which unit we are in, so a rejection later can name it even after the state is cleared.
+    pendingTimestampHint_ = packet.timestamp;
+
+    if (packet.data.empty()) {
+        rejectPending();
+        return;
+    }
+    // RtpPacket::data is the packet as it arrived - RTP header included, and with the sender's trailing
+    // padding - so the AV1 payload starts at payloadOffset and stops paddingBytes early. A hand-built
+    // packet leaves both at zero, which is why the two input styles now agree (review 02#7).
+    const std::size_t payloadOffset =
+        packet.payloadOffset <= packet.data.size() ? packet.payloadOffset : packet.data.size();
+    const std::size_t available = packet.data.size() - payloadOffset;
+    const std::size_t payloadLength =
+        available - std::min(packet.paddingBytes, available);
+    if (payloadLength == 0) {
+        rejectPending();
+        return;
+    }
+    const std::uint8_t *payload = packet.data.data() + payloadOffset;
+
     const std::uint8_t aggregationHeader = payload[0];
     const bool startsFragment = (aggregationHeader & 0x80) != 0;  // Z
     const bool endsFragment = (aggregationHeader & 0x40) != 0;    // Y
@@ -101,36 +151,31 @@ void Av1Depacketizer::push(const RtpPacket &packet)
         pendingUnit_ = std::move(unit);
     }
 
-    if (payload.size() == 1) {
-        if (numObus != 1) {
-            rejectPending();
-            return;
-        }
-        expectContinuesObu_ = endsFragment;
-        // An empty declaration: no OBU bytes were accumulated, so the unit is caught at assembly.
-        if (packet.marker && !expectContinuesObu_) {
-            finalizeUnit();
-        }
+    if (payloadLength == 1) {
+        // A header-only packet declares an empty OBU. That is malformed on its own, and it is also how a
+        // unit that already holds OBUs gets finished off: returning early here let the marker emit those
+        // OBUs as if the unit were complete (review 02#6). Poison the unit regardless of what it holds.
+        rejectPending();
         return;
     }
 
     std::size_t position = 1;
     int index = 1;
-    while (position < payload.size()) {
+    while (position < payloadLength) {
         std::uint64_t fragmentSize = 0;
         // With W counted, the last element carries no length field.
         const bool hasFragmentSize = numObus == 0 || index != numObus;
         if (hasFragmentSize) {
-            if (!readLeb128(payload, position, fragmentSize)) {
+            if (!readLeb128(payload, payloadLength, position, fragmentSize)) {
                 rejectPending();
                 return;
             }
-            if (fragmentSize > payload.size() - position) {
+            if (fragmentSize > payloadLength - position) {
                 rejectPending();
                 return;
             }
         } else {
-            fragmentSize = payload.size() - position;
+            fragmentSize = payloadLength - position;
         }
 
         if (obuOpen_ && (index > 1 || !startsFragment)) {
@@ -141,8 +186,7 @@ void Av1Depacketizer::push(const RtpPacket &packet)
             }
         }
         obuOpen_ = true;
-        pending_.insert(pending_.end(), payload.begin() + static_cast<std::ptrdiff_t>(position),
-                        payload.begin() + static_cast<std::ptrdiff_t>(position + fragmentSize));
+        pending_.insert(pending_.end(), payload + position, payload + position + fragmentSize);
         position += static_cast<std::size_t>(fragmentSize);
         ++index;
     }
@@ -175,7 +219,7 @@ bool Av1Depacketizer::finalizeObu(Av1AccessUnit &unit)
     std::size_t payloadSize = 0;
     if ((obuHeader & kObuSizePresentBit) != 0) {
         std::uint64_t declared = 0;
-        if (!readLeb128(pending_, position, declared)) {
+        if (!readLeb128(pending_.data(), pending_.size(), position, declared)) {
             return false;
         }
         if (declared != pending_.size() - position) {
@@ -236,6 +280,7 @@ std::optional<Av1AccessUnit> Av1Depacketizer::pop()
 void Av1Depacketizer::flush()
 {
     finalizeUnit();
+    poisonedTimestamp_.reset();
 }
 
 std::uint64_t Av1Depacketizer::droppedAccessUnits() const

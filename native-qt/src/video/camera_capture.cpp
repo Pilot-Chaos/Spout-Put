@@ -21,6 +21,7 @@
 #include <spdlog/spdlog.h>
 
 #ifdef _WIN32
+#include "versus/video/com_apartment.h"
 #include "versus/video/gpu_alpha_packer.h"
 #include <windows.h>
 #include <d3d11.h>
@@ -100,42 +101,15 @@ std::wstring utf8ToWide(const std::string &value) {
     return result;
 }
 
-class ScopedComApartment {
-  public:
-    ScopedComApartment() {
-        const HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-        initialized_ = SUCCEEDED(hr);
-        usable_ = initialized_ || hr == RPC_E_CHANGED_MODE;
-        result_ = hr;
-    }
-
-    ~ScopedComApartment() {
-        if (initialized_) {
-            CoUninitialize();
-        }
-    }
-
-    bool usable() const { return usable_; }
-    HRESULT result() const { return result_; }
-
-  private:
-    bool initialized_ = false;
-    bool usable_ = false;
-    HRESULT result_ = E_FAIL;
-};
-
 class ScopedMediaFoundation {
   public:
     ScopedMediaFoundation() {
-        result_ = MFStartup(MF_VERSION, MFSTARTUP_FULL);
-        started_ = SUCCEEDED(result_);
+        static const HRESULT hr = MFStartup(MF_VERSION, MFSTARTUP_FULL);
+        result_ = hr;
+        started_ = SUCCEEDED(hr);
     }
 
-    ~ScopedMediaFoundation() {
-        if (started_) {
-            MFShutdown();
-        }
-    }
+    ~ScopedMediaFoundation() = default;  // never MFShutdown: the process owns the runtime
 
     bool started() const { return started_; }
     HRESULT result() const { return result_; }

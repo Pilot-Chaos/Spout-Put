@@ -3,7 +3,7 @@
 - Status: design approved; revision 2 pending review
 - Date: 2026-12-03
 - Branch: `wt/0.3features`
-- Research: `D:\Projects\game-capture\.research\0.3-receiver\` (seven reports + synthesis)
+- Research: `<repo>/.research/0.3-receiver/` (seven reports + synthesis)
 - Deferred list: `docs/receiver-deferred-features.md`
 
 ## 1. Goal
@@ -46,7 +46,7 @@ One card per configured stream, up to 16 cards. Each card contains:
   - Spout sender name (default `SpoutPut: <label>`; label defaults to stream ID; editable).
   - Audio device, volume, mute.
   - Buffer size, split point, limited-range, alpha gain, alpha lift.
-  - Codec, resolution, fps, bitrate, decode time, dropped frames, reconnect count.
+  - Codec, resolution, fps, bitrate, decode time, dropped frames, reconnect count. **Shipped card stats** are `fps`, `bitrate_kbps`, `frames_decoded`, `frames_dropped`, `restarts`, `buffer_ms`, `log_path`, `last_error` (see §16).
 
 No card activates automatically on launch unless its auto-start toggle is on. Activation is a
 deliberate user action.
@@ -75,7 +75,7 @@ possible without a parent-hosted sender.
 Receive is a first-class CLI feature in 0.3.0, added with the first slice rather than wrapped on
 later:
 
-- `--receive <url>` (repeatable), `--receive-label`, `--receive-spout-name`,
+- `--receive <url>` (**one link, one card** - not repeatable in 0.3.0; see §16), `--receive-label`, `--receive-spout-name`,
   `--receive-audio-device`, `--receive-buffer-ms`; works with `--headless`.
 - `--receive-worker` stays internal and undocumented.
 - Local control API: `GET /receive` returns per-card state; commands `receive_start`,
@@ -89,7 +89,7 @@ P0 found no supported OBS scripting path and no obs-websocket in Streamlabs 1.22
 exposes a local JSON-RPC API (`\\.\pipe\slobs`, and TCP 127.0.0.1:28194 by default). The API is
 internal and unversioned.
 
-- Baseline is documented manual setup; the Receive tab offers "Copy setup steps". The steps must
+- Baseline is documented manual setup; the spec expected the Receive tab to offer "Copy setup steps" (**not shipped** in 0.3.0 - see §16). The steps must
   select the **exact sender name**, never the default "Use first available sender".
 - An optional external helper script, run by the user with a dry-run default, may create only the
   missing Spout2 Capture sources in a scene and pin `spoutsenders` plus `compositemode: 3`.
@@ -108,7 +108,7 @@ spout-put-receiver.exe (Qt-free worker, one stream)
   VdoSignaling viewer: joinroom → listing → play → answer
   libdatachannel PeerConnection (RecvOnly video, optional audio)
     media handler: configurable reorder buffer, NACK/RTX normalize, PLI,
-                   H.264/H.265 depacketizer, AV1 descriptor depacketizer
+                   H.264/H.265 depacketizer, AV1 depacketizer (wired directly in receiver_worker; reorder/NACK pipeline deferred - §16)
     bounded frame queue
   decode thread: FFmpeg AVCodecContext, d3d11va, shared ID3D11Device
   present thread: sole immediate-context owner
@@ -214,7 +214,7 @@ hint for early configuration only. A receiver that ignores `alpha_meta` entirely
 - Codecs: H.264, HEVC, AV1. No VP9.
 - H.264 first; AV1 second (new dependency-descriptor depacketizer); HEVC third. All three ship in
   0.3.0 unless a major wall is hit.
-- libdatachannel provides H.264/H.265 depacketizers and `onTrack`; AV1 needs an in-tree descriptor
+- libdatachannel provides H.264/H.265 depacketizers and `onTrack`; AV1 uses an in-tree depacketizer (wired directly in `receiver_worker.cpp`; reorder/NACK integration into `ReceiveMediaPipeline` is deferred - §16)
   reader and aggregation-header handling. A NACK/RTX/reorder handler sits in front of the
   depacketizer because the built-in one emits at the marker bit with no gap wait and truncates
   fragmented frames on loss.
@@ -229,7 +229,7 @@ hint for early configuration only. A receiver that ignores `alpha_meta` entirely
   when the AV1 Video Extension is not installed; the extension only adds the MF AV1 MFT. Only
   D3D11-aware hardware MFTs are accepted; a software MFT is rejected with a named reason. The
   send-side AV1 encoder MFT is a different transform and does not imply an AV1 decoder MFT.
-- The in-process FFmpeg build must be repaired: restore headers/import libs, define
+- The in-process FFmpeg build must be repaired: stage the headers and load the DLLs at runtime with `LoadLibraryEx` from `<bin>/ffmpeg` (the shipped receiver has **no import libraries** - see §16), define
   `VERSUS_HAS_FFMPEG`, and load DLLs from `<bin>/ffmpeg` without relying on `PATH`.
 - Unpack is one `cs_5_0` dispatch (16×8 groups) into a UAV `B8G8R8A8_UNORM` Spout texture; no
   readback. Input shapes: NV12, P010, BGRA.
@@ -247,13 +247,14 @@ hint for early configuration only. A receiver that ignores `alpha_meta` entirely
 - A jitter/reorder buffer absorbs network spikes before depacketize/decode. It is the receive-side
   inverse of send pacing: the sender paces outgoing frames, the receiver waits just long enough to
   avoid late drops without adding avoidable latency.
-- Effective value = `max(global buffer setting, per-card setting)`. Default is auto until measured.
-- Per-card slider plus a global setting; range 0–250 ms. Changing it restarts only that card's media
-  handler.
+- Effective value = `max(global buffer setting, per-card setting)`. The default global floor is 30 ms,
+  matching the audio renderer's 30 ms playout cushion by choice; the two settings are independent and
+  neither derives from the other.
+- Per-card slider plus a global setting; range 0–250 ms. Changing it sends `SetBuffer` to that card's running worker; the worker is not restarted (see §16).
 - The minimum stable value is codec and fps dependent and must be measured for H.264, HEVC and AV1
-  at 30 and 60 fps, not guessed. The default is the lowest value that keeps late drops at zero in
-  the measured range; do not add buffer for smoothness beyond that. The advanced section shows the
-  configured value and the measured late-drop rate.
+  at 30 and 60 fps, not guessed. 30 ms is the default starting point (matched to the audio cushion),
+  and the measured late-drop rate is the signal to raise it; do not add buffer for smoothness beyond
+  that. The advanced section shows the configured value and the measured late-drop rate.
 
 ## 7. Spout output
 
@@ -267,7 +268,7 @@ hint for early configuration only. A receiver that ignores `alpha_meta` entirely
   SpoutDX probe with transparency and no tuning), so no setup step is needed.
 - Sender name `SpoutPut: <label>`, unique per card, stable across reconnect and restart. Release the
   sender on stop; never leave a stale registration.
-- Registry writes need medium integrity. Workers must run from a path outside `D:\Projects` in
+- Registry writes need medium integrity. Workers must run from a path outside `<outside-restricted-tree>` in
   development; the installed app runs from Program Files.
 - Streamlabs sources must pin the explicit sender name; the plugin's "first available sender"
   default is unsafe because enumeration is alphabetical and collisions auto-suffix `_1`. A new
@@ -299,7 +300,7 @@ hint for early configuration only. A receiver that ignores `alpha_meta` entirely
 - Recommended 30 fps sending for large groups.
 - One NVDEC measured roughly 8–9 packed 3840×1080p60 AV1 streams and 14–16 H.264; 30 fps raises
   these. Guidance is measured, not contractual.
-- Congestion detection uses Windows GPU engine counters (VideoDecode/VideoEncode) plus per-stream
+- Congestion detection **in 0.3.0 uses the decode side only** - frame-drop percentage (and decode time once reported); whole-GPU engine counters are not sampled (see §16). The spec target is Windows GPU engine counters (VideoDecode/VideoEncode) plus per-stream
   decode time and drop rate. Show a per-card and aggregate warning; do not block activation.
   Outside encoder sessions (other apps, Streamlabs itself) reduce headroom, so the warning must
   account for whole-GPU usage, not only our children.
@@ -354,7 +355,7 @@ Follow the existing spdlog conventions, do not invent a second format.
 
 - New Qt-free target `spout-put-receiver.exe` (receiver + decoder + unpack + SpoutDX + WASAPI).
 - SpoutDX enabled; the existing SpoutLibrary target remains.
-- FFmpeg link repair: headers, import libs, `VERSUS_HAS_FFMPEG`; runtime DLL load from
+- FFmpeg link repair: staged headers plus runtime DLL load from
   `<bin>/ffmpeg`.
 - Installer: add the worker exe, keep the current installer flow, add a firewall rule for the
   worker if the publisher path needs one.
@@ -433,3 +434,21 @@ See `docs/receiver-deferred-features.md`: mixdown/monitor bus, preview, premulti
 ack gating and `alpha_meta` version negotiation, dual-track/general VP9 alpha, per-stream
 transforms, software decode fallback, multi-GPU selection, adaptive buffer auto-tuning, and
 scene auto-configuration if no supported API exists.
+
+## 16. Status against shipped 0.3.0 (reconciled 2026-12-04)
+
+The design above is the target. This table records where the shipped code differs, so a reader does
+not act on a capability that is not in the binary. Every row cites the code that decides it.
+
+| Spec claim | Shipped 0.3.0 | Evidence |
+| --- | --- | --- |
+| `--receive <url>` repeatable (§ "CLI", line 78) | One link, one card. A second `--receive` is rejected with an error and exit code 2. | `native-qt/src/main.cpp`; `--receive-label`, `--receive-spout-name`, `--receive-audio-device`, `--receive-buffer-ms` are single-valued too |
+| Receive tab offers "Copy setup steps" (line 92) | Not shipped. The tab has no such action; setup steps live only in the docs. | no match for a "Copy setup steps" action in `native-qt/src/ui` |
+| Global buffer slider; changing it restarts that card's media handler (lines 250-252) | Slider exists, effective value is `max(global, per-card)` clamped to 0-250 ms and `0` means inherit; a change is sent to the running worker as `SetBuffer`, the worker is not restarted. | `native-qt/include/versus/receiver/receive_settings.h:59-63`; `native-qt/src/receiver/receiver_supervisor.cpp:513-523` |
+| FFmpeg link repair: import libs and `VERSUS_HAS_FFMPEG` for the receiver (lines 232-233, 357-358) | The receiver links **no** FFmpeg import libraries: it stages the headers at build time and loads the DLLs at runtime with `LoadLibraryEx` from `<bin>/ffmpeg/bin`. `VERSUS_HAS_FFMPEG` is the *send-side* encoder link, not the receiver's. | `native-qt/cmake/receiver/decoder.cmake:1-28`; `native-qt/src/video/video_encoder.cpp:37` |
+| AV1 descriptor depacketizer inside the worker pipeline (lines 111, 217-218) | `Av1Depacketizer` is wired directly into `receiver_worker.cpp` (`Av1AccessUnitSource`) for 0.3.0; only routing AV1 through `ReceiveMediaPipeline`'s reorder/NACK buffer remains deferred. | `native-qt/cmake/receiver/av1.cmake`; `native-qt/src/receiver/receiver_worker.cpp` (`Av1AccessUnitSource`); `native-qt/src/receiver/receive_media_pipeline.cpp` (`codecSupported`) |
+| CongestionMonitor uses Windows GPU engine counters and drives a per-card plus aggregate UI warning (lines 302-305) | Decode side only: per-interval frame-drop percentage surfaced as `congestion.level/reason/advice`. Whole-GPU engine counters are not sampled and there is no aggregate warning. | `native-qt/src/main.cpp`; `native-qt/src/receiver/congestion_monitor.cpp` |
+| Card stats beyond `decode_ms` (line 49) | Shipped `WorkerStats` carries `fps`, `bitrate_kbps`, `frames_decoded`, `frames_dropped`, `audio_level_rms`, `buffer_ms` (plus supervisor fields `reconnects`, `log_path`, `last_error`). `decode_ms` is not yet reported by the worker (diagnostics emit `0.0` until wired). | `native-qt/include/versus/receiver/worker_protocol.h`; `native-qt/src/receiver/receiver_supervisor.cpp`; `docs/local-control-api.md` |
+
+Unshipped rows are tracked with the other not-in-0.3.0 items in
+`docs/receiver-deferred-features.md`; when one lands, delete its row here.

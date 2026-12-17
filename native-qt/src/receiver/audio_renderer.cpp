@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <functional>
 #include <future>
 #include <mutex>
 #include <thread>
@@ -222,6 +223,12 @@ struct AudioSink::Impl {
     float fadeStep = 0.0f;
     std::size_t fadeLength = 0;
     bool fading = false;
+    // Playout cushion. The worker delivers packets in bursts (its pump runs on a ~15.6 ms Windows
+    // sleep while the endpoint asks for ~10 ms periods), so an unarmed sink is empty at most fills
+    // and writes a zero block per boundary - the audible ticking. fill() stays silent until this many
+    // frames are queued, and returns to that state after a real underrun.
+    std::size_t prefillFrames = 0;
+    bool armed = true;
     double rms = 0.0;
     std::uint64_t underruns = 0;
     std::uint64_t dropped = 0;
@@ -280,9 +287,22 @@ void AudioSink::fill(float *destination, std::size_t frames)
     }
     auto &state = *impl_;
     const std::size_t channels = state.channels;
-    const std::size_t available = std::min(frames, state.queued);
     const float targetGain =
         state.muted ? 0.0f : std::clamp(state.volumePercent / 100.0f, 0.0f, 1.0f);
+
+    // Refilling after starvation: stay silent until the cushion is back. This silence is not an
+    // underrun - it is the deliberate playout delay that keeps a burst boundary out of the output.
+    if (!state.armed) {
+        if (state.queued < state.prefillFrames) {
+            std::fill(destination, destination + (frames * channels), 0.0f);
+            state.rendered += frames;
+            state.rms *= 0.75;
+            return;
+        }
+        state.armed = true;
+    }
+
+    const std::size_t available = std::min(frames, state.queued);
 
     double sumSquares = 0.0;
     for (std::size_t frame = 0; frame < frames; ++frame) {
@@ -311,6 +331,7 @@ void AudioSink::fill(float *destination, std::size_t frames)
     state.rendered += frames;
     if (available < frames) {
         ++state.underruns;
+        state.armed = false;  // refill the cushion before playing again
     }
     const double blockRms =
         std::sqrt(sumSquares / static_cast<double>(frames * channels));
@@ -327,6 +348,15 @@ void AudioSink::setMuted(bool muted)
     impl_->muted = muted;
 }
 
+void AudioSink::setPrebufferFrames(std::size_t frames)
+{
+    auto &state = *impl_;
+    state.prefillFrames = frames;
+    // Re-arm immediately only when the cushion is already there; otherwise the next fills are the
+    // silent refill and must not be mistaken for playback.
+    state.armed = frames == 0 || state.queued >= frames;
+}
+
 void AudioSink::beginFadeOut(int milliseconds)
 {
     auto &state = *impl_;
@@ -336,6 +366,25 @@ void AudioSink::beginFadeOut(int milliseconds)
                                        static_cast<std::size_t>(span) / 1000U);
     state.fadeStep = 1.0f / static_cast<float>(state.fadeLength);
     state.fading = true;
+}
+
+void AudioSink::restart()
+{
+    auto &state = *impl_;
+    // The fade is one-way by design (the stop path depends on it), so a fresh endpoint starts from a
+    // full gain again. Queued audio belongs to the old endpoint and is dropped; volume and mute are
+    // settings and survive.
+    state.fadeGain = 1.0f;
+    state.fadeStep = 0.0f;
+    state.fadeLength = 0;
+    state.fading = false;
+    state.readFrame = 0;
+    state.queued = 0;
+    state.rms = 0.0;
+    state.underruns = 0;
+    state.armed = state.prefillFrames == 0;
+    state.dropped = 0;
+    state.rendered = 0;
 }
 
 float AudioSink::currentGain() const
@@ -380,12 +429,15 @@ std::size_t AudioSink::queuedFrames() const
 // RenderClock
 // -------------------------------------------------------------------------------------------------
 
-void RenderClock::onWrite(std::int64_t framesPlayed, std::int64_t qpcHns,
-                          std::int64_t streamLatencyHns, double mediaSeconds)
+void RenderClock::onWrite(std::int64_t framesPlayed, std::uint32_t clockFrequency,
+                          std::int64_t qpcHns, std::int64_t streamLatencyHns, double mediaSeconds)
 {
-    (void)qpcHns;  // IAudioClock's QPC position; the offset only needs frames and latency.
+    (void)qpcHns;  // IAudioClock's QPC position; the offset only needs position and latency.
+    // The position is in the clock's units, not necessarily samples at 48 kHz: a shared-mode render
+    // client commonly reports the byte rate, so dividing by a hardcoded 48000 was wrong by 8x.
+    const std::uint32_t frequency = clockFrequency > 0 ? clockFrequency : kSampleRate;
     const double playedSeconds =
-        static_cast<double>(framesPlayed) / static_cast<double>(kSampleRate);
+        static_cast<double>(framesPlayed) / static_cast<double>(frequency);
     const double latencySeconds =
         static_cast<double>(streamLatencyHns) / static_cast<double>(kHnsPerSecond);
     offsetSeconds_ = mediaSeconds - (playedSeconds + latencySeconds);
@@ -408,11 +460,13 @@ double RenderClock::rateCorrection() const
     if (magnitude <= kDeadbandMs) {
         return 1.0;
     }
-    // 0.05 % per millisecond outside the deadband, clamped at the documented 0.5 %.
+    // 0.05 % per millisecond outside the deadband, clamped at the documented 0.5 %. The sign follows
+    // the error: a positive offset means the render position is behind the media, so the engine runs
+    // faster; the previous inverted sign fed the error instead of correcting it.
     const double trim =
         static_cast<double>(magnitude - kDeadbandMs) * 0.0005;
     const double clamped = std::min(trim, kMaxRateCorrection);
-    return offset > 0 ? 1.0 - clamped : 1.0 + clamped;
+    return offset > 0 ? 1.0 + clamped : 1.0 - clamped;
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -527,6 +581,9 @@ struct AudioRenderer::Impl {
     ComPtr<IAudioClockAdjustment> clockAdjustment;
     UINT32 bufferFrames = 0;
     std::int64_t streamLatencyHns = 0;
+    // IAudioClock::GetPosition is expressed in this many units per second (44100, 48000, or the byte
+    // rate on some drivers). Queried per endpoint; 48000 until one reports its own.
+    std::atomic<std::uint32_t> clockFrequency{kSampleRate};
 
     void setError(const std::string &message)
     {
@@ -596,12 +653,25 @@ struct AudioRenderer::Impl {
         if (FAILED(client->GetService(IID_PPV_ARGS(audioClock.GetAddressOf())))) {
             audioClock.Reset();
         }
+        clockFrequency.store(kSampleRate, std::memory_order_relaxed);
+        if (audioClock) {
+            UINT64 frequency = 0;
+            if (SUCCEEDED(audioClock->GetFrequency(&frequency)) && frequency > 0 &&
+                frequency <= 100000000ULL) {
+                clockFrequency.store(static_cast<std::uint32_t>(frequency),
+                                     std::memory_order_relaxed);
+            }
+        }
         if (FAILED(client->GetService(IID_PPV_ARGS(clockAdjustment.GetAddressOf())))) {
             clockAdjustment.Reset();
         }
         if (FAILED(client->GetStreamLatency(&streamLatencyHns))) {
             streamLatencyHns = 0;
         }
+        // The worker delivers audio in bursts (its pump runs on a ~15.6 ms Windows sleep while the
+        // endpoint asks for ~10 ms periods), so a bare period-sized sink starves at almost every
+        // boundary and fill() writes a zero block - the ticking this cushion removes.
+        sink.setPrebufferFrames(static_cast<std::size_t>(bufferFrames) * 3);
         if (FAILED(client->Start())) {
             setError("IAudioClient::Start failed");
             releaseDevice();
@@ -695,7 +765,7 @@ struct AudioRenderer::Impl {
                     baseSeconds + (static_cast<double>(elapsedFrames) /
                                    static_cast<double>(kSampleRate));
                 std::lock_guard<std::mutex> lock(clockMutex);
-                clock.onWrite(static_cast<std::int64_t>(framesPlayed),
+                clock.onWrite(static_cast<std::int64_t>(framesPlayed), clockFrequency,
                               static_cast<std::int64_t>(qpcPosition), streamLatencyHns,
                               mediaSeconds);
             }
@@ -725,16 +795,43 @@ struct AudioRenderer::Impl {
 
     bool reconnect()
     {
+        return reconnectWith([this]() { return openDevice(); });
+    }
+
+    // The endpoint-swap sequence. Production passes openDevice(); the test seam supplies a function
+    // that reports the replacement endpoint's clock frequency, so the reset-before-open ordering is
+    // reachable without WASAPI.
+    bool reconnectWith(const std::function<bool()> &openEndpoint)
+    {
         const std::uint64_t attempt = reconnects.fetch_add(1) + 1;
         setError("render endpoint changed; reconnecting (attempt " + std::to_string(attempt) + ")");
         releaseDevice();
+        // Reset sink and clock state before opening the replacement endpoint so openDevice()'s
+        // newly queried IAudioClock::GetFrequency value is preserved rather than clobbered.
+        prepareForReopen();
         for (int backoff = 0; backoff < 20 && !stop.load(); ++backoff) {
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
-            if (openDevice()) {
+            if (openEndpoint()) {
+                lastTrim = std::chrono::steady_clock::now();
                 return true;
             }
         }
         return false;
+    }
+
+    void prepareForReopen()
+    {
+        {
+            std::lock_guard<std::mutex> lock(sinkMutex);
+            sink.restart();
+        }
+        {
+            std::lock_guard<std::mutex> lock(clockMutex);
+            clock = RenderClock{};
+        }
+        mediaBaseFrames.store(0);
+        mediaBaseSeconds.store(0.0);
+        clockFrequency.store(kSampleRate, std::memory_order_relaxed);
     }
 
     void run()
@@ -788,6 +885,9 @@ bool AudioRenderer::open(const std::string &deviceId)
     close();
 
     auto &state = *impl_;
+    // Before anything can fail: a renderer that was faded to silence must come back with a full
+    // gain. Leaving this to a successful open is what made a device change permanent silence.
+    prepareForReopen();
     state.deviceId = deviceId;
     state.stop.store(false);
     state.reconnects.store(0);
@@ -892,6 +992,33 @@ void AudioRenderer::setMediaPositionSeconds(double seconds)
     state.mediaBaseSeconds.store(seconds);
 }
 
+void AudioRenderer::prepareForReopen()
+{
+    impl_->prepareForReopen();
+}
+
+bool AudioRenderer::reconnectForTesting(std::uint32_t reportedClockFrequency)
+{
+    if (reportedClockFrequency == 0) {
+        return false;  // an endpoint that reports no clock never opened; nothing to preserve
+    }
+    return impl_->reconnectWith([this, reportedClockFrequency]() {
+        // The same store Impl::openDevice() performs after IAudioClock::GetFrequency succeeds.
+        impl_->clockFrequency.store(reportedClockFrequency, std::memory_order_relaxed);
+        return true;
+    });
+}
+
+AudioSink &AudioRenderer::sinkForTesting()
+{
+    return impl_->sink;
+}
+
+std::uint32_t AudioRenderer::clockFrequency() const
+{
+    return impl_->clockFrequency.load(std::memory_order_relaxed);
+}
+
 bool AudioRenderer::isOpen() const
 {
     return impl_->open.load();
@@ -938,6 +1065,7 @@ std::string defaultRenderDeviceId()
 }
 
 struct AudioRenderer::Impl {
+    AudioSink sink{RenderClock::kSampleRate, 2, 24000};
 };
 
 AudioRenderer::AudioRenderer() : impl_(std::make_unique<Impl>()) {}
@@ -949,6 +1077,16 @@ void AudioRenderer::setMuted(bool) {}
 void AudioRenderer::beginFadeOut(int) {}
 void AudioRenderer::close() {}
 void AudioRenderer::setMediaPositionSeconds(double) {}
+void AudioRenderer::prepareForReopen() {}
+bool AudioRenderer::reconnectForTesting(std::uint32_t) { return false; }
+AudioSink &AudioRenderer::sinkForTesting()
+{
+    return impl_->sink;
+}
+std::uint32_t AudioRenderer::clockFrequency() const
+{
+    return RenderClock::kSampleRate;
+}
 bool AudioRenderer::isOpen() const { return false; }
 double AudioRenderer::levelRms() const { return 0.0; }
 std::uint64_t AudioRenderer::underruns() const { return 0; }

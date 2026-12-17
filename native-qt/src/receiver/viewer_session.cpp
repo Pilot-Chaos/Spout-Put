@@ -7,19 +7,38 @@
 #include <rtc/track.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
+#include <cstdint>
 #include <cstring>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <utility>
 #include <variant>
+#include <vector>
 
 #include "versus/signaling/vdo_signaling.h"
 
 namespace versus::receiver {
 
 namespace {
+
+// Incremented whenever an asynchronous callback reaches the session's state. Exposed for tests so a
+// destroyed session can be proven inert: with a raw-this capture the callback enters and the counter
+// moves; with the weak_ptr guard it never gets here (review 02#9).
+std::atomic<int> g_callbackEntries{0};
+
+// Peers created and not yet closed. A stop() that races handleOffer() must leave none behind: the
+// offer's own path closes the peer it built, or the session counts a zombie (review 02#5).
+std::atomic<int> g_livePeers{0};
+
+// The handshake host a link that names no wss= gets. The sender defaults the same endpoint
+// (native-qt/src/main.cpp:578); a receive link without `wss=` means "the app default", not "no
+// server". This is the one place the empty wss is substituted: passed through, the empty URL reached
+// rtc::WebSocket::open(), which throws, and the escaping throw terminated the worker (CRASH-1,
+// exception code 0xC0000409).
+constexpr const char *kDefaultHandshakeServer = "wss://wss.vdo.ninja:443";
 
 std::string lowerCopy(std::string_view text)
 {
@@ -29,99 +48,331 @@ std::string lowerCopy(std::string_view text)
     return lowered;
 }
 
-// The production signalling port: the app's single websocket client, wrapped so the session's
-// sequence can be tested. Callbacks are translated into what the session cares about.
-class VdoSignalingPort final : public ViewerSignalingPort {
-  public:
-    VdoSignalingPort()
-    {
-        signaling_.onConnected([this] {
-            if (callbacks_.onConnected) {
-                callbacks_.onConnected();
-            }
-        });
-        signaling_.onError([this](const std::string &reason) {
-            if (callbacks_.onError) {
-                callbacks_.onError(reason);
-            }
-        });
-        signaling_.onOffer([this](const signaling::SignalOffer &offer) {
-            if (callbacks_.onOffer) {
-                callbacks_.onOffer(offer.uuid, offer.session, offer.sdp);
-            }
-        });
-        signaling_.onCandidate([this](const signaling::SignalCandidate &candidate) {
-            if (callbacks_.onCandidate) {
-                callbacks_.onCandidate(candidate.uuid, candidate.session, candidate.candidate,
-                                       candidate.mid, candidate.mlineIndex);
-            }
-        });
-    }
+// VDO.Ninja offers audio codecs the receiver cannot decode yet, and libdatachannel's answer echoes
+// them. RED (RFC 2198) has no depacketizer: the audio depacketizer strips only the RTP header and
+// hands the payload to libopus, so a publisher that sees RED sends RED blocks libopus decodes as an
+// Opus packet - loud, chopped noise. multiopus/48000/6 has no multistream decoder: the worker creates
+// a single-stream 2-channel decoder, and a six-channel sender would select PT 112 and go silent.
+// Answer the supported codecs only; when either decoder lands, delete the matching entry here and
+// route that payload type into it.
+std::string withoutUnsupportedAudioPayloads(std::string_view sdp)
+{
+    const std::string_view crlf = "\r\n";
+    const std::string_view separator =
+        sdp.find(crlf) != std::string_view::npos ? crlf : std::string_view("\n");
 
-    void setCallbacks(Callbacks callbacks) override { callbacks_ = std::move(callbacks); }
-
-    bool connect(const std::string &server) override
-    {
-        const std::function<bool()> neverCancel = [] { return false; };
-        return signaling_.connect(server, neverCancel);
-    }
-
-    void disconnect() override { signaling_.disconnect(); }
-
-    bool joinRoom(const ViewerConfig &config) override
-    {
-        signaling::RoomConfig room;
-        room.room = config.room;
-        room.password = config.password;
-        room.streamId = config.streamId;
-        room.salt = config.salt;
-        room.encryptionDisabled = config.passwordDisabled;
-        signaling_.setSalt(config.salt);
-        signaling_.setPassword(config.password);
-        if (config.passwordDisabled) {
-            signaling_.disableEncryption();
+    std::vector<std::string> lines;
+    std::size_t position = 0;
+    while (position <= sdp.size()) {
+        const std::size_t end = sdp.find(separator, position);
+        const std::size_t length =
+            end == std::string_view::npos ? sdp.size() - position : end - position;
+        lines.emplace_back(sdp.substr(position, length));
+        if (end == std::string_view::npos) {
+            break;
         }
-        return signaling_.joinRoom(room);
+        position = end + separator.size();
+    }
+    const bool endedWithSeparator =
+        sdp.size() >= separator.size() && sdp.substr(sdp.size() - separator.size()) == separator;
+    if (endedWithSeparator && !lines.empty()) {
+        lines.pop_back();  // the element after a trailing separator is not a line
     }
 
-    bool requestStream(const std::string &streamId) override
-    {
-        return signaling_.requestStream(streamId);
+    // The payload types the answer declares as red/... in its audio section.
+    std::vector<int> redPayloads;
+    bool inAudio = false;
+    for (const std::string &line : lines) {
+        if (line.rfind("m=", 0) == 0) {
+            inAudio = line.rfind("m=audio ", 0) == 0;
+            continue;
+        }
+        if (!inAudio || line.rfind("a=rtpmap:", 0) != 0) {
+            continue;
+        }
+        const std::size_t space = line.find(' ');
+        if (space == std::string::npos) {
+            continue;
+        }
+        const std::string encoding = lowerCopy(line.substr(space + 1));
+        if (encoding.rfind("red/", 0) != 0 && encoding.rfind("multiopus/", 0) != 0) {
+            continue;
+        }
+        try {
+            redPayloads.push_back(std::stoi(line.substr(9, space - 9)));  // after "a=rtpmap:"
+        } catch (const std::exception &) {
+            // A malformed payload type is not ours to reject; leave its lines alone.
+        }
+    }
+    if (redPayloads.empty()) {
+        return std::string(sdp);
     }
 
-    bool sendAnswer(const std::string &uuid, const std::string &session,
-                    const std::string &sdp) override
-    {
-        signaling::SignalAnswer answer;
-        answer.uuid = uuid;
-        answer.session = session;
-        answer.sdp = sdp;
-        return signaling_.sendAnswer(answer);
+    const auto isRed = [&redPayloads](int payloadType) {
+        return std::find(redPayloads.begin(), redPayloads.end(), payloadType) != redPayloads.end();
+    };
+    const auto attributeBelongsToRed = [&isRed](const std::string &line, std::string_view prefix) {
+        if (line.rfind(prefix, 0) != 0) {
+            return false;
+        }
+        const std::size_t idStart = prefix.size();
+        const std::size_t idEnd = line.find(' ', idStart);
+        if (idEnd == std::string::npos) {
+            return false;
+        }
+        try {
+            return isRed(std::stoi(line.substr(idStart, idEnd - idStart)));
+        } catch (const std::exception &) {
+            return false;
+        }
+    };
+
+    bool audio = false;
+    std::vector<std::string> kept;
+    kept.reserve(lines.size());
+    for (const std::string &line : lines) {
+        if (line.rfind("m=", 0) == 0) {
+            audio = line.rfind("m=audio ", 0) == 0;
+        }
+        if (audio && line.rfind("m=audio ", 0) == 0) {
+            // Drop only the RED payload tokens: the first three tokens are m=audio, port, protocol.
+            std::vector<std::string> tokens;
+            std::size_t tokenStart = 0;
+            while (tokenStart <= line.size()) {
+                const std::size_t tokenEnd = line.find(' ', tokenStart);
+                const std::size_t tokenLength =
+                    tokenEnd == std::string::npos ? line.size() - tokenStart : tokenEnd - tokenStart;
+                tokens.push_back(line.substr(tokenStart, tokenLength));
+                if (tokenEnd == std::string::npos) {
+                    break;
+                }
+                tokenStart = tokenEnd + 1;
+            }
+            std::string rewritten;
+            for (std::size_t i = 0; i < tokens.size(); ++i) {
+                bool keep = true;
+                if (i >= 3) {
+                    try {
+                        keep = !isRed(std::stoi(tokens[i]));
+                    } catch (const std::exception &) {
+                        keep = true;
+                    }
+                }
+                if (!keep) {
+                    continue;
+                }
+                if (!rewritten.empty()) {
+                    rewritten += ' ';
+                }
+                rewritten += tokens[i];
+            }
+            kept.push_back(rewritten);
+            continue;
+        }
+        if (audio && (attributeBelongsToRed(line, "a=rtpmap:") ||
+                      attributeBelongsToRed(line, "a=fmtp:") ||
+                      attributeBelongsToRed(line, "a=rtcp-fb:"))) {
+            continue;
+        }
+        kept.push_back(line);
     }
 
-    bool sendCandidate(const std::string &uuid, const std::string &session,
-                       const std::string &candidate, const std::string &mid, int mline) override
-    {
-        signaling::SignalCandidate message;
-        message.uuid = uuid;
-        message.session = session;
-        message.candidate = candidate;
-        message.mid = mid;
-        message.mlineIndex = mline;
-        return signaling_.sendCandidate(message);
+    std::string rewritten;
+    for (std::size_t i = 0; i < kept.size(); ++i) {
+        if (i != 0) {
+            rewritten += separator;
+        }
+        rewritten += kept[i];
     }
-
-    std::string plannedPlayId(const std::string &streamId) const override
-    {
-        return signaling_.plannedPlayStreamId(streamId);
+    if (endedWithSeparator) {
+        rewritten += separator;
     }
-
-  private:
-    signaling::VdoSignaling signaling_;
-    Callbacks callbacks_;
-};
+    return rewritten;
+}
 
 }  // namespace
+
+// The production signalling port, declared in the header so the properties below can be pinned
+// without a socket: the app's single websocket client, wrapped so the session's sequence is testable.
+
+VdoSignalingPort::VdoSignalingPort() : signaling_(std::make_unique<signaling::VdoSignaling>())
+{
+    // The client calls these from the WebSocket thread. Each one translates its event through the
+    // copy-then-invoke dispatch below, never straight into the session (review 02#4).
+    signaling_->onConnected([this] { dispatchConnected(); });
+    signaling_->onError([this](const std::string &reason) { dispatchError(reason); });
+    signaling_->onOffer([this](const signaling::SignalOffer &offer) {
+        dispatchOffer(offer.uuid, offer.session, offer.sdp);
+    });
+    signaling_->onCandidate([this](const signaling::SignalCandidate &candidate) {
+        dispatchCandidate(candidate.uuid, candidate.session, candidate.candidate, candidate.mid,
+                          candidate.mlineIndex);
+    });
+}
+
+// Out of line because destroying the client needs its complete type. callbacks_ is declared before
+// signaling_, so the default order tears the client down first: that teardown is what waits for a
+// callback already admitted on the WebSocket thread, and it has to finish while the table is alive
+// (review 02#4).
+VdoSignalingPort::~VdoSignalingPort() = default;
+
+void VdoSignalingPort::setCallbacks(Callbacks callbacks)
+{
+    std::lock_guard<std::mutex> lock(callbacksMutex_);
+    callbacks_ = std::move(callbacks);
+}
+
+// One dispatch shape for every event: copy the slot under the mutex, invoke the copy unlocked.
+// Invoking under the mutex would park the session thread (or itself) behind a running callback, and
+// reading the slot without the copy races the replacement setCallbacks() makes.
+void VdoSignalingPort::dispatchConnected()
+{
+    std::function<void()> callback;
+    {
+        std::lock_guard<std::mutex> lock(callbacksMutex_);
+        callback = callbacks_.onConnected;
+    }
+    if (callback) {
+        callback();
+    }
+}
+
+void VdoSignalingPort::dispatchError(const std::string &reason)
+{
+    std::function<void(const std::string &)> callback;
+    {
+        std::lock_guard<std::mutex> lock(callbacksMutex_);
+        callback = callbacks_.onError;
+    }
+    if (callback) {
+        callback(reason);
+    }
+}
+
+void VdoSignalingPort::dispatchOffer(const std::string &uuid, const std::string &session,
+                                     const std::string &sdp)
+{
+    std::function<void(const std::string &, const std::string &, const std::string &)> callback;
+    {
+        std::lock_guard<std::mutex> lock(callbacksMutex_);
+        callback = callbacks_.onOffer;
+    }
+    if (callback) {
+        callback(uuid, session, sdp);
+    }
+}
+
+void VdoSignalingPort::dispatchCandidate(const std::string &uuid, const std::string &session,
+                                         const std::string &candidate, const std::string &mid,
+                                         int mline)
+{
+    std::function<void(const std::string &, const std::string &, const std::string &,
+                       const std::string &, int)>
+        callback;
+    {
+        std::lock_guard<std::mutex> lock(callbacksMutex_);
+        callback = callbacks_.onCandidate;
+    }
+    if (callback) {
+        callback(uuid, session, candidate, mid, mline);
+    }
+}
+
+void VdoSignalingPort::deliverConnectedForTesting()
+{
+    dispatchConnected();
+}
+
+void VdoSignalingPort::deliverErrorForTesting(const std::string &reason)
+{
+    dispatchError(reason);
+}
+
+void VdoSignalingPort::deliverOfferForTesting(const std::string &uuid, const std::string &session,
+                                              const std::string &sdp)
+{
+    dispatchOffer(uuid, session, sdp);
+}
+
+void VdoSignalingPort::deliverCandidateForTesting(const std::string &uuid, const std::string &session,
+                                                  const std::string &candidate,
+                                                  const std::string &mid, int mline)
+{
+    dispatchCandidate(uuid, session, candidate, mid, mline);
+}
+
+bool VdoSignalingPort::callbacksOutliveClientForTesting() const
+{
+    return reinterpret_cast<std::uintptr_t>(&callbacks_) <
+           reinterpret_cast<std::uintptr_t>(&signaling_);
+}
+
+bool VdoSignalingPort::connect(const std::string &server)
+{
+    const std::function<bool()> neverCancel = [] { return false; };
+    return signaling_->connect(server, neverCancel);
+}
+
+void VdoSignalingPort::disconnect()
+{
+    signaling_->disconnect();
+}
+
+void VdoSignalingPort::configureCredentials(const ViewerConfig &config)
+{
+    // Applied before any id is derived, and independently of joinRoom(): a solo stream link has no
+    // room to join but still needs the salted play id. The candidate type is a viewer concern: ICE
+    // travels viewer->publisher as "remote" and publisher->viewer as "local" (spec 5).
+    signaling_->setSalt(config.salt);
+    signaling_->setPassword(config.password);
+    if (config.passwordDisabled) {
+        signaling_->disableEncryption();
+    }
+    signaling_->setCandidateType("remote");
+}
+
+bool VdoSignalingPort::joinRoom(const ViewerConfig &config)
+{
+    signaling::RoomConfig room;
+    room.room = config.room;
+    room.password = config.password;
+    room.streamId = config.streamId;
+    room.salt = config.salt;
+    room.encryptionDisabled = config.passwordDisabled;
+    return signaling_->joinRoom(room);
+}
+
+bool VdoSignalingPort::requestStream(const std::string &streamId)
+{
+    return signaling_->requestStream(streamId);
+}
+
+bool VdoSignalingPort::sendAnswer(const std::string &uuid, const std::string &session,
+                                  const std::string &sdp)
+{
+    signaling::SignalAnswer answer;
+    answer.uuid = uuid;
+    answer.session = session;
+    answer.sdp = sdp;
+    return signaling_->sendAnswer(answer);
+}
+
+bool VdoSignalingPort::sendCandidate(const std::string &uuid, const std::string &session,
+                                     const std::string &candidate, const std::string &mid, int mline)
+{
+    signaling::SignalCandidate message;
+    message.uuid = uuid;
+    message.session = session;
+    message.candidate = candidate;
+    message.mid = mid;
+    message.mlineIndex = mline;
+    return signaling_->sendCandidate(message);
+}
+
+std::string VdoSignalingPort::plannedPlayId(const std::string &streamId) const
+{
+    return signaling_->plannedPlayStreamId(streamId);
+}
 
 const char *viewerCodecName(ViewerCodec codec)
 {
@@ -167,12 +418,17 @@ ViewerCodec viewerCodecFromSdp(std::string_view sdp)
     // a=rtpmap:<payload> <encoding>/<clock> — the first video encoding the receiver can decode wins.
     // RTX retransmission entries are skipped: "rtx/90000" is not a decodable codec, and the apt=
     // fmtp that points at the real one is a secondary detail the reorder buffer handles by itself.
+    // Scoped to m=video: an rtpmap belongs to the section it sits in, so one in an audio (or rejected)
+    // section must not decide the video codec (review 02#10).
     std::size_t start = 0;
+    bool inVideo = false;
     while (start <= sdp.size()) {
         const std::size_t end = sdp.find('\n', start);
         const std::string_view line =
             sdp.substr(start, end == std::string_view::npos ? std::string_view::npos : end - start);
-        if (line.starts_with("a=rtpmap:")) {
+        if (line.starts_with("m=")) {
+            inVideo = line.starts_with("m=video");
+        } else if (inVideo && line.starts_with("a=rtpmap:")) {
             const std::size_t slash = line.find('/');
             if (slash != std::string_view::npos) {
                 const std::size_t nameStart = line.rfind(' ', slash);
@@ -210,73 +466,12 @@ namespace {
 // The audio m-line of an offer: its a=mid and the payload type it maps to opus/48000/2. A VDO.Ninja
 // publisher always sends 48 kHz stereo Opus, and an answer that omits the audio section rejects it
 // with port 0, which is exactly the silence this task removes.
-// The video m-line's mid and the payload type the offer maps to the codec we detected. The viewer
-// adds its own recvonly video track with these, which is what makes libdatachannel emit a real port
-// for the video section instead of a rejection.
-struct OfferVideo {
-    std::string mid;
-    int payloadType = -1;
-
-    [[nodiscard]] bool usable() const { return payloadType > 0; }
-};
-
 struct OfferAudio {
     std::string mid;
     int opusPayloadType = -1;
 
     [[nodiscard]] bool usable() const { return opusPayloadType > 0; }
 };
-
-// The encoding name SDP uses for a codec the session mapped.
-const char *sdpEncodingName(ViewerCodec codec)
-{
-    switch (codec) {
-    case ViewerCodec::H264: return "H264";
-    case ViewerCodec::H265: return "H265";
-    case ViewerCodec::AV1: return "AV1";
-    case ViewerCodec::None: break;
-    }
-    return "";
-}
-
-OfferVideo findOfferVideo(std::string_view sdp, ViewerCodec codec)
-{
-    OfferVideo video;
-    const std::string wanted = lowerCopy(sdpEncodingName(codec));
-    bool inVideo = false;
-    std::size_t start = 0;
-    while (start <= sdp.size()) {
-        const std::size_t end = sdp.find('\n', start);
-        std::string_view line =
-            sdp.substr(start, end == std::string_view::npos ? std::string_view::npos : end - start);
-        if (!line.empty() && line.back() == '\r') {
-            line.remove_suffix(1);
-        }
-        if (line.starts_with("m=")) {
-            inVideo = line.starts_with("m=video");
-        } else if (inVideo && line.starts_with("a=mid:")) {
-            video.mid = std::string(line.substr(6));
-        } else if (inVideo && line.starts_with("a=rtpmap:") && !wanted.empty()) {
-            const std::string_view rest = line.substr(9);
-            const std::size_t space = rest.find(' ');
-            const std::size_t slash = rest.find('/');
-            if (space != std::string_view::npos && slash != std::string_view::npos && slash > space) {
-                if (lowerCopy(rest.substr(space + 1, slash - space - 1)) == wanted) {
-                    try {
-                        video.payloadType = std::stoi(std::string(rest.substr(0, space)));
-                    } catch (const std::exception &) {
-                        video.payloadType = -1;
-                    }
-                }
-            }
-        }
-        if (end == std::string_view::npos) {
-            break;
-        }
-        start = end + 1;
-    }
-    return video;
-}
 
 OfferAudio findOfferAudio(std::string_view sdp)
 {
@@ -318,6 +513,54 @@ OfferAudio findOfferAudio(std::string_view sdp)
     return audio;
 }
 
+// The mids of an offer's media sections, in m-line order. A local candidate names its mid, and the
+// publisher needs the index that mid sits at - the old hardcoded 0 pointed audio candidates at the
+// video section (review 02#11).
+std::vector<std::string> offerMids(std::string_view sdp)
+{
+    std::vector<std::string> mids;
+    std::string pending;
+    bool sawSection = false;
+    std::size_t start = 0;
+    while (start <= sdp.size()) {
+        const std::size_t end = sdp.find('\n', start);
+        std::string_view line =
+            sdp.substr(start, end == std::string_view::npos ? std::string_view::npos : end - start);
+        if (!line.empty() && line.back() == '\r') {
+            line.remove_suffix(1);
+        }
+        if (line.starts_with("m=")) {
+            if (sawSection) {
+                mids.push_back(pending);
+            }
+            sawSection = true;
+            pending.clear();
+        } else if (line.starts_with("a=mid:")) {
+            pending = std::string(line.substr(6));
+        }
+        if (end == std::string_view::npos) {
+            break;
+        }
+        start = end + 1;
+    }
+    if (sawSection) {
+        mids.push_back(pending);
+    }
+    return mids;
+}
+
+// The m-line index for a candidate's mid, or 0 when the offer never named it (a single-section offer
+// still has one section, and 0 is then correct).
+int mlineForMid(const std::vector<std::string> &mids, const std::string &mid)
+{
+    for (std::size_t index = 0; index < mids.size(); ++index) {
+        if (mids[index] == mid) {
+            return static_cast<int>(index);
+        }
+    }
+    return 0;
+}
+
 }  // namespace
 
 const char *viewerStateName(ViewerState state)
@@ -350,10 +593,9 @@ void installViewerReceivePath(rtc::Track &track,
     }
 }
 
-struct ViewerSession::Impl {
-    // The public object, so the peer-connection callbacks can reach the alpha helpers without
-    // duplicating them here. Set once in the constructor and never reassigned.
-    ViewerSession *owner = nullptr;
+struct ViewerSession::Impl : std::enable_shared_from_this<ViewerSession::Impl> {
+    // Set once by the constructor: the weak_ptr every asynchronous callback captures.
+    std::weak_ptr<Impl> self;
     ViewerSignalingPort *signaling = nullptr;
     ViewerConfig config;
     ViewerState state = ViewerState::Idle;
@@ -362,10 +604,6 @@ struct ViewerSession::Impl {
     std::shared_ptr<rtc::PeerConnection> peer;
     std::shared_ptr<rtc::Track> track;
     std::shared_ptr<rtc::Track> audio;
-    // The recvonly audio m-line added for the answer. libdatachannel holds tracks weakly, so this
-    // reference must outlive setLocalDescription or the connection reports nothing to negotiate.
-    std::shared_ptr<rtc::Track> audioOfferTrack;
-    std::shared_ptr<rtc::Track> videoOfferTrack;
     std::shared_ptr<rtc::DataChannel> channel;
     std::function<bool(std::string_view)> sender;
     std::function<void()> onVideoTrack;
@@ -375,6 +613,11 @@ struct ViewerSession::Impl {
 
     ViewerCodec codec = ViewerCodec::None;
     std::string mid;
+    // The offer's m-line order, so a local candidate carries its own section index.
+    std::vector<std::string> offerMidsById;
+    bool channelOpen = false;
+    // One capability hello per data channel (see handleAlphaMessage/sendAlphaHelloOnce).
+    bool alphaHelloSent = false;
     std::string offerUuid;
     std::string offerSession;
     PackedAlphaMeta meta;
@@ -389,69 +632,201 @@ struct ViewerSession::Impl {
 
     void fail(std::string reason)
     {
+        ++g_callbackEntries;
         std::lock_guard<std::mutex> lock(mutex);
-        state = ViewerState::Failed;
-        error = std::move(reason);
+        if (state != ViewerState::Closed) {
+            state = ViewerState::Failed;
+            error = std::move(reason);
+        }
+    }
+
+
+    // One place that decides a local candidate's m-line index, so the real gather and the test seam
+    // cannot disagree: the index is the mid's position in the offer, never a constant (review 02#11).
+    void sendLocalCandidate(const std::string &midText, const std::string &candidateText)
+    {
+        ++g_callbackEntries;
+        std::string uuidCopy;
+        std::string sessionCopy;
+        int index = 0;
+        ViewerSignalingPort *port = nullptr;
+        {
+            std::lock_guard<std::mutex> guard(mutex);
+            if (state == ViewerState::Closed || signaling == nullptr) {
+                return;
+            }
+            uuidCopy = offerUuid;
+            sessionCopy = offerSession;
+            index = mlineForMid(offerMidsById, midText);
+            port = signaling;
+        }
+        if (port != nullptr) {
+            port->sendCandidate(uuidCopy, sessionCopy, candidateText, midText, index);
+        }
+    }
+
+    // The alpha handshake, reached from the data-channel callback through the weak_ptr and from the
+    // public forwarding method. One implementation, so both paths agree.
+    std::string handleAlphaMessage(std::string_view text)
+    {
+        std::string midCopy;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            midCopy = mid;
+        }
+        const auto parsed = parsePackedAlpha(text, midCopy);
+        if (!parsed.has_value()) {
+            return {};
+        }
+        if (parsed->kind == PackedAlphaKind::Send) {
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                meta = parsed->meta;
+            }
+            // Echo the token that arrived: our own namespace for a Spout Put publisher, VDO.Ninja's for
+            // a publisher that still speaks it (accepted on receive so cross-publisher peers work).
+            std::string ack = encodePackedAlphaAck(parsed->mid, parsed->token);
+            if (!sendText(ack)) {
+                return {};
+            }
+            // Acknowledged only once the ack actually left: an ack that never arrived grants nothing.
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                acknowledged = true;
+            }
+            return ack;
+        }
+        return {};
+    }
+
+    // One capability hello per data channel. The publisher announces packed-sbs only to a peer that
+    // asked, which is what keeps a VDO.Ninja browser peer from preparing its alpha renderer (t29/t30).
+    bool sendAlphaHelloOnce()
+    {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (alphaHelloSent || state == ViewerState::Closed) {
+                return false;
+            }
+            alphaHelloSent = true;
+        }
+        const std::string hello = encodePackedAlphaHello();
+        if (!sendText(hello)) {
+            // A hello that never left must not suppress the next attempt: a channel open can race the
+            // moment the send becomes possible.
+            std::lock_guard<std::mutex> lock(mutex);
+            alphaHelloSent = false;
+            return false;
+        }
+        return true;
     }
 
     bool sendText(std::string_view text)
     {
-        if (sender) {
-            return sender(text);
+        std::function<bool(std::string_view)> senderCopy;
+        std::shared_ptr<rtc::DataChannel> channelCopy;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            senderCopy = sender;
+            channelCopy = channel;
         }
-        std::lock_guard<std::mutex> lock(mutex);
-        if (!channel || !channel->isOpen()) {
+        if (senderCopy) {
+            return senderCopy(text);
+        }
+        if (!channelCopy || !channelCopy->isOpen()) {
             return false;
         }
-        return channel->send(std::string(text));
+        return channelCopy->send(std::string(text));
     }
 
     void handleOffer(const std::string &uuid, const std::string &session, const std::string &sdp)
     {
-        std::lock_guard<std::mutex> lock(mutex);
-        if (state == ViewerState::Closed) {
-            return;
-        }
+        ++g_callbackEntries;
+        // Three phases, because the mutex is NOT recursive: parse and validate, run WebRTC unlocked,
+        // commit. libdatachannel calls onTrack() synchronously from inside setRemoteDescription(), so
+        // holding the mutex across that call makes onTrack throw resource_deadlock_would_occur, which
+        // libdatachannel swallows: the tracks were never retained, audioTrack() stayed null,
+        // mTracksBySsrc stayed empty and every RTP packet was dropped.
         const ViewerCodec offered = viewerCodecFromSdp(sdp);
         if (offered == ViewerCodec::None) {
-            state = ViewerState::Failed;
-            error = "the stream offers no H.264, HEVC or AV1 video";
+            std::lock_guard<std::mutex> lock(mutex);
+            if (state != ViewerState::Closed) {
+                state = ViewerState::Failed;
+                error = "the stream offers no H.264, HEVC or AV1 video";
+            }
             return;
         }
-        codec = offered;
-        mid = findVideoMid(sdp).value_or(std::string());
         const OfferAudio offerAudio = findOfferAudio(sdp);
-        const OfferVideo offerVideo = findOfferVideo(sdp, offered);
-        audioMid = offerAudio.mid;
-        audioPayloadType = offerAudio.opusPayloadType;
-        offerUuid = uuid;
-        offerSession = session;
-
-        rtc::Configuration configuration;
-        configuration.iceServers.emplace_back("stun:stun.l.google.com:19302");
-        // The viewer answers explicitly. With auto-negotiation on, libdatachannel answers inside
-        // setRemoteDescription, moves to Stable, and our own answer then throws.
-        configuration.disableAutoNegotiation = true;
-        peer = std::make_shared<rtc::PeerConnection>(configuration);
-
-        peer->onTrack([this](std::shared_ptr<rtc::Track> incoming) {
-            if (!incoming) {
+        // The m-line index of every mid the offer declares, so a local candidate carries the index of
+        // its own section instead of a hardcoded 0 (review 02#11).
+        const std::vector<std::string> mids = offerMids(sdp);
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (state == ViewerState::Closed) {
                 return;
             }
-            // Route by the track's own media type: audio can arrive first, and taking whatever
-            // appears first as the video track would hand the H.264 decoder Opus packets.
+            codec = offered;
+            mid = findVideoMid(sdp).value_or(std::string());
+            audioMid = offerAudio.mid;
+            audioPayloadType = offerAudio.opusPayloadType;
+            offerUuid = uuid;
+            offerSession = session;
+            offerMidsById = mids;
+        }
+
+        rtc::Configuration configuration;
+        std::shared_ptr<rtc::PeerConnection> next;
+        try {
+            // The link's own ICE servers when it named any, otherwise the app default. A TURN-only
+            // link that found Google STUN here could not gather a relay at all (review 02#11).
+            if (config.iceServers.empty()) {
+                configuration.iceServers.emplace_back("stun:stun.l.google.com:19302");
+            } else {
+                for (const std::string &uri : config.iceServers) {
+                    configuration.iceServers.emplace_back(uri);
+                }
+            }
+            // The viewer answers explicitly; with auto-negotiation on libdatachannel answers inside
+            // setRemoteDescription and our own answer then throws.
+            configuration.disableAutoNegotiation = true;
+            next = std::make_shared<rtc::PeerConnection>(configuration);
+            ++g_livePeers;
+        } catch (const std::exception &ex) {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (state != ViewerState::Closed) {
+                state = ViewerState::Failed;
+                error = ex.what();
+            }
+            return;
+        }
+
+        // Every callback below holds only a weak_ptr: a callback that runs after the session is gone
+        // must find an expired owner and return, not touch freed memory (review 02#9).
+        const std::weak_ptr<Impl> weak = weak_from_this();
+        next->onTrack([weak](const std::shared_ptr<rtc::Track> &incoming) {
+            const auto self = weak.lock();
+            if (!self || !incoming) {
+                return;
+            }
+            // Retain the track libdatachannel hands us. It is the object the connection itself tracks,
+            // so the SSRC cache fills and the answer keeps a live section; addTrack()ing one
+            // afterwards created a second track for the same mid and duplicated mTrackLines, which
+            // made dispatchMedia drop every packet.
             std::function<void()> callback;
             {
-                std::lock_guard<std::mutex> guard(mutex);
+                std::lock_guard<std::mutex> guard(self->mutex);
+                if (self->state == ViewerState::Closed) {
+                    return;
+                }
                 switch (viewerTrackKind(incoming->description().type())) {
                     case ViewerTrackKind::Audio:
-                        audio = std::move(incoming);
-                        callback = onAudioTrack;
+                        self->audio = incoming;
+                        callback = self->onAudioTrack;
                         break;
                     case ViewerTrackKind::Video:
-                        track = std::move(incoming);
-                        state = ViewerState::Live;
-                        callback = onVideoTrack;
+                        self->track = incoming;
+                        self->state = ViewerState::Live;
+                        callback = self->onVideoTrack;
                         break;
                     case ViewerTrackKind::Other:
                         return;
@@ -461,84 +836,135 @@ struct ViewerSession::Impl {
                 callback();
             }
         });
-        peer->onLocalCandidate([this](const rtc::Candidate &candidate) {
-            std::string uuid;
-            std::string session;
-            {
-                std::lock_guard<std::mutex> guard(mutex);
-                uuid = offerUuid;
-                session = offerSession;
+        next->onLocalCandidate([weak](const rtc::Candidate &candidate) {
+            const auto self = weak.lock();
+            if (!self) {
+                return;
             }
-            if (signaling != nullptr) {
-                signaling->sendCandidate(uuid, session, candidate.candidate(), candidate.mid(), 0);
-            }
+            self->sendLocalCandidate(candidate.mid(), candidate.candidate());
         });
-        peer->onDataChannel([this](std::shared_ptr<rtc::DataChannel> incoming) {
-            {
-                std::lock_guard<std::mutex> guard(mutex);
-                channel = std::move(incoming);
+        next->onDataChannel([weak](const std::shared_ptr<rtc::DataChannel> &incoming) {
+            const auto self = weak.lock();
+            if (!self || !incoming) {
+                return;
             }
-            // Handlers registered OUTSIDE the mutex: they lock it when they run, and taking it here
-            // would deadlock the first message (std::mutex is not recursive).
-            const auto channelRef = channel;
-            channelRef->onOpen([this] { owner->onDataChannelOpen(); });
-            channelRef->onMessage([this](rtc::message_variant data) {
+            // Handlers registered outside the mutex: they lock it when they run, and they hold the
+            // weak_ptr rather than the channel, so a channel outliving the session is inert.
+            incoming->onOpen([weak] {
+                const auto locked = weak.lock();
+                if (!locked) {
+                    return;
+                }
+                {
+                    std::lock_guard<std::mutex> guard(locked->mutex);
+                    locked->channelOpen = true;
+                }
+                // Ask for packed-sbs only now that the channel is usable. Sent outside the lock:
+                // sendAlphaHelloOnce takes it and then calls the channel.
+                locked->sendAlphaHelloOnce();
+            });
+            incoming->onMessage([weak](rtc::message_variant data) {
+                const auto locked = weak.lock();
+                if (!locked) {
+                    return;
+                }
                 if (const auto *text = std::get_if<std::string>(&data)) {
-                    owner->handleDataChannelMessage(*text);
+                    locked->handleAlphaMessage(*text);
                 }
             });
+            {
+                std::lock_guard<std::mutex> guard(self->mutex);
+                if (self->state == ViewerState::Closed) {
+                    return;
+                }
+                self->channel = incoming;
+            }
         });
+        std::shared_ptr<rtc::PeerConnection> previousPeer;
+        bool closedBeforeCommit = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (state == ViewerState::Closed) {
+                closedBeforeCommit = true;
+            } else {
+                previousPeer = std::move(peer);
+                peer = next;
+            }
+        }
+        auto teardownPeer = [](const std::shared_ptr<rtc::PeerConnection> &target) {
+            if (!target) {
+                return;
+            }
+            target->onTrack(nullptr);
+            target->onLocalCandidate(nullptr);
+            target->onDataChannel(nullptr);
+            try {
+                target->close();
+            } catch (const std::exception &error_) {
+                (void)error_;
+            }
+            --g_livePeers;
+        };
+        if (closedBeforeCommit) {
+            teardownPeer(next);
+            return;
+        }
+        teardownPeer(previousPeer);
+        previousPeer.reset();
 
+        // Unlocked from here: setRemoteDescription synchronously invokes onTrack, which locks.
+        std::string answerSdp;
+        std::string failure;
         try {
-            peer->setRemoteDescription(rtc::Description(sdp, rtc::Description::Type::Offer));
-            // A local recvonly video track carrying the offer's mid and payload type. This is what
-            // gives the video m-line a real port in the answer: a section libdatachannel holds no
-            // local media for is emitted as removed (port 0), and a rejected video m-line stops the
-            // publisher sending anything at all. The returned track IS the receive track - onTrack
-            // does not fire for an m-line the session already holds a track for - so it is stored as
-            // the video track.
-            if (offerVideo.usable()) {
-                rtc::Description::Video answerVideo(
-                    offerVideo.mid.empty() ? std::string("video") : offerVideo.mid,
-                    rtc::Description::Direction::RecvOnly);
-                answerVideo.addVideoCodec(offerVideo.payloadType, sdpEncodingName(offered));
-                videoOfferTrack = peer->addTrack(answerVideo);
-                track = videoOfferTrack;
-            }
-            // Answer the offered audio m-line recvonly, with the payload type the offer mapped.
-            if (offerAudio.usable()) {
-                rtc::Description::Audio answerAudio(
-                    offerAudio.mid.empty() ? std::string("audio") : offerAudio.mid,
-                    rtc::Description::Direction::RecvOnly);
-                answerAudio.addOpusCodec(offerAudio.opusPayloadType);
-                audioOfferTrack = peer->addTrack(answerAudio);
-            }
-            peer->setLocalDescription(rtc::Description::Type::Answer);
+            next->setRemoteDescription(rtc::Description(sdp, rtc::Description::Type::Offer));
+            next->setLocalDescription(rtc::Description::Type::Answer);
         } catch (const std::exception &error_) {
-            state = ViewerState::Failed;
-            error = std::string("the viewer peer connection rejected the offer: ") + error_.what();
+            failure = std::string("the viewer peer connection rejected the offer: ") + error_.what();
+        }
+        if (failure.empty()) {
+            const auto local = next->localDescription();
+            if (!local.has_value()) {
+                failure = "no answer SDP was produced";
+            } else {
+                answerSdp = withoutUnsupportedAudioPayloads(std::string(*local));
+            }
+        }
+        if (!failure.empty()) {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (state != ViewerState::Closed) {
+                state = ViewerState::Failed;
+                error = failure;
+            }
             return;
         }
-        const auto local = peer->localDescription();
-        if (!local.has_value()) {
-            state = ViewerState::Failed;
-            error = "no answer SDP was produced";
-            return;
+        ViewerSignalingPort *port = nullptr;
+        {
+            // Never overwrite Live or Closed: onTrack may have promoted the session, or stop() may
+            // have closed it while the answer was being built.
+            std::lock_guard<std::mutex> lock(mutex);
+            if (state == ViewerState::Closed) {
+                return;
+            }
+            if (state != ViewerState::Live) {
+                state = ViewerState::WaitingOffer;
+            }
+            port = signaling;
         }
-        const std::string answerSdp = std::string(*local);
-        state = ViewerState::WaitingOffer;
-        const bool sent = signaling != nullptr && signaling->sendAnswer(uuid, session, answerSdp);
-        if (!sent) {
-            state = ViewerState::Failed;
-            error = "the answer could not be sent to the publisher";
+        if (port == nullptr || !port->sendAnswer(uuid, session, answerSdp)) {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (state != ViewerState::Closed) {
+                state = ViewerState::Failed;
+                error = "the answer could not be sent to the publisher";
+            }
         }
     }
 };
 
+
 ViewerSession::ViewerSession(ViewerSignalingPort *signaling, ViewerConfig config)
-    : d_(std::make_unique<Impl>())
+    : d_(std::make_shared<Impl>())
 {
-    d_->owner = this;
+    d_->self = d_;
     d_->signaling = signaling;
     d_->config = std::move(config);
 }
@@ -567,23 +993,45 @@ bool ViewerSession::start(std::string *error)
         d_->state = ViewerState::Connecting;
         d_->error.clear();
     }
+    // Every one of these holds a weak_ptr: the signalling thread can deliver a queued event after the
+    // session is gone, and it must find an expired owner instead of dereferencing a freed Impl
+    // (review 02#9). The port is also told to forget us in stop().
+    const std::weak_ptr<Impl> weak = d_->self;
     d_->signaling->setCallbacks(ViewerSignalingPort::Callbacks{
-        [this] {
-            std::lock_guard<std::mutex> lock(d_->mutex);
-            if (d_->state == ViewerState::Connecting) {
-                d_->state = ViewerState::WaitingOffer;
+        [weak] {
+            const auto self = weak.lock();
+            if (!self) {
+                return;
+            }
+            std::lock_guard<std::mutex> lock(self->mutex);
+            if (self->state == ViewerState::Connecting) {
+                self->state = ViewerState::WaitingOffer;
             }
         },
-        [this](const std::string &reason) { d_->fail(reason.empty() ? "signalling error" : reason); },
-        [this](const std::string &uuid, const std::string &session, const std::string &sdp) {
-            d_->handleOffer(uuid, session, sdp);
+        [weak](const std::string &reason) {
+            const auto self = weak.lock();
+            if (!self) {
+                return;
+            }
+            self->fail(reason.empty() ? "signalling error" : reason);
         },
-        [this](const std::string &uuid, const std::string &session, const std::string &candidate,
+        [weak](const std::string &uuid, const std::string &session, const std::string &sdp) {
+            const auto self = weak.lock();
+            if (!self) {
+                return;
+            }
+            self->handleOffer(uuid, session, sdp);
+        },
+        [weak](const std::string &uuid, const std::string &session, const std::string &candidate,
                const std::string &mid, int mline) {
+            const auto self = weak.lock();
+            if (!self) {
+                return;
+            }
             std::shared_ptr<rtc::PeerConnection> peer;
             {
-                std::lock_guard<std::mutex> lock(d_->mutex);
-                peer = d_->peer;
+                std::lock_guard<std::mutex> lock(self->mutex);
+                peer = self->peer;
             }
             if (!peer) {
                 return;
@@ -591,19 +1039,38 @@ bool ViewerSession::start(std::string *error)
             try {
                 peer->addRemoteCandidate(rtc::Candidate(candidate, mid));
             } catch (const std::exception &error_) {
-                // A malformed candidate costs that candidate, not the session.
+                // A malformed candidate costs that candidate, not the session. The catch is here so one
+                // bad line from the publisher cannot abort the whole session.
                 (void)error_;
-                // A malformed candidate costs that candidate, not the session.
             }
             (void)uuid;
             (void)session;
             (void)mline;
         }});
 
-    if (!d_->signaling->connect(d_->config.wss)) {
+    // One point of substitution: a link with no wss= parameter leaves config.wss empty, which means the
+    // app default endpoint, never an empty URL. A wss the link names is passed through unchanged.
+    const std::string handshakeServer =
+        d_->config.wss.empty() ? std::string(kDefaultHandshakeServer) : d_->config.wss;
+    bool serverReached = false;
+    try {
+        serverReached = d_->signaling->connect(handshakeServer);
+    } catch (const std::exception &failure) {
+        // A throw out of the signalling client costs this card, never the worker process: the library's
+        // socket open() throws on a URL it refuses, and an escaping throw called std::terminate
+        // (CRASH-1). The reason travels back as the card's failure text.
+        return failStart(std::string("the signalling client refused the connection: ") + failure.what());
+    } catch (...) {
+        return failStart("the signalling client refused the connection");
+    }
+    if (!serverReached) {
         return failStart("the signalling server could not be reached");
     }
-    if (!d_->signaling->joinRoom(d_->config)) {
+    // Credentials first: the play id is salted with them whether or not there is a room. A solo
+    // stream link (no room) must not attempt a join at all - VdoSignaling::joinRoom() refuses an empty
+    // room id, so an unconditional join failed every non-room link.
+    d_->signaling->configureCredentials(d_->config);
+    if (!d_->config.room.empty() && !d_->signaling->joinRoom(d_->config)) {
         return failStart("the room could not be joined (check the password and salt)");
     }
     if (!d_->signaling->requestStream(d_->config.streamId)) {
@@ -626,6 +1093,7 @@ void ViewerSession::stop()
 {
     std::shared_ptr<rtc::DataChannel> channel;
     std::shared_ptr<rtc::PeerConnection> peer;
+    ViewerSignalingPort *port = nullptr;
     bool started = false;
     {
         std::lock_guard<std::mutex> lock(d_->mutex);
@@ -634,10 +1102,31 @@ void ViewerSession::stop()
         }
         // Only a session that actually connected may talk to the server on the way out.
         started = d_->state != ViewerState::Idle;
+        port = d_->signaling;
+        d_->signaling = nullptr;
+        d_->onVideoTrack = nullptr;
+        d_->onAudioTrack = nullptr;
         channel = std::move(d_->channel);
         peer = std::move(d_->peer);
         d_->track.reset();
+        d_->audio.reset();
+        d_->channel.reset();
         d_->state = ViewerState::Closed;
+    }
+    // Detach every callback before tearing the transports down. The weak_ptr captures already make a
+    // late callback a no-op, but a detached handler does not even get that far - and the signalling
+    // port is the one object that outlives the session, so it must forget us explicitly (review 02#9).
+    if (port != nullptr) {
+        port->setCallbacks({});
+    }
+    if (channel) {
+        channel->onOpen(nullptr);
+        channel->onMessage(nullptr);
+    }
+    if (peer) {
+        peer->onTrack(nullptr);
+        peer->onLocalCandidate(nullptr);
+        peer->onDataChannel(nullptr);
     }
     // Closing a transport that is already gone may throw; the session is stopping either way, and the
     // state is already Closed, so the exception carries no information worth propagating.
@@ -654,9 +1143,10 @@ void ViewerSession::stop()
         } catch (const std::exception &error_) {
             (void)error_;
         }
+        --g_livePeers;
     }
-    if (started && d_->signaling != nullptr) {
-        d_->signaling->disconnect();
+    if (started && port != nullptr) {
+        port->disconnect();
     }
 }
 
@@ -710,79 +1200,68 @@ bool ViewerSession::alphaAcknowledged() const
     return d_->acknowledged;
 }
 
-const PackedAlphaMeta &ViewerSession::alphaMeta() const { return d_->meta; }
+PackedAlphaMeta ViewerSession::alphaMeta() const
+{
+    std::lock_guard<std::mutex> lock(d_->mutex);
+    return d_->meta;
+}
 
-int ViewerSession::announcedDisplayWidth() const { return d_->meta.displayW; }
+int ViewerSession::announcedDisplayWidth() const
+{
+    std::lock_guard<std::mutex> lock(d_->mutex);
+    return d_->meta.displayW;
+}
 
-int ViewerSession::announcedDisplayHeight() const { return d_->meta.displayH; }
+int ViewerSession::announcedDisplayHeight() const
+{
+    std::lock_guard<std::mutex> lock(d_->mutex);
+    return d_->meta.displayH;
+}
 
 void ViewerSession::setOnVideoTrack(std::function<void()> callback)
 {
+    std::lock_guard<std::mutex> lock(d_->mutex);
     d_->onVideoTrack = std::move(callback);
 }
 
 void ViewerSession::setOnAudioTrack(std::function<void()> callback)
 {
+    std::lock_guard<std::mutex> lock(d_->mutex);
     d_->onAudioTrack = std::move(callback);
 }
 
 void ViewerSession::setDataChannelSenderForTesting(std::function<bool(std::string_view)> sender)
 {
+    std::lock_guard<std::mutex> lock(d_->mutex);
     d_->sender = std::move(sender);
 }
 
-std::string ViewerSession::onDataChannelOpen()
+void ViewerSession::onDataChannelOpen()
 {
-    std::string mid;
-    {
-        std::lock_guard<std::mutex> lock(d_->mutex);
-        mid = d_->mid;
-    }
-    if (mid.empty()) {
-        // Nothing to announce yet: the announcement names the negotiated video MID, and inventing
-        // one would make the publisher's ack meaningless.
-        return {};
-    }
-    PackedAlphaAnnouncer announcer;
-    announcer.setMeta(d_->meta);
-    std::string message = announcer.announce(mid);
-    {
-        std::lock_guard<std::mutex> lock(d_->mutex);
-        d_->meta = announcer.meta();
-    }
-    if (!d_->sendText(message)) {
-        return {};
-    }
-    return message;
+    // The publisher announces packed-sbs when the channel opens (spec 5.1) and the viewer replies with
+    // alpha_receive. A viewer that announced would be talking backwards - but it does ask: this is the
+    // one capability hello of the connection, without which a gated publisher never announces at all.
+    d_->sendAlphaHelloOnce();
+}
+
+void ViewerSession::sendLocalCandidateForTesting(const std::string &mid,
+                                                    const std::string &candidateText)
+{
+    d_->sendLocalCandidate(mid, candidateText);
+}
+
+int ViewerSession::callbackEntryCountForTesting() noexcept
+{
+    return g_callbackEntries.load();
+}
+
+int ViewerSession::livePeerCountForTesting() noexcept
+{
+    return g_livePeers.load();
 }
 
 std::string ViewerSession::handleDataChannelMessage(std::string_view text)
 {
-    std::string mid;
-    {
-        std::lock_guard<std::mutex> lock(d_->mutex);
-        mid = d_->mid;
-    }
-    const auto parsed = parsePackedAlpha(text, mid);
-    if (!parsed.has_value()) {
-        return {};
-    }
-    if (parsed->kind == PackedAlphaKind::Send) {
-        {
-            std::lock_guard<std::mutex> lock(d_->mutex);
-            d_->meta = parsed->meta;
-        }
-        std::string ack = encodePackedAlphaAck(parsed->mid);
-        if (!d_->sendText(ack)) {
-            return {};
-        }
-        return ack;
-    }
-    if (parsed->kind == PackedAlphaKind::Ack) {
-        std::lock_guard<std::mutex> lock(d_->mutex);
-        d_->acknowledged = true;
-    }
-    return {};
+    return d_->handleAlphaMessage(text);
 }
-
 }  // namespace versus::receiver

@@ -2,9 +2,12 @@
 
 #include "versus/receiver/congestion_monitor.h"
 
+using versus::receiver::CongestionCounters;
 using versus::receiver::CongestionLevel;
 using versus::receiver::CongestionMonitor;
 using versus::receiver::CongestionSample;
+using versus::receiver::CongestionThresholds;
+using versus::receiver::congestionSampleForInterval;
 
 namespace {
 
@@ -41,6 +44,13 @@ class TestCongestionMonitor : public QObject {
     void invalidSamplesNeitherEscalateNorRecover();
     void thresholdsAreConfigurable();
     void diagnosticsTextNamesTheMeasurementAndTheAction();
+    void busyCountsTheVideoEngineToo();
+    void reasonSurvivesTheRecoveryRunAndNamesDrops();
+    void congestedNeedsTheRecoveryBarToStepDown();
+    void lowFrameRateIsNotASlowDecoder();
+    void dropsAreMeasuredPerIntervalNotCumulative();
+    void counterResetStartsANewInterval();
+    void constructorClampsInvalidThresholds();
 };
 
 void TestCongestionMonitor::startsUnknownAndNeedsASample()
@@ -167,6 +177,133 @@ void TestCongestionMonitor::diagnosticsTextNamesTheMeasurementAndTheAction()
     feed(drops, makeSample(20.0, 2.0, 5.0), 3);
     QCOMPARE(drops.level(), CongestionLevel::DecoderSlow);
     QVERIFY2(drops.reason().find("drops 5%") != std::string::npos, drops.reason().c_str());
+}
+
+void TestCongestionMonitor::busyCountsTheVideoEngineToo()
+{
+    // Review 04#12: videoEnginePercent was carried in the sample and never read. A video engine pinned
+    // while the 3D engine idles is the exact case this monitor exists to name.
+    CongestionMonitor monitor;
+    CongestionSample sample = makeSample(10.0, 2.0);
+    sample.videoEnginePercent = 92.0;
+    feed(monitor, sample, 3);
+    QCOMPARE(monitor.level(), CongestionLevel::Busy);
+    QVERIFY2(monitor.reason().find("GPU 92%") != std::string::npos, monitor.reason().c_str());
+}
+
+void TestCongestionMonitor::reasonSurvivesTheRecoveryRunAndNamesDrops()
+{
+    // The reason used to be recomputed from the newest sample, so during the recovery run - when the
+    // sample is already calm - a "congested" level explained nothing. It is latched now.
+    CongestionMonitor monitor;
+    feed(monitor, makeSample(10.0, 2.0, 9.0), 3);
+    QCOMPARE(monitor.level(), CongestionLevel::DecoderSlow);
+    const std::string latched = monitor.reason();
+    QVERIFY2(latched.find("drops 9%") != std::string::npos,
+             "drops are named even when the decode time is the other axis");
+
+    // One calm sample is not enough to clear, and the reason must still be the one that set the level.
+    monitor.sample(makeSample(5.0, 1.0));
+    QCOMPARE(monitor.level(), CongestionLevel::DecoderSlow);
+    QCOMPARE(monitor.reason(), latched);
+}
+
+void TestCongestionMonitor::congestedNeedsTheRecoveryBarToStepDown()
+{
+    // Congested is the two-axis judgement; leaving it used to take a single single-axis sample.
+    CongestionMonitor monitor;
+    feed(monitor, makeSample(95.0, 14.0), 3);
+    QCOMPARE(monitor.level(), CongestionLevel::Congested);
+
+    monitor.sample(makeSample(95.0, 2.0));
+    QCOMPARE(monitor.level(), CongestionLevel::Congested);
+    for (int i = 0; i < 4; ++i) {
+        monitor.sample(makeSample(95.0, 2.0));
+    }
+    QCOMPARE(monitor.level(), CongestionLevel::Busy);
+}
+
+void TestCongestionMonitor::lowFrameRateIsNotASlowDecoder()
+{
+    // S04#10: the headless sampler used to derive decode cost as 1000/fps, so a healthy 15 fps feed
+    // (~66 ms per frame) cleared the 8 ms decoder bar on its own and every low-frame-rate stream read
+    // "decoder-slow". The interval sample carries no decode measurement at all.
+    CongestionMonitor monitor;
+    CongestionCounters previous;
+    for (int i = 0; i < 5; ++i) {
+        CongestionCounters current = previous;
+        current.framesDecoded += 15;  // one second at 15 fps, nothing dropped
+        const CongestionSample sample = congestionSampleForInterval(previous, current);
+        QVERIFY2(sample.valid, "an interval of real counters is a usable sample");
+        QCOMPARE(sample.decodeMsAverage, 0.0);
+        QCOMPARE(sample.frameDropPercent, 0.0);
+        monitor.sample(sample);
+        previous = current;
+    }
+    QVERIFY2(monitor.level() != CongestionLevel::DecoderSlow,
+             "15 fps with no drops is a healthy feed, not a slow decoder");
+    QCOMPARE(monitor.level(), CongestionLevel::Clear);
+}
+
+void TestCongestionMonitor::dropsAreMeasuredPerIntervalNotCumulative()
+{
+    // S04#10: the drop percentage used to be computed from the worker's cumulative counters, so one
+    // bad second kept reporting its drops for the rest of the run and the monitor could never say
+    // "clear" again. Each interval now carries only its own drops.
+    const CongestionSample spike =
+        congestionSampleForInterval(CongestionCounters{900, 0}, CongestionCounters{950, 50});
+    QCOMPARE(spike.frameDropPercent, 50.0);  // 50 decoded, 50 dropped in this window
+
+    CongestionMonitor monitor;
+    feed(monitor, spike, 3);
+    QCOMPARE(monitor.level(), CongestionLevel::DecoderSlow);
+
+    CongestionCounters previous{950, 50};
+    for (int i = 0; i < 5; ++i) {
+        CongestionCounters current = previous;
+        current.framesDecoded += 50;  // a clean second: the cumulative total is unchanged
+        const CongestionSample quiet = congestionSampleForInterval(previous, current);
+        QCOMPARE(quiet.frameDropPercent, 0.0);
+        monitor.sample(quiet);
+        previous = current;
+    }
+    // The cumulative ratio still reads 50/1150, above the 2% bar: only a per-interval sample recovers.
+    QCOMPARE(monitor.level(), CongestionLevel::Clear);
+}
+
+void TestCongestionMonitor::counterResetStartsANewInterval()
+{
+    // A restart starts the worker's counters again, so a current value below the previous one is not a
+    // negative interval: the new total is the whole interval, and an unchanged pair is 0%, not a
+    // bogus percentage from an underflowed subtraction.
+    const CongestionSample afterReset =
+        congestionSampleForInterval(CongestionCounters{4000, 25}, CongestionCounters{3, 1});
+    QCOMPARE(afterReset.frameDropPercent, 25.0);  // 3 decoded, 1 dropped after the restart
+    QCOMPARE(afterReset.decodeMsAverage, 0.0);
+
+    const CongestionSample unchanged =
+        congestionSampleForInterval(CongestionCounters{4000, 25}, CongestionCounters{4000, 25});
+    QCOMPARE(unchanged.frameDropPercent, 0.0);
+    QCOMPARE(unchanged.decodeMsAverage, 0.0);
+}
+
+void TestCongestionMonitor::constructorClampsInvalidThresholds()
+{
+    // S04#13: the constructor copied the struct straight into thresholds_, so a caller-supplied
+    // samplesToEscalate of 0 made even a calm sample "agree" enough to escalate. One sample bar is
+    // the floor.
+    CongestionThresholds invalid;
+    invalid.samplesToEscalate = 0;
+    CongestionMonitor monitor(invalid);
+    QCOMPARE(monitor.thresholds().samplesToEscalate, 1);
+    monitor.sample(makeSample(10.0, 2.0));
+    QVERIFY2(monitor.level() != CongestionLevel::Congested,
+             "an unclamped zero escalation bar would call a calm sample congested");
+
+    CongestionThresholds noRecovery;
+    noRecovery.samplesToRecover = -7;
+    CongestionMonitor recovering(noRecovery);
+    QCOMPARE(recovering.thresholds().samplesToRecover, 1);
 }
 
 QTEST_GUILESS_MAIN(TestCongestionMonitor)

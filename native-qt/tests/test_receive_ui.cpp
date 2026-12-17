@@ -3,9 +3,13 @@
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDoubleSpinBox>
+#include <QFrame>
+#include <QLabel>
 #include <QLineEdit>
 #include <QPushButton>
 #include <QSettings>
+#include <QSignalSpy>
+#include <QSlider>
 #include <QSpinBox>
 #include <QTabWidget>
 #include <QDir>
@@ -41,12 +45,27 @@ class TestReceiveUi : public QObject {
     void advancedFieldRangesMatchTheSpec();
     void audioComboKeepsAnUnavailableSavedDevice();
     void spoutNameDerivesFromTheStreamId();
+    void loadingSettingsDoesNotEmitSettingsEdited();
     void autoStartSurvivesAReload();
     void activationStartsTheSupervisorCard();
     void stopTearsDownThroughTheSupervisor();
     void failureDetailComesFromTheSupervisor();
     void autoStartActivatesTheSavedCard();
     void unparsableLinkFailsWithoutAWorker();
+    void roomOnlyLinkFailsWithoutAWorker();
+    void clickingTheCardButtonStartsAndStopsTheSupervisorCard();
+    void stopWhileStartingDoesNotStartASecondWorker();
+    void derivedLabelUsesTheParserNotSubstrings();
+    void autoLabelFollowsTheLinkUntilTheUserTypesOne();
+    void hiddenCardsAreStoppedAndUnreachable();
+    void cardHeaderControlsAndDividersFollowTheLayout();
+    void alphaSlidersAndSpinBoxesStayInSync();
+    void statsLabelCarriesTheWorkerNumbers();
+    void globalBufferIsTheFloorForEveryCard();
+    void unpackControlsReachTheSupervisorConfig();
+    void senderPacksSbsOptionIsExplicitAndReachesTheSupervisor();
+    void aNonZeroCardIndexDrivesItsOwnSupervisorSlot();
+    void anEditedLinkIsReparsedOnReactivation();
 
   private:
     QTemporaryDir settingsDir_;
@@ -128,6 +147,7 @@ void TestReceiveUi::cardObjectNamesFollowThePlan()
     QVERIFY(tab.card(3)->findChild<QWidget *>(QStringLiteral("receiveCard3LimitedRange")) != nullptr);
     QVERIFY(tab.card(3)->findChild<QWidget *>(QStringLiteral("receiveCard3AlphaGain")) != nullptr);
     QVERIFY(tab.card(3)->findChild<QWidget *>(QStringLiteral("receiveCard3AlphaLift")) != nullptr);
+    QVERIFY(tab.card(3)->findChild<QWidget *>(QStringLiteral("receiveCard3SenderPacksSbs")) != nullptr);
     QCOMPARE(tab.card(3)->sectionId(), QStringLiteral("receiveCard3"));
 }
 
@@ -194,6 +214,7 @@ void TestReceiveUi::advancedFieldsPersistPerCard()
         card.limitedRange = true;
         card.alphaGain = 1.5;
         card.alphaLift = -0.20;
+        card.senderPacksSbs = true;
         card.autoStart = true;
         tab.card(1)->applySettings(card);
         tab.saveToSettings(&settings);
@@ -213,6 +234,7 @@ void TestReceiveUi::advancedFieldsPersistPerCard()
     QVERIFY(loaded.limitedRange);
     QCOMPARE(loaded.alphaGain, 1.5);
     QCOMPARE(loaded.alphaLift, -0.20);
+    QVERIFY2(loaded.senderPacksSbs, "the per-card SBS declaration must persist");
     QVERIFY(reopened.card(1)->isAutoStartEnabled());
     QCOMPARE(reopened.card(0)->settings().volume, 100);
     QVERIFY2(!reopened.card(0)->isAutoStartEnabled(), "a default card must not auto-start");
@@ -380,7 +402,7 @@ void TestReceiveUi::stopTearsDownThroughTheSupervisor()
     QTRY_COMPARE_WITH_TIMEOUT(tab.card(0)->state(), ReceiveCardUiState::Live, 8000);
 
     tab.deactivateCard(0);
-    QCOMPARE(tab.card(0)->state(), ReceiveCardUiState::Stopped);
+    QTRY_COMPARE_WITH_TIMEOUT(tab.card(0)->state(), ReceiveCardUiState::Stopped, 10000);
     QTRY_COMPARE_WITH_TIMEOUT(supervisor.state(0), versus::receiver::ReceiveCardState::Stopped, 8000);
     // The worker has acknowledged the stop and is exiting; the process handle closes on its own.
     QTRY_VERIFY_WITH_TIMEOUT(!supervisor.workerRunning(0), 8000);
@@ -443,6 +465,502 @@ void TestReceiveUi::unparsableLinkFailsWithoutAWorker()
              qPrintable(tab.card(0)->statusText()));
     // Nothing was started, so the supervisor has no worker to reap.
     QVERIFY(!supervisor.workerRunning(0));
+}
+
+void TestReceiveUi::roomOnlyLinkFailsWithoutAWorker()
+{
+    ReceiveTab tab;
+    tab.setCardCount(1);
+    versus::receiver::ReceiverSupervisor supervisor(fakeWorkerPath(), {QStringLiteral("--mode=live")});
+    tab.setSupervisorForTesting(&supervisor);
+    ReceiveCardSettings settings;
+    settings.streamId = "https://vdo.ninja/?room=Studio%20A&password=sekrit";
+    tab.card(0)->applySettings(settings);
+
+    QVERIFY(!tab.activateCard(0));
+    QCOMPARE(tab.card(0)->state(), ReceiveCardUiState::Failed);
+    QVERIFY2(tab.card(0)->statusText().contains(QStringLiteral(
+                 "has no view= stream id (room-only links are not supported in 0.3.0)")),
+             qPrintable(tab.card(0)->statusText()));
+    // The refusal names the link the operator typed, so the password in it must be masked.
+    QVERIFY2(tab.card(0)->statusText().contains(QStringLiteral("***")),
+             qPrintable(tab.card(0)->statusText()));
+    QVERIFY2(!tab.card(0)->statusText().contains(QStringLiteral("sekrit")),
+             qPrintable(tab.card(0)->statusText()));
+    // Nothing was started, so the supervisor has no worker to reap.
+    QVERIFY(!supervisor.workerRunning(0));
+}
+void TestReceiveUi::clickingTheCardButtonStartsAndStopsTheSupervisorCard()
+{
+    // Review 04#1: the buttons used to emit an outward signal nobody handled, so a click did nothing.
+    ReceiveTab tab;
+    tab.setCardCount(1);
+    versus::receiver::ReceiverSupervisor supervisor(fakeWorkerPath(), {QStringLiteral("--mode=live")});
+    tab.setSupervisorForTesting(&supervisor);
+    tab.card(0)->applySettings(playableCard(QStringLiteral("probe")));
+
+    auto *button = tab.card(0)->findChild<QPushButton *>(QStringLiteral("receiveCard0Activate"));
+    QVERIFY(button != nullptr);
+    QCOMPARE(button->text(), QStringLiteral("Activate"));
+
+    QTest::mouseClick(button, Qt::LeftButton);
+    QTRY_COMPARE_WITH_TIMEOUT(tab.card(0)->state(), ReceiveCardUiState::Live, 8000);
+    QCOMPARE(supervisor.state(0), versus::receiver::ReceiveCardState::Live);
+    QCOMPARE(button->text(), QStringLiteral("Stop"));
+
+    QTest::mouseClick(button, Qt::LeftButton);
+    QTRY_COMPARE_WITH_TIMEOUT(tab.card(0)->state(), ReceiveCardUiState::Stopped, 10000);
+    QTRY_COMPARE_WITH_TIMEOUT(supervisor.state(0), versus::receiver::ReceiveCardState::Stopped, 8000);
+}
+
+void TestReceiveUi::stopWhileStartingDoesNotStartASecondWorker()
+{
+    // Review 04#3: the label said Stop for Starting while the click still emitted Activate, and the
+    // supervisor's activate is a no-op for a card that is already starting - so Stop did nothing. This
+    // slot clicks the real button and asserts the signal AND the supervisor, so it fails on that code.
+    ReceiveTab tab;
+    tab.setCardCount(1);
+    versus::receiver::ReceiverSupervisor supervisor(fakeWorkerPath(), {QStringLiteral("--mode=live")});
+    tab.setSupervisorForTesting(&supervisor);
+    tab.card(0)->applySettings(playableCard(QStringLiteral("probe")));
+    tab.activateCard(0);
+    QCOMPARE(tab.card(0)->state(), ReceiveCardUiState::Starting);
+
+    auto *button = tab.card(0)->findChild<QPushButton *>(QStringLiteral("receiveCard0Activate"));
+    QVERIFY(button != nullptr);
+    QCOMPARE(button->text(), QStringLiteral("Stop"));
+    QVERIFY(ReceiveCard::isRunningState(ReceiveCardUiState::Starting));
+
+    QSignalSpy stopSpy(tab.card(0), &ReceiveCard::stopRequested);
+    QSignalSpy activateSpy(tab.card(0), &ReceiveCard::activateRequested);
+    QTest::mouseClick(button, Qt::LeftButton);
+
+    // The click asks for a stop, not another start. On the old code these two counts were reversed.
+    QCOMPARE(activateSpy.count(), 0);
+    QCOMPARE(stopSpy.count(), 1);
+
+    // And the request reaches the supervisor: the card leaves Starting and the worker goes away.
+    QCOMPARE(supervisor.restartCount(0), 0);
+    QCOMPARE(supervisor.receiveDiagnostics().size(), std::size_t{1});
+    QTRY_COMPARE_WITH_TIMEOUT(supervisor.state(0), versus::receiver::ReceiveCardState::Stopped, 15000);
+    QTRY_VERIFY_WITH_TIMEOUT(!supervisor.workerRunning(0), 15000);
+    QTRY_COMPARE_WITH_TIMEOUT(tab.card(0)->state(), ReceiveCardUiState::Stopped, 15000);
+    QCOMPARE(button->text(), QStringLiteral("Activate"));
+}
+
+void TestReceiveUi::aNonZeroCardIndexDrivesItsOwnSupervisorSlot()
+{
+    // Review 04#2: rendering by supervisor slot meant activating card 2 updated card 0.
+    ReceiveTab tab;
+    tab.setCardCount(3);
+    versus::receiver::ReceiverSupervisor supervisor(fakeWorkerPath(), {QStringLiteral("--mode=live")});
+    tab.setSupervisorForTesting(&supervisor);
+    tab.card(0)->applySettings(playableCard(QStringLiteral("first")));
+    tab.card(1)->applySettings(playableCard(QStringLiteral("second")));
+    tab.card(2)->applySettings(playableCard(QStringLiteral("third")));
+
+    QVERIFY(tab.activateCard(2));
+    QTRY_COMPARE_WITH_TIMEOUT(tab.card(2)->state(), ReceiveCardUiState::Live, 8000);
+    // The two cards that were never activated must stay at rest, and the active one owns its slot.
+    QTRY_COMPARE_WITH_TIMEOUT(tab.card(0)->state(), ReceiveCardUiState::Stopped, 10000);
+    QCOMPARE(tab.card(1)->state(), ReceiveCardUiState::Stopped);
+    const nlohmann::json cards = supervisor.receiveDiagnostics();
+    QCOMPARE(cards.size(), std::size_t{3});
+    QCOMPARE(cards.at(2)["card"].get<int>(), 2);
+    QCOMPARE(cards.at(2)["state"].get<std::string>(), std::string("live"));
+    QCOMPARE(cards.at(0)["state"].get<std::string>(), std::string("stopped"));
+    QCOMPARE(cards.at(1)["state"].get<std::string>(), std::string("stopped"));
+    tab.deactivateAll();
+}
+
+void TestReceiveUi::anEditedLinkIsReparsedOnReactivation()
+{
+    // Review 04#2: the config was captured once, so an edited link was ignored on the next Activate.
+    ReceiveTab tab;
+    tab.setCardCount(1);
+    versus::receiver::ReceiverSupervisor supervisor(fakeWorkerPath(), {QStringLiteral("--mode=live")});
+    tab.setSupervisorForTesting(&supervisor);
+    tab.card(0)->applySettings(playableCard(QStringLiteral("first")));
+
+    QVERIFY(tab.activateCard(0));
+    QTRY_COMPARE_WITH_TIMEOUT(tab.card(0)->state(), ReceiveCardUiState::Live, 8000);
+    auto *url = tab.card(0)->findChild<QLineEdit *>(QStringLiteral("receiveCard0Url"));
+    QVERIFY(url != nullptr);
+    QVERIFY2(supervisor.receiveDiagnostics().at(0)["url"].get<std::string>().find("first") !=
+                 std::string::npos,
+             supervisor.receiveDiagnostics().at(0)["url"].get<std::string>().c_str());
+
+    tab.deactivateCard(0);
+    QTRY_VERIFY_WITH_TIMEOUT(!supervisor.workerRunning(0), 10000);
+    url->setText(QStringLiteral("https://vdo.ninja/?view=second"));
+    QVERIFY(tab.activateCard(0));
+    QTRY_COMPARE_WITH_TIMEOUT(tab.card(0)->state(), ReceiveCardUiState::Live, 8000);
+    // The worker was started from the link the card holds now, not the one it held first.
+    bool foundSecond = false;
+    for (const auto &entry : supervisor.receiveDiagnostics()) {
+        if (entry["state"].get<std::string>() == "live" &&
+            entry["url"].get<std::string>().find("second") != std::string::npos) {
+            foundSecond = true;
+        }
+    }
+    QVERIFY2(foundSecond, supervisor.receiveDiagnostics().dump().c_str());
+    tab.deactivateAll();
+}
+void TestReceiveUi::derivedLabelUsesTheParserNotSubstrings()
+{
+    // Review 04#19: substring matching on "view=" read "preview=1" as a stream named "1", and missed
+    // streamid=, v=, pull= and room= entirely. The card now asks the same parser the app trusts.
+    ReceiveTab tab;
+    tab.setCardCount(1);
+    auto *card = tab.card(0);
+    QVERIFY(card != nullptr);
+    auto *url = card->findChild<QLineEdit *>(QStringLiteral("receiveCard0Url"));
+    auto *name = card->findChild<QLabel *>(QStringLiteral("receiveCard0Name"));
+    QVERIFY(url != nullptr);
+
+    url->setText(QStringLiteral("https://vdo.ninja/?preview=1"));
+    QCOMPARE(card->derivedLabel(), QStringLiteral("Stream 1"));
+
+    url->setText(QStringLiteral("https://vdo.ninja/?streamid=abc123"));
+    QCOMPARE(card->derivedLabel(), QStringLiteral("abc123"));
+
+    url->setText(QStringLiteral("https://vdo.ninja/?v=xyz789"));
+    QCOMPARE(card->derivedLabel(), QStringLiteral("xyz789"));
+
+    url->setText(QStringLiteral("https://vdo.ninja/?pull=guest42"));
+    QCOMPARE(card->derivedLabel(), QStringLiteral("guest42"));
+
+    url->setText(QStringLiteral("https://vdo.ninja/?room=Studio%20A"));
+    // The parser maps a space to an underscore in a room name; the label shows what the parser says.
+    QCOMPARE(card->derivedLabel(), QStringLiteral("Studio_A"));
+
+    Q_UNUSED(name);
+}
+
+void TestReceiveUi::autoLabelFollowsTheLinkUntilTheUserTypesOne()
+{
+    ReceiveTab tab;
+    tab.setCardCount(1);
+    ReceiveCard *card = tab.card(0);
+    QVERIFY(card != nullptr);
+    auto *url = card->findChild<QLineEdit *>(QStringLiteral("receiveCard0Url"));
+    auto *label = card->findChild<QLineEdit *>(QStringLiteral("receiveCard0Label"));
+    QVERIFY(url != nullptr);
+    QVERIFY(label != nullptr);
+    QVERIFY2(label->text().isEmpty(), "a fresh card must not invent a label");
+
+    // Typing the link fills the advanced label with what the URL says.
+    QTest::keyClicks(url, QStringLiteral("https://vdo.ninja/?view=guest7&password=x"));
+    QCOMPARE(label->text(), QStringLiteral("guest7"));
+    QCOMPARE(card->settings().label, std::string("guest7"));
+
+    // A later link edit keeps following the URL while the value is still the card's own.
+    url->clear();
+    QTest::keyClicks(url, QStringLiteral("https://vdo.ninja/?view=guest8"));
+    QCOMPARE(label->text(), QStringLiteral("guest8"));
+
+    // A typed label is the user's: the next link edit must not overwrite it.
+    label->setText(QStringLiteral("Front camera"));
+    url->clear();
+    QTest::keyClicks(url, QStringLiteral("https://vdo.ninja/?view=guest9"));
+    QCOMPARE(label->text(), QStringLiteral("Front camera"));
+    QCOMPARE(card->derivedLabel(), QStringLiteral("Front camera"));
+}
+
+void TestReceiveUi::cardHeaderControlsAndDividersFollowTheLayout()
+{
+    ReceiveTab tab;
+    tab.setCardCount(2);
+    ReceiveCard *first = tab.card(0);
+    ReceiveCard *second = tab.card(1);
+    QVERIFY(first != nullptr);
+    QVERIFY(second != nullptr);
+
+    // The rule lives between cards, not above the first one.
+    QVERIFY(first->findChild<QFrame *>(QStringLiteral("receiveCard0Divider")) == nullptr);
+    QVERIFY(second->findChild<QFrame *>(QStringLiteral("receiveCard1Divider")) != nullptr);
+
+    // Mute is a checkable button on the card header (not a checkbox inside Advanced).
+    auto *mute = first->findChild<QPushButton *>(QStringLiteral("receiveCard0Mute"));
+    QVERIFY(mute != nullptr);
+    QVERIFY(mute->isCheckable());
+    QVERIFY(!first->settings().mute);
+    QTest::mouseClick(mute, Qt::LeftButton);
+    QVERIFY(first->settings().mute);
+
+    // Volume is a slider with its numeric value beside it.
+    auto *volume = first->findChild<QSlider *>(QStringLiteral("receiveCard0Volume"));
+    auto *value = first->findChild<QLabel *>(QStringLiteral("receiveCard0VolumeValue"));
+    QVERIFY(volume != nullptr);
+    QVERIFY(value != nullptr);
+    volume->setValue(42);
+    QCOMPARE(first->settings().volume, 42);
+    QCOMPARE(value->text(), QStringLiteral("42"));
+
+    // Status colours follow the send-side palette.
+    auto *status = first->findChild<QLabel *>(QStringLiteral("receiveCard0Status"));
+    QVERIFY(status != nullptr);
+    first->setState(ReceiveCardUiState::Live);
+    QVERIFY2(status->styleSheet().contains(QStringLiteral("#00c2ff")),
+             qPrintable(status->styleSheet()));
+    first->setState(ReceiveCardUiState::Failed);
+    QVERIFY2(status->styleSheet().contains(QStringLiteral("#ff4d5a")),
+             qPrintable(status->styleSheet()));
+}
+
+void TestReceiveUi::alphaSlidersAndSpinBoxesStayInSync()
+{
+    ReceiveTab tab;
+    tab.setCardCount(1);
+    ReceiveCard *card = tab.card(0);
+    QVERIFY(card != nullptr);
+    auto *gainSlider = card->findChild<QSlider *>(QStringLiteral("receiveCard0AlphaGainSlider"));
+    auto *gainSpin = card->findChild<QDoubleSpinBox *>(QStringLiteral("receiveCard0AlphaGain"));
+    auto *liftSlider = card->findChild<QSlider *>(QStringLiteral("receiveCard0AlphaLiftSlider"));
+    auto *liftSpin = card->findChild<QDoubleSpinBox *>(QStringLiteral("receiveCard0AlphaLift"));
+    QVERIFY(gainSlider != nullptr);
+    QVERIFY(gainSpin != nullptr);
+    QVERIFY(liftSlider != nullptr);
+    QVERIFY(liftSpin != nullptr);
+
+    gainSlider->setValue(150);
+    QCOMPARE(gainSpin->value(), 1.50);
+    QCOMPARE(card->settings().alphaGain, 1.50);
+
+    gainSpin->setValue(2.25);
+    QCOMPARE(gainSlider->value(), 225);
+
+    liftSlider->setValue(-40);
+    QCOMPARE(liftSpin->value(), -0.40);
+    QCOMPARE(card->settings().alphaLift, -0.40);
+
+    liftSpin->setValue(0.25);
+    QCOMPARE(liftSlider->value(), 25);
+
+    // Split point keeps the documented fraction (0.500 = centred) and two synced views.
+    auto *splitSlider = card->findChild<QSlider *>(QStringLiteral("receiveCard0SplitPointSlider"));
+    auto *splitSpin = card->findChild<QDoubleSpinBox *>(QStringLiteral("receiveCard0SplitPoint"));
+    QVERIFY(splitSlider != nullptr);
+    QVERIFY(splitSpin != nullptr);
+    splitSlider->setValue(450);
+    QCOMPARE(splitSpin->value(), 0.450);
+    splitSpin->setValue(0.525);
+    QCOMPARE(splitSlider->value(), 525);
+    QCOMPARE(card->settings().splitFraction, 0.525);
+}
+
+void TestReceiveUi::hiddenCardsAreStoppedAndUnreachable()
+{
+    // Review 04#14: reducing the count hid a card whose worker kept publishing, and card(index) still
+    // handed the hidden card out.
+    ReceiveTab tab;
+    tab.setCardCount(2);
+    versus::receiver::ReceiverSupervisor supervisor(fakeWorkerPath(), {QStringLiteral("--mode=live")});
+    tab.setSupervisorForTesting(&supervisor);
+    tab.card(1)->applySettings(playableCard(QStringLiteral("probe-b")));
+    QVERIFY(tab.activateCard(1));
+    // UI card 1 owns supervisor slot 1, so the worker to watch is slot 1.
+    QTRY_VERIFY_WITH_TIMEOUT(supervisor.workerRunning(1), 15000);
+
+    QVERIFY(tab.card(1) != nullptr);
+    tab.setCardCount(1);
+    QVERIFY2(tab.card(1) == nullptr, "a hidden card must not be handed out");
+    QVERIFY(tab.card(0) != nullptr);
+    // The worker behind the hidden card is gone: hiding is not stopping.
+    QTRY_VERIFY_WITH_TIMEOUT(!supervisor.workerRunning(1), 15000);
+}
+
+void TestReceiveUi::statsLabelCarriesTheWorkerNumbers()
+{
+    // Review 04#20: the statistics label stayed "No stream statistics yet" for ever because only the
+    // status line was written.
+    ReceiveTab tab;
+    tab.setCardCount(1);
+    auto *card = tab.card(0);
+    QVERIFY(card != nullptr);
+    auto *stats = card->findChild<QLabel *>(QStringLiteral("receiveCard0Stats"));
+    QVERIFY(stats != nullptr);
+    QCOMPARE(stats->text(), QStringLiteral("No stream statistics yet"));
+
+    card->setSupervisorDetails(2, 59.9, 12000);
+    QVERIFY2(stats->text().contains(QStringLiteral("59.9 fps")), qPrintable(stats->text()));
+    QVERIFY2(stats->text().contains(QStringLiteral("12000 kbps")), qPrintable(stats->text()));
+    QVERIFY2(stats->text().contains(QStringLiteral("restarts: 2")), qPrintable(stats->text()));
+}
+
+void TestReceiveUi::globalBufferIsTheFloorForEveryCard()
+{
+    // Review 04#13: activation passed settings.bufferMs straight through, so a page-level floor had
+    // nowhere to live. max(global, per-card) must reach the worker, and the control must not write
+    // QSettings on its own - the window decides whether this run persists, which is what keeps
+    // --temporary-settings from touching a saved buffer.
+    ReceiveTab tab;
+    auto *control = tab.findChild<QSpinBox *>(QStringLiteral("receiveGlobalBuffer"));
+    QVERIFY2(control != nullptr, "the page must expose one global buffer control");
+    QCOMPARE(control->maximum(), versus::receiver::ReceiveSettings::kMaxBufferMs);
+
+    const int storedBefore = versus::receiver::ReceiveSettings().globalBufferMs();
+    tab.setGlobalBufferMs(90);
+    QCOMPARE(tab.globalBufferMs(), 90);
+    QCOMPARE(versus::receiver::ReceiveSettings().globalBufferMs(), storedBefore);
+    tab.setGlobalBufferMs(9999);
+    QCOMPARE(tab.globalBufferMs(), versus::receiver::ReceiveSettings::kMaxBufferMs);
+
+    versus::receiver::ReceiverSupervisor supervisor(fakeWorkerPath(), {QStringLiteral("--mode=live")});
+    tab.setSupervisorForTesting(&supervisor);
+    tab.setCardCount(1);
+    versus::receiver::ReceiveCardSettings settings = playableCard(QStringLiteral("buf-a"));
+    settings.bufferMs = 40;
+    tab.card(0)->applySettings(settings);
+
+    // Global is the higher value: the worker must run at 150, not 40.
+    tab.setGlobalBufferMs(150);
+    QVERIFY(tab.activateCard(0));
+    QTRY_VERIFY_WITH_TIMEOUT(supervisor.lastStats(0).has_value(), 15000);
+    QTRY_COMPARE_WITH_TIMEOUT(supervisor.lastStats(0)->bufferMs, 150, 15000);
+
+    // Per-card is the higher value: the floor does not cap it.
+    tab.deactivateCard(0);
+    QTRY_COMPARE_WITH_TIMEOUT(supervisor.state(0), versus::receiver::ReceiveCardState::Stopped, 15000);
+    settings.bufferMs = 180;
+    tab.card(0)->applySettings(settings);
+    tab.setGlobalBufferMs(40);
+    QVERIFY(tab.activateCard(0));
+    QTRY_VERIFY_WITH_TIMEOUT(supervisor.lastStats(0).has_value(), 15000);
+    QTRY_COMPARE_WITH_TIMEOUT(supervisor.lastStats(0)->bufferMs, 180, 15000);
+
+    // Changing globalBufferMs while running must propagate immediately to the live worker.
+    tab.setGlobalBufferMs(210);
+    QTRY_COMPARE_WITH_TIMEOUT(supervisor.lastStats(0)->bufferMs, 210, 15000);
+    tab.deactivateAll();
+
+    // Persistence round-trip: saveToSettings -> loadFromSettings restores globalBufferMs,
+    // and clear() + loadFromSettings resets it back to 0.
+    versus::receiver::ReceiveSettings saved;
+    tab.setGlobalBufferMs(135);
+    tab.saveToSettings(&saved);
+    ReceiveTab reloaded;
+    reloaded.loadFromSettings(saved);
+    QCOMPARE(reloaded.globalBufferMs(), 135);
+    saved.clear();
+    reloaded.loadFromSettings(saved);
+    QCOMPARE(reloaded.globalBufferMs(), versus::receiver::ReceiveSettings::kDefaultGlobalBufferMs);
+}
+
+void TestReceiveUi::unpackControlsReachTheSupervisorConfig()
+{
+    // Review 04#20, the UI end: the card stored split/limited-range/gain/lift and the supervisor never
+    // heard of them. Activating a card must carry the four values into its config, and moving a control
+    // on a live card must reach the running worker through applyUnpack - no restart.
+    ReceiveTab tab;
+    versus::receiver::ReceiverSupervisor supervisor(fakeWorkerPath(), {QStringLiteral("--mode=live")});
+    tab.setSupervisorForTesting(&supervisor);
+    tab.setCardCount(1);
+
+    versus::receiver::ReceiveCardSettings settings = playableCard(QStringLiteral("unpack-a"));
+    settings.splitFraction = 0.55;
+    settings.limitedRange = false;
+    settings.alphaGain = 1.5;
+    settings.alphaLift = 0.2;
+    tab.card(0)->applySettings(settings);
+    QVERIFY(tab.activateCard(0));
+    QTRY_VERIFY_WITH_TIMEOUT(supervisor.workerRunning(0), 15000);
+
+    const versus::receiver::ReceiveCardConfig config = supervisor.cardConfig(0);
+    QCOMPARE(config.splitFraction, 0.55);
+    QCOMPARE(config.limitedRange, false);
+    QCOMPARE(config.alphaGain, 1.5);
+    QCOMPARE(config.alphaLift, 0.2);
+
+    // Live edit through the real control: the spinbox emits settingsEdited, which is the path the tab
+    // uses to push settings to a running worker.
+    auto *split = tab.card(0)->findChild<QDoubleSpinBox *>(QStringLiteral("receiveCard0SplitPoint"));
+    auto *gain = tab.card(0)->findChild<QDoubleSpinBox *>(QStringLiteral("receiveCard0AlphaGain"));
+    QVERIFY2(split != nullptr, "the split control must exist");
+    QVERIFY2(gain != nullptr, "the gain control must exist");
+    split->setValue(0.45);
+    gain->setValue(2.0);
+    QCoreApplication::processEvents();
+
+    const versus::receiver::ReceiveCardConfig live = supervisor.cardConfig(0);
+    QCOMPARE(live.splitFraction, 0.45);
+    QCOMPARE(live.alphaGain, 2.0);
+    tab.deactivateAll();
+}
+
+void TestReceiveUi::senderPacksSbsOptionIsExplicitAndReachesTheSupervisor()
+{
+    // The shipped 0.2.82 publisher packs SBS 2W x H but never sends the packed-sbs-v1 announcement,
+    // so the only honest signal is the operator's per-card declaration. It must default off, explain
+    // itself, persist, and reach the supervisor config that the worker's Start command is built from.
+    ReceiveTab tab;
+    ReceiveCard *card = tab.card(0);
+    QVERIFY(card != nullptr);
+    auto *toggle = card->findChild<QCheckBox *>(QStringLiteral("receiveCard0SenderPacksSbs"));
+    QVERIFY2(toggle != nullptr, "the Advanced area must expose the SBS declaration");
+    QVERIFY2(!toggle->isChecked(), "an unannounced 2W x H stream must not be unpacked by default");
+    const QString tooltip = toggle->toolTip();
+    QVERIFY2(tooltip.contains(QStringLiteral("2W x H")), qPrintable(tooltip));
+    QVERIFY2(tooltip.contains(QStringLiteral("0.2.82")), qPrintable(tooltip));
+    QVERIFY2(tooltip.contains(QStringLiteral("packed-sbs-v1")), qPrintable(tooltip));
+    // The worker applies packedAlpha in openVideoPath, so a live session cannot change layout: the
+    // operator has to be told the toggle takes effect on the next Start.
+    QVERIFY2(tooltip.contains(QStringLiteral("next Start")), qPrintable(tooltip));
+
+    QSignalSpy spy(card, &ReceiveCard::settingsEdited);
+    toggle->setChecked(true);
+    QCOMPARE(spy.count(), 1);
+    QVERIFY(card->settings().senderPacksSbs);
+
+    // Activation carries the declaration into the supervisor's stored config, which it reads when it
+    // builds the worker's Start command.
+    versus::receiver::ReceiverSupervisor supervisor(fakeWorkerPath(),
+                                                    {QStringLiteral("--mode=live")});
+    tab.setSupervisorForTesting(&supervisor);
+    tab.setCardCount(1);
+    versus::receiver::ReceiveCardSettings settings = playableCard(QStringLiteral("packed-a"));
+    settings.senderPacksSbs = false;
+    tab.card(0)->applySettings(settings);
+    QVERIFY(tab.activateCard(0));
+    QTRY_VERIFY_WITH_TIMEOUT(supervisor.workerRunning(0), 15000);
+    QVERIFY(!supervisor.cardConfig(0).senderPacksSbs);
+
+    // A live toggle cannot change the running session's layout, but it must reach the supervisor's
+    // stored config so a worker restart rebuilds Start with the declaration rather than opaque.
+    toggle->setChecked(true);
+    QCoreApplication::processEvents();
+    QVERIFY2(supervisor.cardConfig(0).senderPacksSbs,
+             "the declaration must be pushed to the running card");
+
+    // An edit made while the card is stopped must reach the config on the next activation.
+    tab.deactivateAll();
+    QTRY_COMPARE_WITH_TIMEOUT(supervisor.state(0), versus::receiver::ReceiveCardState::Stopped,
+                              15000);
+    versus::receiver::ReceiveCardSettings rearmed = tab.card(0)->settings();
+    rearmed.senderPacksSbs = false;
+    tab.card(0)->applySettings(rearmed);
+    QVERIFY(tab.activateCard(0));
+    QTRY_VERIFY_WITH_TIMEOUT(supervisor.workerRunning(0), 15000);
+    QVERIFY2(!supervisor.cardConfig(0).senderPacksSbs,
+             "a stopped-card edit must be pushed before Start is built");
+    tab.deactivateAll();
+}
+
+void TestReceiveUi::loadingSettingsDoesNotEmitSettingsEdited()
+{
+    // Review 04#21: applySettings() fills fourteen widgets; without blocking their signals each one
+    // emitted settingsEdited(), so loading a stored card also saved a half-loaded one back over it.
+    ReceiveTab tab;
+    ReceiveCard *card = tab.card(0);
+    QSignalSpy spy(card, &ReceiveCard::settingsEdited);
+    ReceiveCardSettings settings;
+    settings.streamId = "loaded";
+    settings.label = "loaded label";
+    settings.volume = 42;
+    settings.autoStart = true;
+    card->applySettings(settings);
+    QCOMPARE(spy.count(), 0);
+    QCOMPARE(card->settings().streamId, std::string("loaded"));
 }
 QTEST_MAIN(TestReceiveUi)
 #include "test_receive_ui.moc"

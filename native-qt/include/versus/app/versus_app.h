@@ -223,7 +223,20 @@ struct StartOptions {
     webrtc::IceMode iceMode = webrtc::IceMode::All;
 };
 
-class VersusApp {
+// Base classes are constructed before any data member, which is the whole point of this one: Media
+// Foundation and COM have to be up before a capture or encoder member asks them for a device. Several
+// subsystems (camera capture, the encoder, the hardware probe) start and stop them per object; when the
+// process has already run one of those cycles, a later object's start raced a torn-down loader and the
+// second VersusApp instance faulted inside a member constructor (ReceiverDiagnostics D1). One pair per
+// process, never one per instance, is what makes repeated construction safe.
+struct ProcessMediaRuntime {
+    ProcessMediaRuntime();
+    // Intentionally does nothing: the process owns the runtime until the loader tears it down. A
+    // destructor that shut Media Foundation down per instance is the defect this base exists to remove.
+    ~ProcessMediaRuntime() = default;
+};
+
+class VersusApp : public ProcessMediaRuntime {
   public:
     using RuntimeEventCallback = std::function<void(const std::string &, bool fatal)>;
 
@@ -319,8 +332,10 @@ class VersusApp {
   private:
     friend class VersusAppTestAccess;
 
-    // Set once during startup; read from the diagnostics path without a lock, which is why it is
-    // only ever written before the app begins serving requests.
+    // Read by buildDiagnosticsJson() from whichever thread is answering a diagnostics or issue_report
+    // request, written by whoever installs the supervisor provider. The mutex is what makes a
+    // post-startup install safe instead of a data race on a std::function.
+    mutable std::mutex receiverDiagnosticsProviderMutex_;
     ReceiverDiagnosticsProvider receiverDiagnosticsProvider_;
     // The pacing fields of a newly built PeerConfig: the stored request and the
     // rate derived from the encoder configuration the transport will run. Kept as

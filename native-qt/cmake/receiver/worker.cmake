@@ -1,9 +1,10 @@
-# Receiver component: the worker process core (plan Task 10a skeleton, 10b video path).
+# Receiver component: the worker process core (plan Tasks 10a-10c: skeleton, video path, audio path).
 #
 # Component fragment: native-qt/CMakeLists.txt globs cmake/receiver/*.cmake, so a new component owns
 # its target and its test without editing the shared list.
 #
-# The worker is Qt-free by design, so it links the receiver component libraries and the signalling
+# The worker is Qt-free by design and plays the stream's audio itself (Task 10c: WASAPI output through
+# versus-receiver-audio), so it links the receiver component libraries and the signalling
 # source directly rather than versus-lib (which drags Qt Widgets in). vdo_signaling.cpp is Qt-free -
 # nlohmann, libdatachannel, spdlog and mbedtls only - and it is compiled here so the viewer session's
 # production signalling port resolves without the app library.
@@ -23,10 +24,25 @@ foreach(_worker_source
     endif()
 endforeach()
 
-if(NOT TARGET spout-put-receiver)
-    message(STATUS "Receiver worker component skipped: no spout-put-receiver target")
-    return()
-endif()
+# Every component below is owned by its own fragment, and those fragments skip themselves on a
+# missing precondition (no FFmpeg headers, no Opus, VERSUS_USE_SPOUT=OFF). A skipped name in
+# target_link_libraries is not "nothing to link": CMake forwards it to the linker as a raw
+# `versus-receiver-decoder.lib`, which fails with a file-not-found far from the cause. Require the
+# targets up front and skip the worker with a message that names the missing component instead.
+set(_worker_component_targets
+    versus-receiver-viewer
+    versus-receiver-decoder
+    versus-receiver-av1
+    versus-sbs-unpack
+    versus-receiver-spout-sender
+    versus-receiver-audio
+    versus-receiver-opus)
+foreach(_worker_component IN LISTS _worker_component_targets)
+    if(NOT TARGET ${_worker_component})
+        message(STATUS "Receiver worker component skipped: ${_worker_component} is not built")
+        return()
+    endif()
+endforeach()
 
 # The viewer session's production port wraps versus::signaling::VdoSignaling. That source is Qt-free
 # (nlohmann, libdatachannel, spdlog, mbedtls), so the worker compiles it directly instead of linking
@@ -37,7 +53,8 @@ if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${_worker_signaling_source}")
     return()
 endif()
 
-target_sources(spout-put-receiver PRIVATE
+add_executable(spout-put-receiver
+    src/receiver/receiver_main.cpp
     src/receiver/receiver_worker.cpp
     include/versus/receiver/receiver_worker.h
     ${_worker_signaling_source})
@@ -51,20 +68,17 @@ target_link_libraries(spout-put-receiver PRIVATE
     d3d11
     dxgi
     versus-receiver-protocol
-    versus-receiver-viewer
-    versus-receiver-decoder
-    versus-sbs-unpack
-    versus-receiver-spout-sender
-    versus-receiver-audio
-    versus-receiver-opus)
+    ${_worker_component_targets})
 
 if(NOT VERSUS_BUILD_TESTS)
     return()
 endif()
 
+# vdo_signaling.cpp is NOT compiled here: this target links versus-lib below, which already owns
+# that translation unit. Two copies would be two definitions of the same symbols with whatever
+# PUBLIC definitions versus-lib carries - the ODR hazard the component README forbids.
 add_executable(test_receiver_worker_integration tests/test_receiver_worker_integration.cpp
-    src/receiver/receiver_worker.cpp
-    ${_worker_signaling_source})
+    src/receiver/receiver_worker.cpp)
 set_target_properties(test_receiver_worker_integration PROPERTIES AUTOMOC ON)
 target_include_directories(test_receiver_worker_integration PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -73,12 +87,7 @@ target_include_directories(test_receiver_worker_integration PRIVATE
 # though the test publishes through a stub: the symbols must resolve.
 target_link_libraries(test_receiver_worker_integration PRIVATE
     versus-receiver-protocol
-    versus-receiver-viewer
-    versus-receiver-decoder
-    versus-sbs-unpack
-    versus-receiver-spout-sender
-    versus-receiver-audio
-    versus-receiver-opus
+    ${_worker_component_targets}
     # versus-lib supplies the shipped OpusEncoder, so the audio slot encodes a real packet rather than
     # a hand-built byte string.
     versus-lib

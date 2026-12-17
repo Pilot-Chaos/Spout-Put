@@ -11,6 +11,7 @@
 using versus::signaling::ParsedSignalMessage;
 using versus::signaling::RoomConfig;
 using versus::signaling::VdoSignaling;
+using versus::signaling::answerStreamId;
 using versus::signaling::buildPlayMessage;
 using versus::signaling::viewerPlayStreamId;
 using versus::receiver::parseReceiveUrl;
@@ -25,6 +26,7 @@ class TestReceiveSignaling : public QObject {
     void viewerPlayStreamIdAppendsSuffix();
     void viewerPlayStreamIdStaysPlainWithoutPassword();
     void buildPlayMessageShape();
+    void answerOmitsAnEmptyStreamId();
     void parsesVideoAddedToRoom();
     void parsesVideoRemovedFromRoom();
     void parsesSomeoneJoinedAsPresence();
@@ -88,6 +90,16 @@ void TestReceiveSignaling::buildPlayMessageShape()
     QVERIFY(!object.contains(QStringLiteral("roomid")));
 }
 
+void TestReceiveSignaling::answerOmitsAnEmptyStreamId()
+{
+    // The viewer answers an offer it was given; it has no stream of its own to name. Hashing the empty
+    // string produced a 6-hex id that identified nothing (review 02#11).
+    QVERIFY(answerStreamId("", "").empty());
+    // Either side can name one, and the caller's own id wins.
+    QCOMPARE(answerStreamId("mine", ""), std::string("mine"));
+    QCOMPARE(answerStreamId("", "session-stream"), std::string("session-stream"));
+    QCOMPARE(answerStreamId("mine", "session-stream"), std::string("mine"));
+}
 void TestReceiveSignaling::parsesVideoAddedToRoom()
 {
     VdoSignaling signaling;

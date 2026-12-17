@@ -11,6 +11,7 @@
 #include <mftransform.h>
 #include <mfidl.h>
 #include <mferror.h>
+#include <objbase.h>
 #include <wrl/client.h>
 #endif
 
@@ -246,7 +247,23 @@ HardwareCapabilities probeHardwareCapabilities()
         readOsVersion(capabilities.osVersion, capabilities.osBuild);
         readAdapter(capabilities);
 
-        const HRESULT started = MFStartup(MF_VERSION, MFSTARTUP_LITE);
+        // Ensure COM is initialized on the calling thread before MFStartup / MFTEnumEx.
+        struct ThreadComGuard {
+            HRESULT hr = E_FAIL;
+            ThreadComGuard() : hr(CoInitializeEx(nullptr, COINIT_MULTITHREADED)) {}
+            ~ThreadComGuard() {
+                if (SUCCEEDED(hr)) {
+                    CoUninitialize();
+                }
+            }
+        };
+        thread_local ThreadComGuard comGuard;
+        (void)comGuard;
+
+        // Media Foundation is process-scoped. This probe used to start it LITE and shut it down again on
+        // every call, which tore the runtime down under any object built afterwards (finding D1). One
+        // start, never a shutdown; the loader owns the teardown at exit.
+        static const HRESULT started = MFStartup(MF_VERSION, MFSTARTUP_LITE);
         if (SUCCEEDED(started)) {
             readDecoderCounts(MFVideoFormat_H264, capabilities.mfH264, capabilities.mfH264Hardware,
                               capabilities.mfH264Software, capabilities.error);
@@ -254,7 +271,7 @@ HardwareCapabilities probeHardwareCapabilities()
                               capabilities.mfHevcSoftware, capabilities.error);
             readDecoderCounts(MFVideoFormat_AV1, capabilities.mfAv1, capabilities.mfAv1Hardware,
                               capabilities.mfAv1Software, capabilities.error);
-            MFShutdown();
+            // no MFShutdown: the process owns the runtime
         } else {
             capabilities.error = "MFStartup failed " + hresultText(started);
         }
@@ -345,6 +362,8 @@ nlohmann::json receiveDiagnosticsJson(const std::vector<ReceiverCardDiagnostics>
         entry["bitrate_kbps"] = card.bitrateKbps;
         entry["buffer_ms"] = card.bufferMs;
         entry["late_drops"] = card.lateDrops;
+        // Unknown until measured: the worker does not time per-frame decode, and no A/V clock
+        // comparison exists yet. 0.0 here means "not measured", never "zero cost".
         entry["decode_ms"] = card.decodeMs;
         entry["av_offset_ms"] = card.avOffsetMs;
         entry["reconnects"] = card.reconnects;

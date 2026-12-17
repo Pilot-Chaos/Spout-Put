@@ -1,4 +1,4 @@
-# Receiver component: receive page, cards and per-card settings (plan Task 11, shell only).
+# Receiver component: receive page, cards and per-card settings (plan Task 11).
 #
 # This fragment is picked up by the glob in native-qt/CMakeLists.txt (cmake/receiver/*.cmake), so the
 # shared file list is not edited for a new component. It guards every source it needs: the build must
@@ -11,8 +11,8 @@ if(NOT TARGET versus-lib AND NOT TARGET game-capture)
     return()
 endif()
 #
-# The tab owns no supervisor and no worker process yet - it renders a state a caller hands it and
-# reads/writes the per-card settings blob.
+# The tab owns no supervisor and no worker process: it renders the state a caller hands it, edits the
+# per-card settings blob, and emits activate/stop/restart requests for the app to route.
 
 foreach(_receive_ui_source
         include/versus/ui/receive_tab.h

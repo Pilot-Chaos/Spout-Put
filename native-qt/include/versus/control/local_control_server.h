@@ -68,6 +68,9 @@ class LocalControlServer : public QObject {
     static QString generateToken();
 
   private:
+    // The diagnostics document with receive[] merged in: the live route, export_diagnostics and
+    // issue_report all read this one.
+    QByteArray mergedDiagnostics();
     struct HttpRequest {
         QByteArray method;
         QString path;

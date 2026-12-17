@@ -14,6 +14,7 @@ class QDoubleSpinBox;
 class QLabel;
 class QLineEdit;
 class QPushButton;
+class QSlider;
 class QSpinBox;
 
 namespace versus::ui {
@@ -39,7 +40,7 @@ enum class ReceiveCardUiState {
 // toggle, and a collapsible advanced section. Object names follow the plan so the tests can find
 // every part by name: receiveCard<i>, ...Url, ...Label, ...Activate, ...Status, ...AutoStart,
 // ...SpoutName, ...AudioDevice, ...Volume, ...Mute, ...BufferMs, ...SplitPoint, ...LimitedRange,
-// ...AlphaGain, ...AlphaLift, ...Stats.
+// ...AlphaGain, ...AlphaLift, ...SenderPacksSbs, ...Stats.
 class ReceiveCard : public QWidget {
     Q_OBJECT
 
@@ -59,6 +60,11 @@ class ReceiveCard : public QWidget {
     void applySettings(const ReceiveCardSettings &settings);
 
     [[nodiscard]] bool isAutoStartEnabled() const;
+
+    // The states in which the button stops an active card instead of starting one. Deliberately one
+    // predicate for both the label and the click: they disagreed once, and a Stop that emitted Activate
+    // did nothing at all, because the supervisor's activate is a no-op for a card already starting.
+    [[nodiscard]] static bool isRunningState(ReceiveCardUiState state);
 
     // The link as typed. The tab parses it before it builds a worker config, so an unparsable link is
     // a named failure on the card instead of a worker that starts and dies.
@@ -87,29 +93,40 @@ class ReceiveCard : public QWidget {
     [[nodiscard]] QWidget *buildAdvancedSection();
     void preserveSelection(const QString &selected);
     void refreshStatusAppearance();
-    void disableAutoStartAfterLaunch();
+    // The label the URL implies, without consulting the label field (derivedLabel() prefers a typed
+    // label; the auto-fill must not read itself).
+    [[nodiscard]] QString labelFromLink() const;
+    void updateAutoLabel();
 
     int index_ = 0;
     ReceiveCardUiState state_ = ReceiveCardUiState::Stopped;
     QString detail_;
     QString supervisorDetailsText_;
+    // The value updateAutoLabel() wrote last: a URL edit refreshes the label only while the user has
+    // not typed a custom one.
+    QString labelAuto_;
 
     QLineEdit *urlEdit_ = nullptr;
     QLineEdit *labelEdit_ = nullptr;
     QPushButton *activateButton_ = nullptr;
+    QPushButton *muteButton_ = nullptr;
     QLabel *statusLabel_ = nullptr;
     QCheckBox *autoStartCheck_ = nullptr;
     CollapsibleSection *advanced_ = nullptr;
 
     QLineEdit *spoutNameEdit_ = nullptr;
     QComboBox *audioDeviceCombo_ = nullptr;
-    QSpinBox *volumeSpin_ = nullptr;
-    QCheckBox *muteCheck_ = nullptr;
+    QSlider *volumeSlider_ = nullptr;
+    QLabel *volumeValueLabel_ = nullptr;
     QSpinBox *bufferSpin_ = nullptr;
     QDoubleSpinBox *splitSpin_ = nullptr;
+    QSlider *splitSlider_ = nullptr;
     QCheckBox *limitedRangeCheck_ = nullptr;
     QDoubleSpinBox *alphaGainSpin_ = nullptr;
+    QSlider *alphaGainSlider_ = nullptr;
     QDoubleSpinBox *alphaLiftSpin_ = nullptr;
+    QSlider *alphaLiftSlider_ = nullptr;
+    QCheckBox *senderPacksSbsCheck_ = nullptr;
     QLabel *statsLabel_ = nullptr;
 };
 

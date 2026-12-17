@@ -76,6 +76,10 @@ std::string formatReceiverLogLine(const ReceiverLogEvent &event);
 std::string redactUrl(std::string_view url);
 
 // A rotating logger for one worker log (4 x 16 MiB), flushed on warning and above.
-std::shared_ptr<spdlog::logger> makeReceiverLogger(const std::string &path, std::string_view name);
+// Never returns null: when the file cannot be opened the logger simply has no sinks and discards its
+// lines, and the error out-parameter (when given) says why. A null logger would crash the first caller
+// inside spdlog, which is exactly what t196 saw.
+std::shared_ptr<spdlog::logger> makeReceiverLogger(const std::string &path, std::string_view name,
+                                                   std::string *error = nullptr);
 
 }  // namespace versus::receiver

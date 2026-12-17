@@ -1,14 +1,43 @@
-# Stage the FFmpeg bundle into the build tree only when it is not already there.
+# Stage the FFmpeg bundle into the build tree when it is not already there, or when the configured
+# source changed.
 #
-# Replacing the directory on every link deletes ffmpeg.exe while tests or fixture
-# generation are running it, which fails the unrelated link and leaves stale test
-# binaries behind. The runtime bundle is immutable for a given build; refresh it by
-# deleting build/bin/ffmpeg or reconfiguring with a new source.
+# Replacing the directory on every build deletes ffmpeg.exe while tests or fixture generation are
+# running it, which fails the unrelated link and leaves stale test binaries behind. The runtime
+# bundle is immutable for a given build, so the copy is skipped unless the destination is missing or
+# the recorded source moved: the stamp file holds the source path that was staged, and a reconfigure
+# with a new VERSUS_FFMPEG_ROOT re-stages instead of silently keeping the old bundle.
 if(NOT DEFINED VERSUS_FFMPEG_SOURCE OR NOT DEFINED VERSUS_FFMPEG_DEST)
     message(FATAL_ERROR "stage-ffmpeg.cmake requires VERSUS_FFMPEG_SOURCE and VERSUS_FFMPEG_DEST")
 endif()
 
-if(NOT EXISTS "${VERSUS_FFMPEG_DEST}/bin/ffmpeg.exe")
+set(_staged_stamp "")
+if(DEFINED VERSUS_FFMPEG_STAMP AND EXISTS "${VERSUS_FFMPEG_STAMP}")
+    file(READ "${VERSUS_FFMPEG_STAMP}" _staged_stamp)
+    string(STRIP "${_staged_stamp}" _staged_stamp)
+endif()
+
+set(_source_digest "")
+if(EXISTS "${VERSUS_FFMPEG_SOURCE}/bundle-manifest.json")
+    file(SHA256 "${VERSUS_FFMPEG_SOURCE}/bundle-manifest.json" _source_digest)
+elseif(EXISTS "${VERSUS_FFMPEG_SOURCE}/SHA256SUMS.txt")
+    file(SHA256 "${VERSUS_FFMPEG_SOURCE}/SHA256SUMS.txt" _source_digest)
+elseif(EXISTS "${VERSUS_FFMPEG_SOURCE}/bin/ffmpeg.exe")
+    file(SHA256 "${VERSUS_FFMPEG_SOURCE}/bin/ffmpeg.exe" _source_digest)
+endif()
+set(_expected_stamp "${VERSUS_FFMPEG_SOURCE}|${_source_digest}")
+
+set(_restage FALSE)
+if(NOT EXISTS "${VERSUS_FFMPEG_DEST}/bin/ffmpeg.exe" OR
+   NOT EXISTS "${VERSUS_FFMPEG_DEST}/bin/avcodec-62.dll")
+    set(_restage TRUE)
+elseif(NOT "${_staged_stamp}" STREQUAL "${_expected_stamp}")
+    set(_restage TRUE)
+endif()
+
+if(_restage)
     file(REMOVE_RECURSE "${VERSUS_FFMPEG_DEST}")
     file(COPY "${VERSUS_FFMPEG_SOURCE}/" DESTINATION "${VERSUS_FFMPEG_DEST}")
+    if(DEFINED VERSUS_FFMPEG_STAMP)
+        file(WRITE "${VERSUS_FFMPEG_STAMP}" "${_expected_stamp}")
+    endif()
 endif()

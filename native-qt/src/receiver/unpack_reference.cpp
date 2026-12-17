@@ -22,12 +22,14 @@ std::uint8_t toByte(double value)
 
 bool readGeometry(const PackedSbsFrame &frame)
 {
+    const std::size_t sampleBytes = frame.bitDepth == UnpackBitDepth::Ten ? 2u : 1u;
+    const std::size_t minLumaStride = static_cast<std::size_t>(frame.packedWidth) * sampleBytes;
+    const std::size_t minChromaStride =
+        static_cast<std::size_t>((frame.packedWidth + 1) / 2) * 2u * sampleBytes;
     return frame.luma != nullptr && frame.chroma != nullptr &&
            sbsGeometryError(frame.layout, frame.packedWidth, frame.packedHeight, frame.displayWidth,
                             frame.displayHeight) == nullptr &&
-           frame.lumaStride >= static_cast<std::size_t>(frame.packedWidth) *
-                                   (frame.bitDepth == UnpackBitDepth::Ten ? 2u : 1u) &&
-           frame.chromaStride >= frame.lumaStride;
+           frame.lumaStride >= minLumaStride && frame.chromaStride >= minChromaStride;
 }
 
 // One luma sample at (column, row) as its raw code.
@@ -88,6 +90,13 @@ int unpackSplitColumn(double split, int packedWidth)
 {
     if (packedWidth <= 0) {
         return 0;
+    }
+    // A one-column frame has no second half to split at. std::clamp(v, 1, 0) violates its own
+    // precondition (lo <= hi), which is undefined behaviour even though MSVC happens to return 0;
+    // one column is the only answer that keeps the colour and mask column arithmetic in range.
+    // Such a frame is refused by sbsGeometryError anyway - 2W x H needs an even packed width.
+    if (packedWidth <= 1) {
+        return packedWidth;
     }
     const int column = static_cast<int>(std::lround(split * static_cast<double>(packedWidth)));
     return std::clamp(column, 1, packedWidth - 1);

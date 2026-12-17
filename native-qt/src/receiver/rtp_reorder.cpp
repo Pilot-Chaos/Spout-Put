@@ -60,6 +60,20 @@ std::optional<RtpPacket> parseRtpPacket(const std::uint8_t *data, std::size_t si
     packet.payloadType = static_cast<std::uint8_t>(data[1] & 0x7F);
     packet.arrivalMs = arrivalMs;
     packet.data.assign(data, data + size);
+
+    // The payload is not `data`: it starts after the header and, when the P bit is set, ends padding
+    // bytes early (RFC 3550: the last byte counts how many trailing bytes, that byte included, are
+    // padding). Recording both here is what lets a payload parser treat a wire packet and a hand-built
+    // one the same way.
+    packet.payloadOffset = headerSize;
+    if ((data[0] & 0x20) != 0) {  // P bit
+        const std::size_t padding = packet.data.back();
+        const std::size_t payload = size - headerSize;
+        if (padding == 0 || padding > payload) {
+            return std::nullopt;
+        }
+        packet.paddingBytes = padding;
+    }
     return packet;
 }
 
@@ -119,8 +133,11 @@ void RtpReorderBuffer::pushRtx(RtpPacket packet)
     // padding tail stays where it is, so the P bit and its length byte still agree.
     packet.data.erase(packet.data.begin() + std::ptrdiff_t(headerSize),
                       packet.data.begin() + std::ptrdiff_t(headerSize + 2));
-    ++rtxPacketsRestored_;
-    accept(std::move(packet));
+    // Count only what the frame actually took. A late or duplicate RTX packet used to inflate this
+    // before accept() had a say (review 02#16).
+    if (accept(std::move(packet))) {
+        ++rtxPacketsRestored_;
+    }
 }
 
 std::int64_t RtpReorderBuffer::extend(std::uint16_t sequenceNumber)
@@ -148,7 +165,7 @@ std::int64_t RtpReorderBuffer::unwrapTimestamp(std::uint32_t timestamp)
     return extended;
 }
 
-void RtpReorderBuffer::accept(RtpPacket packet)
+bool RtpReorderBuffer::accept(RtpPacket packet)
 {
     const bool first = !hasHighest_;
     const std::int64_t extended =
@@ -159,11 +176,11 @@ void RtpReorderBuffer::accept(RtpPacket packet)
     // encoder did.
     if (hasNextExpected_ && extended < nextExpectedExtended_) {
         ++lateDropped_;
-        return;
+        return false;
     }
     if (packets_.find(extended) != packets_.end()) {
         ++duplicatesDropped_;
-        return;
+        return false;
     }
 
     if (first) {
@@ -197,6 +214,7 @@ void RtpReorderBuffer::accept(RtpPacket packet)
     packets_.emplace(extended, std::move(packet));
 
     collect(nowMs);
+    return true;
 }
 
 void RtpReorderBuffer::noteGap(std::int64_t from, std::int64_t to)
@@ -270,11 +288,17 @@ void RtpReorderBuffer::collect(std::int64_t nowMs)
         }
         auto frame = frames_.begin();  // lowest timestamp: frames leave in presentation order
         const bool complete = isComplete(frame->second);
-        // A frame is only ever expired by a later packet: with a zero buffer that means the very next
-        // packet, and with a window it means one that arrives at least bufferMs after this frame
-        // started. Comparing at the same instant would kill a frame between two of its own packets.
-        const bool expired = !complete && nowMs > frame->second.firstArrivalMs &&
-                             (nowMs - frame->second.firstArrivalMs) >= bufferMs_;
+        // A frame is only ever expired by a LATER FRAME, never by another packet of its own: with a
+        // zero buffer the very next packet of the same frame would otherwise expire it mid-frame
+        // (its arrivalMs is already 1 ms past the first packet's), losing the tail and raising a PLI
+        // for a frame that was arriving normally. With a window, a packet that arrives bufferMs after
+        // the frame started also counts as "later".
+        const bool zeroWindow = bufferMs_ <= 0;
+        const bool newerFrameWaiting = zeroWindow && std::next(frame) != frames_.end();
+        const bool expired =
+            !complete && (zeroWindow ? newerFrameWaiting
+                                     : (nowMs > frame->second.firstArrivalMs &&
+                                        (nowMs - frame->second.firstArrivalMs) >= bufferMs_));
         if (!complete && !expired) {
             return;
         }

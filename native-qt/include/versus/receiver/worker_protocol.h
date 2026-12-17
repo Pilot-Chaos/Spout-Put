@@ -19,6 +19,8 @@ enum class WorkerCommandKind {
     Stop,
     SetAudio,
     SetBuffer,
+    // A live unpack-control change: same four fields as Start, no restart.
+    SetUnpack,
 };
 
 struct WorkerCommand {
@@ -45,6 +47,20 @@ struct WorkerCommand {
     int volume = 100;
     bool mute = false;
 
+    // Start: the unpack shader controls, optional on the wire so a supervisor from before this
+    // field set keeps producing today's picture. Defaults are the conforming packed-sbs-v1
+    // values: split at the centre, BT.601 limited range, unit gain, no lift.
+    double splitFraction = 0.5;
+    bool limitedRange = true;
+    double alphaGain = 1.0;
+    double alphaLift = 0.0;
+
+    // Start: the card's explicit layout declaration. The shipped 0.2.82 publisher packs SBS (2W x H)
+    // but never sends the packed-sbs-v1 announcement, so an unannounced packed stream has no signal
+    // at all; this flag is the operator saying so. Absent decodes false, which keeps today's opaque
+    // behaviour for a supervisor that does not send it.
+    bool senderPacksSbs = false;
+
     // SetBuffer: the effective jitter buffer in milliseconds.
     int bufferMs = 0;
 };
@@ -56,6 +72,14 @@ struct WorkerStats {
     std::uint64_t framesDropped = 0;
     double audioLevelRms = 0.0;
     int bufferMs = 0;
+    // What the decoder was built for, and the geometry the worker actually has. Empty/zero until the
+    // video path has opened and decoded a frame; diagnostics should show "unknown", not a guess.
+    std::string codec;
+    std::string decoderBackend;
+    int codedWidth = 0;
+    int codedHeight = 0;
+    int displayWidth = 0;
+    int displayHeight = 0;
 };
 
 enum class WorkerEventKind {

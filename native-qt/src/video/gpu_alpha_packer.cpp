@@ -59,7 +59,7 @@ cbuffer PackConstants : register(b0) {
     int cFitW;
     int cFitH;
     int maskOpaqueCeiling;
-    int pad1;
+    int isIdentity;
     int pad2;
 };
 
@@ -151,6 +151,9 @@ uint4 sourceTexel(int column, int row) {
 // A tolerance here would be the defect: the encoded bitrate depends on these
 // bytes, and the CPU reference is the shipped one.
 uint4 sourcePixel(int column, int row) {
+    if (isIdentity != 0) {
+        return sourceTexel(column, row);
+    }
     if (column < fitX || column >= fitX + fitW || row < fitY || row >= fitY + fitH) {
 #ifdef OPAQUE_UNPACKED
         return uint4(0u, 0u, 0u, 255u);
@@ -180,8 +183,7 @@ uint4 sourcePixel(int column, int row) {
 // nv12_kernel_detail::packedPixel's colour rule for one packed sample: a fully
 // transparent pixel is black, and premultiplied colour is divided by max(A, 1)
 // with the truncation and the clamp the kernel uses. Returns B, G, R.
-int3 packedColourOf(int column, int row) {
-    const uint4 pixel = sourcePixel(column, row);
+int3 packedColourFromPixel(uint4 pixel) {
 #ifdef OPAQUE_UNPACKED
     return int3((int)pixel.x, (int)pixel.y, (int)pixel.z);
 #else
@@ -198,6 +200,16 @@ int3 packedColourOf(int column, int row) {
 #endif
 }
 
+int3 packedColourOf(int column, int row) {
+    return packedColourFromPixel(sourcePixel(column, row));
+}
+
+uint lumaByte(int3 colour) {
+    // nv12_kernel_detail::lumaOf, including its coefficient order.
+    const int luma = ((66 * colour.z + 129 * colour.y + 25 * colour.x + 128) >> 8) + 16;
+    return (uint)clamp(luma, 0, 255);
+}
+
 #ifndef OPAQUE_UNPACKED
 int remapMaskAlpha(int alpha) {
     if (maskOpaqueCeiling <= 0 || maskOpaqueCeiling >= 255 || alpha <= 0) {
@@ -210,6 +222,11 @@ int remapMaskAlpha(int alpha) {
     // The simpler (255*a + c/2)/c truncates c/2 for an odd ceiling; no shipped
     // ceiling is odd, but the CPU and GPU must stay on one formula either way.
     return (alpha * 510 + maskOpaqueCeiling) / (2 * maskOpaqueCeiling);
+}
+
+uint maskLumaByte(int alpha) {
+    const int luma = ((220 * alpha + 128) >> 8) + 16;
+    return (uint)clamp(luma, 0, 255);
 }
 #endif
 
@@ -229,28 +246,18 @@ void PackNv12(uint3 id : SV_DispatchThreadID) {
 
     if (y < yRows) {
 #ifdef OPAQUE_UNPACKED
-        const int3 colour = packedColourOf(x, y);
-        const int luma = ((66 * colour.z + 129 * colour.y + 25 * colour.x + 128) >> 8) + 16;
-        lumaPlane[int2(x, y)] = (uint)clamp(luma, 0, 255);
+        lumaPlane[int2(x, y)] = lumaByte(packedColourOf(x, y));
         return;
 #else
         // Luma. The colour half reads base column x; the mask half reads base
         // column x - baseWidth.
         if (x < baseWidth) {
-            const int3 colour = packedColourOf(x, y);
-            // nv12_kernel_detail::lumaOf, including its coefficient order. The
-            // kernel's clamp is kept even though the weighted sum of three bytes
-            // cannot leave [16, 235]: a redundant clamp that matches the shipped
-            // code costs nothing, and one that does not is a mismatch nobody
-            // looks for.
-            const int luma = ((66 * colour.z + 129 * colour.y + 25 * colour.x + 128) >> 8) + 16;
-            lumaPlane[int2(x, y)] = (uint)clamp(luma, 0, 255);
+            lumaPlane[int2(x, y)] = lumaByte(packedColourOf(x, y));
         } else {
             // The mask half is R = G = B = alpha, so its luma is a function of
             // the alpha alone.
             const int alpha = remapMaskAlpha((int)sourcePixel(x - baseWidth, y).w);
-            const int luma = ((66 * alpha + 129 * alpha + 25 * alpha + 128) >> 8) + 16;
-            lumaPlane[int2(x, y)] = (uint)clamp(luma, 0, 255);
+            lumaPlane[int2(x, y)] = maskLumaByte(alpha);
         }
         return;
 #endif
@@ -299,6 +306,15 @@ void PackNv12(uint3 id : SV_DispatchThreadID) {
         // right column is the first mask pixel, which is what the kernel's own
         // packedRow does.
         const int packedColumn0 = 2 * x;
+        if (packedColumn0 >= packedWidth) {
+            return;
+        }
+        if (packedColumn0 >= baseWidth) {
+            // In the mask half R == G == B == alpha, so the BT.601 chroma terms
+            // sum to zero and (u, v) is identically (128, 128).
+            chromaPlane[int2(x, chromaRow)] = uint2(128u, 128u);
+            return;
+        }
         const int packedColumn1 = min(2 * x + 1, packedWidth - 1);
         const int bottomLumaRow = min(lumaRow0 + 1, baseHeight - 1);
         int3 triple[4];
@@ -322,11 +338,59 @@ void PackNv12(uint3 id : SV_DispatchThreadID) {
         chromaPlane[int2(x, chromaRow)] = uint2((uint)clamp(u, 0, 255), (uint)clamp(v, 0, 255));
     }
 }
+
+// Fast even-dimension quad dispatch: one thread processes one 2x2 source block,
+// reading each source texel once and writing every luma and chroma element
+// without requiring a pre-dispatch UAV clear.
+[numthreads(16, 8, 1)]
+void PackNv12Quad(uint3 id : SV_DispatchThreadID) {
+    const int halfW = baseWidth >> 1;
+    const int halfH = baseHeight >> 1;
+    const int bx = (int)id.x;
+    const int by = (int)id.y;
+    if (bx >= halfW || by >= halfH) {
+        return;
+    }
+    const int x0 = bx << 1;
+    const int x1 = x0 + 1;
+    const int y0 = by << 1;
+    const int y1 = y0 + 1;
+
+    const uint4 s00 = sourcePixel(x0, y0);
+    const uint4 s10 = sourcePixel(x1, y0);
+    const uint4 s01 = sourcePixel(x0, y1);
+    const uint4 s11 = sourcePixel(x1, y1);
+
+    const int3 c00 = packedColourFromPixel(s00);
+    const int3 c10 = packedColourFromPixel(s10);
+    const int3 c01 = packedColourFromPixel(s01);
+    const int3 c11 = packedColourFromPixel(s11);
+
+    lumaPlane[int2(x0, y0)] = lumaByte(c00);
+    lumaPlane[int2(x1, y0)] = lumaByte(c10);
+    lumaPlane[int2(x0, y1)] = lumaByte(c01);
+    lumaPlane[int2(x1, y1)] = lumaByte(c11);
+
+    const int b = (c00.x + c10.x + c01.x + c11.x + 2) / 4;
+    const int g = (c00.y + c10.y + c01.y + c11.y + 2) / 4;
+    const int r = (c00.z + c10.z + c01.z + c11.z + 2) / 4;
+    const int u = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
+    const int v = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
+    chromaPlane[int2(bx, by)] = uint2((uint)clamp(u, 0, 255), (uint)clamp(v, 0, 255));
+
+#ifndef OPAQUE_UNPACKED
+    lumaPlane[int2(baseWidth + x0, y0)] = maskLumaByte(remapMaskAlpha((int)s00.w));
+    lumaPlane[int2(baseWidth + x1, y0)] = maskLumaByte(remapMaskAlpha((int)s10.w));
+    lumaPlane[int2(baseWidth + x0, y1)] = maskLumaByte(remapMaskAlpha((int)s01.w));
+    lumaPlane[int2(baseWidth + x1, y1)] = maskLumaByte(remapMaskAlpha((int)s11.w));
+    chromaPlane[int2(halfW + bx, by)] = uint2(128u, 128u);
+#endif
+}
 )HLSL";
 
 // Aspect-fit integer bilinear scaler for NV12 texture sources (e.g. hardware
-// Media Foundation camera capture). Reads luma (R8_UNORM) and chroma
-// (R8G8_UNORM) plane SRVs directly and writes the pooled NV12 output surface,
+// Media Foundation camera capture). Reads luma (R8_UINT) and chroma
+// (R8G8_UINT) plane SRVs directly and writes the pooled NV12 output surface,
 // padding letterbox margins with BT.601 limited-range black (Y=16, UV=128).
 const char *const kNv12ScaleShaderSource = R"HLSL(
 cbuffer PackConstants : register(b0) {
@@ -348,29 +412,28 @@ cbuffer PackConstants : register(b0) {
     int cFitW;
     int cFitH;
     int maskOpaqueCeiling; // layout-only for this shader: the NV12 scaler has no mask half
-    int pad1;
+    int isIdentity;
     int pad2;
 };
 
-Texture2D<float> srcLuma : register(t0);
+Texture2D<uint> srcLuma : register(t0);
 StructuredBuffer<int4> xAxis : register(t1);
 StructuredBuffer<int4> yAxis : register(t2);
-Texture2D<float2> srcChroma : register(t3);
+Texture2D<uint2> srcChroma : register(t3);
 StructuredBuffer<int4> cxAxis : register(t4);
 StructuredBuffer<int4> cyAxis : register(t5);
 RWTexture2D<uint> lumaPlane : register(u0);
 RWTexture2D<uint2> chromaPlane : register(u1);
 
 uint sampleLumaByte(int sx, int sy) {
-    return (uint)(srcLuma.Load(int3(sx, sy, 0)) * 255.0f + 0.5f);
+    return srcLuma.Load(int3(sx, sy, 0));
 }
 
 uint2 sampleChromaBytes(int sx, int sy) {
-    const float2 uv = srcChroma.Load(int3(sx, sy, 0));
-    return uint2((uint)(uv.x * 255.0f + 0.5f), (uint)(uv.y * 255.0f + 0.5f));
+    return srcChroma.Load(int3(sx, sy, 0));
 }
 
-[numthreads(16, 8, 1)]
+[numthreads(32, 4, 1)]
 void ScaleNv12(uint3 id : SV_DispatchThreadID) {
     const int x = (int)id.x;
     const int y = (int)id.y;
@@ -379,6 +442,10 @@ void ScaleNv12(uint3 id : SV_DispatchThreadID) {
     }
 
     if (y < yRows) {
+        if (isIdentity != 0) {
+            lumaPlane[int2(x, y)] = sampleLumaByte(x, y);
+            return;
+        }
         if (x < fitX || x >= fitX + fitW || y < fitY || y >= fitY + fitH) {
             lumaPlane[int2(x, y)] = 16u;
             return;
@@ -395,6 +462,10 @@ void ScaleNv12(uint3 id : SV_DispatchThreadID) {
 
     const int chromaRow = y - uvRowBase;
     if (chromaRow < 0 || chromaRow >= uvRows || 2 * x >= baseWidth) {
+        return;
+    }
+    if (isIdentity != 0) {
+        chromaPlane[int2(x, chromaRow)] = sampleChromaBytes(x, chromaRow);
         return;
     }
     if (x < cFitX || x >= cFitX + cFitW || chromaRow < cFitY || chromaRow >= cFitY + cFitH) {
@@ -443,10 +514,11 @@ struct PackConstants {
     // Read only by PackNv12's mask half. ScaleNv12 and the opaque shader share
     // the layout (one constant-buffer shape for every dispatch) but ignore it.
     int maskOpaqueCeiling;
-    int pad1;
+    int isIdentity;
     int pad2;
 };
 
+static_assert(sizeof(PackConstants) == 80, "constant buffer must match cached snapshot size");
 static_assert(sizeof(PackConstants) % 16 == 0, "constant buffer must be 16-byte aligned");
 
 int64_t steadyNowUs() {
@@ -619,7 +691,7 @@ bool GpuAlphaPacker::createPipeline() {
                                       nullptr,
                                       entryPoint,
                                       "cs_5_0",
-                                      0,
+                                      D3DCOMPILE_OPTIMIZATION_LEVEL3,
                                       0,
                                       bytecode.GetAddressOf(),
                                       errors.GetAddressOf());
@@ -643,8 +715,10 @@ bool GpuAlphaPacker::createPipeline() {
         {"SOURCE_TEXTURE", "1"}, {"OPAQUE_UNPACKED", "1"}, {nullptr, nullptr}};
     if (!compileShader(kPackingShaderSource, "gpu_alpha_packer.hlsl", "PackNv12", nullptr, shader_) ||
         !compileShader(kPackingShaderSource, "gpu_alpha_packer.hlsl", "PackNv12", textureDefines, textureShader_) ||
-        !compileShader(kPackingShaderSource, "gpu_alpha_packer.hlsl", "PackNv12", opaqueByteDefines, opaqueByteShader_) ||
-        !compileShader(kPackingShaderSource, "gpu_alpha_packer.hlsl", "PackNv12", opaqueTextureDefines, opaqueTextureShader_) ||
+        !compileShader(kPackingShaderSource, "gpu_alpha_packer.hlsl", "PackNv12Quad", nullptr, quadByteShader_) ||
+        !compileShader(kPackingShaderSource, "gpu_alpha_packer.hlsl", "PackNv12Quad", textureDefines, quadTextureShader_) ||
+        !compileShader(kPackingShaderSource, "gpu_alpha_packer.hlsl", "PackNv12Quad", opaqueByteDefines, opaqueByteShader_) ||
+        !compileShader(kPackingShaderSource, "gpu_alpha_packer.hlsl", "PackNv12Quad", opaqueTextureDefines, opaqueTextureShader_) ||
         !compileShader(kNv12ScaleShaderSource, "gpu_nv12_scaler.hlsl", "ScaleNv12", nullptr, nv12ScaleShader_)) {
         return false;
     }
@@ -658,6 +732,7 @@ bool GpuAlphaPacker::createPipeline() {
                "CreateBuffer(constants)")) {
         return false;
     }
+    constantsValid_ = false;
 
     D3D11_QUERY_DESC disjointDesc{};
     disjointDesc.Query = D3D11_QUERY_TIMESTAMP_DISJOINT;
@@ -818,6 +893,11 @@ bool GpuAlphaPacker::ensureOutputFor(int sourceWidth,
 
     sourceBuffer_.Reset();
     sourceView_.Reset();
+    residentViewCache_.clear();
+    nv12ViewCache_.clear();
+    activeResidentView_ = nullptr;
+    activeNv12LumaView_ = nullptr;
+    activeNv12ChromaView_ = nullptr;
     xAxisBuffer_.Reset();
     yAxisBuffer_.Reset();
     xAxisView_.Reset();
@@ -838,6 +918,9 @@ bool GpuAlphaPacker::ensureOutputFor(int sourceWidth,
     stagingTexture_.Reset();
     readbackStagingTexture_.Reset();
     readbackStagingDesc_ = {};
+    stagingBytes_.clear();
+    stagingFrame_.clear();
+    constantsValid_ = false;
     sourceWidth_ = 0;
     sourceHeight_ = 0;
     outputBaseWidth_ = 0;
@@ -888,16 +971,6 @@ bool GpuAlphaPacker::ensureOutputFor(int sourceWidth,
                "CreateUnorderedAccessView(chroma alt)")) {
         return false;
     }
-    if (failed(device_->CreateTexture2D(&outputDesc, nullptr, outputTextureByte_.GetAddressOf()),
-               "CreateTexture2D(output NV12 byte)") ||
-        failed(device_->CreateUnorderedAccessView(outputTextureByte_.Get(), &lumaDesc,
-                                                 lumaViewByte_.GetAddressOf()),
-               "CreateUnorderedAccessView(luma byte)") ||
-        failed(device_->CreateUnorderedAccessView(outputTextureByte_.Get(), &chromaDesc,
-                                                 chromaViewByte_.GetAddressOf()),
-               "CreateUnorderedAccessView(chroma byte)")) {
-        return false;
-    }
     activeOutputSlot_ = 0;
 
     sourceWidth_ = sourceWidth;
@@ -938,10 +1011,54 @@ bool GpuAlphaPacker::ensureOutputFor(int sourceWidth,
     packedBytes_ = mode == DispatchMode::PackedSbs
         ? packedNv12Bytes(outputBaseWidth, outputBaseHeight)
         : nv12FrameBytes(outputBaseWidth, outputBaseHeight);
-    const std::size_t frameRows =
-        static_cast<std::size_t>(outputWidth) * static_cast<std::size_t>(outputHeight);
-    stagingBytes_.resize(std::max(packedBytes_, frameRows));
-    stagingFrame_.resize(packedBytes_);
+    return true;
+}
+
+bool GpuAlphaPacker::ensureByteOutputTarget() {
+    if (outputTextureByte_ && lumaViewByte_ && chromaViewByte_) {
+        return true;
+    }
+    const int resourceWidth = outputWidth_ + (outputWidth_ & 1);
+    if (resourceWidth <= 0 || resourceHeight_ <= 0) {
+        return false;
+    }
+    outputTextureByte_.Reset();
+    lumaViewByte_.Reset();
+    chromaViewByte_.Reset();
+
+    D3D11_TEXTURE2D_DESC outputDesc{};
+    outputDesc.Width = static_cast<UINT>(resourceWidth);
+    outputDesc.Height = static_cast<UINT>(resourceHeight_);
+    outputDesc.MipLevels = 1;
+    outputDesc.ArraySize = 1;
+    outputDesc.Format = DXGI_FORMAT_NV12;
+    outputDesc.SampleDesc.Count = 1;
+    outputDesc.Usage = D3D11_USAGE_DEFAULT;
+    outputDesc.BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE;
+
+    D3D11_UNORDERED_ACCESS_VIEW_DESC lumaDesc{};
+    lumaDesc.Format = DXGI_FORMAT_R8_UINT;
+    lumaDesc.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
+    lumaDesc.Texture2D.MipSlice = 0;
+
+    D3D11_UNORDERED_ACCESS_VIEW_DESC chromaDesc{};
+    chromaDesc.Format = DXGI_FORMAT_R8G8_UINT;
+    chromaDesc.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
+    chromaDesc.Texture2D.MipSlice = 0;
+
+    if (failed(device_->CreateTexture2D(&outputDesc, nullptr, outputTextureByte_.GetAddressOf()),
+               "CreateTexture2D(output NV12 byte)") ||
+        failed(device_->CreateUnorderedAccessView(outputTextureByte_.Get(), &lumaDesc,
+                                                 lumaViewByte_.GetAddressOf()),
+               "CreateUnorderedAccessView(luma byte)") ||
+        failed(device_->CreateUnorderedAccessView(outputTextureByte_.Get(), &chromaDesc,
+                                                 chromaViewByte_.GetAddressOf()),
+               "CreateUnorderedAccessView(chroma byte)")) {
+        outputTextureByte_.Reset();
+        lumaViewByte_.Reset();
+        chromaViewByte_.Reset();
+        return false;
+    }
     return true;
 }
 
@@ -1089,20 +1206,45 @@ bool GpuAlphaPacker::uploadTexture(ID3D11Texture2D *source, int width, int heigh
 }
 
 bool GpuAlphaPacker::createResidentView(ID3D11Texture2D *source) {
+    activeResidentView_ = nullptr;
+    if (source == nullptr) {
+        return false;
+    }
+    for (const CachedSourceView &entry : residentViewCache_) {
+        if (entry.texture.Get() == source) {
+            activeResidentView_ = entry.view.Get();
+            return true;
+        }
+    }
     // A null descriptor takes the resource's own format, which is what makes the
     // sample's .rgb the logical colour whichever of the accepted 32-bit orders the
     // producer wrote. No format is guessed here.
-    residentView_.Reset();
-    return !failed(device_->CreateShaderResourceView(source, nullptr,
-                                                     residentView_.GetAddressOf()),
-                   "CreateShaderResourceView(resident)");
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> view;
+    if (failed(device_->CreateShaderResourceView(source, nullptr, view.GetAddressOf()),
+               "CreateShaderResourceView(resident)")) {
+        return false;
+    }
+    ++residentViewCreations_;
+    if (residentViewCache_.size() >= kMaxCachedSourceViews) {
+        residentViewCache_.erase(residentViewCache_.begin());
+    }
+    activeResidentView_ = view.Get();
+    residentViewCache_.push_back({source, std::move(view)});
+    return true;
 }
 
 bool GpuAlphaPacker::createNv12ResidentViews(ID3D11Texture2D *source) {
-    nv12LumaView_.Reset();
-    nv12ChromaView_.Reset();
+    activeNv12LumaView_ = nullptr;
+    activeNv12ChromaView_ = nullptr;
     if (!source) {
         return false;
+    }
+    for (const CachedNv12Views &entry : nv12ViewCache_) {
+        if (entry.texture.Get() == source) {
+            activeNv12LumaView_ = entry.luma.Get();
+            activeNv12ChromaView_ = entry.chroma.Get();
+            return true;
+        }
     }
     D3D11_TEXTURE2D_DESC desc{};
     source->GetDesc(&desc);
@@ -1112,33 +1254,39 @@ bool GpuAlphaPacker::createNv12ResidentViews(ID3D11Texture2D *source) {
         return false;
     }
     D3D11_SHADER_RESOURCE_VIEW_DESC lumaDesc{};
-    lumaDesc.Format = DXGI_FORMAT_R8_UNORM;
+    lumaDesc.Format = DXGI_FORMAT_R8_UINT;
     lumaDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
     lumaDesc.Texture2D.MipLevels = 1;
-    if (failed(device_->CreateShaderResourceView(source, &lumaDesc, nv12LumaView_.GetAddressOf()),
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> lumaView;
+    if (failed(device_->CreateShaderResourceView(source, &lumaDesc, lumaView.GetAddressOf()),
                "CreateShaderResourceView(nv12 luma)")) {
         return false;
     }
     D3D11_SHADER_RESOURCE_VIEW_DESC chromaDesc{};
-    chromaDesc.Format = DXGI_FORMAT_R8G8_UNORM;
+    chromaDesc.Format = DXGI_FORMAT_R8G8_UINT;
     chromaDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
     chromaDesc.Texture2D.MipLevels = 1;
-    if (failed(device_->CreateShaderResourceView(source, &chromaDesc, nv12ChromaView_.GetAddressOf()),
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> chromaView;
+    if (failed(device_->CreateShaderResourceView(source, &chromaDesc, chromaView.GetAddressOf()),
                "CreateShaderResourceView(nv12 chroma)")) {
-        nv12LumaView_.Reset();
         return false;
     }
+    residentViewCreations_ += 2;
+    if (nv12ViewCache_.size() >= kMaxCachedSourceViews) {
+        nv12ViewCache_.erase(nv12ViewCache_.begin());
+    }
+    activeNv12LumaView_ = lumaView.Get();
+    activeNv12ChromaView_ = chromaView.Get();
+    nv12ViewCache_.push_back({source, std::move(lumaView), std::move(chromaView)});
     return true;
 }
 
 bool GpuAlphaPacker::dispatchPacking(AlphaAssociation association,
                                      bool sampleSourceTexture,
                                      DispatchMode mode) {
-    D3D11_MAPPED_SUBRESOURCE mapped{};
-    if (FAILED(context_->Map(constants_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
-        spdlog::warn("[GpuAlphaPacker] could not map the constant buffer; refusing the pack");
-        return false;
-    }
+    const bool isIdentity = sourceWidth_ == outputBaseWidth_ &&
+        sourceHeight_ == outputBaseHeight_ && fitX_ == 0 && fitY_ == 0 &&
+        fitW_ == outputBaseWidth_ && fitH_ == outputBaseHeight_;
     PackConstants pack{};
     pack.baseWidth = outputBaseWidth_;
     pack.baseHeight = outputBaseHeight_;
@@ -1158,14 +1306,33 @@ bool GpuAlphaPacker::dispatchPacking(AlphaAssociation association,
     pack.cFitW = cFitW_;
     pack.cFitH = cFitH_;
     pack.maskOpaqueCeiling = maskOpaqueCeiling_.load(std::memory_order_relaxed);
-    std::memcpy(mapped.pData, &pack, sizeof(pack));
-    context_->Unmap(constants_.Get(), 0);
+    pack.isIdentity = isIdentity ? 1 : 0;
+
+    if (!constantsValid_ ||
+        std::memcmp(&pack, lastConstantsBytes_.data(), sizeof(pack)) != 0) {
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (FAILED(context_->Map(constants_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+            spdlog::warn("[GpuAlphaPacker] could not map the constant buffer; refusing the pack");
+            return false;
+        }
+        std::memcpy(mapped.pData, &pack, sizeof(pack));
+        context_->Unmap(constants_.Get(), 0);
+        std::memcpy(lastConstantsBytes_.data(), &pack, sizeof(pack));
+        constantsValid_ = true;
+        ++constantBufferUploads_;
+    }
+
+    const bool evenOutput = (outputBaseWidth_ & 1) == 0 && (outputBaseHeight_ & 1) == 0;
+    const bool useQuad = mode == DispatchMode::OpaqueBgra ||
+        (mode == DispatchMode::PackedSbs && evenOutput);
 
     ID3D11ComputeShader *activeShader = nullptr;
     if (mode == DispatchMode::ScaleNv12) {
         activeShader = nv12ScaleShader_.Get();
     } else if (mode == DispatchMode::OpaqueBgra) {
         activeShader = sampleSourceTexture ? opaqueTextureShader_.Get() : opaqueByteShader_.Get();
+    } else if (useQuad) {
+        activeShader = sampleSourceTexture ? quadTextureShader_.Get() : quadByteShader_.Get();
     } else {
         activeShader = sampleSourceTexture ? textureShader_.Get() : shader_.Get();
     }
@@ -1175,33 +1342,45 @@ bool GpuAlphaPacker::dispatchPacking(AlphaAssociation association,
     context_->CSSetShader(activeShader, nullptr, 0);
     if (mode == DispatchMode::ScaleNv12) {
         ID3D11ShaderResourceView *views[] = {
-            nv12LumaView_.Get(), xAxisView_.Get(), yAxisView_.Get(),
-            nv12ChromaView_.Get(), cxAxisView_.Get(), cyAxisView_.Get()};
+            activeNv12LumaView_, xAxisView_.Get(), yAxisView_.Get(),
+            activeNv12ChromaView_, cxAxisView_.Get(), cyAxisView_.Get()};
         context_->CSSetShaderResources(0, 6, views);
     } else {
         ID3D11ShaderResourceView *views[] = {
-            sampleSourceTexture ? residentView_.Get() : sourceView_.Get(), xAxisView_.Get(),
+            sampleSourceTexture ? activeResidentView_ : sourceView_.Get(), xAxisView_.Get(),
             yAxisView_.Get()};
         context_->CSSetShaderResources(0, 3, views);
     }
     context_->CSSetConstantBuffers(0, 1, buffers);
     context_->CSSetUnorderedAccessViews(0, 2, uavs, nullptr);
 
-    union {
-        unsigned int words[4];
-        uint8_t bytes[16];
-    } clear{};
-    clear.bytes[0] = 128;
-    clear.bytes[1] = 128;
-    clear.bytes[2] = 128;
-    clear.bytes[3] = 128;
-    context_->ClearUnorderedAccessViewUint(uavs[0], clear.words);
-    context_->ClearUnorderedAccessViewUint(uavs[1], clear.words);
+    if (mode != DispatchMode::ScaleNv12 && !useQuad) {
+        union {
+            unsigned int words[4];
+            uint8_t bytes[16];
+        } clear{};
+        clear.bytes[0] = 128;
+        clear.bytes[1] = 128;
+        clear.bytes[2] = 128;
+        clear.bytes[3] = 128;
+        context_->ClearUnorderedAccessViewUint(uavs[0], clear.words);
+        context_->ClearUnorderedAccessViewUint(uavs[1], clear.words);
+    }
 
-    const UINT groupsX =
-        (static_cast<UINT>(outputWidth_) + kGpuPackerGroupX - 1u) / kGpuPackerGroupX;
-    const UINT groupsY =
-        (static_cast<UINT>(outputHeight_) + kGpuPackerGroupY - 1u) / kGpuPackerGroupY;
+    UINT groupsX = 1;
+    UINT groupsY = 1;
+    if (mode == DispatchMode::ScaleNv12) {
+        groupsX = (static_cast<UINT>(outputWidth_) + 31u) / 32u;
+        groupsY = (static_cast<UINT>(outputHeight_) + 3u) / 4u;
+    } else if (useQuad) {
+        groupsX = (static_cast<UINT>(outputBaseWidth_ / 2) + kGpuPackerGroupX - 1u) /
+                  kGpuPackerGroupX;
+        groupsY = (static_cast<UINT>(outputBaseHeight_ / 2) + kGpuPackerGroupY - 1u) /
+                  kGpuPackerGroupY;
+    } else {
+        groupsX = (static_cast<UINT>(outputWidth_) + kGpuPackerGroupX - 1u) / kGpuPackerGroupX;
+        groupsY = (static_cast<UINT>(outputHeight_) + kGpuPackerGroupY - 1u) / kGpuPackerGroupY;
+    }
     context_->Dispatch(groupsX, groupsY, 1);
 
     ID3D11ShaderResourceView *nullSrvs[6] = {};
@@ -1277,6 +1456,15 @@ bool GpuAlphaPacker::readbackOutput() {
     // are not part of the frame and are dropped here.
     const int lumaRows = outputBaseHeight_;
     const int chromaRows = outputBaseHeight_ / 2;
+    const std::size_t frameRows =
+        static_cast<std::size_t>(outputWidth_) * static_cast<std::size_t>(outputHeight_);
+    const std::size_t neededStagingBytes = std::max(packedBytes_, frameRows);
+    if (stagingBytes_.size() != neededStagingBytes) {
+        stagingBytes_.resize(neededStagingBytes);
+    }
+    if (stagingFrame_.size() != packedBytes_) {
+        stagingFrame_.resize(packedBytes_);
+    }
     for (int y = 0; y < lumaRows; ++y) {
         std::memcpy(stagingBytes_.data() + static_cast<std::size_t>(y) * rowBytes,
                     rows + static_cast<std::size_t>(y) * pitch, rowBytes);
@@ -1531,6 +1719,9 @@ bool GpuAlphaPacker::packPixels(const uint8_t *bgra,
         return false;
     }
     if (nv12Out != nullptr) {
+        if (!ensureByteOutputTarget()) {
+            return false;
+        }
         activeOutputSlot_ = kBytePackSlot;
     } else {
         activeOutputSlot_ = (activeOutputSlot_ == 1) ? 0 : 1;

@@ -10,7 +10,8 @@
 // (libobs util/windows/window-helpers.c check_window_valid), resolves the window's process id and
 // captures PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE. A hidden window, a tool window or a
 // message-only window is therefore invisible to the source's dropdown, which is why this class
-// creates a 1x1 WS_VISIBLE popup parked at -32000,-32000 instead.
+// creates a 1x1 WS_VISIBLE popup parked at -32000,-32000 instead. It is owned by a hidden window:
+// the shell gives taskbar buttons only to unowned top-level windows, while OBS ignores ownership.
 //
 // The class name is unique per card and the title is stable for the life of the card, so sibling
 // workers (same executable) can be told apart and OBS's 3 s reconnect can re-find the window after a

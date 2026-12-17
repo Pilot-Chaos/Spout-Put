@@ -9,9 +9,24 @@ function(game_capture_patch_relay_source path original patched before1 after1 be
     if(digest STREQUAL patched)
         return()
     endif()
+    # A tree patched before the product rename still carries the older comment label inside the
+    # same code (only the text differs), so an existing build directory must be recognised as done
+    # instead of being reported as a changed dependency.
+    if(NOT "${ARGV7}" STREQUAL "" AND digest STREQUAL "${ARGV7}")
+        return()
+    endif()
     if(NOT digest STREQUAL original)
         message(FATAL_ERROR "Relay-only patch source changed: ${path}; review the pinned dependency")
     endif()
+    # The literals below are bracket arguments, so they carry the line endings of THIS file. A
+    # checkout with CRLF (git autocrlf, no .gitattributes pin) therefore produced patterns with \r\n
+    # that never matched the LF-normalised source above: the replacement silently did nothing, the
+    # patched hash never matched, and a fresh configure aborted with "did not produce expected
+    # source". Normalise the patterns here so the patch applies the same way from either checkout.
+    string(REPLACE "\r\n" "\n" before1 "${before1}")
+    string(REPLACE "\r\n" "\n" after1 "${after1}")
+    string(REPLACE "\r\n" "\n" before2 "${before2}")
+    string(REPLACE "\r\n" "\n" after2 "${after2}")
     string(REPLACE "${before1}" "${after1}" source "${source}")
     if(NOT before2 STREQUAL "")
         string(REPLACE "${before2}" "${after2}" source "${source}")
@@ -25,7 +40,10 @@ endfunction()
 
 function(game_capture_patch_relay_policy source_dir)
     game_capture_patch_relay_source("${source_dir}/deps/libjuice/include/juice/juice.h"
-        "eb53b351bd3ae21ce9046daab3cd2e66b8b7bd7d329ed0c2a338c1b3d0dc2e2a" "6622f806120b85e1468de219f1e75ae4e5fde25212db018f6eaac7ed9f2b82c7"
+                # The patched digest is the SHA-256 of the literals below applied to the ORIGINAL-normalised
+        # source, not a hand-written value: the previous digest here did not match the literals, so
+        # the patch aborted on every tree that had not already been patched.
+        "eb53b351bd3ae21ce9046daab3cd2e66b8b7bd7d329ed0c2a338c1b3d0dc2e2a" "edc144d90523098d5fd0704ce806cc26b4bae766e0e8e42ab90c639637a59848"
         [=[	void *user_ptr;
 
 } juice_config_t;]=] [=[	void *user_ptr;
@@ -34,7 +52,7 @@ function(game_capture_patch_relay_policy source_dir)
 	int relay_only;
 
 } juice_config_t;]=]
-        "" ""
+        "" "" "6622f806120b85e1468de219f1e75ae4e5fde25212db018f6eaac7ed9f2b82c7"
     )
     game_capture_patch_relay_source("${source_dir}/deps/libjuice/src/agent.c"
         "176ef9c3256ebc4e8f46068cb0f7e64e41f841129219db7689342a9c2e03fd6e" "ad522874140c6652b6b364df61510ebf52efa1e30dfd93db6693fab8b96647a4"

@@ -85,6 +85,7 @@ Authenticated:
 - `GET /sources/spout`
 - `GET /sources/audio-inputs`
 - `GET /logs/recent?lines=250`
+- `GET /receive`
 - `POST /commands`
 
 `/logs/recent` defaults to the latest 250 lines. Only the `lines` query parameter changes that limit; unrelated query parameters are ignored. Numeric limits are clamped to 1–2000.
@@ -175,6 +176,100 @@ Invoke-RestMethod "$($control.base_url)/commands" -Headers $headers -Method Post
 ```
 
 This command returns `accepted_peer_count`. Recovery is asynchronous; inspect subsequent diagnostics and receiver playback. HTTP 409 means no active peers were accepted for refresh.
+
+## Receive control
+
+Receive control is wired for the headless receive run only:
+
+```powershell
+spout-put.exe --receive "https://vdo.ninja/?view=abc123" --receive-label "Guest" --local-control
+```
+
+In that mode the same supervisor that runs the receiver answers the API, so a script can read the
+card and start, stop or restart it without a window. In a normal GUI session the receive providers
+are not installed, so `GET /receive` and the `receive_*` commands return HTTP 503
+(`Receive runtime is not available in this mode`). The diagnostics `receive` array (see below) is
+present in both modes.
+
+### `GET /receive`
+
+```json
+{
+  "ok": true,
+  "schema": "spout-put-receive-v1",
+  "cards": [
+    {
+      "card": 0,
+      "index": 0,
+      "label": "Guest",
+      "state": "live",
+      "detail": "",
+      "spout_name": "SpoutPut: Guest",
+      "audio_device": "",
+      "buffer_ms": 60,
+      "auto_start": false,
+      "redacted_url": "https://vdo.ninja/?view=abc123&password=***",
+      "congestion": { "level": "clear", "reason": "", "advice": "" }
+    }
+  ]
+}
+```
+
+- `state` is one of `starting`, `live`, `stopped`, `failed`; `detail` carries the failure reason a
+  card would show (for example `salt/password mismatch`).
+- `congestion.level` is one of `unknown`, `clear`, `busy`, `decoder-slow`, `congested`. `reason` and
+  `advice` are human-readable and empty when the level is `clear`. In 0.3.0 the judgement uses the
+  decode side only (frame-drop percentage and decode time); whole-GPU engine counters are not
+  sampled, so a `clear` level is not a claim about other applications.
+- `redacted_url` masks password-family parameters as `***` and drops any userinfo.
+- The snapshot omits the counters. Per-card `reconnects`, `fps`, `bitrate_kbps`, `frames_decoded`,
+  `frames_dropped`, `buffer_ms`, `log_path` and `last_error` live in the diagnostics `receive` array,
+  which is the same card object with `includeStats` set.
+
+### Receive commands
+
+`receive_start` needs a link, because it creates a card. `receive_stop` and `receive_restart` act on
+a card that already exists, so `url` is ignored for them.
+
+```powershell
+# Start (or restart) the receiver from a fresh link
+Invoke-RestMethod "$($control.base_url)/commands" -Headers $headers -Method Post `
+  -ContentType "application/json" -Body '{"command":"receive_start","url":"https://vdo.ninja/?view=abc123"}'
+
+# Stop the running card
+Invoke-RestMethod "$($control.base_url)/commands" -Headers $headers -Method Post `
+  -ContentType "application/json" -Body '{"command":"receive_stop"}'
+
+# Restart the card with the link it already has
+Invoke-RestMethod "$($control.base_url)/commands" -Headers $headers -Method Post `
+  -ContentType "application/json" -Body '{"command":"receive_restart","card":0}'
+```
+
+Success returns the command and the card it applied to:
+
+```json
+{ "ok": true, "command": "receive_restart", "card": 0 }
+```
+
+`card` is optional and defaults to `0`, the only card a headless run creates. It must be a JSON
+number; a non-number is refused rather than read as `0`.
+
+### Receive errors
+
+| Status | Body `error` | Cause |
+| --- | --- | --- |
+| 401 | `Missing or invalid local control token` | Missing or wrong `X-Spout-Put-Token` / `Authorization: Bearer` |
+| 400 | `Expected JSON object command body` | Body is not a JSON object |
+| 400 | `receive card must be a number` | `card` was present but not a JSON number |
+| 400 | `receive card must be zero or greater` | Negative, or not an integer |
+| 400 | `receive_start requires a url` | `receive_start` without a non-empty `url` |
+| 400 | `receive card <n> does not exist` | `receive_stop`/`receive_restart` for a card this run does not have |
+| 400 | `receive card 0 already exists in this run; use receive_restart to restart it` | `receive_start` in a run that already created card 0 |
+| 503 | `Receive runtime is not available in this mode` | GUI session, or a headless run without `--receive` |
+
+Stopping the card in headless mode ends the process with exit code `0` once the supervisor reports
+`stopped`; a worker that reports `failed` exits with code `4` instead, so a script can tell a
+requested stop from a failed one.
 
 ## Local LLM Usage
 

@@ -88,6 +88,7 @@ class TestUnpackReference : public QObject {
     void realisticFrameIsTwoWideAndWideAsItsDisplay();
     void opaqueFrameIsPassedThroughAtFullWidth();
     void opaqueGeometryIsWideAsTheFrame();
+    void oddWidthOpaqueChromaIsRefusedInsteadOfReadPastTheRow();
     void p010MatchesEightBitOnShiftedCodes();
     void fullRangeUsesTheFullRangeTaps();
     void rejectsUnreadableGeometry();
@@ -419,6 +420,41 @@ void TestUnpackReference::opaqueGeometryIsWideAsTheFrame()
     QVERIFY2(shortHeight != nullptr, "an opaque display shorter than the frame must be refused");
     QVERIFY2(std::string(shortHeight).find("height") != std::string::npos, shortHeight);
 }
+void TestUnpackReference::oddWidthOpaqueChromaIsRefusedInsteadOfReadPastTheRow()
+{
+    // 03#14: an odd-width opaque frame (packedWidth == displayWidth == 3) needs chroma rows of
+    // ceil(3/2) * 2 = 4 bytes, because the last displayed column's U,V pair starts at byte 2. The old
+    // rule accepted any chromaStride >= lumaStride (3) and let chromaCodesAt() read byte 4 of a
+    // 3-byte row.
+    PackedSbsFrame frame;
+    frame.layout = UnpackLayout::Opaque;
+    frame.packedWidth = 3;
+    frame.packedHeight = 2;
+    frame.displayWidth = 3;
+    frame.displayHeight = 2;
+    std::vector<std::uint8_t> luma(3 * 2, 98);
+    std::vector<std::uint8_t> chroma(3 * 2, 128);
+    frame.luma = luma.data();
+    frame.lumaStride = 3;
+    frame.chroma = chroma.data();
+    frame.chromaStride = 3;
+
+    std::vector<std::uint8_t> bgra;
+    QVERIFY2(!unpackSbsReference(frame, UnpackParams{}, bgra),
+             "a 3-byte chroma row cannot carry the final column's U,V pair");
+    QVERIFY(bgra.empty());
+
+    // With the width the format actually requires, the same frame unpacks as W x H and stays opaque.
+    std::vector<std::uint8_t> wideChroma(4 * 2, 128);
+    frame.chroma = wideChroma.data();
+    frame.chromaStride = 4;
+    QVERIFY(unpackSbsReference(frame, UnpackParams{}, bgra));
+    QCOMPARE(bgra.size(), std::size_t{3 * 2 * 4});
+    for (std::size_t index = 3; index < bgra.size(); index += 4) {
+        QCOMPARE(static_cast<int>(bgra[index]), 255);
+    }
+}
+
 void TestUnpackReference::p010MatchesEightBitOnShiftedCodes()
 {
     const PackedFixture eight = onePixel(98, 207, 89, 126);

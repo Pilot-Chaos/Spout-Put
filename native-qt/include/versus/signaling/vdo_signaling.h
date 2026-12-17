@@ -87,6 +87,12 @@ struct ParsedSignalMessage {
 // The exact "play" request. Exposed so the wire string can be asserted without a live socket.
 [[nodiscard]] std::string buildPlayMessage(std::string_view playStreamId);
 
+// The streamID an answer names: the caller's own, else the session's, else empty. Empty means the
+// answer carries no streamID key at all - a viewer answering an offer has nothing of its own to name,
+// and hashing an empty id fabricated a 6-hex value that identified nothing (review 02#11).
+[[nodiscard]] std::string answerStreamId(std::string_view requested,
+                                         std::string_view sessionStreamId);
+
 class VdoSignaling {
   public:
     using ConnectedCallback = std::function<void()>;
@@ -156,6 +162,13 @@ class VdoSignaling {
     std::string getViewUrl() const;
     std::string getStreamId() const;
     std::string getRoomId() const;
+    // The id VDO.Ninja will accept: trimmed, every character outside [A-Za-z0-9_] replaced by '_',
+    // truncated to 64. Publish, the play request and the parser all sanitize through this one rule;
+    // exposed because the UI and the share links must show and send the same id.
+    static std::string sanitizeStreamId(const std::string &streamId);
+    // The streamID every outbound offer/answer carries: the sanitized id, falling back to the session's
+    // stream id when the message names none, then hashed with the current credentials.
+    std::string wireStreamIdFor(const std::string &streamId) const;
 
     void onConnected(ConnectedCallback cb);
     void onDisconnected(DisconnectedCallback cb);

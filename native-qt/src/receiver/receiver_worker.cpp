@@ -2,19 +2,25 @@
 
 #include <d3d11_4.h>
 
+#include <rtc/mediahandler.hpp>
 #include <rtc/rtpdepacketizer.hpp>
 #include <rtc/track.hpp>
 
 #include <algorithm>
+#include <cstdio>
 #include <cmath>
 #include <deque>
 #include <mutex>
 #include <utility>
 
+#include <spdlog/spdlog.h>
+
 #include "versus/receiver/audio_renderer.h"
+#include "versus/receiver/av1_depacketizer.h"
 #include "versus/receiver/opus_decoder.h"
 #include "versus/receiver/receive_media_pipeline.h"
 #include "versus/receiver/receiver_audio_window.h"
+#include "versus/receiver/rtp_reorder.h"
 #include "versus/receiver/spout_receiver_sender.h"
 #include "versus/receiver/viewer_session.h"
 
@@ -68,12 +74,28 @@ class SpoutVideoSink final : public WorkerFrameSink {
         if (frame.texture == nullptr || frame.width <= 0 || frame.height <= 0) {
             return false;
         }
-        if (!sender_.open(name_, device_, frame.width, frame.height)) {
-            return false;
+        // Open once. SpoutReceiverSender::open() is not re-entrant - a second call while the sender
+        // runs returns false - so opening per frame published Frame 1 and failed every frame after
+        // (review 03#2). A real resolution change closes and reopens at the new size.
+        if (opened_ && (frame.width != openWidth_ || frame.height != openHeight_)) {
+            sender_.close();
+            opened_ = false;
         }
-        opened_ = true;
-        openWidth_ = frame.width;
-        openHeight_ = frame.height;
+        if (!opened_) {
+            if (!sender_.open(name_, device_, frame.width, frame.height)) {
+                if (!openFailureLogged_) {
+                    openFailureLogged_ = true;
+                    spdlog::error("[Spout] sender \"{}\" could not open at {}x{}", name_,
+                                  frame.width, frame.height);
+                }
+                return false;
+            }
+            opened_ = true;
+            openFailureLogged_ = false;
+            openWidth_ = frame.width;
+            openHeight_ = frame.height;
+            spdlog::info("[Spout] sender \"{}\" opened at {}x{}", name_, frame.width, frame.height);
+        }
         cleared_ = false;
         // The published picture is the colour half: the unpack already wrote display-size BGRA, so
         // the region is the whole texture.
@@ -91,10 +113,41 @@ class SpoutVideoSink final : public WorkerFrameSink {
 
     [[nodiscard]] bool cleared() const override { return cleared_; }
 
+    [[nodiscard]] bool fatalError(std::string *detail) const override
+    {
+        const SendRefusal refusal = sender_.lastSendRefusal();
+        if (refusal == SendRefusal::NameRejected) {
+            if (detail != nullptr) {
+                *detail = "Spout sender name rejected (name collision for \"" + name_ + "\")";
+            }
+            return true;
+        }
+        if (refusal == SendRefusal::ForeignDevice) {
+            if (detail != nullptr) {
+                *detail = "Spout sender rejected a texture from a foreign D3D11 device";
+            }
+            return true;
+        }
+        if (refusal == SendRefusal::SendFailed) {
+            if (detail != nullptr) {
+                *detail = "the Spout sender \"" + name_ +
+                          "\" never registered (SendTexture failed repeatedly)";
+            }
+            return true;
+        }
+        if (refusal == SendRefusal::NotRegistered) {
+            if (detail != nullptr) {
+                *detail = "the Spout sender \"" + name_ +
+                          "\" never appeared in the Spout sender list";
+            }
+            return true;
+        }
+        return false;
+    }
+
     void setName(std::string name) { name_ = std::move(name); }
 
     bool nameAccepted() const { return sender_.nameAccepted(); }
-
     void close()
     {
         if (opened_) {
@@ -111,6 +164,8 @@ class SpoutVideoSink final : public WorkerFrameSink {
     int openHeight_ = 0;
     bool opened_ = false;
     bool cleared_ = false;
+    // The open is retried every frame while it fails; one log line is enough.
+    bool openFailureLogged_ = false;
 };
 
 // The production source: the worker's viewer session and its receive pipeline. One pipeline per
@@ -144,8 +199,95 @@ class SessionAccessUnitSource final : public WorkerAccessUnitSource {
     std::shared_ptr<void> keepAlive_;
 };
 
+// AV1 has no libdatachannel depacketizer, so the worker assembles temporal units itself: reorder by
+// RTP sequence, then let Av1Depacketizer own the aggregation header and the OBU size field. Without
+// this an AV1 offer decoded as H.264 and produced nothing (review 03#3).
+class Av1AccessUnitSource final : public WorkerAccessUnitSource {
+  public:
+    using Push = std::function<void(const std::uint8_t *, std::size_t, std::int64_t)>;
+
+    // Raw RTP in, assembled access units out. The handler sits at the tail of the media chain, so it
+    // sees packets unmodified while the RTCP session at the head answers feedback.
+    class Handler final : public rtc::MediaHandler {
+      public:
+        explicit Handler(Push push) : push_(std::move(push)) {}
+
+        void incoming(rtc::message_vector &messages,
+                      const rtc::message_callback & /*send*/) override
+        {
+            for (const auto &message : messages) {
+                if (!message || message->type != rtc::Message::Binary || message->empty()) {
+                    continue;
+                }
+                push_(reinterpret_cast<const std::uint8_t *>(message->data()), message->size(),
+                      arrivalMs_++);
+            }
+        }
+
+      private:
+        Push push_;
+        std::int64_t arrivalMs_ = 1;
+    };
+
+    struct State {
+        std::mutex mutex;
+        RtpReorderBuffer buffer;
+        Av1Depacketizer depacketizer;
+        std::deque<Av1AccessUnit> ready;
+
+        void ingest(const std::uint8_t *data, std::size_t size, std::int64_t arrivalMs)
+        {
+            auto packet = parseRtpPacket(data, size, arrivalMs);
+            if (!packet.has_value()) {
+                return;
+            }
+            std::lock_guard<std::mutex> lock(mutex);
+            buffer.push(std::move(*packet));
+            for (RtpFrame &frame : buffer.takeFrames()) {
+                for (const RtpPacket &part : frame.packets) {
+                    depacketizer.push(part);
+                }
+            }
+            while (auto assembled = depacketizer.pop()) {
+                if (!assembled->data.empty()) {
+                    ready.push_back(std::move(*assembled));
+                }
+            }
+        }
+    };
+
+    std::shared_ptr<rtc::MediaHandler> handler()
+    {
+        auto state = state_;
+        return std::make_shared<Handler>(
+            [state = std::move(state)](const std::uint8_t *data, std::size_t size,
+                                       std::int64_t arrivalMs) {
+                state->ingest(data, size, arrivalMs);
+            });
+    }
+
+    bool next(WorkerAccessUnit &unit) override
+    {
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        if (state_->ready.empty()) {
+            return false;
+        }
+        Av1AccessUnit assembled = std::move(state_->ready.front());
+        state_->ready.pop_front();
+        unit.bytes = std::move(assembled.data);
+        unit.ptsMicroseconds = static_cast<std::int64_t>(
+            (static_cast<std::uint64_t>(assembled.timestamp) * 1000000ULL) / 90000ULL);
+        return true;
+    }
+
+  private:
+    std::shared_ptr<State> state_ = std::make_shared<State>();
+};
+
 // RTP timestamps are a 32-bit 48 kHz count that wraps every ~24.8 hours. Unwrap the deltas into one
-// monotonic media clock, so a quiet stream never jumps back to zero.
+// monotonic media clock, so a quiet stream never jumps back to zero. Reordered packets are the other
+// trap: an earlier timestamp makes the unsigned difference enormous, so it must be recognised as
+// out-of-order and must not move the clock (or `last_`, or the next in-order packet reads as a gap).
 class RtpTimestampClock {
   public:
     std::int64_t advance(std::uint32_t timestamp)
@@ -156,18 +298,34 @@ class RtpTimestampClock {
             last_ = timestamp;
             return micro_ = 0;
         }
-        const std::uint32_t delta = timestamp - last_;
-        micro_ += static_cast<std::int64_t>((static_cast<std::uint64_t>(delta) * 1000000ULL) /
+        const std::uint32_t forward = timestamp - last_;
+        if (forward == 0) {
+            return micro_;
+        }
+        if (forward >= 0x80000000U) {
+            // Backward by more than half the timestamp space: a reordered packet, not a wrap. A real
+            // wrap is a small forward delta (e.g. 0xFFFFFF00 -> 0x00000100), handled below.
+            ++outOfOrder_;
+            return micro_;
+        }
+        micro_ += static_cast<std::int64_t>((static_cast<std::uint64_t>(forward) * 1000000ULL) /
                                            48000ULL);
         last_ = timestamp;
         return micro_;
     }
 
+    [[nodiscard]] std::uint64_t outOfOrder() const
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return outOfOrder_;
+    }
+
   private:
-    std::mutex mutex_;
+    mutable std::mutex mutex_;
     bool have_ = false;
     std::uint32_t last_ = 0;
     std::int64_t micro_ = 0;
+    std::uint64_t outOfOrder_ = 0;
 };
 
 // The production audio source: frame payloads from the RTP depacketizer on the session's audio
@@ -180,14 +338,14 @@ class QueueAudioSource final : public WorkerAudioSource {
         std::lock_guard<std::mutex> lock(mutex_);
         if (lastPts_ >= 0 && ptsMicroseconds > lastPts_) {
             const std::int64_t delta = ptsMicroseconds - lastPts_;
-            if (delta > frameDurationUs_) {
-                frameDurationUs_ = delta;  // learn the packet length from consecutive frames
-            }
+            // The threshold must use the packet length learned from *consecutive* packets. Learning it
+            // from this delta first (the old code) made `threshold = 1.5 * delta`, so no gap could
+            // ever be detected and the length was permanently inflated to the largest gap seen.
             const std::int64_t threshold = frameDurationUs_ + (frameDurationUs_ / 2);
             if (delta > threshold) {
                 std::int64_t missing = (delta / frameDurationUs_) - 1;
-                if (missing > 5) {
-                    missing = 5;  // a long stall is a gap, not 300 concealment frames
+                if (missing > kMaxConcealedPerGap) {
+                    missing = kMaxConcealedPerGap;
                 }
                 for (std::int64_t index = 0; index < missing; ++index) {
                     WorkerAudioPacket lost;
@@ -195,9 +353,17 @@ class QueueAudioSource final : public WorkerAudioSource {
                     lost.ptsMicroseconds = lastPts_ + ((index + 1) * frameDurationUs_);
                     queue_.push_back(std::move(lost));
                 }
+            } else {
+                frameDurationUs_ = delta;  // consecutive packets: this is the real packet length
             }
+            lastPts_ = ptsMicroseconds;
+        } else if (lastPts_ >= 0 && ptsMicroseconds < lastPts_) {
+            // Out-of-order arrival: not a gap and not a new anchor, so the clock keeps its place and
+            // the next in-order packet is still measured from the newest timestamp.
+            ++outOfOrder_;
+        } else {
+            lastPts_ = ptsMicroseconds;
         }
-        lastPts_ = ptsMicroseconds;
         WorkerAudioPacket packet;
         if (data != nullptr && size > 0) {
             packet.opus.assign(data, data + size);
@@ -219,11 +385,26 @@ class QueueAudioSource final : public WorkerAudioSource {
         return true;
     }
 
+    // Straight FIFO access for the worker's testing seam: the queue is the decoder's input, so a test
+    // reads exactly what pumpAudio() would.
+    void drain(std::vector<WorkerAudioPacket> &packets)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        packets.reserve(packets.size() + queue_.size());
+        while (!queue_.empty()) {
+            packets.push_back(std::move(queue_.front()));
+            queue_.pop_front();
+        }
+    }
+
   private:
+    static constexpr std::int64_t kMaxConcealedPerGap = 5;
+
     std::mutex mutex_;
     std::deque<WorkerAudioPacket> queue_;
     std::int64_t lastPts_ = -1;
     std::int64_t frameDurationUs_ = 10000;  // 10 ms, the VDO.Ninja Opus packet length
+    std::uint64_t outOfOrder_ = 0;
 };
 
 // The production audio output: the shared-mode WASAPI renderer from Task 9. The renderer owns gain,
@@ -240,6 +421,7 @@ class RendererAudioOutput final : public WorkerAudioOutput {
     void setVolumePercent(float percent) override { renderer_.setVolumePercent(percent); }
     void setMuted(bool muted) override { renderer_.setMuted(muted); }
     [[nodiscard]] double levelRms() const override { return renderer_.levelRms(); }
+    [[nodiscard]] std::uint64_t underruns() const override { return renderer_.underruns(); }
     void close() override { renderer_.close(); }
 
   private:
@@ -319,7 +501,55 @@ void ReceiverWorker::shutdown()
 
 void ReceiverWorker::setAccessUnitSource(std::unique_ptr<WorkerAccessUnitSource> source)
 {
+    std::lock_guard<std::mutex> lock(trackMutex_);
     source_ = std::move(source);
+}
+
+VideoCodec ReceiverWorker::videoCodecForViewerCodec(ViewerCodec codec)
+{
+    switch (codec) {
+        case ViewerCodec::H265:
+            return VideoCodec::H265;
+        case ViewerCodec::AV1:
+            return VideoCodec::AV1;
+        case ViewerCodec::H264:
+        case ViewerCodec::None:
+            break;
+    }
+    return VideoCodec::H264;
+}
+
+std::unique_ptr<WorkerFrameSink> ReceiverWorker::makeSpoutFrameSink(ID3D11Device *device,
+                                                                      std::string name)
+{
+    auto sink = std::make_unique<SpoutVideoSink>(device);
+    sink->setName(std::move(name));
+    return sink;
+}
+
+void ReceiverWorker::refuseDecoderInputForTesting(int times)
+{
+    if (decoder_ != nullptr) {
+        decoder_->refuseInputForTesting(times);
+        return;
+    }
+    // Not started yet: make the next decoder refuse from its first packet, so a slot can start() and
+    // observe the held state in the same run.
+    pendingRefusalsForTesting_ = times;
+}
+
+void ReceiverWorker::setDecoderForTesting(std::unique_ptr<VideoDecoder> decoder, int packedWidth,
+                                          int packedHeight)
+{
+    decoder_ = std::move(decoder);
+    // prepareVideoPath() returns early once the decoder and the geometry are in place, so the
+    // unpacker it would have created has to be built here, on the worker's own device.
+    if (device_ != nullptr && unpacker_ == nullptr) {
+        unpacker_ = std::make_unique<SbsUnpacker>();
+        unpackerReady_ = unpacker_->init(device_.Get());
+    }
+    preparedPackedWidth_ = packedWidth;
+    preparedPackedHeight_ = packedHeight;
 }
 
 void ReceiverWorker::setFrameSink(std::unique_ptr<WorkerFrameSink> sink)
@@ -343,14 +573,26 @@ bool ReceiverWorker::prepareVideoPath(int packedWidth, int packedHeight)
         return true;
     }
 
-    decoder_ = makeDecoder(device_.Get(), config_.codec, DecoderBackend::Auto, &videoError_);
+    const VideoCodec codec = videoCodec();
+    DecoderBackend chosenBackend = DecoderBackend::Auto;
+    std::string decoderReason;
+    decoder_ = makeDecoder(device_.Get(), codec, DecoderBackend::Auto, &decoderReason,
+                           &chosenBackend);
+    decoderBackend_ = chosenBackend;
     if (decoder_ == nullptr) {
-        videoError_ = std::string("no hardware decoder for ") + videoCodecName(config_.codec) +
-                      ": " + videoError_;
+        videoError_ = std::string("no hardware decoder for ") + videoCodecName(codec) + ": " +
+                      decoderReason;
         return false;
     }
-    if (!decoder_->init(device_.Get(), config_.codec, packedWidth, packedHeight)) {
-        videoError_ = std::string("the ") + videoCodecName(config_.codec) +
+    // One line per card start: which hardware decoder the selection actually chose, and why. The
+    // diagnostics JSON carries the same backend; this line is what proves it from the card log.
+    spdlog::info("[Decode] codec={} backend={} reason={}", videoCodecName(codec),
+                 decoderBackendName(chosenBackend), decoderReason);
+    if (pendingRefusalsForTesting_ > 0) {
+        decoder_->refuseInputForTesting(pendingRefusalsForTesting_);
+    }
+    if (!decoder_->init(device_.Get(), codec, packedWidth, packedHeight)) {
+        videoError_ = std::string("the ") + videoCodecName(codec) +
                       " decoder did not initialise: " + decoder_->lastError();
         decoder_.reset();
         return false;
@@ -379,6 +621,10 @@ void ReceiverWorker::closeVideoPath()
         session_->stop();
     }
     session_.reset();
+    {
+        std::lock_guard<std::mutex> lock(trackMutex_);
+        pipeline_.reset();
+    }
     decoder_.reset();
     unpacker_.reset();
     unpackerReady_ = false;
@@ -388,6 +634,7 @@ void ReceiverWorker::closeVideoPath()
     stagedHeight_ = 0;
     preparedPackedWidth_ = 0;
     preparedPackedHeight_ = 0;
+    fatalVideoError_ = false;
     videoPathOpen_ = false;
 }
 
@@ -412,6 +659,14 @@ bool ReceiverWorker::openVideoPath(const WorkerConfig &config, std::string *erro
         return failOpen("no Spout sender name was supplied");
     }
     config_ = config;
+    // The card's explicit "sender packs SBS" declaration is the only way an unannounced packed stream
+    // is treated as packed (the shipped 0.2.82 publisher never sends packed-sbs-v1). An
+    // acknowledged announcement still overrides this later; nothing here guesses a layout.
+    setUnpackParams(config_.splitFraction, config_.limitedRange, config_.alphaGain,
+                    config_.alphaLift);
+    // A new session has not acknowledged anything yet; adopting an old announcement would apply a
+    // layout the publisher never described for this stream.
+    announcementApplied_ = false;
 
     // The sender is created lazily at the first frame's geometry: SpoutDX fixes a sender's format at
     // open time, and the display size only arrives with the decoded frame (or the announcement).
@@ -431,26 +686,64 @@ bool ReceiverWorker::openVideoPath(const WorkerConfig &config, std::string *erro
     viewer.passwordDisabled = config.passwordDisabled;
     session_ = std::make_unique<ViewerSession>(signaling_.get(), viewer);
 
-    // A received track creates exactly one pipeline and installs RTCP before the media handler.
-    auto pipeline = std::make_shared<ReceiveMediaPipeline>(config.codec == VideoCodec::H265
-                                                               ? ReceiveCodec::H265
-                                                               : ReceiveCodec::H264);
-    pipeline->setBufferMs(config.bufferMs);
-    session_->setOnVideoTrack([this, pipeline] {
+    // A received track creates exactly one receive path, chosen from the codec the SDP offer actually
+    // negotiated. Pre-picking H.264 before the offer (review 03#3) routed HEVC and AV1 into an H.264
+    // pipeline and decoder, which produced nothing at all.
+    session_->setOnVideoTrack([this] {
         auto track = session_ ? session_->videoTrack() : nullptr;
         if (!track) {
             return;
         }
+        const ViewerCodec negotiated = session_ != nullptr ? session_->codec() : ViewerCodec::H264;
+        const VideoCodec negotiatedVideo = videoCodecForViewerCodec(negotiated);
+        if (negotiated == ViewerCodec::AV1) {
+            auto av1 = std::make_shared<Av1AccessUnitSource>();
+            auto handler = av1->handler();
+            // RTCP first, then the AV1 handler at the tail so it sees raw RTP.
+            installViewerReceivePath(
+                *track, [handler](rtc::Track &installed) { installed.chainMediaHandler(handler); });
+            std::lock_guard<std::mutex> lock(trackMutex_);
+            config_.codec = negotiatedVideo;
+            source_ = std::move(av1);
+            pipeline_.reset();
+            return;
+        }
+        int bufferMs = 0;
+        {
+            std::lock_guard<std::mutex> lock(trackMutex_);
+            bufferMs = config_.bufferMs;
+        }
+        auto pipeline = std::make_shared<ReceiveMediaPipeline>(
+            negotiated == ViewerCodec::H265 ? ReceiveCodec::H265 : ReceiveCodec::H264);
+        pipeline->setBufferMs(bufferMs);
         // RTCP first, then the pipeline: attach chains the previous handler behind its own and
         // dispatches the tail first, so the RTCP session has to be that tail.
         installViewerReceivePath(*track, [pipeline, track](rtc::Track &) { pipeline->attach(track); });
+        auto source = std::make_shared<SessionAccessUnitSource>(pipeline, nullptr);
+        std::lock_guard<std::mutex> lock(trackMutex_);
+        config_.codec = negotiatedVideo;
+        pipeline_ = std::move(pipeline);
+        source_ = std::move(source);
     });
+
+    // The audio half of the same receive path: the session answers the offer's opus/48000/2 m-line
+    // recvonly and surfaces the track here, so the worker depacketizes it with
+    // rtc::OpusRtpDepacketizer (03#3 audio). Installed before start(), because the track arrives with
+    // the answer; the immediate check covers a session that already had it.
+    session_->setOnAudioTrack([this] {
+        auto track = session_ ? session_->audioTrack() : nullptr;
+        if (track) {
+            attachAudioTrack(track);
+        }
+    });
+    if (auto audioTrack = session_->audioTrack()) {
+        attachAudioTrack(audioTrack);
+    }
 
     std::string startError;
     if (!session_->start(&startError)) {
         return failOpen(startError.empty() ? "the viewer session did not start" : startError);
     }
-    source_ = std::make_unique<SessionAccessUnitSource>(pipeline, nullptr);
     videoPathOpen_ = true;
     return true;
 }
@@ -503,12 +796,15 @@ bool ReceiverWorker::publishFrame(const DecodedFrame &frame, std::int64_t ptsMic
     // never adopted as packed height.
     const int codedWidth = frame.width;
     const int codedHeight = frame.height;
+    // Nothing announced: use the decoder's visible picture, not the coded surface (03#7).
+    const int fallbackWidth = frame.visibleWidth > 0 ? frame.visibleWidth : codedWidth;
+    const int fallbackHeight = frame.visibleHeight > 0 ? frame.visibleHeight : codedHeight;
     const bool sbs = config_.packedAlpha;
 
     const int packedWidth =
-        config_.announcedPackedWidth > 0 ? config_.announcedPackedWidth : codedWidth;
+        config_.announcedPackedWidth > 0 ? config_.announcedPackedWidth : fallbackWidth;
     const int packedHeight =
-        config_.announcedPackedHeight > 0 ? config_.announcedPackedHeight : codedHeight;
+        config_.announcedPackedHeight > 0 ? config_.announcedPackedHeight : fallbackHeight;
     // Derived, never taken from an independent announcement: half the packed width for SBS, the
     // same width for opaque, and the packed height in both cases.
     const int derivedDisplayWidth = sbs ? packedWidth / 2 : packedWidth;
@@ -525,12 +821,14 @@ bool ReceiverWorker::publishFrame(const DecodedFrame &frame, std::int64_t ptsMic
                                                 displayHeight, sbs);
     if (!refusal.empty()) {
         videoError_ = refusal;
+        fatalVideoError_ = true;
         return false;
     }
     if (codedWidth < packedWidth || codedHeight < packedHeight) {
         videoError_ = "the coded frame " + std::to_string(codedWidth) + "x" +
                       std::to_string(codedHeight) + " is smaller than the packed geometry " +
                       std::to_string(packedWidth) + "x" + std::to_string(packedHeight);
+        fatalVideoError_ = true;
         return false;
     }
 
@@ -548,6 +846,9 @@ bool ReceiverWorker::publishFrame(const DecodedFrame &frame, std::int64_t ptsMic
             }
             ring.push_back(std::move(texture));
         }
+        if (unpacker_ != nullptr) {
+            unpacker_->clearViewCache();
+        }
         ring_ = std::move(ring);
         ringIndex_ = 0;
     }
@@ -558,6 +859,27 @@ bool ReceiverWorker::publishFrame(const DecodedFrame &frame, std::int64_t ptsMic
     codedWidth_ = codedWidth;
     codedHeight_ = codedHeight;
 
+    D3D11_TEXTURE2D_DESC sourceDesc{};
+    frame.texture->GetDesc(&sourceDesc);
+    const bool directSlice = (sourceDesc.BindFlags & D3D11_BIND_SHADER_RESOURCE) != 0 &&
+                             frame.arraySlice >= 0 &&
+                             static_cast<UINT>(frame.arraySlice) < sourceDesc.ArraySize;
+
+    ID3D11Texture2D *inputTexture = frame.texture;
+    UINT inputSlice = static_cast<UINT>(frame.arraySlice);
+    DXGI_FORMAT inputFormat = sourceDesc.Format;
+    if (!directSlice) {
+        if (!stageDecodedSlice(frame)) {
+            return false;
+        }
+        D3D11_TEXTURE2D_DESC stagedDesc{};
+        staged_->GetDesc(&stagedDesc);
+        sourceDesc = stagedDesc;
+        inputTexture = staged_.Get();
+        inputSlice = 0;
+        inputFormat = stagedFormat_;
+    }
+
     UnpackGeometry geometry;
     geometry.layout = sbs ? UnpackLayout::SideBySide : UnpackLayout::Opaque;
     geometry.packedWidth = packedWidth;
@@ -565,19 +887,24 @@ bool ReceiverWorker::publishFrame(const DecodedFrame &frame, std::int64_t ptsMic
     geometry.displayWidth = displayWidth;
     geometry.displayHeight = displayHeight;
 
-    D3D11_TEXTURE2D_DESC stagedDesc{};
-    staged_->GetDesc(&stagedDesc);
-    if (!unpackGeometryFits(stagedDesc, geometry, depthFor(stagedFormat_))) {
+    if (!unpackGeometryFits(sourceDesc, geometry, depthFor(inputFormat), inputSlice)) {
         videoError_ = "the decoded frame does not fit the announced geometry";
+        fatalVideoError_ = true;
         return false;
     }
 
-    UnpackParams params;  // straight alpha, the packed-sbs-v1 default.
+    // The card's unpack controls, live: an atomic load per frame is cheaper than a lock and the
+    // values only change when the operator moves a control.
+    UnpackParams params;
+    params.split = unpackSplit_.load();
+    params.limitedRange = unpackLimitedRange_.load();
+    params.gain = unpackGain_.load();
+    params.lift = unpackLift_.load();
     // SBS: the colour half is the left half. Opaque: the whole frame is colour and the layout says
     // so; there is no split and no last column to lose.
-    params.split = 0.5;
     ID3D11Texture2D *target = ring_[static_cast<std::size_t>(ringIndex_)].Get();
-    if (!unpacker_->unpack(staged_.Get(), geometry, depthFor(stagedFormat_), params, target)) {
+    if (!unpacker_->unpack(inputTexture, inputSlice, geometry, depthFor(inputFormat), params,
+                           target)) {
         videoError_ = "the SBS unpack failed: " + unpacker_->lastError();
         return false;
     }
@@ -589,30 +916,56 @@ bool ReceiverWorker::publishFrame(const DecodedFrame &frame, std::int64_t ptsMic
     published.packedWidth = packedWidth;
     published.packedHeight = packedHeight;
     published.ptsMicroseconds = ptsMicroseconds;
-    if (sink_ != nullptr && sink_->submit(published)) {
-        ++framesUnpacked_;
-        // A texture is reused only after two further submissions: SendTexture returns before the
-        // copy has necessarily completed.
-        ringIndex_ = (ringIndex_ + 1) % kRingSize;
-        return true;
+    if (sink_ != nullptr) {
+        if (sink_->submit(published)) {
+            ++framesUnpacked_;
+            if (directSlice) {
+                ++directSliceFrames_;
+            } else {
+                ++stagedSliceFrames_;
+            }
+            // A texture is reused only after two further submissions: SendTexture returns before the
+            // copy has necessarily completed.
+            ringIndex_ = (ringIndex_ + 1) % kRingSize;
+            return true;
+        }
+        std::string sinkError;
+        if (sink_->fatalError(&sinkError)) {
+            if (!fatalVideoError_) {
+                // The sender thread sees the Spout failure first; this is where the card log gets the
+                // reason the card is about to fail.
+                spdlog::error("[Spout] {}", sinkError);
+            }
+            videoError_ = sinkError;
+            fatalVideoError_ = true;
+        }
     }
     return false;
 }
 
 bool ReceiverWorker::deliverAccessUnit(const WorkerAccessUnit &unit)
 {
+    return deliverAccessUnitFrames(unit) > 0;
+}
+
+int ReceiverWorker::deliverAccessUnitFrames(const WorkerAccessUnit &unit)
+{
     if (unit.bytes.empty()) {
         videoError_ = "empty access unit";
-        return false;
+        return 0;
     }
     if (!prepareVideoPath(config_.announcedPackedWidth, config_.announcedPackedHeight)) {
-        return false;
+        return 0;
     }
     if (!decoder_->decode(unit.bytes.data(), unit.bytes.size(), unit.ptsMicroseconds)) {
         videoError_ = "the decoder rejected the access unit: " + decoder_->lastError();
-        return false;
+        return 0;
     }
-    // A decoder may need more input before it produces output; ask until it stops answering.
+    // One accepted access unit; the drain below may publish more than one frame from it.
+    ++framesAccepted_;
+    // Drain all available decoded frames (up to a bounded cap) so buffered frames do not lag
+    // behind or appear as phantom drops, forwarding each frame's own decoded PTS.
+    int publishedCount = 0;
     for (int attempt = 0; attempt < 4; ++attempt) {
         auto frame = decoder_->take();
         if (!frame.has_value()) {
@@ -621,16 +974,13 @@ bool ReceiverWorker::deliverAccessUnit(const WorkerAccessUnit &unit)
         if (frame->texture == nullptr) {
             continue;
         }
-        if (!stageDecodedSlice(*frame)) {
-            return false;
+        const std::int64_t pts = frame->ptsUs != 0 ? frame->ptsUs : unit.ptsMicroseconds;
+        if (!publishFrame(*frame, pts)) {
+            return publishedCount;
         }
-        if (!publishFrame(*frame, unit.ptsMicroseconds)) {
-            return false;
-        }
-        return true;
+        ++publishedCount;
     }
-    // No frame yet is not an error: the next access unit will produce it.
-    return false;
+    return publishedCount;
 }
 
 bool ReceiverWorker::start(const WorkerConfig &config, std::string *error)
@@ -639,13 +989,19 @@ bool ReceiverWorker::start(const WorkerConfig &config, std::string *error)
         return false;
     }
     config_ = config;
+    setUnpackParams(config_.splitFraction, config_.limitedRange, config_.alphaGain,
+                    config_.alphaLift);
     startedAtMs_ = -1;
     firstFrameSeen_ = false;
     framesFetched_ = 0;
+    framesAccepted_ = 0;
     framesSubmitted_ = 0;
     framesUnpacked_ = 0;
+    directSliceFrames_ = 0;
+    stagedSliceFrames_ = 0;
     ringIndex_ = 0;
     videoError_.clear();
+    fatalVideoError_ = false;
     setState(WorkerState::Starting, "waiting for the first frame");
     return true;
 }
@@ -681,13 +1037,22 @@ void ReceiverWorker::setAudio(const std::string &deviceId, int volume, bool mute
         audioOutput_->close();
         if (!audioOutput_->open(config_.audioDeviceId)) {
             audioError_ = "the audio renderer could not reopen the selected device";
+            return;  // nothing to apply to; the next successful open applies the stored values
         }
+        // The new endpoint starts its own stream, so the card's gain and mute must be re-applied
+        // after the reopen or a device switch is silently a volume reset (review 03#19).
+        audioOutput_->setVolumePercent(static_cast<float>(config_.volume));
+        audioOutput_->setMuted(config_.mute);
     }
 }
 
 void ReceiverWorker::setAudioSource(std::unique_ptr<WorkerAudioSource> source)
 {
+    std::lock_guard<std::mutex> lock(trackMutex_);
     audioSource_ = std::move(source);
+    audioQueue_.reset();
+    rtpClock_.reset();
+    audioTrack_.reset();
     audioSourceAttached_ = false;
     awaitingFec_ = false;
 }
@@ -697,29 +1062,95 @@ void ReceiverWorker::setAudioOutput(std::unique_ptr<WorkerAudioOutput> output)
     audioOutput_ = std::move(output);
 }
 
-void ReceiverWorker::attachAudioTrack(rtc::Track &track)
+bool ReceiverWorker::attachAudioTrack(const std::shared_ptr<rtc::Track> &track)
 {
-    auto source = std::make_unique<QueueAudioSource>();
-    QueueAudioSource *queue = source.get();
+    if (!track) {
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lock(trackMutex_);
+        const auto current = audioTrack_.lock();
+        if (audioSourceAttached_ && current.get() == track.get()) {
+            return false;  // same track, already attached; keep the live queue
+        }
+    }
+    auto queue = std::make_shared<QueueAudioSource>();
     auto clock = std::make_shared<RtpTimestampClock>();
 
     // Audio has no NACK/PLI: the depacketizer alone turns RTP into Opus payloads. The video path's
     // RTCP receiving session exists for feedback the audio track does not send.
-    track.setMediaHandler(std::make_shared<rtc::OpusRtpDepacketizer>());
-    track.onFrame([queue, clock](rtc::binary data, rtc::FrameInfo info) {
+    track->setMediaHandler(std::make_shared<rtc::OpusRtpDepacketizer>());
+    // The handler owns its queue and clock by value, so a track outliving the worker cannot dangle.
+    track->onFrame([queue, clock](rtc::binary data, rtc::FrameInfo info) {
         queue->push(reinterpret_cast<const std::uint8_t *>(data.data()), data.size(),
                     clock->advance(info.timestamp));
     });
 
-    audioSource_ = std::move(source);
+    std::lock_guard<std::mutex> lock(trackMutex_);
+    // A sender stop/start (a new offer on the same worker) delivers a new track: replacing the queue
+    // is the point, or the card plays a dead track's silence until it is restarted.
+    audioQueue_ = queue;
+    rtpClock_ = clock;
+    audioSource_ = std::move(queue);
+    audioTrack_ = track;
     audioSourceAttached_ = true;
     awaitingFec_ = false;
+    return true;
+}
+
+void ReceiverWorker::pushAudioRtpForTesting(std::uint32_t rtpTimestamp, const std::uint8_t *data,
+                                            std::size_t size)
+{
+    std::shared_ptr<void> queueHolder;
+    std::shared_ptr<void> clockHolder;
+    {
+        std::lock_guard<std::mutex> lock(trackMutex_);
+        if (!audioQueue_) {
+            audioQueue_ = std::make_shared<QueueAudioSource>();
+            rtpClock_ = std::make_shared<RtpTimestampClock>();
+            if (!audioSource_) {
+                audioSource_ = std::static_pointer_cast<WorkerAudioSource>(audioQueue_);
+            }
+        }
+        queueHolder = audioQueue_;
+        clockHolder = rtpClock_;
+    }
+    auto *queue = static_cast<QueueAudioSource *>(queueHolder.get());
+    auto *clock = static_cast<RtpTimestampClock *>(clockHolder.get());
+    queue->push(data, size, clock->advance(rtpTimestamp));
+}
+
+std::vector<WorkerAudioPacket> ReceiverWorker::drainAudioPacketsForTesting()
+{
+    std::vector<WorkerAudioPacket> packets;
+    std::shared_ptr<void> queueHolder;
+    {
+        std::lock_guard<std::mutex> lock(trackMutex_);
+        queueHolder = audioQueue_;
+    }
+    if (queueHolder) {
+        static_cast<QueueAudioSource *>(queueHolder.get())->drain(packets);
+    }
+    return packets;
 }
 
 bool ReceiverWorker::openAudioPath(const WorkerConfig &config, std::string *error)
 {
-    closeAudioPath();
-    config_ = config;
+    // Keep a session-attached RTP queue: it is the live feed, not state of the old path.
+    closeAudioPathInternal(false);
+    // Update only audio/identity settings so a negotiated video codec or packedAlpha flag set by
+    // openVideoPath()/onVideoTrack() is never clobbered back to defaults.
+    config_.audioDeviceId = config.audioDeviceId;
+    config_.volume = std::clamp(config.volume, 0, 100);
+    config_.mute = config.mute;
+    config_.testTone = config.testTone;
+    config_.card = config.card;
+    if (!config.senderName.empty()) {
+        config_.senderName = config.senderName;
+    }
+    if (!config.streamId.empty()) {
+        config_.streamId = config.streamId;
+    }
     audioError_.clear();
 
     const std::string sender = config_.senderName.empty() ? config_.streamId : config_.senderName;
@@ -780,6 +1211,11 @@ bool ReceiverWorker::openAudioPath(const WorkerConfig &config, std::string *erro
 
 void ReceiverWorker::closeAudioPath()
 {
+    closeAudioPathInternal(true);
+}
+
+void ReceiverWorker::closeAudioPathInternal(bool dropAttachedSource)
+{
     if (audioOutput_ != nullptr) {
         audioOutput_->close();
     }
@@ -788,9 +1224,15 @@ void ReceiverWorker::closeAudioPath()
         audioWindow_->stop();
         audioWindow_.reset();
     }
-    if (audioSourceAttached_) {
-        audioSource_.reset();  // a received track's queue dies with the path
-        audioSourceAttached_ = false;
+    {
+        std::lock_guard<std::mutex> lock(trackMutex_);
+        if (dropAttachedSource && audioSourceAttached_) {
+            audioSource_.reset();  // a received track's queue dies with the path
+            audioQueue_.reset();
+            rtpClock_.reset();
+            audioTrack_.reset();
+            audioSourceAttached_ = false;
+        }
     }
     awaitingFec_ = false;
     audioPathOpen_ = false;
@@ -805,44 +1247,76 @@ bool ReceiverWorker::pumpAudio()
         return submitToneBlock();
     }
 
-    WorkerAudioPacket packet;
-    if (audioSource_ == nullptr || !audioSource_->next(packet)) {
-        return false;
-    }
-
-    if (packet.lost || packet.opus.empty()) {
-        // The lost frame is concealed with PLC and submitted, so the renderer keeps its 10 ms cadence.
-        // libopus also carries FEC for this frame in the following packet, which is attempted once
-        // there (awaitingFec_) because a stream whose encoder sets LBRR recovers the real audio.
-        const int frames = audioDecoder_->concealLoss();
-        if (frames < 0) {
-            audioError_ = "the Opus decoder refused concealment: " + audioDecoder_->error();
-            return false;
-        }
-        audioConcealedFrames_ += static_cast<std::uint64_t>(frames);
-        awaitingFec_ = true;
-        return submitDecodedAudio(frames);
-    }
-
+    // One pump tick must be able to hand the renderer everything that arrived since the last one. The
+    // old code popped a single Opus packet per tick, and the tick itself is 10 ms at best (a
+    // sleep_for(10ms) on Windows is ~15.6 ms without timeBeginPeriod), so 100 packets/s could never be
+    // consumed at 64 ticks/s - audio fell behind by construction, and a blocking Spout send() made it
+    // worse (review 03#13). The bound keeps a pathological burst from monopolising the tick.
+    constexpr int kAudioPacketsPerPump = 64;
     bool submitted = false;
-    if (awaitingFec_) {
-        awaitingFec_ = false;
-        // The FEC call decodes the *missing* frame carried by this packet's redundancy.
-        const int recovered = audioDecoder_->decode(packet.opus.data(), packet.opus.size(), true);
-        if (recovered < 0) {
-            audioError_ = "the Opus decoder rejected a FEC packet: " + audioDecoder_->error();
+    std::shared_ptr<WorkerAudioSource> audioSource;
+    {
+        std::lock_guard<std::mutex> lock(trackMutex_);
+        audioSource = audioSource_;
+    }
+    for (int burst = 0; burst < kAudioPacketsPerPump; ++burst) {
+        WorkerAudioPacket packet;
+        const bool havePacket = audioSource != nullptr && audioSource->next(packet);
+        // (debug removed)
+        if (!havePacket) {
+            // Tail of the stream, or a stall: no packet can carry in-band FEC for the held gap, so this
+            // is the one place PLC is used. One frame, then the renderer runs on silence.
+            if (awaitingFec_ && audioDecoder_ != nullptr) {
+                awaitingFec_ = false;
+                const int frames = audioDecoder_->concealLoss();
+                if (frames < 0) {
+                    audioError_ = "the Opus decoder refused concealment: " + audioDecoder_->error();
+                    return false;
+                }
+                audioConcealedFrames_ += static_cast<std::uint64_t>(frames);
+                return submitDecodedAudio(frames) || submitted;
+            }
+            break;
+        }
+
+        if (packet.lost || packet.opus.empty()) {
+            // Opus in-band FEC recovers only the single immediately preceding frame. On a burst of
+            // N >= 2 consecutive lost packets, emit PLC for the earlier held loss before holding
+            // the newest loss for FEC, so the audio timeline is not shortened by (N - 1) frames.
+            if (awaitingFec_ && audioDecoder_ != nullptr) {
+                const int frames = audioDecoder_->concealLoss();
+                if (frames < 0) {
+                    audioError_ = "the Opus decoder refused concealment: " + audioDecoder_->error();
+                    return false;
+                }
+                audioConcealedFrames_ += static_cast<std::uint64_t>(frames);
+                submitted = submitDecodedAudio(frames) || submitted;
+            }
+            awaitingFec_ = true;
+            continue;
+        }
+
+        if (awaitingFec_) {
+            awaitingFec_ = false;
+            // One frame for the gap: the FEC call reconstructs the missing frame this packet's
+            // redundancy describes.
+            const int recovered = audioDecoder_->decode(packet.opus.data(), packet.opus.size(), true);
+            if (recovered < 0) {
+                audioError_ = "the Opus decoder rejected a FEC packet: " + audioDecoder_->error();
+                return false;
+            }
+            ++audioFecDecodes_;
+            submitted = submitDecodedAudio(recovered) || submitted;
+        }
+
+        const int frames = audioDecoder_->decode(packet.opus.data(), packet.opus.size(), false);
+        if (frames < 0) {
+            audioError_ = "the Opus decoder rejected a packet: " + audioDecoder_->error();
             return false;
         }
-        ++audioFecDecodes_;
-        submitted = submitDecodedAudio(recovered) || submitted;
+        submitted = submitDecodedAudio(frames) || submitted;
     }
-
-    const int frames = audioDecoder_->decode(packet.opus.data(), packet.opus.size(), false);
-    if (frames < 0) {
-        audioError_ = "the Opus decoder rejected a packet: " + audioDecoder_->error();
-        return false;
-    }
-    return submitDecodedAudio(frames) || submitted;
+    return submitted;
 }
 
 bool ReceiverWorker::submitDecodedAudio(int frames)
@@ -892,7 +1366,65 @@ void *ReceiverWorker::audioWindowHandle() const
 
 void ReceiverWorker::setBuffer(int bufferMs)
 {
-    config_.bufferMs = std::clamp(bufferMs, 0, 250);
+    std::shared_ptr<ReceiveMediaPipeline> pipeline;
+    const int clamped = std::clamp(bufferMs, 0, 250);
+    {
+        std::lock_guard<std::mutex> lock(trackMutex_);
+        config_.bufferMs = clamped;
+        pipeline = pipeline_;
+    }
+    // Runtime updates must reach the live pipeline, not just the config the next start would read.
+    if (pipeline != nullptr) {
+        pipeline->setBufferMs(clamped);
+    }
+}
+void ReceiverWorker::setUnpackParams(double splitFraction, bool limitedRange, double alphaGain,
+                                    double alphaLift)
+{
+    // Clamped like the supervisor does, so a message that slipped past the decoder cannot push the
+    // shader outside the band it was designed for.
+    unpackSplit_.store(std::clamp(splitFraction, 0.40, 0.60));
+    unpackLimitedRange_.store(limitedRange);
+    unpackGain_.store(std::clamp(alphaGain, 0.0, 4.0));
+    unpackLift_.store(std::clamp(alphaLift, -1.0, 1.0));
+}
+
+bool ReceiverWorker::audioTrackAttached() const
+{
+    std::lock_guard<std::mutex> lock(trackMutex_);
+    return audioSourceAttached_;
+}
+
+VideoCodec ReceiverWorker::videoCodec() const
+{
+    std::lock_guard<std::mutex> lock(trackMutex_);
+    return config_.codec;
+}
+
+int ReceiverWorker::effectiveBufferMs() const
+{
+    std::shared_ptr<ReceiveMediaPipeline> pipeline;
+    int configured = 0;
+    {
+        std::lock_guard<std::mutex> lock(trackMutex_);
+        pipeline = pipeline_;
+        configured = config_.bufferMs;
+    }
+    return pipeline != nullptr ? pipeline->bufferMs() : configured;
+}
+
+void ReceiverWorker::applyPackedAlphaAnnouncement()
+{
+    if (announcementApplied_ || session_ == nullptr || !session_->alphaAcknowledged()) {
+        return;
+    }
+    const PackedAlphaLayout layout = packedAlphaLayoutFrom(session_->alphaMeta());
+    config_.packedAlpha = layout.packed;
+    config_.announcedPackedWidth = layout.packedWidth;
+    config_.announcedPackedHeight = layout.packedHeight;
+    config_.announcedDisplayWidth = layout.displayWidth;
+    config_.announcedDisplayHeight = layout.displayHeight;
+    announcementApplied_ = true;
 }
 
 bool ReceiverWorker::pump(std::int64_t nowMs)
@@ -903,25 +1435,51 @@ bool ReceiverWorker::pump(std::int64_t nowMs)
     if (startedAtMs_ < 0) {
         startedAtMs_ = nowMs;
     }
+    // The window rolls on every tick, not only on a published frame: a second with no frames is a
+    // genuine zero rate, and a stream that goes quiet must not keep reporting its last one forever.
+    latchStatsWindow(nowMs);
 
     // Audio advances on every tick, independently of whether a video frame was ready: a stream whose
     // video stalls must not lose its sound.
     pumpAudio();
+    // Audio has no jitter buffer of its own: every packet is rendered as it arrives, so the counters
+    // that explain a click are the decoder's conceal/FEC counts and the sink's underruns. Cheap to
+    // log, and the card log is the only place a field report can show them.
+    if (audioPathOpen_ && audioOutput_ != nullptr && nowMs - lastAudioLogMs_ >= 2000) {
+        lastAudioLogMs_ = nowMs;
+        spdlog::info("[Audio] frames={} fec={} concealed={} underruns={} rms={:.3f}",
+                     audioFramesSubmitted_, audioFecDecodes_, audioConcealedFrames_,
+                     audioOutput_->underruns(), audioOutput_->levelRms());
+    }
+    // The publisher's packed-sbs-v1 acknowledgement is adopted once, before the next frame decides a
+    // layout: an unacknowledged stream stays opaque instead of guessing SBS.
+    applyPackedAlphaAnnouncement();
 
+    std::shared_ptr<WorkerAccessUnitSource> source;
+    {
+        std::lock_guard<std::mutex> lock(trackMutex_);
+        source = source_;
+    }
     WorkerAccessUnit unit;
-    const bool haveUnit = source_ != nullptr && source_->next(unit);
+    const bool haveUnit = source != nullptr && source->next(unit);
     if (haveUnit) {
         ++framesFetched_;
-        const bool published = deliverAccessUnit(unit);
-        if (published) {
-            ++framesSubmitted_;
+        statsWindowBytes_ += unit.bytes.size();
+        const int published = deliverAccessUnitFrames(unit);
+        if (published > 0) {
+            framesSubmitted_ += static_cast<std::uint64_t>(published);
+            statsWindowFrames_ += static_cast<std::uint64_t>(published);
             if (!firstFrameSeen_) {
                 firstFrameSeen_ = true;
                 setState(WorkerState::Live, {});
             }
+            if (fatalVideoError_ && !videoError_.empty()) {
+                setState(WorkerState::Failed, videoError_);
+                return false;
+            }
             return true;
         }
-        if (!videoError_.empty() && decoder_ == nullptr) {
+        if (!videoError_.empty() && (decoder_ == nullptr || fatalVideoError_)) {
             setState(WorkerState::Failed, videoError_);
         }
         return false;
@@ -957,13 +1515,56 @@ ID3D11Texture2D *ReceiverWorker::ringTexture(int index) const
     return ring_[static_cast<std::size_t>(index)].Get();
 }
 
+// Roll the one-second window: what was published and fetched inside it becomes the reported rate. A
+// caller that never advances the clock (a test driving pump(fixed)) simply keeps the last latch.
+void ReceiverWorker::latchStatsWindow(std::int64_t nowMs)
+{
+    if (statsWindowStartMs_ < 0) {
+        statsWindowStartMs_ = nowMs;
+        return;
+    }
+    const std::int64_t elapsedMs = nowMs - statsWindowStartMs_;
+    if (elapsedMs < 1000) {
+        return;
+    }
+    const double seconds = static_cast<double>(elapsedMs) / 1000.0;
+    statsFps_ = static_cast<double>(statsWindowFrames_) / seconds;
+    // Bits per second over the window, in the units the card shows.
+    statsBitrateKbps_ =
+        static_cast<int>((static_cast<double>(statsWindowBytes_) * 8.0) / seconds / 1000.0);
+    statsWindowFrames_ = 0;
+    statsWindowBytes_ = 0;
+    statsWindowStartMs_ = nowMs;
+}
+
 WorkerStats ReceiverWorker::stats() const
 {
     WorkerStats stats;
     stats.framesDecoded = framesUnpacked_;
+    // Access units that reached the decoder but were not accepted by it. A unit the decoder retains
+    // after an AVERROR(EAGAIN) refusal is counted accepted: decode() returns true while it is held, so
+    // no separate retained-input subtraction belongs here. Counting access units keeps numerator and
+    // denominator in the same unit: one unit can publish more than one frame, so subtracting published
+    // frames mixed units and could mask a real drop.
+    // The rates come from the one-second window latchStatsWindow() rolls on every tick.
+    const std::uint64_t reachedDecoder = framesFetched_ > framesAccepted_ ? framesFetched_ - framesAccepted_ : 0;
+    stats.fps = statsFps_;
+    stats.bitrateKbps = statsBitrateKbps_;
+    stats.framesDropped = reachedDecoder;
     stats.bufferMs = config_.bufferMs;
     // The live output's own meter: after gain and mute, so a muted card reads as silence.
     stats.audioLevelRms = audioOutput_ != nullptr ? audioOutput_->levelRms() : 0.0;
+    // Facts the worker already holds: the negotiated codec, the selected decoder, and the geometry
+    // from the last delivered frame. Empty/zero until the video path has opened, which the diagnostics
+    // present as unknown instead of a guess.
+    stats.codec = videoCodecName(config_.codec);
+    stats.decoderBackend = decoderBackend_ == DecoderBackend::Auto
+                               ? std::string()
+                               : std::string(decoderBackendName(decoderBackend_));
+    stats.codedWidth = codedWidth_;
+    stats.codedHeight = codedHeight_;
+    stats.displayWidth = displayWidth_;
+    stats.displayHeight = displayHeight_;
     return stats;
 }
 
@@ -971,6 +1572,19 @@ void ReceiverWorker::setState(WorkerState state, std::string detail)
 {
     state_ = state;
     stateDetail_ = std::move(detail);
+}
+
+PackedAlphaLayout packedAlphaLayoutFrom(const PackedAlphaMeta &meta)
+{
+    PackedAlphaLayout layout;
+    // The carrier is the wire contract for packing ("2w": colour left, mask right). The layout name
+    // is accepted too, so a publisher that only fills one of the two still describes itself.
+    layout.packed = meta.carrier == "2w" || meta.layout == "sbs-h";
+    layout.packedWidth = meta.packedW;
+    layout.packedHeight = meta.packedH;
+    layout.displayWidth = meta.displayW;
+    layout.displayHeight = meta.displayH;
+    return layout;
 }
 
 std::string ReceiverWorker::geometryRefusal(VideoCodec codec, int packedWidth, int packedHeight,

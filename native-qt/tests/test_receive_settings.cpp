@@ -27,6 +27,8 @@ class TestReceiveSettings : public QObject {
     void outOfRangeValuesAreClamped();
     void corruptBlobFallsBackToDefaults();
     void storedBlobDecryptsBackToTheSameCard();
+    void globalBufferPersistsAndClamps();
+    void volumeIsClampedOnRead();
 
   private:
     QTemporaryDir settingsDir_;
@@ -62,6 +64,8 @@ void TestReceiveSettings::defaultsAreSafe()
     QCOMPARE(card.alphaGain, 1.0);
     QVERIFY2(card.limitedRange, "limited-range expansion is on by default");
     QVERIFY2(!card.autoStart, "no card may activate on launch by default");
+    QVERIFY2(!card.senderPacksSbs,
+             "a 2W x H stream must not be unpacked unless the card says its publisher packs SBS");
     // Out-of-range access is defaults, not a crash.
     QVERIFY(!settings.card(-1).autoStart);
     QVERIFY(!settings.card(ReceiveSettings::kMaxCardCount).autoStart);
@@ -82,6 +86,7 @@ void TestReceiveSettings::cardRoundTripsThroughTheProtectedBlob()
     card.limitedRange = true;
     card.alphaGain = 1.25;
     card.alphaLift = -0.25;
+    card.senderPacksSbs = true;
     card.autoStart = true;
     settings.setCard(3, card);
 
@@ -96,6 +101,7 @@ void TestReceiveSettings::cardRoundTripsThroughTheProtectedBlob()
     QVERIFY(loaded.limitedRange);
     QCOMPARE(loaded.alphaGain, 1.25);
     QCOMPARE(loaded.alphaLift, -0.25);
+    QVERIFY2(loaded.senderPacksSbs, "the per-card SBS declaration must survive the round-trip");
     QVERIFY(loaded.autoStart);
 
     // A different card is untouched.
@@ -185,6 +191,8 @@ void TestReceiveSettings::corruptBlobFallsBackToDefaults()
     QCOMPARE(loaded.volume, 100);
     QVERIFY(loaded.limitedRange);
     QVERIFY2(!loaded.autoStart, "a card that cannot be read must not start on launch");
+    QVERIFY2(!loaded.senderPacksSbs,
+             "a card that cannot be read must not assume its publisher packs SBS");
 }
 
 void TestReceiveSettings::storedBlobDecryptsBackToTheSameCard()
@@ -195,6 +203,7 @@ void TestReceiveSettings::storedBlobDecryptsBackToTheSameCard()
     card.streamId = "https://vdo.ninja/?view=guest9";
     card.label = "Guest Nine";
     card.alphaGain = 1.4;
+    card.senderPacksSbs = true;
     card.autoStart = true;
     settings.setCard(4, card);
 
@@ -209,6 +218,57 @@ void TestReceiveSettings::storedBlobDecryptsBackToTheSameCard()
     QCOMPARE(QString::fromStdString(roundTripped.streamId), QString::fromStdString(card.streamId));
     QVERIFY(roundTripped.autoStart);
     QCOMPARE(roundTripped.alphaGain, 1.4);
+    QVERIFY2(roundTripped.senderPacksSbs, "the layout declaration must decrypt back too");
 }
+void TestReceiveSettings::globalBufferPersistsAndClamps()
+{
+    // Review 04#13: the page had no global buffer at all, so every card ran on its own value and the
+    // spec's max(global, per-card) rule had nothing to apply. This pins the stored value.
+    ReceiveSettings settings;
+    QCOMPARE(settings.globalBufferMs(), ReceiveSettings::kDefaultGlobalBufferMs);
+
+    settings.setGlobalBufferMs(120);
+    QCOMPARE(settings.globalBufferMs(), 120);
+
+    // A fresh instance reads the same store: the value is persisted, not held in the object.
+    ReceiveSettings reread;
+    QCOMPARE(reread.globalBufferMs(), 120);
+
+    // Out of range is clamped by the store, not by whoever reads it.
+    settings.setGlobalBufferMs(999);
+    QCOMPARE(settings.globalBufferMs(), ReceiveSettings::kMaxBufferMs);
+    settings.setGlobalBufferMs(-40);
+    QCOMPARE(settings.globalBufferMs(), 0);
+
+    // clear() is the reset path: it must drop the floor too, or a "reset" would keep throttling every
+    // card. A cleared store reads the default again, which is the same value a fresh install gets.
+    settings.setGlobalBufferMs(80);
+    settings.clear();
+    QCOMPARE(settings.globalBufferMs(), ReceiveSettings::kDefaultGlobalBufferMs);
+}
+
+void TestReceiveSettings::volumeIsClampedOnRead()
+{
+    // S04#12: `volume` was the one numeric field the store did not clamp, so a blob written by an
+    // older build (or by a hand edit before the range existed) came back out of range and drove the
+    // worker's gain past its 0-100 contract. The store is the last place that can guarantee it.
+    ReceiveSettings settings;
+    ReceiveCardSettings card;
+    card.streamId = "https://vdo.ninja/?view=guest8";
+
+    card.volume = 400;
+    settings.setCard(1, card);
+    QCOMPARE(settings.card(1).volume, 100);
+
+    card.volume = -40;
+    settings.setCard(1, card);
+    QCOMPARE(settings.card(1).volume, 0);
+
+    // An in-range value is carried unchanged, so the clamp cannot be mistaken for a constant.
+    card.volume = 37;
+    settings.setCard(1, card);
+    QCOMPARE(settings.card(1).volume, 37);
+}
+
 QTEST_GUILESS_MAIN(TestReceiveSettings)
 #include "test_receive_settings.moc"

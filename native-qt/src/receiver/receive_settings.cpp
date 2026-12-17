@@ -15,6 +15,7 @@ namespace versus::receiver {
 namespace {
 
 constexpr const char *kCardCountKey = "receive/cardCount";
+constexpr const char *kGlobalBufferKey = "receive/globalBufferMs";
 
 QJsonObject toJson(const ReceiveCardSettings &settings)
 {
@@ -30,6 +31,7 @@ QJsonObject toJson(const ReceiveCardSettings &settings)
     object.insert(QStringLiteral("limitedRange"), settings.limitedRange);
     object.insert(QStringLiteral("alphaGain"), settings.alphaGain);
     object.insert(QStringLiteral("alphaLift"), settings.alphaLift);
+    object.insert(QStringLiteral("senderPacksSbs"), settings.senderPacksSbs);
     object.insert(QStringLiteral("autoStart"), settings.autoStart);
     return object;
 }
@@ -42,7 +44,7 @@ ReceiveCardSettings fromJson(const QJsonObject &object)
     settings.spoutName = object.value(QStringLiteral("spoutName")).toString().toStdString();
     settings.audioDeviceId =
         object.value(QStringLiteral("audioDeviceId")).toString().toStdString();
-    settings.volume = object.value(QStringLiteral("volume")).toInt(100);
+    settings.volume = std::clamp(object.value(QStringLiteral("volume")).toInt(100), 0, 100);
     settings.mute = object.value(QStringLiteral("mute")).toBool(false);
     // Clamp on the way in: a hand-edited or older file must not push the shader out of its band.
     settings.bufferMs = std::clamp(object.value(QStringLiteral("bufferMs")).toInt(0), 0,
@@ -55,6 +57,9 @@ ReceiveCardSettings fromJson(const QJsonObject &object)
     settings.alphaLift =
         std::clamp(object.value(QStringLiteral("alphaLift")).toDouble(0.0),
                    ReceiveSettings::kMinAlphaLift, ReceiveSettings::kMaxAlphaLift);
+    // Absent means off: a card saved before this option existed must not start unpacking a stream
+    // nobody said was packed.
+    settings.senderPacksSbs = object.value(QStringLiteral("senderPacksSbs")).toBool(false);
     settings.autoStart = object.value(QStringLiteral("autoStart")).toBool(false);
     return settings;
 }
@@ -77,6 +82,22 @@ void ReceiveSettings::setCardCount(int count)
 {
     QSettings settings = ui::presets::uiSettings();
     settings.setValue(QString::fromLatin1(kCardCountKey), std::clamp(count, 0, kMaxCardCount));
+}
+
+int ReceiveSettings::globalBufferMs() const
+{
+    QSettings settings = ui::presets::uiSettings();
+    // 30 ms is the audio cushion's value, chosen to match by default; an explicit stored 0 still
+    // means "no global floor" for anyone who wants it.
+    const int stored = settings.value(QString::fromLatin1(kGlobalBufferKey),
+                                      kDefaultGlobalBufferMs).toInt();
+    return std::clamp(stored, 0, kMaxBufferMs);
+}
+
+void ReceiveSettings::setGlobalBufferMs(int ms)
+{
+    QSettings settings = ui::presets::uiSettings();
+    settings.setValue(QString::fromLatin1(kGlobalBufferKey), std::clamp(ms, 0, kMaxBufferMs));
 }
 
 QString ReceiveSettings::maxWarningText() const
@@ -119,6 +140,11 @@ void ReceiveSettings::setCard(int index, const ReceiveCardSettings &settings)
     }
     const QByteArray json = QJsonDocument(toJson(settings)).toJson(QJsonDocument::Compact);
     const QByteArray protectedJson = ui::presets::protectBytes(json, false);
+    if (protectedJson.isEmpty()) {
+        qWarning("[ReceiveSettings] DPAPI encryption failed for card %d; keeping previous saved value",
+                 index);
+        return;
+    }
     QSettings stored = ui::presets::uiSettings();
     stored.setValue(cardKey(index), protectedJson);
 }
@@ -130,6 +156,7 @@ void ReceiveSettings::clear()
         settings.remove(cardKey(index));
     }
     settings.remove(QString::fromLatin1(kCardCountKey));
+    settings.remove(QString::fromLatin1(kGlobalBufferKey));
 }
 
 int ReceiveSettings::effectiveBufferMs(int globalMs, int perCardMs)

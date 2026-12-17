@@ -12,8 +12,11 @@
 #include <string>
 #include <vector>
 
+#include "versus/app/versus_app.h"
 #include "versus/diagnostics/utf8_paths.h"
 #include "versus/receiver/support_bundle.h"
+#include <mfapi.h>
+
 #include "versus/receiver/receiver_diagnostics.h"
 
 using namespace versus::receiver;
@@ -60,6 +63,9 @@ class TestReceiverDiagnostics : public QObject {
   private slots:
     void hardwareReportHasEveryGroup();
     void hardwareProbeFailureIsNamed();
+    void appDiagnosticsEmbedTheInstalledReceiveProvider();
+    void appDiagnosticsCoerceABrokenProviderToAnEmptyArray();
+    void appSurvivesAPriorMediaFoundationCycle();
     void hardwareProbeIsCachedPerProcess();
     void failedDecoderEnumerationStaysNegativeWithError();
     void distinguishesHardwareAndSoftwareDecoders();
@@ -343,5 +349,75 @@ void TestReceiverDiagnostics::utf8PathRoundTripsNonAsciiText()
 #endif
 }
 
+void TestReceiverDiagnostics::appDiagnosticsEmbedTheInstalledReceiveProvider()
+{
+    // Review 01#4: the provider existed but nothing proved it reached the document. Two cards, so a
+    // hard-coded empty array cannot pass.
+    versus::app::VersusApp app;
+    app.setReceiverDiagnosticsProvider([]() {
+        nlohmann::json cards = nlohmann::json::array();
+        cards.push_back({{"card", 0}, {"state", "live"}, {"sender_name", "SpoutPut: A"}});
+        cards.push_back({{"card", 1}, {"state", "stopped"}});
+        return cards;
+    });
+
+    const nlohmann::json document = nlohmann::json::parse(app.buildDiagnosticsJson());
+    QVERIFY2(document.contains("receive"), "the document must carry receive[]");
+    QVERIFY(document["receive"].is_array());
+    QCOMPARE(document["receive"].size(), std::size_t{2});
+    QCOMPARE(document["receive"][0]["sender_name"].get<std::string>(), std::string("SpoutPut: A"));
+    QCOMPARE(document["receive"][1]["state"].get<std::string>(), std::string("stopped"));
+    QCOMPARE(document["schema"].get<std::string>(), std::string("spout-put-diagnostics-v1"));
+
+    // Installing a provider after the app has already been serving is the GUI case: it must be safe and
+    // must take effect on the next document.
+    app.setReceiverDiagnosticsProvider([]() {
+        nlohmann::json cards = nlohmann::json::array();
+        cards.push_back({{"card", 7}, {"state", "failed"}});
+        return cards;
+    });
+    const nlohmann::json updated = nlohmann::json::parse(app.buildDiagnosticsJson());
+    QCOMPARE(updated["receive"].size(), std::size_t{1});
+    QCOMPARE(updated["receive"][0]["card"].get<int>(), 7);
+}
+
+void TestReceiverDiagnostics::appDiagnosticsCoerceABrokenProviderToAnEmptyArray()
+{
+    // A provider that returns null or throws must not make the whole document unparseable: a consumer
+    // reading "no receivers" can act, a consumer reading invalid JSON cannot.
+    versus::app::VersusApp app;
+    app.setReceiverDiagnosticsProvider([]() { return nlohmann::json(); });
+    const nlohmann::json nullDocument = nlohmann::json::parse(app.buildDiagnosticsJson());
+    QVERIFY(nullDocument["receive"].is_array());
+    QCOMPARE(nullDocument["receive"].size(), std::size_t{0});
+
+    app.setReceiverDiagnosticsProvider([]() -> nlohmann::json {
+        throw std::runtime_error("probe");
+    });
+    const nlohmann::json throwingDocument = nlohmann::json::parse(app.buildDiagnosticsJson());
+    QVERIFY(throwingDocument["receive"].is_array());
+    QCOMPARE(throwingDocument["receive"].size(), std::size_t{0});
+}
+void TestReceiverDiagnostics::appSurvivesAPriorMediaFoundationCycle()
+{
+    // ReceiverDiagnostics D1: the two app slots crashed with 0xC0000005 when the hardware probe had run
+    // earlier in the process, and only then. Each subsystem used to start and stop Media Foundation per
+    // object; once one of those cycles had torn the loader down, the next VersusApp faulted inside a
+    // member constructor. This reproduces that hazard directly instead of relying on slot order.
+    QVERIFY(SUCCEEDED(MFStartup(MF_VERSION, MFSTARTUP_LITE)));
+    MFShutdown();
+
+    for (int instance = 0; instance < 2; ++instance) {
+        versus::app::VersusApp app;
+        app.setReceiverDiagnosticsProvider([]() {
+            nlohmann::json cards = nlohmann::json::array();
+            cards.push_back({{"card", 0}, {"state", "live"}});
+            return cards;
+        });
+        const nlohmann::json document = nlohmann::json::parse(app.buildDiagnosticsJson());
+        QCOMPARE(document["schema"].get<std::string>(), std::string("spout-put-diagnostics-v1"));
+        QCOMPARE(document["receive"].size(), std::size_t{1});
+    }
+}
 QTEST_GUILESS_MAIN(TestReceiverDiagnostics)
 #include "test_receiver_diagnostics.moc"

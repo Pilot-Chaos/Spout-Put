@@ -22,6 +22,9 @@
 
 struct ID3D11Device;
 struct ID3D11Texture2D;
+// The COM interface behind the MF decoder's transform; declared here so the test seam below needs no
+// Media Foundation header in every consumer.
+struct IMFTransform;
 
 namespace versus::receiver {
 
@@ -44,8 +47,19 @@ const char *decoderBackendName(DecoderBackend backend);
 struct DecodedFrame {
     ID3D11Texture2D *texture = nullptr;
     int arraySlice = 0;
+    // Coded texture size: what the hardware decoder rounded the picture up to (384x256 for a 320x180
+    // HEVC stream, 1920x1088 for 1080 rows of H.264). This is the size to copy FROM.
     int width = 0;
     int height = 0;
+    // Visible picture size: the stream's own dimensions, i.e. the coded size minus the codec's
+    // conformance crop. This is the size to present. It equals width/height when nothing is padded.
+    // Callers must use these for geometry and must not infer them from the texture.
+    int visibleWidth = 0;
+    int visibleHeight = 0;
+    // Crop origin inside the coded frame, in pixels. Zero unless the stream's SPS carries a non-centred
+    // conformance window, which MF exposes as MF_MT_MINIMUM_DISPLAY_APERTURE offsets.
+    int cropLeft = 0;
+    int cropTop = 0;
     DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
     std::int64_t ptsUs = 0;
     // Keeps the texture (and the decoder frame it came from) alive; opaque to the caller.
@@ -59,6 +73,11 @@ struct DecoderCapabilities {
     std::string ffmpegReason;
 };
 
+// The frame-pool format a decoder must allocate for a stream of this bit depth: 8-bit uses NV12,
+// deeper (10/12-bit) P010. Declared before the interface because poolFormat() reports it.
+enum class PoolFormat : int { Nv12, P010 };
+[[nodiscard]] PoolFormat poolFormatForBitDepth(int bitDepth);
+
 class VideoDecoder {
   public:
     virtual ~VideoDecoder() = default;
@@ -67,6 +86,21 @@ class VideoDecoder {
     virtual bool init(ID3D11Device *device, VideoCodec codec, int width, int height) = 0;
     // One access unit, Annex B for H.264/H.265 and OBUs for AV1.
     virtual bool decode(const std::uint8_t *data, std::size_t size, std::int64_t ptsUs) = 0;
+    // Access units the decoder is holding because it refused them (AVERROR(EAGAIN) /
+    // MF_E_NOTACCEPTING). decode() returns true while this is non-zero: the unit was retained, never
+    // dropped, and take() retries it as soon as the decoder frees capacity. Zero means every unit
+    // offered so far was accepted.
+    [[nodiscard]] virtual std::size_t retainedInputs() const { return 0; }
+
+    // The frame pool the decoder is actually using. It follows the stream's bit depth, which is only
+    // known once the first packet has been parsed, so it can differ from the value at init().
+    [[nodiscard]] virtual PoolFormat poolFormat() const { return PoolFormat::Nv12; }
+
+    // Test seam: make the next 	imes input offers be refused as if the decoder were full. A real
+    // hardware decoder on a fast host accepts everything, so the retention path cannot otherwise be
+    // driven; the refusal is the same one AVERROR(EAGAIN) produces.
+    virtual void refuseInputForTesting(int /*times*/) {}
+
     // The next decoded frame, or nullopt when the decoder needs more input.
     virtual std::optional<DecodedFrame> take() = 0;
     virtual DecoderBackend backend() const = 0;
@@ -94,13 +128,23 @@ bool ffmpegDecoderAvailable(VideoCodec codec, std::string *reason);
 std::optional<DecoderBackend> selectBackend(const DecoderCapabilities &capabilities,
                                             DecoderBackend preferred, std::string *reason);
 
-// Null on failure, with `reason` naming the backend that was refused and why.
+// Null on failure, with `reason` naming the backend that was refused and why. `chosen` receives the
+// backend actually selected, so the worker's stats can name it instead of guessing from "Auto".
 std::unique_ptr<VideoDecoder> makeDecoder(ID3D11Device *device, VideoCodec codec,
                                           DecoderBackend preferred = DecoderBackend::Auto,
-                                          std::string *reason = nullptr);
+                                          std::string *reason = nullptr,
+                                          DecoderBackend *chosen = nullptr);
 
 // The backends themselves, also used directly by diagnostics and the tests.
 std::unique_ptr<VideoDecoder> makeMfDecoder();
 std::unique_ptr<VideoDecoder> makeFfmpegDecoder();
+
+// Test seam: a Media Foundation decoder driving a supplied transform, with no MFT enumeration, no
+// D3D11 device manager and no hardware dependency. The output-type choice, the
+// MF_E_TRANSFORM_STREAM_CHANGE retry and the failure bookkeeping are the same production code; only
+// the transform is injected, so a host with no hardware MFT can still prove those paths. The
+// returned decoder takes its own reference.
+std::unique_ptr<VideoDecoder> makeMfDecoderWithTransform(::IMFTransform *transform,
+                                                        VideoCodec codec);
 
 }  // namespace versus::receiver

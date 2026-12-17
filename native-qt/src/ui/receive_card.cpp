@@ -4,16 +4,22 @@
 #include <QComboBox>
 #include <QDoubleSpinBox>
 #include <QFormLayout>
+#include <QFrame>
 #include <QGridLayout>
+#include <QHBoxLayout>
 #include <QLabel>
 #include <QLineEdit>
 #include <QPushButton>
+#include <QSlider>
 #include <QSpinBox>
 #include <QVBoxLayout>
 
+#include "versus/receiver/receive_url.h"
 #include "versus/ui/collapsible_section.h"
 
 #include <QSignalBlocker>
+
+#include <algorithm>
 
 namespace versus::ui {
 
@@ -41,20 +47,22 @@ QString stateText(ReceiveCardUiState state)
     return {};
 }
 
-QString stateStyleClass(ReceiveCardUiState state)
+// Same palette as the send side (main_window.cpp COLOR_ACCENT / COLOR_RED / COLOR_YELLOW /
+// COLOR_TEXT_DIM): the receive and send status lines should read as one system.
+QString statusColor(ReceiveCardUiState state)
 {
     switch (state) {
-        case ReceiveCardUiState::Stopped:
-            return QStringLiteral("statusIdle");
         case ReceiveCardUiState::Live:
-            return QStringLiteral("statusOk");
+            return QStringLiteral("#00c2ff");
+        case ReceiveCardUiState::Failed:
+            return QStringLiteral("#ff4d5a");
         case ReceiveCardUiState::Starting:
         case ReceiveCardUiState::Reconnecting:
-            return QStringLiteral("statusBusy");
-        case ReceiveCardUiState::Failed:
-            return QStringLiteral("statusError");
+            return QStringLiteral("#f0b84d");
+        case ReceiveCardUiState::Stopped:
+            break;
     }
-    return {};
+    return QStringLiteral("#89a2ba");
 }
 
 }  // namespace
@@ -68,34 +76,81 @@ ReceiveCard::ReceiveCard(int index, QWidget *parent)
     layout->setContentsMargins(0, 0, 0, 0);
     layout->setSpacing(6);
 
+    if (index_ > 0) {
+        // A rule between cards, not around them: the cards are a list, and the border on a widget
+        // that does not paint its own background would only draw when the style says so.
+        auto *divider = new QFrame(this);
+        divider->setObjectName(objectNameFor(index_, "Divider"));
+        divider->setFrameShape(QFrame::HLine);
+        divider->setFrameShadow(QFrame::Plain);
+        layout->addWidget(divider);
+    }
+
     auto *header = new QWidget(this);
     auto *headerLayout = new QGridLayout(header);
     headerLayout->setContentsMargins(0, 0, 0, 0);
-    headerLayout->setColumnStretch(0, 1);
-    headerLayout->setColumnStretch(1, 1);
+    // The label is the card's identity once a link exists, so it takes the primary row; the link
+    // itself sits where the status line used to be. Activate and Mute stay beside the identity.
+    headerLayout->setColumnStretch(0, 6);  // Label
+    headerLayout->setColumnStretch(1, 3);  // Activate
+    headerLayout->setColumnStretch(2, 1);  // Mute
+
+    labelEdit_ = new QLineEdit(header);
+    labelEdit_->setObjectName(objectNameFor(index_, "Label"));
+    labelEdit_->setPlaceholderText(QStringLiteral("Label (auto from the link)"));
+    headerLayout->addWidget(labelEdit_, 0, 0);
+
+    activateButton_ = new QPushButton(QStringLiteral("Activate"), header);
+    activateButton_->setObjectName(objectNameFor(index_, "Activate"));
+    headerLayout->addWidget(activateButton_, 0, 1);
+
+    muteButton_ = new QPushButton(QStringLiteral("Mute"), header);
+    muteButton_->setObjectName(objectNameFor(index_, "Mute"));
+    muteButton_->setCheckable(true);
+    muteButton_->setToolTip(QStringLiteral("Applied inside the worker, so Streamlabs' capture follows "
+                                           "it instead of going silent."));
+    headerLayout->addWidget(muteButton_, 0, 2);
 
     urlEdit_ = new QLineEdit(header);
     urlEdit_->setObjectName(objectNameFor(index_, "Url"));
     urlEdit_->setPlaceholderText(QStringLiteral("VDO.Ninja link or stream id"));
-    headerLayout->addWidget(urlEdit_, 0, 0);
+    headerLayout->addWidget(urlEdit_, 1, 0, 1, 3);
 
-    labelEdit_ = new QLineEdit(header);
-    labelEdit_->setObjectName(objectNameFor(index_, "Label"));
-    labelEdit_->setPlaceholderText(QStringLiteral("Label"));
-    headerLayout->addWidget(labelEdit_, 0, 1);
+    // Bottom line: auto-start, the status between it and the volume, then the volume control. The
+    // stretches keep the status centred rather than stacking it under the label.
+    auto *bottomRow = new QWidget(header);
+    auto *bottomLayout = new QHBoxLayout(bottomRow);
+    bottomLayout->setContentsMargins(0, 0, 0, 0);
+    bottomLayout->setSpacing(12);
 
-    activateButton_ = new QPushButton(QStringLiteral("Activate"), header);
-    activateButton_->setObjectName(objectNameFor(index_, "Activate"));
-    headerLayout->addWidget(activateButton_, 1, 0);
-
-    statusLabel_ = new QLabel(stateText(state_), header);
-    statusLabel_->setObjectName(objectNameFor(index_, "Status"));
-    headerLayout->addWidget(statusLabel_, 1, 1);
-
-    autoStartCheck_ = new QCheckBox(QStringLiteral("Start automatically on launch"), header);
+    autoStartCheck_ = new QCheckBox(QStringLiteral("Start automatically on launch"), bottomRow);
     autoStartCheck_->setObjectName(objectNameFor(index_, "AutoStart"));
     autoStartCheck_->setChecked(false);
-    headerLayout->addWidget(autoStartCheck_, 2, 0, 1, 2);
+    bottomLayout->addWidget(autoStartCheck_);
+    bottomLayout->addStretch(1);
+
+    statusLabel_ = new QLabel(stateText(state_), bottomRow);
+    statusLabel_->setObjectName(objectNameFor(index_, "Status"));
+    statusLabel_->setAlignment(Qt::AlignCenter);
+    bottomLayout->addWidget(statusLabel_);
+    bottomLayout->addStretch(1);
+
+    auto *volumeHost = new QWidget(bottomRow);
+    auto *volumeRow = new QHBoxLayout(volumeHost);
+    volumeRow->setContentsMargins(0, 0, 0, 0);
+    auto *volumeLabel = new QLabel(QStringLiteral("Volume"), volumeHost);
+    volumeSlider_ = new QSlider(Qt::Horizontal, volumeHost);
+    volumeSlider_->setObjectName(objectNameFor(index_, "Volume"));
+    volumeSlider_->setRange(0, 100);
+    volumeSlider_->setValue(100);
+    volumeValueLabel_ = new QLabel(QStringLiteral("100"), volumeHost);
+    volumeValueLabel_->setObjectName(objectNameFor(index_, "VolumeValue"));
+    volumeValueLabel_->setMinimumWidth(28);
+    volumeRow->addWidget(volumeLabel);
+    volumeRow->addWidget(volumeSlider_, 1);
+    volumeRow->addWidget(volumeValueLabel_);
+    bottomLayout->addWidget(volumeHost);
+    headerLayout->addWidget(bottomRow, 2, 0, 1, 3);
 
     layout->addWidget(header);
     advanced_ = new CollapsibleSection(sectionId(), QStringLiteral("Advanced"),
@@ -103,15 +158,73 @@ ReceiveCard::ReceiveCard(int index, QWidget *parent)
     layout->addWidget(advanced_);
 
     connect(activateButton_, &QPushButton::clicked, this, [this]() {
-        if (state_ == ReceiveCardUiState::Live || state_ == ReceiveCardUiState::Reconnecting) {
+        if (isRunningState(state_)) {
             emit stopRequested(index_);
             return;
         }
         emit activateRequested(index_);
     });
-    connect(urlEdit_, &QLineEdit::textEdited, this, [this]() { emit settingsEdited(index_); });
+    connect(urlEdit_, &QLineEdit::textEdited, this, [this]() {
+        updateAutoLabel();
+        emit settingsEdited(index_);
+    });
     connect(labelEdit_, &QLineEdit::textEdited, this, [this]() { emit settingsEdited(index_); });
     connect(autoStartCheck_, &QCheckBox::toggled, this, [this]() { emit settingsEdited(index_); });
+    connect(muteButton_, &QPushButton::toggled, this, [this]() { emit settingsEdited(index_); });
+    connect(volumeSlider_, &QSlider::valueChanged, this, [this](int value) {
+        volumeValueLabel_->setText(QString::number(value));
+        emit settingsEdited(index_);
+    });
+    // Everything below reaches the worker (sender name, render endpoint, gain, buffer, unpack
+    // tuning), so an edit has to persist and be pushed to a running worker through the tab.
+    for (QLineEdit *edit : {spoutNameEdit_}) {
+        connect(edit, &QLineEdit::textEdited, this, [this]() { emit settingsEdited(index_); });
+    }
+    for (QComboBox *combo : {audioDeviceCombo_}) {
+        connect(combo, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
+                [this]() { emit settingsEdited(index_); });
+    }
+    for (QSpinBox *spin : {bufferSpin_}) {
+        connect(spin, QOverload<int>::of(&QSpinBox::valueChanged), this,
+                [this]() { emit settingsEdited(index_); });
+    }
+    connect(splitSlider_, &QSlider::valueChanged, this, [this](int value) {
+        const QSignalBlocker blocker(splitSpin_);
+        splitSpin_->setValue(value / 1000.0);
+        emit settingsEdited(index_);
+    });
+    connect(splitSpin_, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this,
+            [this](double value) {
+                const QSignalBlocker blocker(splitSlider_);
+                splitSlider_->setValue(qRound(value * 1000.0));
+                emit settingsEdited(index_);
+            });
+    // Slider and spin box are two views of one alpha value; the blockers keep the pair from echoing.
+    connect(alphaGainSlider_, &QSlider::valueChanged, this, [this](int value) {
+        const QSignalBlocker blocker(alphaGainSpin_);
+        alphaGainSpin_->setValue(value / 100.0);
+        emit settingsEdited(index_);
+    });
+    connect(alphaGainSpin_, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this,
+            [this](double value) {
+                const QSignalBlocker blocker(alphaGainSlider_);
+                alphaGainSlider_->setValue(qRound(value * 100.0));
+                emit settingsEdited(index_);
+            });
+    connect(alphaLiftSlider_, &QSlider::valueChanged, this, [this](int value) {
+        const QSignalBlocker blocker(alphaLiftSpin_);
+        alphaLiftSpin_->setValue(value / 100.0);
+        emit settingsEdited(index_);
+    });
+    connect(alphaLiftSpin_, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this,
+            [this](double value) {
+                const QSignalBlocker blocker(alphaLiftSlider_);
+                alphaLiftSlider_->setValue(qRound(value * 100.0));
+                emit settingsEdited(index_);
+            });
+    for (QCheckBox *check : {limitedRangeCheck_, senderPacksSbsCheck_}) {
+        connect(check, &QCheckBox::toggled, this, [this]() { emit settingsEdited(index_); });
+    }
 
     refreshStatusAppearance();
 }
@@ -149,15 +262,16 @@ void ReceiveCard::setState(ReceiveCardUiState state, const QString &detail)
 void ReceiveCard::refreshStatusAppearance()
 {
     statusLabel_->setText(statusText());
-    statusLabel_->setProperty("statusClass", stateStyleClass(state_));
-    statusLabel_->style()->unpolish(statusLabel_);
-    statusLabel_->style()->polish(statusLabel_);
+    // Same palette as the send side's status line; the class name is not a stylesheet key because the
+    // receive page carries no per-class QSS of its own.
+    const bool bold = state_ == ReceiveCardUiState::Live;
+    statusLabel_->setStyleSheet(QStringLiteral("color: %1; font-weight: %2;")
+                                    .arg(statusColor(state_), bold ? QStringLiteral("bold")
+                                                                   : QStringLiteral("normal")));
 
     // At rest the card offers Activate; once a stream is starting or live the same button is Stop.
     // Nothing is ever disabled: a card the user cannot press is the bug this repairs.
-    const bool running = state_ == ReceiveCardUiState::Starting ||
-                         state_ == ReceiveCardUiState::Live ||
-                         state_ == ReceiveCardUiState::Reconnecting;
+    const bool running = isRunningState(state_);
     activateButton_->setText(running ? QStringLiteral("Stop") : QStringLiteral("Activate"));
     activateButton_->setEnabled(true);
 }
@@ -177,20 +291,7 @@ QWidget *ReceiveCard::buildAdvancedSection()
     // The tab fills the real devices in; the default entry exists from the start so a card without
     // an enumeration still means "system default" rather than "nothing selected".
     audioDeviceCombo_->addItem(QStringLiteral("System default"), QString());
-    form->addRow(QStringLiteral("Audio device"), audioDeviceCombo_);
-
-    volumeSpin_ = new QSpinBox(content);
-    volumeSpin_->setObjectName(objectNameFor(index_, "Volume"));
-    volumeSpin_->setRange(0, 100);
-    volumeSpin_->setValue(100);
-    form->addRow(QStringLiteral("Volume"), volumeSpin_);
-
-    muteCheck_ = new QCheckBox(content);
-    muteCheck_->setObjectName(objectNameFor(index_, "Mute"));
-    muteCheck_->setChecked(false);
-    muteCheck_->setToolTip(QStringLiteral("Applied inside the worker, so Streamlabs' capture follows "
-                                          "it instead of going silent."));
-    form->addRow(QStringLiteral("Mute"), muteCheck_);
+    form->addRow(QStringLiteral("Output audio device"), audioDeviceCombo_);
 
     bufferSpin_ = new QSpinBox(content);
     bufferSpin_->setObjectName(objectNameFor(index_, "BufferMs"));
@@ -199,16 +300,18 @@ QWidget *ReceiveCard::buildAdvancedSection()
     bufferSpin_->setSpecialValueText(QStringLiteral("inherit"));
     form->addRow(QStringLiteral("Buffer"), bufferSpin_);
 
-    // A fraction of the packed width, not a duration: the shader splits the frame where the two
-    // halves meet, and only a narrow band around the centre is valid.
-    splitSpin_ = new QDoubleSpinBox(content);
-    splitSpin_->setObjectName(objectNameFor(index_, "SplitPoint"));
-    splitSpin_->setRange(versus::receiver::ReceiveSettings::kMinSplitFraction,
-                         versus::receiver::ReceiveSettings::kMaxSplitFraction);
-    splitSpin_->setDecimals(3);
-    splitSpin_->setSingleStep(0.005);
-    splitSpin_->setValue(0.500);
-    form->addRow(QStringLiteral("Split fraction"), splitSpin_);
+    // The card's explicit layout opt-in. A publisher before 0.3 (the shipped 0.2.82) packs SBS but
+    // never sends the packed-sbs-v1 announcement, so the worker has no honest signal; guessing from
+    // the geometry would halve a genuine 2:1 opaque source.
+    senderPacksSbsCheck_ = new QCheckBox(content);
+    senderPacksSbsCheck_->setObjectName(objectNameFor(index_, "SenderPacksSbs"));
+    senderPacksSbsCheck_->setChecked(false);
+    senderPacksSbsCheck_->setToolTip(
+        QStringLiteral("For publishers that pack SBS 2W x H without sending the packed-sbs-v1 "
+                       "announcement (0.2.82). Leave it off for streams that announce it, or for "
+                       "ordinary W x H video: with it off an unannounced 2W x H frame stays opaque. "
+                       "Takes effect on the next Start of this card; a running stream keeps its layout."));
+    form->addRow(QStringLiteral("Sender packs SBS (2W x H)"), senderPacksSbsCheck_);
 
     limitedRangeCheck_ = new QCheckBox(content);
     limitedRangeCheck_->setObjectName(objectNameFor(index_, "LimitedRange"));
@@ -216,21 +319,64 @@ QWidget *ReceiveCard::buildAdvancedSection()
     limitedRangeCheck_->setChecked(true);
     form->addRow(QStringLiteral("Expand limited-range alpha"), limitedRangeCheck_);
 
-    alphaGainSpin_ = new QDoubleSpinBox(content);
+    // Gain and lift mirror the sender's shader controls: a slider for the eye, a spin box for the
+    // exact value, both writing the same setting.
+    auto *gainHost = new QWidget(content);
+    auto *gainRow = new QHBoxLayout(gainHost);
+    gainRow->setContentsMargins(0, 0, 0, 0);
+    alphaGainSlider_ = new QSlider(Qt::Horizontal, gainHost);
+    alphaGainSlider_->setObjectName(objectNameFor(index_, "AlphaGainSlider"));
+    alphaGainSlider_->setRange(0, 400);
+    alphaGainSlider_->setValue(100);
+    alphaGainSpin_ = new QDoubleSpinBox(gainHost);
     alphaGainSpin_->setObjectName(objectNameFor(index_, "AlphaGain"));
     alphaGainSpin_->setRange(0.0, 4.0);
+    alphaGainSpin_->setDecimals(2);
     alphaGainSpin_->setSingleStep(0.05);
     alphaGainSpin_->setValue(1.0);
-    form->addRow(QStringLiteral("Alpha gain"), alphaGainSpin_);
+    gainRow->addWidget(alphaGainSlider_, 1);
+    gainRow->addWidget(alphaGainSpin_);
+    form->addRow(QStringLiteral("Alpha gain"), gainHost);
 
-    alphaLiftSpin_ = new QDoubleSpinBox(content);
+    auto *liftHost = new QWidget(content);
+    auto *liftRow = new QHBoxLayout(liftHost);
+    liftRow->setContentsMargins(0, 0, 0, 0);
+    alphaLiftSlider_ = new QSlider(Qt::Horizontal, liftHost);
+    alphaLiftSlider_->setObjectName(objectNameFor(index_, "AlphaLiftSlider"));
+    alphaLiftSlider_->setRange(-100, 100);
+    alphaLiftSlider_->setValue(0);
+    alphaLiftSpin_ = new QDoubleSpinBox(liftHost);
     alphaLiftSpin_->setObjectName(objectNameFor(index_, "AlphaLift"));
     alphaLiftSpin_->setRange(versus::receiver::ReceiveSettings::kMinAlphaLift,
                              versus::receiver::ReceiveSettings::kMaxAlphaLift);
     alphaLiftSpin_->setDecimals(2);
     alphaLiftSpin_->setSingleStep(0.01);
     alphaLiftSpin_->setValue(0.0);
-    form->addRow(QStringLiteral("Alpha lift"), alphaLiftSpin_);
+    liftRow->addWidget(alphaLiftSlider_, 1);
+    liftRow->addWidget(alphaLiftSpin_);
+    form->addRow(QStringLiteral("Alpha lift"), liftHost);
+
+    // Still a fraction of the packed width, matching the shader docs: 0.500 is a centred split and
+    // only the narrow centre band is valid. Slider and spin box are two views of that value; the
+    // spin box is authoritative because it can type the third decimal.
+    auto *splitHost = new QWidget(content);
+    auto *splitRow = new QHBoxLayout(splitHost);
+    splitRow->setContentsMargins(0, 0, 0, 0);
+    splitSlider_ = new QSlider(Qt::Horizontal, splitHost);
+    splitSlider_->setObjectName(objectNameFor(index_, "SplitPointSlider"));
+    splitSlider_->setRange(static_cast<int>(versus::receiver::ReceiveSettings::kMinSplitFraction * 1000.0),
+                           static_cast<int>(versus::receiver::ReceiveSettings::kMaxSplitFraction * 1000.0));
+    splitSlider_->setValue(500);
+    splitSpin_ = new QDoubleSpinBox(splitHost);
+    splitSpin_->setObjectName(objectNameFor(index_, "SplitPoint"));
+    splitSpin_->setRange(versus::receiver::ReceiveSettings::kMinSplitFraction,
+                         versus::receiver::ReceiveSettings::kMaxSplitFraction);
+    splitSpin_->setDecimals(3);
+    splitSpin_->setSingleStep(0.005);
+    splitSpin_->setValue(0.500);
+    splitRow->addWidget(splitSlider_, 1);
+    splitRow->addWidget(splitSpin_);
+    form->addRow(QStringLiteral("Split point"), splitHost);
 
     statsLabel_ = new QLabel(QStringLiteral("No stream statistics yet"), content);
     statsLabel_->setObjectName(objectNameFor(index_, "Stats"));
@@ -255,11 +401,23 @@ void ReceiveCard::setSupervisorDetails(int restarts, double fps, int bitrateKbps
         parts << QStringLiteral("%1 kbps").arg(bitrateKbps);
     }
     supervisorDetailsText_ = parts.join(QStringLiteral("  "));
+    // The statistics get their own label: the status line names what the card is doing, and "No stream
+    // statistics yet" used to sit there for ever because nothing ever wrote it.
+    if (statsLabel_ != nullptr) {
+        statsLabel_->setText(parts.isEmpty() ? QStringLiteral("No stream statistics yet")
+                                             : parts.join(QStringLiteral("  ")));
+    }
     refreshStatusAppearance();
 }
 
 QString ReceiveCard::supervisorDetailsText() const {
     return supervisorDetailsText_;
+}
+
+bool ReceiveCard::isRunningState(ReceiveCardUiState state)
+{
+    return state == ReceiveCardUiState::Starting || state == ReceiveCardUiState::Live ||
+           state == ReceiveCardUiState::Reconnecting;
 }
 
 bool ReceiveCard::isAutoStartEnabled() const
@@ -274,13 +432,14 @@ ReceiveCardSettings ReceiveCard::settings() const
     settings.label = labelEdit_->text().toStdString();
     settings.spoutName = spoutNameEdit_->text().toStdString();
     settings.audioDeviceId = audioDeviceCombo_->currentData().toString().toStdString();
-    settings.volume = volumeSpin_->value();
-    settings.mute = muteCheck_->isChecked();
+    settings.volume = volumeSlider_->value();
+    settings.mute = muteButton_->isChecked();
     settings.bufferMs = bufferSpin_->value();
     settings.splitFraction = splitSpin_->value();
     settings.limitedRange = limitedRangeCheck_->isChecked();
     settings.alphaGain = alphaGainSpin_->value();
     settings.alphaLift = alphaLiftSpin_->value();
+    settings.senderPacksSbs = senderPacksSbsCheck_->isChecked();
     settings.autoStart = autoStartCheck_->isChecked();
     return settings;
 }
@@ -314,51 +473,47 @@ void ReceiveCard::preserveSelection(const QString &selected)
     audioDeviceCombo_->setCurrentIndex(index);
 }
 
+QString ReceiveCard::labelFromLink() const
+{
+    // The link is parsed by the one parser the rest of the app trusts: substring matching on
+    // "view=" read "preview=1" as a stream called "1", and missed streamid/v/pull/room entirely.
+    const QString text = urlEdit_->text().trimmed();
+    const auto parsed = versus::receiver::parseReceiveUrl(text.toStdString());
+    if (parsed) {
+        if (!parsed->streamId.empty()) {
+            return QString::fromStdString(parsed->streamId);
+        }
+        if (!parsed->room.empty()) {
+            return QString::fromStdString(parsed->room);
+        }
+    }
+    return QStringLiteral("Stream %1").arg(index_ + 1);
+}
+
+void ReceiveCard::updateAutoLabel()
+{
+    // Only overwrite what the card itself wrote: a label the user typed is theirs.
+    const QString derived = labelFromLink();
+    const QString current = labelEdit_->text().trimmed();
+    if (current.isEmpty() || current == labelAuto_) {
+        const QSignalBlocker blocker(labelEdit_);
+        labelEdit_->setText(derived);
+        labelAuto_ = derived;
+    }
+}
+
 QString ReceiveCard::derivedLabel() const
 {
     const QString typed = labelEdit_->text().trimmed();
     if (!typed.isEmpty()) {
         return typed;
     }
-    const QString text = urlEdit_->text().trimmed();
-    if (text.isEmpty()) {
-        return QStringLiteral("Stream %1").arg(index_ + 1);
-    }
-    // A viewer link names its stream in view=, which is the only part worth showing; a bare stream
-    // id or a path link falls back to the last non-empty segment.
-    const int viewAt = text.indexOf(QStringLiteral("view="));
-    if (viewAt >= 0) {
-        QString value = text.mid(viewAt + 5);
-        int end = value.indexOf(QLatin1Char('&'));
-        const int hash = value.indexOf(QLatin1Char('#'));
-        if (hash >= 0 && (end < 0 || hash < end)) {
-            end = hash;
-        }
-        if (end >= 0) {
-            value = value.left(end);
-        }
-        if (!value.isEmpty()) {
-            return value;
-        }
-    }
-    QString path = text;
-    const int question = path.indexOf(QLatin1Char('?'));
-    if (question >= 0) {
-        path = path.left(question);
-    }
-    while (path.endsWith(QLatin1Char('/'))) {
-        path.chop(1);
-    }
-    const int slash = path.lastIndexOf(QLatin1Char('/'));
-    if (slash >= 0 && slash + 1 < path.size()) {
-        path = path.mid(slash + 1);
-    }
-    return path.isEmpty() ? QStringLiteral("Stream %1").arg(index_ + 1) : path;
+    return labelFromLink();
 }
 
 QString ReceiveCard::effectiveSpoutName() const
 {
-    const QString typed = spoutNameEdit_->text().trimmed();
+    QString typed = spoutNameEdit_->text().trimmed();
     if (!typed.isEmpty()) {
         return typed;
     }
@@ -367,17 +522,33 @@ QString ReceiveCard::effectiveSpoutName() const
 
 void ReceiveCard::applySettings(const ReceiveCardSettings &settings)
 {
+    // Loading a card is not the user editing it: every widget below is here to be filled in, and
+    // letting their signals out would emit settingsEdited() for each field, saving a half-loaded
+    // card back over the store that is being read.
+    const QSignalBlocker blocker(this);
     urlEdit_->setText(QString::fromStdString(settings.streamId));
-    labelEdit_->setText(QString::fromStdString(settings.label));
+    if (settings.label.empty()) {
+        // An empty saved label is "derive it": show what the link says so the field is not blank.
+        labelEdit_->setText(labelFromLink());
+        labelAuto_ = labelEdit_->text();
+    } else {
+        labelEdit_->setText(QString::fromStdString(settings.label));
+        labelAuto_.clear();
+    }
     spoutNameEdit_->setText(QString::fromStdString(settings.spoutName));
     preserveSelection(QString::fromStdString(settings.audioDeviceId));
-    volumeSpin_->setValue(settings.volume);
-    muteCheck_->setChecked(settings.mute);
+    volumeSlider_->setValue(std::clamp(settings.volume, 0, 100));
+    volumeValueLabel_->setText(QString::number(volumeSlider_->value()));
+    muteButton_->setChecked(settings.mute);
     bufferSpin_->setValue(settings.bufferMs);
     splitSpin_->setValue(settings.splitFraction);
+    splitSlider_->setValue(qRound(settings.splitFraction * 1000.0));
     limitedRangeCheck_->setChecked(settings.limitedRange);
     alphaGainSpin_->setValue(settings.alphaGain);
+    alphaGainSlider_->setValue(qRound(settings.alphaGain * 100.0));
     alphaLiftSpin_->setValue(settings.alphaLift);
+    alphaLiftSlider_->setValue(qRound(settings.alphaLift * 100.0));
+    senderPacksSbsCheck_->setChecked(settings.senderPacksSbs);
     autoStartCheck_->setChecked(settings.autoStart);
 }
 

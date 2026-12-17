@@ -8,6 +8,11 @@
 # The fragment needs FFmpeg's headers at compile time, which the fetch script now stages alongside
 # the DLLs.
 
+if(NOT WIN32)
+    message(STATUS "Decoder component skipped: Windows only")
+    return()
+endif()
+
 set(VERSUS_FFMPEG_SDK "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ffmpeg-win64/include"
     CACHE PATH "FFmpeg headers staged by native-qt/tools/fetch-ffmpeg-lgpl.ps1")
 if(NOT EXISTS "${VERSUS_FFMPEG_SDK}/libavcodec/avcodec.h")

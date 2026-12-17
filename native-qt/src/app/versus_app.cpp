@@ -2,7 +2,6 @@
 
 #include "versus/receiver/receiver_diagnostics.h"
 
-#include <nlohmann/json.hpp>
 #include "versus/app/video_control_snapshot.h"
 #include "versus/app/encoder_recovery_policy.h"
 #include "versus/app/frame_trace.h"
@@ -15,6 +14,9 @@
 #include "versus/video/aspect_fit.h"
 #include "versus/video/encoder_output_config.h"
 #include "versus/webrtc/round_trip_time_policy.h"
+
+#include <mfapi.h>
+#include <objbase.h>
 
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
@@ -876,6 +878,19 @@ int sendPacingKbpsForEncoderConfig(const video::EncoderConfig &encoderConfig) {
 
 }  // namespace
 
+ProcessMediaRuntime::ProcessMediaRuntime()
+{
+    // COM first: Media Foundation refuses to start in an apartment it was not told to live in, and a
+    // caller that already chose one (RPC_E_CHANGED_MODE) is not an error - the apartment exists either
+    // way, which is all the media stack needs.
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    // FULL, not LITE: the encoder and the D3D11-aware decoders use the work queues and the transform
+    // loader that LITE withholds, and starting it once for the process means every member below can
+    // rely on it without unbalanced refcount increments across multiple VersusApp constructions.
+    static const HRESULT mfStarted = MFStartup(MF_VERSION, MFSTARTUP_FULL);
+    (void)mfStarted;
+}
+
 VersusApp::VersusApp(std::size_t peerOperationMaxQueued)
     : peerOperationExecutor_(peerOperationMaxQueued) {}
 VersusApp::~VersusApp() { shutdown(); }
@@ -1222,9 +1237,13 @@ bool VersusApp::startCapture(VideoSourceMode mode, const std::string &sourceId) 
         videoEncoder_.adoptD3D11Device(gpuPacker_.available() ? gpuPacker_.device() : nullptr);
         if (!videoEncoder_.initialize(primaryConfig)) {
             const std::string requestedEncoder = videoEncoder_.requestedEncoderMode();
-            const std::string encoderError =
-                "Requested " + requestedEncoder + " encoder could not start with " +
-                videoCodecName(config.codec) + ". No different encoder category was selected.";
+            const bool explicitAmfFailure =
+                config.explicitEncoderSelection &&
+                config.preferredHardware == video::HardwareEncoder::AMF;
+            const std::string encoderError = explicitAmfFailure
+                ? "AMD AMF was requested but no native AMD encoder was available. Select Auto to allow the FFmpeg AMF fallback."
+                : ("Requested " + requestedEncoder + " encoder could not start with " +
+                   videoCodecName(config.codec) + ". No different encoder category was selected.");
             {
                 std::lock_guard<std::mutex> errorLock(captureErrorMutex_);
                 lastCaptureError_ = encoderError;
@@ -1241,6 +1260,9 @@ bool VersusApp::startCapture(VideoSourceMode mode, const std::string &sourceId) 
                 return false;
             }
             if (config.codec == video::VideoCodec::H264 || config.explicitEncoderSelection) {
+                if (explicitAmfFailure) {
+                    emitRuntimeEvent(encoderError, true);
+                }
                 windowCapture_.stopCapture();
                 spoutCapture_.stopCapture();
                 cameraCapture_.stopCapture();
@@ -1744,7 +1766,9 @@ bool VersusApp::goLive(const StartOptions &options) {
         std::lock_guard<std::mutex> lock(signalingOpsMutex_);
         resolvedStreamId = signaling_.getStreamId();
     } else {
-        resolvedStreamId = options.streamId;
+        // The id the user asked for goes on the wire sanitized, the same rule publish() applies, so the
+        // share link and the seeded stream cannot disagree about the name (628a769).
+        resolvedStreamId = signaling::VdoSignaling::sanitizeStreamId(options.streamId);
     }
     if (resolvedStreamId.empty()) {
         resolvedStreamId = "gamecapture_" + std::to_string(std::chrono::system_clock::now().time_since_epoch().count());
@@ -1772,10 +1796,13 @@ bool VersusApp::goLive(const StartOptions &options) {
 
     spdlog::info("[App] Publishing stream: {}", resolvedStreamId);
     bool streamPublished = false;
+    std::string publishedStreamId;
     {
         std::lock_guard<std::mutex> lock(signalingOpsMutex_);
         streamPublished = signaling_.publish(resolvedStreamId, options.label);
-        if (!streamPublished) {
+        if (streamPublished) {
+            publishedStreamId = signaling_.getStreamId();
+        } else {
             signaling_.disconnect();
         }
     }
@@ -1783,6 +1810,12 @@ bool VersusApp::goLive(const StartOptions &options) {
         spdlog::error("[App] Failed to publish stream");
         stopLive();
         return false;
+    }
+    if (!publishedStreamId.empty()) {
+        // publish() re-sanitizes what it seeds, so the id that actually went on the wire is the one the
+        // share link, the peer labels and the lifecycle card must use, not the raw input (628a769).
+        std::lock_guard<std::mutex> lock(lifecycleStateMutex_);
+        streamId_ = publishedStreamId;
     }
 
     const std::string viewUrl = getShareLink();
@@ -2544,6 +2577,9 @@ bool VersusApp::packedAlphaShoulderClampEnabled() const {
 
 void VersusApp::setReceiverDiagnosticsProvider(ReceiverDiagnosticsProvider provider)
 {
+    // Called after local control may already be serving, so the swap takes the same lock the reader
+    // takes: a post-startup install must not race a buildDiagnosticsJson on another thread.
+    std::lock_guard<std::mutex> lock(receiverDiagnosticsProviderMutex_);
     receiverDiagnosticsProvider_ = std::move(provider);
 }
 
@@ -2632,11 +2668,29 @@ std::string VersusApp::buildDiagnosticsJson() const {
             break;
     }
 
-    // Additive receiver blocks: hardware is always present, receive is an empty array until the
-    // receive UI installs a supervisor provider.
+    // Additive receiver blocks: hardware is always present. receive[] comes from the provider the
+    // receive runtime installs; a provider that is absent, returns null or throws becomes an empty
+    // array, because a consumer can act on "no receivers" but not on an unparseable document.
     root["hardware"] = versus::receiver::hardwareReport();
-    root["receive"] =
-        receiverDiagnosticsProvider_ ? receiverDiagnosticsProvider_() : nlohmann::json::array();
+    nlohmann::json receive = nlohmann::json::array();
+    {
+        ReceiverDiagnosticsProvider provider;
+        {
+            std::lock_guard<std::mutex> lock(receiverDiagnosticsProviderMutex_);
+            provider = receiverDiagnosticsProvider_;
+        }
+        if (provider) {
+            try {
+                nlohmann::json provided = provider();
+                if (provided.is_array()) {
+                    receive = std::move(provided);
+                }
+            } catch (const std::exception &) {
+                // Keep the empty array: a diagnostics call must never take the process down.
+            }
+        }
+    }
+    root["receive"] = std::move(receive);
     root["app"] = {
         {"live", live_.load(std::memory_order_relaxed)},
         {"capturing", capturing_.load(std::memory_order_relaxed)},
@@ -3941,6 +3995,10 @@ void VersusApp::handlePeerDataChannelState(
     }
     peer->dataChannelOpen.store(open, std::memory_order_relaxed);
     recordPeerEvent(peer, open ? "datachannel-open" : "datachannel-closed");
+    // The generation still names the transport this report belongs to (the caller tags it that way), but
+    // the packed-sbs announcement no longer keys on it: the receiver's capability hello is the trigger and
+    // a channel open is no longer one. Kept in the signature because the peer-callback executor carries it.
+    (void)generation;
     const std::string announceKey = packedAlphaAnnounceKey(peer->uuid, peer->session);
     if (open) {
         peer->disconnectedSinceMs.store(0, std::memory_order_relaxed);
@@ -3955,81 +4013,11 @@ void VersusApp::handlePeerDataChannelState(
         sendPeerDataInfo(peer, true);
         applyPeerMediaPlan(peer, "datachannel-open");
 
-        // packed-sbs-v1 announcement. Sent once per connection, unconditionally. Upstream gates its
-        // transmission on a receiver ack; 0.3 transmits without one, because an OBS Browser Source
-        // never acks and would otherwise see no alpha at all. The MID is the negotiated video MID,
-        // never a track id.
-        //
-        // Every peer->client call happens with clientOperationMutex held, like everywhere else in
-        // this file: the client can be replaced by a negotiation on another thread, and a getter or
-        // a send racing that swap is a use-after-free. The generation is the one the caller already
-        // validated for this transport, not one read back from the client.
-        const VideoStateSnapshot announceState = videoStateSnapshot();
-        std::lock_guard<std::recursive_mutex> clientLock(peer->clientOperationMutex);
-        if (announceState.config.alphaPacking == video::AlphaPacking::SideBySideHorizontal &&
-            peer->client) {
-            bool alreadyAnnounced = false;
-            {
-                std::lock_guard<std::mutex> lock(g_packedAlphaAnnounceMutex);
-                alreadyAnnounced =
-                    !g_packedAlphaAnnounceTracker.shouldAnnounce(announceKey, generation);
-            }
-            if (!alreadyAnnounced) {
-                const auto mid = versus::receiver::findVideoMid(peer->client->localDescriptionWithCandidates());
-                if (!mid.has_value() || mid->empty()) {
-                    spdlog::warn("[App] packed-sbs-v1 announcement skipped for {}:{}: no video MID in the local description",
-                                 peer->uuid, peer->session);
-                } else {
-                    versus::receiver::PackedAlphaMeta meta;
-                    meta.layout = "sbs-h";
-                    meta.mask = "lum";
-                    meta.alpha = "straight";
-                    meta.zero = "black";
-                    meta.carrier = "2w";
-                    meta.displayW = announceState.hqWidth;
-                    meta.displayH = announceState.hqHeight;
-                    meta.packedW = packedFrameWidth(announceState.config, announceState.hqWidth);
-                    meta.packedH = packedFrameHeight(announceState.config, announceState.hqHeight);
-                    meta.fps = announceState.config.frameRate;
-                    // The wire token is the lowercase codec name the spec documents; the display
-                    // name stays in the log line below, where a human reads it.
-                    meta.codec = videoCodecWireName(announceState.config.codec);
-                    meta.srcApp = "Spout Put";
-                    meta.srcVersion = APP_VERSION;
-                    std::string token;
-                    int announcedGeneration = 0;
-                    {
-                        std::lock_guard<std::mutex> lock(g_packedAlphaAnnounceMutex);
-                        // The lock that guards the tracker is the authority, not the earlier check:
-                        // another peer thread can reach this point with the same key between the two
-                        // locks. Re-checking here means only one of them announces and the other
-                        // leaves token empty instead of overwriting the generation.
-                        if (g_packedAlphaAnnounceTracker.shouldAnnounce(announceKey, generation)) {
-                            g_packedAlphaAnnouncer.setMeta(meta);
-                            token = g_packedAlphaAnnouncer.announce(*mid);
-                            // Read under the same lock the announce took it under: reading it later
-                            // would race another peer's announce and log the wrong number.
-                            announcedGeneration = g_packedAlphaAnnouncer.generation();
-                            g_packedAlphaAnnounceTracker.markAnnounced(announceKey, generation);
-                        }
-                    }
-                    if (token.empty()) {
-                        spdlog::debug("[App] packed-sbs-v1 already announced for {}:{} by another thread",
-                                      peer->uuid, peer->session);
-                    } else if (!peer->client->sendDataMessage(token)) {
-                        spdlog::warn("[App] packed-sbs-v1 announcement failed for {}:{} mid={}",
-                                     peer->uuid, peer->session, *mid);
-                        std::lock_guard<std::mutex> lock(g_packedAlphaAnnounceMutex);
-                        g_packedAlphaAnnounceTracker.forget(announceKey);
-                    } else {
-                        spdlog::info("[App] Announced packed-sbs-v1 to {}:{} mid={} gen={} codec={}",
-                                     peer->uuid, peer->session, *mid, announcedGeneration,
-                                     announceState.codecName);
-                        recordPeerEvent(peer, "packed-alpha-announced");
-                    }
-                }
-            }
-        }
+        // No packed-sbs announcement here. It is gated on the receiver's capability hello, which arrives
+        // on this channel (handlePeerDataMessage): a VDO.Ninja browser peer and a 0.2.82 receiver never
+        // send one, so neither is ever told to prepare an alpha renderer - that preparation is the
+        // browser-source lag this gate removes (t29/t30). The announcement itself, its token and the
+        // per-peer "announced / declined" lines live with the hello handler.
         return;
     }
     {
@@ -4789,7 +4777,14 @@ bool VersusApp::applyRuntimeVideoControl(int bitrateKbps,
         (activeEncoder == "FFmpeg h264_qsv" || activeEncoder == "FFmpeg h264_nvenc");
     if (prepareReplacement) {
         const auto revision = videoEncoder_.configurationRevision();
-        const auto nextPrimaryConfig = primaryEncoderConfigForActiveSource(nextConfig);
+        auto nextPrimaryConfig = primaryEncoderConfigForActiveSource(nextConfig);
+        if (!nextPrimaryConfig.explicitEncoderSelection) {
+            if (activeEncoder == "FFmpeg h264_qsv") {
+                nextPrimaryConfig.preferredHardware = video::HardwareEncoder::QuickSync;
+            } else if (activeEncoder == "FFmpeg h264_nvenc") {
+                nextPrimaryConfig.preferredHardware = video::HardwareEncoder::NVENC;
+            }
+        }
         replacement = std::make_unique<video::VideoEncoder>();
         // The replacement takes the packed surface too: the hand-off is a property
         // of the packer this process owns, and the pipeline being replaced on an
@@ -5954,6 +5949,117 @@ void VersusApp::handlePeerDataMessage(const std::shared_ptr<PeerSession> &peer, 
         return;
     }
     if (!msg.is_object()) {
+        return;
+    }
+
+    // packed-sbs capability handshake (t29/t30). The receiver asks for packed-sbs with a hello in the
+    // Spout Put namespace, and only then is the announcement sent, once per connection. A VDO.Ninja
+    // browser peer and a 0.2.82 receiver never send the hello, so neither is ever told to prepare an
+    // alpha renderer - that preparation is the browser-source lag this gate removes. The announcement
+    // itself carries Spout Put's own token, never VDO.Ninja's "packed-sbs-v1", so even a mis-delivered
+    // message cannot turn on a VDO.Ninja client's alpha path.
+    if (msg.contains("alpha_hello")) {
+        const std::string helloToken = msg["alpha_hello"].is_string()
+            ? msg["alpha_hello"].get<std::string>()
+            : std::string();
+        const std::string announceKey = packedAlphaAnnounceKey(peer->uuid, peer->session);
+        if (helloToken != versus::receiver::kSpoutPutPackedAlphaHelloToken) {
+            spdlog::info("[App] alpha_hello declined for {}:{} token={}",
+                         peer->uuid, peer->session,
+                         helloToken.empty() ? "(empty)" : helloToken);
+            return;
+        }
+        // Every peer->client call happens with clientOperationMutex held, like everywhere else in this
+        // file: the client can be replaced by a negotiation on another thread, and a send racing that
+        // swap is a use-after-free.
+        const VideoStateSnapshot announceState = videoStateSnapshot();
+        std::lock_guard<std::recursive_mutex> clientLock(peer->clientOperationMutex);
+        if (!peer->client ||
+            announceState.config.alphaPacking != video::AlphaPacking::SideBySideHorizontal) {
+            spdlog::info("[App] alpha_hello declined for {}:{}: {}",
+                         peer->uuid, peer->session,
+                         peer->client ? "packed-sbs is not the active layout" : "no peer connection");
+            return;
+        }
+        const auto mid = versus::receiver::findVideoMid(peer->client->localDescriptionWithCandidates());
+        if (!mid.has_value() || mid->empty()) {
+            spdlog::info("[App] alpha_hello declined for {}:{}: no video MID in the local description",
+                         peer->uuid, peer->session);
+            return;
+        }
+        // Once per connection: the hello is the per-channel trigger, so the generation the tracker keys
+        // on is the connection itself. The datachannel-close branch in handlePeerDataChannelState (and
+        // peer removal) forgets the key, so a reconnected peer announces again on its next hello.
+        constexpr std::uint64_t kHelloConnectionGeneration = 0;
+        versus::receiver::PackedAlphaMeta meta;
+        meta.layout = "sbs-h";
+        meta.mask = "lum";
+        meta.alpha = "straight";
+        meta.zero = "black";
+        meta.carrier = "2w";
+        meta.displayW = announceState.hqWidth;
+        meta.displayH = announceState.hqHeight;
+        meta.packedW = packedFrameWidth(announceState.config, announceState.hqWidth);
+        meta.packedH = packedFrameHeight(announceState.config, announceState.hqHeight);
+        meta.fps = announceState.config.frameRate;
+        // The wire token is the lowercase codec name the spec documents; the display name stays in the
+        // log line, where a human reads it.
+        meta.codec = videoCodecWireName(announceState.config.codec);
+        meta.srcApp = "Spout Put";
+        meta.srcVersion = APP_VERSION;
+        std::string token;
+        int announcedGeneration = 0;
+        {
+            std::lock_guard<std::mutex> lock(g_packedAlphaAnnounceMutex);
+            // The lock that guards the tracker is the authority: a duplicate hello (a retry, or two
+            // threads) leaves token empty instead of announcing twice and bumping gen for nothing.
+            if (g_packedAlphaAnnounceTracker.shouldAnnounce(announceKey, kHelloConnectionGeneration)) {
+                g_packedAlphaAnnouncer.setMeta(meta);
+                token = g_packedAlphaAnnouncer.announce(*mid);
+                announcedGeneration = g_packedAlphaAnnouncer.generation();
+                g_packedAlphaAnnounceTracker.markAnnounced(announceKey, kHelloConnectionGeneration);
+            }
+        }
+        if (token.empty()) {
+            spdlog::info("[App] alpha_hello declined for {}:{}: packed-sbs already announced this connection",
+                         peer->uuid, peer->session);
+        } else if (!peer->client->sendDataMessage(token)) {
+            spdlog::warn("[App] packed-sbs announcement failed for {}:{} mid={}",
+                         peer->uuid, peer->session, *mid);
+            std::lock_guard<std::mutex> lock(g_packedAlphaAnnounceMutex);
+            g_packedAlphaAnnounceTracker.forget(announceKey);
+        } else {
+            spdlog::info("[App] alpha_hello accepted from {}:{}: announced packed-sbs token={} mid={} gen={} codec={}",
+                         peer->uuid, peer->session, versus::receiver::kSpoutPutPackedAlphaToken, *mid,
+                         announcedGeneration, announceState.codecName);
+            recordPeerEvent(peer, "packed-alpha-announced");
+        }
+        return;
+    }
+
+    // The receiver's acknowledgement of that announcement, logged per peer next to the announce line so
+    // a run can prove which branch fired. "received" means the token and mid parsed; "declined" names
+    // the token that did not (an unknown spelling, or a message with no usable mid).
+    if (msg.contains("alpha_receive")) {
+        const std::string rawToken = msg["alpha_receive"].is_string()
+            ? msg["alpha_receive"].get<std::string>()
+            : std::string();
+        const auto ack = versus::receiver::parsePackedAlpha(message);
+        if (ack.has_value() && ack->kind == versus::receiver::PackedAlphaKind::Withdraw) {
+            spdlog::info("[App] alpha_receive withdrawn by {}:{} mid={}",
+                         peer->uuid, peer->session, ack->mid);
+            recordPeerEvent(peer, "packed-alpha-withdrawn");
+            return;
+        }
+        if (!ack.has_value() || ack->kind != versus::receiver::PackedAlphaKind::Ack) {
+            spdlog::info("[App] alpha_receive declined for {}:{} token={}",
+                         peer->uuid, peer->session,
+                         rawToken.empty() ? "(empty)" : rawToken);
+            return;
+        }
+        spdlog::info("[App] alpha_receive received from {}:{} mid={} token={}",
+                     peer->uuid, peer->session, ack->mid, ack->token);
+        recordPeerEvent(peer, "packed-alpha-acked");
         return;
     }
 

@@ -202,6 +202,7 @@ set(VERSUS_SOURCES
     src/video/camera_capture.cpp
     src/video/spout_capture.cpp
     src/video/window_capture.cpp
+    src/video/encoder_selection.cpp
     src/video/video_encoder.cpp
     src/video/gpu_alpha_packer.cpp
     src/audio/audio_format_converter.cpp
@@ -235,6 +236,7 @@ set(VERSUS_HEADERS
     include/versus/video/camera_capture.h
     include/versus/video/spout_capture.h
     include/versus/video/window_capture.h
+    include/versus/video/encoder_selection.h
     include/versus/video/video_encoder.h
     include/versus/video/pipeline_diag.h
     include/versus/video/gpu_alpha_packer.h
@@ -318,20 +320,44 @@ if(WIN32)
 
     set(VERSUS_FFMPEG_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ffmpeg-win64" CACHE PATH "Optional staged FFmpeg bundle root; expected to contain bin/ffmpeg.exe")
     set(VERSUS_BUNDLE_FFMPEG "" CACHE FILEPATH "Legacy optional ffmpeg.exe override copied to ffmpeg/bin/ffmpeg.exe")
+    # Staging is its own target, not a POST_BUILD step on game-capture: every target that loads the
+    # DLLs from <bin>/ffmpeg/bin (the receiver worker, the decoder/worker/CLI/diagnostics tests)
+    # must stage them too, and a POST_BUILD on the app runs only when somebody builds the app.
+    # Dependencies on this target are added after the fragments below define those targets.
     if(EXISTS "${VERSUS_FFMPEG_ROOT}/bin/ffmpeg.exe")
         message(STATUS "Staging FFmpeg bundle from ${VERSUS_FFMPEG_ROOT}")
-        add_custom_command(TARGET game-capture POST_BUILD
-            COMMAND ${CMAKE_COMMAND}
-                -DVERSUS_FFMPEG_SOURCE="${VERSUS_FFMPEG_ROOT}"
-                -DVERSUS_FFMPEG_DEST="$<TARGET_FILE_DIR:game-capture>/ffmpeg"
-                -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/stage-ffmpeg.cmake")
+        set(_versus_ffmpeg_stage_source "${VERSUS_FFMPEG_ROOT}")
+        set(_versus_ffmpeg_stage_legacy FALSE)
     elseif(VERSUS_BUNDLE_FFMPEG AND EXISTS "${VERSUS_BUNDLE_FFMPEG}")
         message(STATUS "Staging legacy ffmpeg.exe from ${VERSUS_BUNDLE_FFMPEG}")
-        add_custom_command(TARGET game-capture POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:game-capture>/ffmpeg/bin"
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${VERSUS_BUNDLE_FFMPEG}"
-                "$<TARGET_FILE_DIR:game-capture>/ffmpeg/bin/ffmpeg.exe")
+        set(_versus_ffmpeg_stage_source "${VERSUS_BUNDLE_FFMPEG}")
+        set(_versus_ffmpeg_stage_legacy TRUE)
+    else()
+        set(_versus_ffmpeg_stage_source "")
+    endif()
+
+    if(_versus_ffmpeg_stage_source)
+        if(CMAKE_CONFIGURATION_TYPES)
+            set(_versus_ffmpeg_stage_dest "${CMAKE_CURRENT_BINARY_DIR}/bin/$<CONFIG>/ffmpeg")
+        else()
+            set(_versus_ffmpeg_stage_dest "${CMAKE_CURRENT_BINARY_DIR}/bin/ffmpeg")
+        endif()
+        if(_versus_ffmpeg_stage_legacy)
+            add_custom_target(stage-ffmpeg
+                COMMAND ${CMAKE_COMMAND} -E make_directory "${_versus_ffmpeg_stage_dest}/bin"
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "${_versus_ffmpeg_stage_source}"
+                    "${_versus_ffmpeg_stage_dest}/bin/ffmpeg.exe"
+                COMMENT "Staging legacy ffmpeg.exe")
+        else()
+            add_custom_target(stage-ffmpeg
+                COMMAND ${CMAKE_COMMAND}
+                    -DVERSUS_FFMPEG_SOURCE="${_versus_ffmpeg_stage_source}"
+                    -DVERSUS_FFMPEG_DEST="${_versus_ffmpeg_stage_dest}"
+                    -DVERSUS_FFMPEG_STAMP="${_versus_ffmpeg_stage_dest}/.staged-source"
+                    -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/stage-ffmpeg.cmake"
+                COMMENT "Staging the FFmpeg bundle")
+        endif()
     else()
         message(STATUS "FFmpeg bundle not staged; release packaging will fail unless native-qt/tools/fetch-ffmpeg-lgpl.ps1 is run or missing FFmpeg is explicitly allowed")
     endif()
@@ -391,6 +417,7 @@ add_library(versus-receiver-protocol STATIC
     include/versus/receiver/receive_url.h
     include/versus/receiver/receiver_log.h
     include/versus/receiver/receiver_diagnostics.h
+    include/versus/receiver/congestion_monitor.h
     include/versus/receiver/packed_alpha_protocol.h
     include/versus/receiver/rtp_reorder.h
     include/versus/receiver/receive_media_pipeline.h)
@@ -420,10 +447,6 @@ target_link_libraries(versus-receiver PUBLIC versus-receiver-protocol Qt6::Core)
 if(TARGET game-capture)
     target_link_libraries(game-capture PRIVATE versus-receiver)
 endif()
-
-# Placeholder worker executable: the process boundary later receiver tasks fill in.
-add_executable(spout-put-receiver src/receiver/receiver_main.cpp)
-target_link_libraries(spout-put-receiver PRIVATE versus-receiver-protocol)
 
 # Testing
 option(VERSUS_BUILD_TESTS "Build tests" OFF)
@@ -492,6 +515,7 @@ if(VERSUS_BUILD_TESTS)
         src/video/camera_capture.cpp
         src/video/spout_capture.cpp
         src/video/window_capture.cpp
+        src/video/encoder_selection.cpp
         src/video/video_encoder.cpp
         src/video/gpu_alpha_packer.cpp
         src/audio/audio_format_converter.cpp
@@ -580,6 +604,17 @@ if(VERSUS_BUILD_TESTS)
     target_link_libraries(test_camera_capture PRIVATE versus-lib Qt6::Test)
     add_test(NAME CameraCaptureTest COMMAND test_camera_capture)
     versus_set_qt_test_environment(CameraCaptureTest)
+
+    # Gate: per-thread COM apartments. A revert to a process-static CoInitializeEx leaves the
+    # second worker thread without an apartment, so this test fails instead of silently passing.
+    if(WIN32)
+        add_executable(test_com_apartment tests/test_com_apartment.cpp)
+        set_target_properties(test_com_apartment PROPERTIES AUTOMOC ON)
+        target_include_directories(test_com_apartment PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+        target_link_libraries(test_com_apartment PRIVATE Qt6::Test ole32)
+        add_test(NAME ComApartmentTest COMMAND test_com_apartment)
+        versus_set_qt_test_environment(ComApartmentTest)
+    endif()
 
     add_executable(test_audio_format_converter tests/test_audio_format_converter.cpp)
     set_target_properties(test_audio_format_converter PROPERTIES AUTOMOC ON)
@@ -724,6 +759,13 @@ if(VERSUS_BUILD_TESTS)
     add_test(NAME ExternalFfmpegArgsTest COMMAND test_external_ffmpeg_args)
     versus_set_qt_test_environment(ExternalFfmpegArgsTest)
 
+    # Gate: AMD/multi-vendor encoder selection policy and AMF FFmpeg arguments
+    add_executable(test_encoder_selection tests/test_encoder_selection.cpp)
+    set_target_properties(test_encoder_selection PROPERTIES AUTOMOC ON)
+    target_link_libraries(test_encoder_selection PRIVATE versus-lib Qt6::Test)
+    add_test(NAME EncoderSelectionTest COMMAND test_encoder_selection)
+    versus_set_qt_test_environment(EncoderSelectionTest)
+
     # Test: VDO signaling helpers
     add_executable(test_vdo_signaling tests/test_vdo_signaling.cpp)
     set_target_properties(test_vdo_signaling PROPERTIES AUTOMOC ON)
@@ -863,20 +905,23 @@ if(VERSUS_BUILD_TESTS)
     add_test(NAME ReceiverSupervisorTest COMMAND test_receiver_supervisor)
     versus_set_qt_test_environment(ReceiverSupervisorTest)
 
-add_executable(test_congestion_monitor tests/test_congestion_monitor.cpp)
-set_target_properties(test_congestion_monitor PROPERTIES AUTOMOC ON)
-target_link_libraries(test_congestion_monitor PRIVATE versus-receiver Qt6::Test)
-add_test(NAME CongestionMonitorTest COMMAND test_congestion_monitor)
+    add_executable(test_congestion_monitor tests/test_congestion_monitor.cpp)
+    set_target_properties(test_congestion_monitor PROPERTIES AUTOMOC ON)
+    target_link_libraries(test_congestion_monitor PRIVATE versus-receiver Qt6::Test)
+    add_test(NAME CongestionMonitorTest COMMAND test_congestion_monitor)
+    versus_set_qt_test_environment(CongestionMonitorTest)
 
-# The receive CLI is tested by running the built app: the flags exist to be typed, and only
-# the process exit code and stderr prove what they do.
-add_executable(test_receive_cli tests/test_receive_cli.cpp)
-set_target_properties(test_receive_cli PROPERTIES AUTOMOC ON)
-target_link_libraries(test_receive_cli PRIVATE Qt6::Test Qt6::Core)
-add_dependencies(test_receive_cli game-capture)
-add_test(NAME ReceiveCliTest COMMAND test_receive_cli)
-versus_set_qt_test_environment(ReceiveCliTest)
-versus_set_qt_test_environment(CongestionMonitorTest)
+    # The receive CLI is tested by running the built app: the flags exist to be typed, and only
+    # the process exit code and stderr prove what they do.
+    add_executable(test_receive_cli tests/test_receive_cli.cpp)
+    set_target_properties(test_receive_cli PROPERTIES AUTOMOC ON)
+    target_link_libraries(test_receive_cli PRIVATE Qt6::Test Qt6::Core Qt6::Network)
+    # The headless reader gate and the worker process's stop/pump sequencing are header-only seams
+    # shared with the app, so this test can pin them without a second copy.
+    target_include_directories(test_receive_cli PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_dependencies(test_receive_cli game-capture)
+    add_test(NAME ReceiveCliTest COMMAND test_receive_cli)
+    versus_set_qt_test_environment(ReceiveCliTest)
 
     # Receiver: strict receive-URL parsing and de-salting (Qt-free module, Qt test harness), then
     # the viewer-role signalling additions on the existing VdoSignaling.
@@ -962,3 +1007,34 @@ file(GLOB _versus_component_fragments CONFIGURE_DEPENDS
 foreach(_versus_component_fragment IN LISTS _versus_component_fragments)
     include("${_versus_component_fragment}")
 endforeach()
+
+# The worker is a second process, not a library: spout-put.exe spawns spout-put-receiver.exe
+# from its own directory and test_receive_cli drives `spout-put.exe --receive`. Building either
+# target alone on a clean tree therefore has to build the worker as well, or the app starts and
+# exits with code 2 because its child is missing, and an incremental build can leave a stale
+# worker next to a rebuilt app. Guarded because the worker fragment skips itself on non-Windows
+# hosts or when its sources are absent.
+if(TARGET game-capture AND TARGET spout-put-receiver)
+    add_dependencies(game-capture spout-put-receiver)
+endif()
+
+# Targets that load the FFmpeg DLLs from <bin>/ffmpeg/bin have to stage them themselves: building one
+# of them alone on a fresh build directory used to leave the directory empty, because staging hung
+# off game-capture's POST_BUILD step. Every name here is optional, so a configure that skips a
+# fragment (or a non-Windows host) still configures.
+if(TARGET stage-ffmpeg)
+    foreach(_versus_ffmpeg_consumer IN ITEMS
+        game-capture
+        spout-put-receiver
+        test_decoder_selection
+        test_receiver_worker_integration
+        test_main_window
+        test_receiver_diagnostics
+        test_spout_capture
+        bench_video_encoder
+        spout_record)
+        if(TARGET ${_versus_ffmpeg_consumer})
+            add_dependencies(${_versus_ffmpeg_consumer} stage-ffmpeg)
+        endif()
+    endforeach()
+endif()

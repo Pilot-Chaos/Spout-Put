@@ -17,6 +17,9 @@ void closeNextOpen();
 
 [[nodiscard]] std::size_t socketCount();
 [[nodiscard]] std::size_t sentMessageCount();
+// The text of one message the fake socket sent, or empty when the index is out of range. A wire-format
+// pin (a viewer ICE candidate's "type":"remote") needs the JSON, not just a count.
+[[nodiscard]] std::string sentMessage(std::size_t index);
 [[nodiscard]] bool socketIsOpen(std::size_t index);
 [[nodiscard]] bool latestSocketIsOpen();
 

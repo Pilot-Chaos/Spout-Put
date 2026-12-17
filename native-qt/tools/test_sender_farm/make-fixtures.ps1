@@ -97,23 +97,24 @@ function Invoke-FfmpegText {
     return [pscustomobject]@{ Output = @($output | ForEach-Object { "$_" }); Code = $code }
 }
 
-# A fixture build is minutes of ffmpeg. This takes the same per-category mutex native-qt/qa/lock-run.ps1 uses
-# ("Global\SpoutPutReceiver-<name>") under the name "ffmpeg", so a batch started by another agent either waits
-# or is seen to be running. It does not protect against a kill by image name: that is a coordination rule, not
-# something a lock can prevent, and it is called out in the runbook.
+# A fixture build is minutes of ffmpeg on the same CPU/GPU a build needs, so it takes the same mutex
+# native-qt/qa/lock-run.ps1 uses for builds and tests. Since 1274742 that script maps every non-lint name
+# (build, ctest, ffmpeg) to "buildtest" so a relink cannot overlap a running test or fixture encode.
+# It does not protect against a kill by image name: that is a coordination rule, not something a lock can
+# prevent, and it is restated in the plan.
 function Enter-FfmpegLock {
-    $mutex = New-Object System.Threading.Mutex($false, 'Global\SpoutPutReceiver-ffmpeg')
+    $mutex = New-Object System.Threading.Mutex($false, 'Global\SpoutPutReceiver-buildtest')
     try {
         $acquired = $mutex.WaitOne([TimeSpan]::FromMinutes(45))
     }
     catch [System.Threading.AbandonedMutexException] {
         # The previous owner died while holding it; WaitOne has granted the lock to us.
-        Write-Warning 'Previous ffmpeg lock owner abandoned the mutex; continuing'
+        Write-Warning 'Previous buildtest lock owner abandoned the mutex; continuing'
         $acquired = $true
     }
     if (-not $acquired) {
         $mutex.Dispose()
-        throw 'timed out after 45 minutes waiting for Global\SpoutPutReceiver-ffmpeg'
+        throw 'timed out after 45 minutes waiting for Global\SpoutPutReceiver-buildtest'
     }
     return $mutex
 }
@@ -467,7 +468,12 @@ function Invoke-SelfTest {
         }
     }
 
-    $probe = Join-Path ([System.IO.Path]::GetTempPath()) ("farm-selftest-" + [guid]::NewGuid().ToString('N'))
+    # The probe lives inside the workspace, not in %TEMP%: measured 2026-12-04, ffmpeg gets
+    # "Permission denied" (exit -13) writing anywhere under the process temp directory while the shell
+    # itself can write there, so a child process is confined to the workspace. The path is gitignored.
+    $probeRoot = Join-Path $repoRoot 'untracked/test-sender-farm/.selftest'
+    New-Item -ItemType Directory -Path $probeRoot -Force | Out-Null
+    $probe = Join-Path $probeRoot ([guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $probe -Force | Out-Null
     try {
         $rc = Get-ProductRateControl -BitrateKbps 2000
@@ -475,7 +481,7 @@ function Invoke-SelfTest {
         Invoke-Encoder -Arguments (@('-f', 'lavfi', '-i', 'testsrc2=size=320x192:rate=60:duration=0.1',
                 '-frames:v', '2', '-fflags', '+bitexact', '-g', '150', '-pix_fmt', 'yuv420p',
                 '-c:v', 'h264_nvenc', '-preset', 'p4') + $rc +
-            @('-bsf:v', 'h264_metadata=aud=insert', '-f', 'h264', '-y', $h264))
+            @('-aud', '1', '-f', 'h264', '-y', $h264))
         $bytes = [System.IO.File]::ReadAllBytes($h264)
         $auds = 0
         for ($i = 0; $i + 4 -lt $bytes.Length; $i++) {
@@ -494,7 +500,7 @@ function Invoke-SelfTest {
 
         $ivf = Join-Path $probe 'probe.ivf'
         Invoke-Encoder -Arguments (@('-f', 'lavfi', '-i', 'testsrc2=size=320x192:rate=60:duration=0.1',
-                '-frames:v', '2', '-fflags', '+bitexact', '-g', '150', '-pix_fmt', 'yuv420p',
+                '-frames:v', '2', '-fflags', '+bitexact', '-g', '150', '-pix_fmt', 'nv12',
                 '-c:v', 'av1_nvenc', '-preset', 'p4') + $rc + @('-f', 'ivf', '-y', $ivf))
         $ivfBytes = [System.IO.File]::ReadAllBytes($ivf)
         $fourcc = [System.Text.Encoding]::ASCII.GetString($ivfBytes, 8, 4)

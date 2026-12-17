@@ -233,6 +233,7 @@ class TestSpoutReceiverSender : public QObject {
     void closeReleasesTheRegistrationAndRefusesLaterSends();
     void openAndCloseAreIdempotent();
     void closeDuringClearAndSendReturnsWithoutDeadlock();
+    void sendAfterClearDoesNotWaitForTheFrameClearDiscarded();
     void foreignDeviceTextureIsRejectedByName();
     void cleanupTestCase();
 
@@ -592,4 +593,47 @@ void TestSpoutReceiverSender::closeDuringClearAndSendReturnsWithoutDeadlock()
 }
 
 QTEST_GUILESS_MAIN(TestSpoutReceiverSender)
+void TestSpoutReceiverSender::sendAfterClearDoesNotWaitForTheFrameClearDiscarded()
+{
+    const std::string requested = uniqueName("SpoutPutTask8ClearPending");
+    SpoutReceiverSender sender;
+    QVERIFY(sender.open(requested, device_, kDisplayWidth, kDisplayHeight));
+
+    const std::vector<std::uint8_t> frame = packedFrame();
+    ID3D11Texture2D *texture = makeTexture(device_, kPackedWidth, kDisplayHeight, frame);
+    QVERIFY(texture != nullptr);
+
+    // Queue a frame and clear before the sender thread has necessarily consumed it: clear() replaces
+    // the pending frame, so that frame never reaches the thread that advances the consumed sequence.
+    // The bookkeeping has to account for it, or the next send() waits for a consumption that cannot
+    // happen. This is 03#15.
+    QVERIFY(sender.send(texture, 0, 0, kPackedWidth, kDisplayHeight));
+    QVERIFY(sender.clear(kDisplayWidth, kDisplayHeight));
+
+    // Bounded, because the pre-fix code blocks here forever: the call runs on its own thread and the
+    // slot fails with a message instead of hanging ctest. close() releases a stuck send through its
+    // stop branch, so the thread is joinable again either way.
+    std::atomic<bool> sent{false};
+    bool accepted = false;
+    std::thread follow([&]() {
+        accepted = sender.send(texture, 0, 0, kPackedWidth, kDisplayHeight);
+        sent.store(true);
+    });
+    for (int waited = 0; waited < 5000 && !sent.load(); waited += 10) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    const bool completed = sent.load();
+    if (!completed) {
+        sender.close();
+    }
+    follow.join();
+    QVERIFY2(completed,
+             "send() after clear() waited for a pending frame that clear() discarded - the consumed "
+             "sequence did not advance with the discard");
+    QVERIFY2(accepted, "the send() after clear() was refused");
+
+    sender.close();
+    texture->Release();
+}
+
 #include "test_spout_receiver_sender.moc"

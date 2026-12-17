@@ -433,6 +433,7 @@ class TestGpuAlphaPacker : public QObject {
     void testMaskOpaqueCeilingOddAndPremultiplied();
     void testMaskOpaqueCeilingScaledMatchesCpuOracle();
     void testPackerDeviceAcceptsMfDeviceManager();
+    void testCachesSourceViewsAndSkipsRedundantConstantUploads();
 };
 
 void TestGpuAlphaPacker::testUnavailablePackerReturnsFalse() {
@@ -2121,6 +2122,102 @@ void TestGpuAlphaPacker::testPackerDeviceAcceptsMfDeviceManager() {
              qPrintable(QString("ResetDevice on the packer's device failed hr=0x%1; camera and "
                                 "encoder cannot share it")
                             .arg(static_cast<uint>(reset), 8, 16, QChar('0'))));
+}
+
+void TestGpuAlphaPacker::testCachesSourceViewsAndSkipsRedundantConstantUploads() {
+    GpuAlphaPacker p;
+    if (!p.available()) {
+        QSKIP("no D3D11 device on this host");
+    }
+
+    constexpr int kWidth = 64;
+    constexpr int kHeight = 36;
+    const auto bgra = makeAlphaTestPattern(kWidth, kHeight);
+    std::vector<uint8_t> expectedStraight;
+    QVERIFY(versus::video::fuseToPackedNv12(bgra.data(), bgra.size(), kWidth, kHeight,
+                                            kWidth * 4u, AlphaAssociation::Straight,
+                                            expectedStraight));
+    std::vector<uint8_t> expectedPremul;
+    QVERIFY(versus::video::fuseToPackedNv12(bgra.data(), bgra.size(), kWidth, kHeight,
+                                            kWidth * 4u, AlphaAssociation::Premultiplied,
+                                            expectedPremul));
+
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = kWidth;
+    desc.Height = kHeight;
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    D3D11_SUBRESOURCE_DATA init{};
+    init.pSysMem = bgra.data();
+    init.SysMemPitch = kWidth * 4;
+
+    std::array<Microsoft::WRL::ComPtr<ID3D11Texture2D>, 4> pool;
+    for (auto &slot : pool) {
+        QVERIFY(SUCCEEDED(p.device()->CreateTexture2D(&desc, &init, slot.GetAddressOf())));
+    }
+
+    // 1. Rotate 4 BGRA textures across 12 packs: 4 cached SRVs and 1 CB upload.
+    for (int i = 0; i < 12; ++i) {
+        QVERIFY(p.packToPackedTexture(pool[static_cast<std::size_t>(i % 4)].Get(),
+                                      kWidth, kHeight, 0, 0, AlphaAssociation::Straight));
+        QCOMPARE(p.mapResourceForVerification(), expectedStraight);
+    }
+    QCOMPARE(p.residentViewCreations(), 4ull);
+    QCOMPARE(p.constantBufferUploads(), 1ull);
+
+    // 2. Changing association or maskOpaqueCeiling updates the constant buffer once each
+    //    without recreating cached source SRVs.
+    QVERIFY(p.packToPackedTexture(pool[0].Get(), kWidth, kHeight, 0, 0,
+                                  AlphaAssociation::Premultiplied));
+    QCOMPARE(p.mapResourceForVerification(), expectedPremul);
+    QCOMPARE(p.residentViewCreations(), 4ull);
+    QCOMPARE(p.constantBufferUploads(), 2ull);
+
+    p.setMaskOpaqueCeiling(235);
+    std::vector<uint8_t> expectedCeiling;
+    QVERIFY(versus::video::fuseToPackedNv12(bgra.data(), bgra.size(), kWidth, kHeight,
+                                            kWidth * 4u, AlphaAssociation::Straight,
+                                            expectedCeiling, 235));
+    QVERIFY(p.packToPackedTexture(pool[1].Get(), kWidth, kHeight, 0, 0,
+                                  AlphaAssociation::Straight));
+    QCOMPARE(p.mapResourceForVerification(), expectedCeiling);
+    QCOMPARE(p.residentViewCreations(), 4ull);
+    QCOMPARE(p.constantBufferUploads(), 3ull);
+
+    // Repeating with the same state skips the CB upload again.
+    QVERIFY(p.packToPackedTexture(pool[2].Get(), kWidth, kHeight, 0, 0,
+                                  AlphaAssociation::Straight));
+    QCOMPARE(p.constantBufferUploads(), 3ull);
+
+    // 3. Rotate 4 NV12 textures across 8 scaleNv12ToTexture calls: 8 plane SRVs total (2 x 4).
+    std::vector<uint8_t> srcNv12(versus::video::nv12FrameBytes(kWidth, kHeight), 0);
+    versus::video::testOnlyConvertBGRAtoNV12ForOracle(
+        bgra.data(), kWidth, kHeight, static_cast<std::size_t>(kWidth) * 4u,
+        srcNv12.data(), kWidth, kHeight);
+    D3D11_TEXTURE2D_DESC nv12Desc = desc;
+    nv12Desc.Format = DXGI_FORMAT_NV12;
+    D3D11_SUBRESOURCE_DATA nv12Init{};
+    nv12Init.pSysMem = srcNv12.data();
+    nv12Init.SysMemPitch = kWidth;
+    std::array<Microsoft::WRL::ComPtr<ID3D11Texture2D>, 4> nv12Pool;
+    for (auto &slot : nv12Pool) {
+        QVERIFY(SUCCEEDED(
+            p.device()->CreateTexture2D(&nv12Desc, &nv12Init, slot.GetAddressOf())));
+    }
+
+    const unsigned long long beforeNv12Creations = p.residentViewCreations();
+    const unsigned long long beforeNv12Uploads = p.constantBufferUploads();
+    for (int i = 0; i < 8; ++i) {
+        QVERIFY(p.scaleNv12ToTexture(nv12Pool[static_cast<std::size_t>(i % 4)].Get(),
+                                     kWidth, kHeight, kWidth, kHeight));
+        QCOMPARE(p.mapResourceForVerification(), srcNv12);
+    }
+    QCOMPARE(p.residentViewCreations() - beforeNv12Creations, 8ull);
+    QCOMPARE(p.constantBufferUploads() - beforeNv12Uploads, 1ull);
 }
 
 QTEST_MAIN(TestGpuAlphaPacker)

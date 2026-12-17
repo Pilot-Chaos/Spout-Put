@@ -6,7 +6,11 @@
 
 #include <QDateTime>
 #include <QDebug>
+#include <QElapsedTimer>
 #include <QProcess>
+
+#include <algorithm>
+#include <limits>
 #include <chrono>
 #include <QDir>
 #include <QUuid>
@@ -57,6 +61,16 @@ qint64 monotonicMs()
 
 }  // namespace
 
+namespace {
+
+// The protocol ceiling for the operator buffer, and the range the supervisor will ever send. The worker
+// clamps too, but a value outside this range is not a request to clamp: the decoder refuses it, so
+// sending one would make applyBuffer() a silent no-op.
+constexpr int kMaxBufferMs = 250;
+constexpr int kMinVolume = 0;
+constexpr int kMaxVolume = 100;
+
+}  // namespace
 struct ReceiverSupervisor::Card {
     ReceiveCardConfig config;
     ReceiveCardState state = ReceiveCardState::Stopped;
@@ -75,6 +89,8 @@ struct ReceiverSupervisor::Card {
     QTimer *stopGrace = nullptr;
     QProcess *process = nullptr;
     QByteArray stdoutBuffer;
+    // Test seam: leave the worker's stdout unread until handleFinished drains it.
+    bool stdoutDeferred = false;
     bool overlongLine = false;
     qint64 droppedStdoutBytes = 0;
     qint64 consumedStderrBytes = 0;
@@ -114,6 +130,8 @@ struct ReceiverSupervisor::Private {
     std::function<void(int)> clearFrameHook;
     QString logDirectory;
     bool reapSurvivesKill = false;
+    // Test seam: the worker is left out of the job object, as a failed assignment would leave it.
+    bool skipJobAssignmentForTesting = false;
     // False only when a test asks for it, or when CreateJobObject/its limit failed: the destructor
     // then has to kill each worker itself.
     bool jobObjectEnabled = true;
@@ -163,7 +181,15 @@ ReceiverSupervisor::~ReceiverSupervisor()
     // Every card is stopping before the job handle closes. The job kill delivers finished() while
     // the card still looks Live, and a Live card would be read as an unexpected exit and restarted
     // inside the destructor - the new child is outside the (about to close) job and outlives us.
+    // Record which cards were already stopping before marking every card as stopping so the
+    // destructor only waits for workers that were already told to stop, sharing one bounded
+    // deadline instead of stalling kStopGraceMs per live card.
+    std::vector<Card *> alreadyStopping;
+    alreadyStopping.reserve(d_->cards.size());
     for (auto &card : d_->cards) {
+        if (card->stopping) {
+            alreadyStopping.push_back(card.get());
+        }
         if (card->stopGrace != nullptr) {
             card->stopGrace->stop();
         }
@@ -171,11 +197,21 @@ ReceiverSupervisor::~ReceiverSupervisor()
         card->stopAttempt = card->attempt;
     }
 
-    // Closing the kill-on-close handle is the authoritative kill: it reaches every worker assigned
-    // to the job, including grandchildren, and it works whether or not the child has a window to
-    // receive WM_CLOSE. What it does not do is let QProcess notice, so one bounded wait per process
-    // follows to reap it. No per-card terminate/kill escalation: it would duplicate the job's work
-    // and could hand a new QProcess a stale exit.
+    // Give workers that were already stopping their clear hold before the job handle closes,
+    // bounded by a single shared kStopGraceMs deadline across all stopping cards.
+    QElapsedTimer stopDeadline;
+    stopDeadline.start();
+    for (Card *card : alreadyStopping) {
+        if (card->process == nullptr || card->process->state() == QProcess::NotRunning) {
+            continue;
+        }
+        const qint64 remaining = static_cast<qint64>(kStopGraceMs) - stopDeadline.elapsed();
+        if (remaining <= 0) {
+            break;
+        }
+        card->process->waitForFinished(static_cast<int>(remaining));
+    }
+
     const bool hadJobObject = d_->jobObjectValid;
 #ifdef _WIN32
     if (d_->jobObject != nullptr) {
@@ -188,10 +224,10 @@ ReceiverSupervisor::~ReceiverSupervisor()
         if (card->process == nullptr || card->process->state() == QProcess::NotRunning) {
             continue;
         }
-        if (!hadJobObject) {
-            // No job handle existed to close, so the only way to stop the child is to ask this
-            // QProcess to kill it. Without this the worker outlives the parent and keeps owning the
-            // Spout sender name.
+        if (!hadJobObject || !card->inJob) {
+            // No job handle covered this worker - either none existed, or CreateJobObjectW worked and
+            // AssignProcessToJobObject/OpenProcess failed for this card - so closing the handle cannot
+            // reach it. The only way to stop the child is to ask this QProcess to kill it.
             card->process->kill();
         }
         card->process->waitForFinished(2000);
@@ -241,6 +277,13 @@ int ReceiverSupervisor::addCard(const ReceiveCardConfig &config)
     const int index = static_cast<int>(d_->cards.size());
     auto card = std::make_unique<Card>();
     card->config = config;
+    // Clamp numeric fields to the worker protocol contract so a hand-edited setting cannot cause
+    // the worker to refuse Start, SetAudio, or SetBuffer.
+    card->config.volume = std::clamp(card->config.volume, 0, 100);
+    card->config.bufferMs = std::clamp(card->config.bufferMs, 0, kMaxBufferMs);
+    card->config.splitFraction = std::clamp(card->config.splitFraction, 0.40, 0.60);
+    card->config.alphaGain = std::clamp(card->config.alphaGain, 0.0, 4.0);
+    card->config.alphaLift = std::clamp(card->config.alphaLift, -1.0, 1.0);
     card->runId = QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString();
     const std::string runId = card->runId;
     // A caller that already decided where the worker log goes (a restored card, or a test) keeps
@@ -282,11 +325,43 @@ int ReceiverSupervisor::addCard(const ReceiveCardConfig &config)
     return index;
 }
 
+bool ReceiverSupervisor::updateCardConfig(int card, const ReceiveCardConfig &config)
+{
+    if (card < 0 || card >= static_cast<int>(d_->cards.size())) {
+        return false;
+    }
+    Card &target = *d_->cards[static_cast<std::size_t>(card)];
+    target.config = config;
+    target.config.volume = std::clamp(target.config.volume, 0, 100);
+    target.config.bufferMs = std::clamp(target.config.bufferMs, 0, kMaxBufferMs);
+    target.config.splitFraction = std::clamp(target.config.splitFraction, 0.40, 0.60);
+    target.config.alphaGain = std::clamp(target.config.alphaGain, 0.0, 4.0);
+    target.config.alphaLift = std::clamp(target.config.alphaLift, -1.0, 1.0);
+    target.redactedUrl =
+        redactUrl(config.redactedUrl.empty() ? config.streamId : config.redactedUrl);
+    target.senderName = config.senderName;
+    return true;
+}
+
 void ReceiverSupervisor::setClearFrameHook(std::function<void(int)> hook)
 {
     d_->clearFrameHook = std::move(hook);
 }
 
+void ReceiverSupervisor::skipJobAssignmentForTesting(bool skip)
+{
+    // Not a flag on inJob: the assignment itself is skipped, so the job handle genuinely cannot reach
+    // the worker and the destructor's own kill is the only thing that can stop it.
+    d_->skipJobAssignmentForTesting = skip;
+}
+
+void ReceiverSupervisor::setStdoutDeferredForTesting(int card, bool deferred)
+{
+    if (card < 0 || card >= static_cast<int>(d_->cards.size())) {
+        return;
+    }
+    d_->cards[static_cast<std::size_t>(card)]->stdoutDeferred = deferred;
+}
 void ReceiverSupervisor::setReapSimulationForTesting(bool processSurvivesKill)
 {
     d_->reapSurvivesKill = processSurvivesKill;
@@ -340,6 +415,22 @@ nlohmann::json ReceiverSupervisor::receiveDiagnostics() const
             entry.fps = card.lastStats->fps;
             entry.bitrateKbps = card.lastStats->bitrateKbps;
             entry.bufferMs = card.lastStats->bufferMs;
+            // The codec/decoder/geometry the worker reported. Left empty/zero when the worker has not
+            // decoded yet (or the card is stopped), which the diagnostics show as unknown.
+            entry.codec = card.lastStats->codec;
+            entry.decoderBackend = card.lastStats->decoderBackend;
+            entry.codedWidth = card.lastStats->codedWidth;
+            entry.codedHeight = card.lastStats->codedHeight;
+            entry.displayWidth = card.lastStats->displayWidth;
+            entry.displayHeight = card.lastStats->displayHeight;
+            // late_drops used to be published as a permanent 0: the field existed, the worker counted
+            // it, and the wiring stopped one line short. A bundle that says "0 late drops" while the
+            // worker reports thousands is worse than no field at all.
+            const std::uint64_t dropped = card.lastStats->framesDropped;
+            entry.lateDrops =
+                dropped > static_cast<std::uint64_t>(std::numeric_limits<int>::max())
+                    ? std::numeric_limits<int>::max()
+                    : static_cast<int>(dropped);
         }
         cards.push_back(std::move(entry));
     }
@@ -449,7 +540,7 @@ void ReceiverSupervisor::applyAudio(int card, const std::string &deviceId, int v
     }
     Card &target = *d_->cards[static_cast<std::size_t>(card)];
     target.config.audioDeviceId = deviceId;
-    target.config.volume = volume;
+    target.config.volume = std::clamp(volume, kMinVolume, kMaxVolume);
     target.config.mute = mute;
     if (workerRunning(card)) {
         WorkerCommand audio;
@@ -467,14 +558,57 @@ void ReceiverSupervisor::applyBuffer(int card, int bufferMs)
         return;
     }
     Card &target = *d_->cards[static_cast<std::size_t>(card)];
-    target.config.bufferMs = bufferMs;
+    const int clamped = std::clamp(bufferMs, 0, kMaxBufferMs);
+    target.config.bufferMs = clamped;
     if (workerRunning(card)) {
         WorkerCommand buffer;
         buffer.kind = WorkerCommandKind::SetBuffer;
-        buffer.bufferMs = bufferMs;
+        buffer.bufferMs = clamped;
         writeCommand(card, buffer);
     }
 }
+void ReceiverSupervisor::applyUnpack(int card, double splitFraction, bool limitedRange, double alphaGain,
+                                    double alphaLift)
+{
+    if (card < 0 || card >= static_cast<int>(d_->cards.size())) {
+        return;
+    }
+    Card &target = *d_->cards[static_cast<std::size_t>(card)];
+    // Clamped at the producer: the decoder refuses anything outside these bands, so a supervisor that
+    // forwarded a raw spinbox value could make the command vanish silently.
+    target.config.splitFraction = std::clamp(splitFraction, 0.40, 0.60);
+    target.config.limitedRange = limitedRange;
+    target.config.alphaGain = std::clamp(alphaGain, 0.0, 4.0);
+    target.config.alphaLift = std::clamp(alphaLift, -1.0, 1.0);
+    if (workerRunning(card)) {
+        WorkerCommand unpack;
+        unpack.kind = WorkerCommandKind::SetUnpack;
+        unpack.splitFraction = target.config.splitFraction;
+        unpack.limitedRange = target.config.limitedRange;
+        unpack.alphaGain = target.config.alphaGain;
+        unpack.alphaLift = target.config.alphaLift;
+        writeCommand(card, unpack);
+    }
+}
+
+void ReceiverSupervisor::applySenderPacksSbs(int card, bool senderPacksSbs)
+{
+    if (card < 0 || card >= static_cast<int>(d_->cards.size())) {
+        return;
+    }
+    // The live session keeps the layout openVideoPath() fixed; only a restart reads this again. The
+    // stored config still has to carry it, or a supervisor restart would fall back to opaque.
+    d_->cards[static_cast<std::size_t>(card)]->config.senderPacksSbs = senderPacksSbs;
+}
+
+ReceiveCardConfig ReceiverSupervisor::cardConfig(int card) const
+{
+    if (card < 0 || card >= static_cast<int>(d_->cards.size())) {
+        return {};
+    }
+    return d_->cards[static_cast<std::size_t>(card)]->config;
+}
+
 
 void ReceiverSupervisor::writeCommand(int card, const WorkerCommand &command)
 {
@@ -504,7 +638,11 @@ void ReceiverSupervisor::activate(int card)
         return;
     }
     Card &target = *d_->cards[static_cast<std::size_t>(card)];
-    if (target.state == ReceiveCardState::Starting || target.state == ReceiveCardState::Live) {
+    // A card that is stopping still reads Live until the worker has finished its clear hold, so the
+    // guard has to look at `stopping` first: without that, a stop-then-start would be ignored and the
+    // card would sit Live with no worker.
+    if (!target.stopping &&
+        (target.state == ReceiveCardState::Starting || target.state == ReceiveCardState::Live)) {
         return;
     }
     target.restartCount = 0;
@@ -540,21 +678,17 @@ void ReceiverSupervisor::startProcess(int card)
     if (process->state() != QProcess::NotRunning || d_->reapSurvivesKill) {
         target.stopping = true;
         process->kill();
-        process->waitForFinished(2000);
-        // Only now, with the old process gone, is it safe to clear the per-attempt state. The wait is
-        // bounded: this runs on the GUI thread, and a worker stuck in a driver call must not freeze
-        // the window - after the bound the process is killed again and reported, not waited on. The
-        // simulation does not wait at all: there is nothing to wait for.
-        const int boundMs = d_->reapSurvivesKill ? 0 : kReapBoundMs;
-        int waitedMs = 0;
-        while (process->state() != QProcess::NotRunning && waitedMs < boundMs) {
-            process->waitForFinished(500);
-            waitedMs += 500;
+        // One bounded wait, and the number in the failure text below is the time this card
+        // actually waited. It used to be two waits (2000 ms then a 5000 ms loop) reported as
+        // "5000 ms", so a wedged worker could hold the GUI thread for seven seconds while the
+        // log claimed five. The simulation does not wait at all: nothing to wait for.
+        if (!d_->reapSurvivesKill) {
+            process->waitForFinished(kReapBoundMs);
         }
         if (process->state() != QProcess::NotRunning || d_->reapSurvivesKill) {
-            // Still running after the bound and a second kill: the worker is wedged past saving.
-            // Fail the card with a named reason and return - calling start() now would run a second
-            // process behind a live one, and the old one's stdout would be read as the new attempt's.
+            // Still running after the bound: the worker is wedged past saving. Fail the card
+            // with a named reason and return - calling start() now would run a second process
+            // behind a live one, and the old one's stdout would be read as the new attempt's.
             target.stopping = false;
             failCard(card, QStringLiteral("worker did not exit within %1 ms of kill")
                                .arg(kReapBoundMs));
@@ -626,6 +760,11 @@ void ReceiverSupervisor::startProcess(int card)
     start.senderName = target.config.senderName;
     start.wss = target.config.wss;
     start.logPath = target.logPath.toStdString();
+    start.splitFraction = target.config.splitFraction;
+    start.limitedRange = target.config.limitedRange;
+    start.alphaGain = target.config.alphaGain;
+    start.alphaLift = target.config.alphaLift;
+    start.senderPacksSbs = target.config.senderPacksSbs;
     writeCommand(card, start);
 
     // The card's audio and buffer settings are part of starting the stream, not a later adjustment:
@@ -647,7 +786,10 @@ void ReceiverSupervisor::assignToJob(int card, QProcess *process)
 {
     Card &target = *d_->cards[static_cast<std::size_t>(card)];
 #ifdef _WIN32
-    if (d_->jobObject == nullptr) {
+    if (d_->jobObject == nullptr || d_->skipJobAssignmentForTesting) {
+        // A skipped assignment leaves inJob false without lying about it: the worker really is outside
+        // the job, which is the state a failed AssignProcessToJobObject/OpenProcess produces, and the
+        // destructor's own kill is then the only thing that can stop it.
         return;
     }
     const qint64 pid = process->processId();
@@ -760,13 +902,17 @@ void ReceiverSupervisor::handleStderr(int card)
     }
 }
 
-void ReceiverSupervisor::handleStdout(int card)
+void ReceiverSupervisor::handleStdout(int card, bool drainingAfterExit)
 {
     if (card < 0 || card >= static_cast<int>(d_->cards.size())) {
         return;
     }
     Card &target = *d_->cards[static_cast<std::size_t>(card)];
     if (target.process == nullptr) {
+        return;
+    }
+    if (target.stdoutDeferred && !drainingAfterExit) {
+        // The test seam holds the read back so the bytes are still queued when finished() arrives.
         return;
     }
     target.stdoutBuffer.append(target.process->readAllStandardOutput());
@@ -800,10 +946,15 @@ void ReceiverSupervisor::handleStdout(int card)
             }
             return;
         }
-        if (newline > kMaxStdoutBufferBytes) {
+        // The line's own length, not the offset of its newline: a trailing CR belongs to the
+        // delimiter, so a line of exactly the cap used to be dropped for arriving with CRLF. Same
+        // arithmetic as handleStderr.
+        const bool hasCarriageReturn = newline > 0 && target.stdoutBuffer.at(newline - 1) == '\r';
+        const int lineBytes = newline - (hasCarriageReturn ? 1 : 0);
+        if (lineBytes > kMaxStdoutBufferBytes) {
             target.droppedStdoutBytes += newline + 1;
             target.stdoutBuffer.remove(0, newline + 1);
-            qWarning("[Receiver] card %d: dropped a %d-byte stdout line", card, newline);
+            qWarning("[Receiver] card %d: dropped a %d-byte stdout line", card, lineBytes);
             continue;
         }
 
@@ -841,7 +992,13 @@ void ReceiverSupervisor::handleStdout(int card)
                 } else if (event->state == "live") {
                     transition(card, ReceiveCardState::Live, detail);
                 } else if (event->state == "stopped" && target.stopping) {
+                    // The worker says it is done: its clear hold is over. The card may say Stopped now,
+                    // but the pid only goes when the process is actually gone (handleFinished), so a
+                    // reader never sees Stopped naming a live pid - or a cleared pid before the exit.
                     transition(card, ReceiveCardState::Stopped, QString());
+                    if (!workerRunning(card)) {
+                        target.workerPid = 0;
+                    }
                 } else {
                     // Unknown or unsolicited: visible in the log, never silently dropped, and the
                     // card keeps the state its own lifecycle gave it.
@@ -903,7 +1060,11 @@ void ReceiverSupervisor::failCard(int card, const QString &detail)
         qCritical("%s", formatReceiverLogLine(event).c_str());
     }
     qWarning("[Receiver] card %d failed: %s", card, qUtf8Printable(detail));
-    transition(card, ReceiveCardState::Failed, detail);
+    // Record Failed before killing so a synchronous finished() inside waitForFinished() sees the
+    // terminal state and does not trigger a restart, but defer emitting cardStateChanged until
+    // the worker is reaped, workerPid is zeroed, and clearFrameHook has run.
+    target.state = ReceiveCardState::Failed;
+    target.detail = detail;
 
     if (target.process != nullptr && target.process->state() != QProcess::NotRunning) {
         // The worker is still alive (error event, reported failure) or wedged; killing it here is
@@ -916,6 +1077,7 @@ void ReceiverSupervisor::failCard(int card, const QString &detail)
     if (d_->clearFrameHook) {
         d_->clearFrameHook(card);
     }
+    emit cardStateChanged(card, ReceiveCardState::Failed, detail);
 }
 
 void ReceiverSupervisor::handleFinished(int card, int exitCode)
@@ -924,8 +1086,16 @@ void ReceiverSupervisor::handleFinished(int card, int exitCode)
         return;
     }
     Card &target = *d_->cards[static_cast<std::size_t>(card)];
+    // Windows can deliver finished() before readyReadStandardOutput: a worker that reports "failed"
+    // and exits at once would then be classified from a stale state as an unexpected crash, restarted,
+    // and its real reason overwritten by the crash-loop text. Drain first, decide second.
+    handleStdout(card, true);
+    handleStderr(card);
     // The process is gone on every path through here, so the pid goes with it before any branch
     // decides what the card becomes - a stale number would name whatever the OS recycles it to.
+    // The one reader that still needs it is the reconnect line below, which names the process that
+    // exited: clearing first left that log saying pid=0.
+    const std::uint64_t exitedPid = target.workerPid;
     target.workerPid = 0;
     if (target.stopping) {
         if (target.stopGrace != nullptr) {
@@ -941,7 +1111,6 @@ void ReceiverSupervisor::handleFinished(int card, int exitCode)
         return;
     }
 
-    target.workerPid = 0;
     const qint64 now = monotonicMs();
     if (target.restartCount == 0 || now - target.firstUnexpectedExitMs > kRestartWindowMs) {
         target.restartCount = 1;
@@ -951,7 +1120,7 @@ void ReceiverSupervisor::handleFinished(int card, int exitCode)
             ReceiverLogEvent event;
             event.card = card;
             event.code = event::kReconnect;
-            event.pid = target.workerPid;
+            event.pid = exitedPid;
             event.errorCode = "worker-exited";
             event.note = "restarting after exit code " + std::to_string(exitCode) +
                            " log=" + target.logPath.toStdString();
@@ -972,9 +1141,12 @@ void ReceiverSupervisor::deactivate(int card)
         return;
     }
     Card &target = *d_->cards[static_cast<std::size_t>(card)];
-    if (target.stopping || (target.state == ReceiveCardState::Stopped && !workerRunning(card))) {
+    if (target.stopping || target.state == ReceiveCardState::Failed ||
+        (target.state == ReceiveCardState::Stopped && !workerRunning(card))) {
         // Idempotent: a second Stop while the first is still in flight must not send another Stop,
-        // restack the state or log the stop line twice.
+        // restack the state or log the stop line twice. Failed is terminal too: failCard already
+        // killed the worker and chose that state, and letting a later Stop rewrite it as Stopped
+        // erased the named failure the card exists to report (and logged a stop nobody asked for).
         return;
     }
 
@@ -998,10 +1170,16 @@ void ReceiverSupervisor::deactivate(int card)
         event.note = "log=" + target.logPath.toStdString();
         qInfo("%s", formatReceiverLogLine(event).c_str());
     }
-    // The process is still exiting; the pid must not survive the card as a name for whatever the OS
-    // hands that number to next.
-    target.workerPid = 0;
-    transition(card, ReceiveCardState::Stopped, QString());
+    // The card becomes Stopped when the worker is actually gone, not when Stop was sent. The worker
+    // holds its Spout sender for the 1000 ms clear frame before exiting; reporting Stopped (and
+    // clearing the pid) here would let a caller that exits on that signal tear the job object down and
+    // kill the worker mid-clear, which is exactly the transparent frame the stop exists to publish.
+    // handleFinished() performs the transition and clears the pid.
+    if (!workerRunning(card)) {
+        target.stopping = false;
+        target.workerPid = 0;
+        transition(card, ReceiveCardState::Stopped, QString());
+    }
     // No clear-frame hook here: on a user stop the worker publishes the final clear frame itself
     // before exiting. Two owners would risk a late frame landing after the sender was released.
 }
