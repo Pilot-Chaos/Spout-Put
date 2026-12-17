@@ -84,6 +84,7 @@ $buildArgs = @(
     "-ExpectedSourceSnapshotFileCount", $preBuildSourceSnapshot.fileCount,
     "-ExpectedSourceSnapshotAlgorithm", $preBuildSourceSnapshot.algorithm,
     "-SkipVirusTotal",
+    "-RequireSigning",
     "-RequireReleaseArtifacts"
     if ($FfmpegBundleRoot) {
         "-FfmpegBundleRoot"
@@ -131,13 +132,28 @@ foreach ($path in $required) {
     }
 }
 
+$packagedReceiver = Join-Path (Split-Path -Parent $packagedPublisher) "spout-put-receiver.exe"
 foreach ($path in @(
     $packagedPublisher,
+    $packagedReceiver,
     (Join-Path (Split-Path -Parent $packagedPublisher) "platforms\qwindows.dll")
 )) {
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
         throw "Packaged publisher is incomplete: $path"
     }
+}
+
+Write-Step "Verify Code Signatures"
+foreach ($path in @($packagedPublisher, $packagedReceiver, $versionedSetup, $versionedPortable)) {
+    $signature = Microsoft.PowerShell.Security\Get-AuthenticodeSignature -LiteralPath $path
+    if ([string]$signature.Status -ne "Valid") {
+        throw "Release artifact is not validly signed: $path (status=$($signature.Status), message=$($signature.StatusMessage))"
+    }
+    if ($null -eq $signature.TimeStamperCertificate) {
+        throw "Release artifact signature is missing an RFC3161 timestamp: $path"
+    }
+    $subject = if ($signature.SignerCertificate) { $signature.SignerCertificate.Subject } else { "(none)" }
+    Write-Host "  SIGNED $([System.IO.Path]::GetFileName($path)) signer=$subject"
 }
 
 Write-Step "Validate Exact Packaged Artifacts"
@@ -198,62 +214,65 @@ Automated release from native QA flow:
 - Build/package
 - Exact packaged-artifact release readiness
 - FFmpeg source/build info archive
-- Code signing (best effort)
+- Code signing (required; signatures verified before publishing)
 - VirusTotal submission (best effort)
 "@
+$gitCommit = (git -C $repoRoot rev-parse HEAD).Trim()
+if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($gitCommit)) {
+    throw "Could not resolve HEAD commit for GitHub release target."
+}
 Set-Content -Path $notesPath -Value $notes -Encoding UTF8
-
-Write-Step "Create/Update GitHub Release"
-$releaseExists = $false
 try {
-    gh release view $tag --repo $Repo --json tagName | Out-Null
+    Write-Step "Create/Update GitHub Release"
+    $releaseExists = $false
+    $viewOutput = & gh release view $tag --repo $Repo --json tagName 2>&1
     if ($LASTEXITCODE -eq 0) {
         $releaseExists = $true
+    } elseif (($viewOutput | Out-String) -notmatch 'release not found|HTTP 404') {
+        throw "gh release view failed unexpectedly (exit=$LASTEXITCODE): $($viewOutput | Out-String)"
     }
-} catch {
-    $releaseExists = $false
-}
 
-if ($releaseExists) {
-    $uploadAssets = @(
-        $versionedSetup,
-        $versionedPortable,
-        $versionedZip,
-        $versionedFfmpegSourceInfo,
-        $stableSetup,
-        $stablePortable,
-        $stableZip,
-        $stableFfmpegSourceInfo
-    )
-    gh release upload $tag @uploadAssets --clobber --repo $Repo
-    $uploadExit = $LASTEXITCODE
-    if ($uploadExit -ne 0) {
-        throw "gh release upload failed with exit code $uploadExit."
+    if ($releaseExists) {
+        $uploadAssets = @(
+            $versionedSetup,
+            $versionedPortable,
+            $versionedZip,
+            $versionedFfmpegSourceInfo,
+            $stableSetup,
+            $stablePortable,
+            $stableZip,
+            $stableFfmpegSourceInfo
+        )
+        gh release upload $tag @uploadAssets --clobber --repo $Repo
+        $uploadExit = $LASTEXITCODE
+        if ($uploadExit -ne 0) {
+            throw "gh release upload failed with exit code $uploadExit."
+        }
+        gh release edit $tag --repo $Repo --title $title --notes-file $notesPath --latest
+        $editExit = $LASTEXITCODE
+        if ($editExit -ne 0) {
+            throw "gh release edit failed with exit code $editExit."
+        }
+    } else {
+        $uploadAssets = @(
+            $versionedSetup,
+            $versionedPortable,
+            $versionedZip,
+            $versionedFfmpegSourceInfo,
+            $stableSetup,
+            $stablePortable,
+            $stableZip,
+            $stableFfmpegSourceInfo
+        )
+        gh release create $tag @uploadAssets --repo $Repo --target $gitCommit --title $title --notes-file $notesPath --latest
+        $createExit = $LASTEXITCODE
+        if ($createExit -ne 0) {
+            throw "gh release create failed with exit code $createExit."
+        }
     }
-    gh release edit $tag --repo $Repo --title $title --notes-file $notesPath --latest
-    $editExit = $LASTEXITCODE
-    if ($editExit -ne 0) {
-        throw "gh release edit failed with exit code $editExit."
-    }
-} else {
-    $uploadAssets = @(
-        $versionedSetup,
-        $versionedPortable,
-        $versionedZip,
-        $versionedFfmpegSourceInfo,
-        $stableSetup,
-        $stablePortable,
-        $stableZip,
-        $stableFfmpegSourceInfo
-    )
-    gh release create $tag @uploadAssets --repo $Repo --target main --title $title --notes-file $notesPath --latest
-    $createExit = $LASTEXITCODE
-    if ($createExit -ne 0) {
-        throw "gh release create failed with exit code $createExit."
-    }
+} finally {
+    Remove-Item -Path $notesPath -Force -ErrorAction SilentlyContinue
 }
-
-Remove-Item -Path $notesPath -Force -ErrorAction SilentlyContinue
 
 Write-Host ""
 Write-Host "Release completed: https://github.com/$Repo/releases/tag/$tag"

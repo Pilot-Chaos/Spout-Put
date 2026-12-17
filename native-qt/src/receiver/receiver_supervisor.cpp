@@ -178,6 +178,12 @@ ReceiverSupervisor::ReceiverSupervisor(const QString &workerExecutablePath,
 
 ReceiverSupervisor::~ReceiverSupervisor()
 {
+    // Detach all outgoing signals and child-process signals before waiting for workers to exit:
+    // ReceiveTab owns this supervisor via unique_ptr and its destructor has already run, so a
+    // synchronous QProcess::finished/readyRead inside waitForFinished() would otherwise call into
+    // a partially destroyed UI owner (0xC0000005 on shutdown).
+    QObject::disconnect(this, nullptr, nullptr, nullptr);
+
     // Every card is stopping before the job handle closes. The job kill delivers finished() while
     // the card still looks Live, and a Live card would be read as an unexpected exit and restarted
     // inside the destructor - the new child is outside the (about to close) job and outlives us.
@@ -187,6 +193,9 @@ ReceiverSupervisor::~ReceiverSupervisor()
     std::vector<Card *> alreadyStopping;
     alreadyStopping.reserve(d_->cards.size());
     for (auto &card : d_->cards) {
+        if (card->process != nullptr) {
+            card->process->disconnect(this);
+        }
         if (card->stopping) {
             alreadyStopping.push_back(card.get());
         }
@@ -397,6 +406,9 @@ nlohmann::json ReceiverSupervisor::receiveDiagnostics() const
                 break;
             case ReceiveCardState::Live:
                 entry.state = "live";
+                break;
+            case ReceiveCardState::Reconnecting:
+                entry.state = "reconnecting";
                 break;
             case ReceiveCardState::Failed:
                 entry.state = "failed";
@@ -642,7 +654,8 @@ void ReceiverSupervisor::activate(int card)
     // guard has to look at `stopping` first: without that, a stop-then-start would be ignored and the
     // card would sit Live with no worker.
     if (!target.stopping &&
-        (target.state == ReceiveCardState::Starting || target.state == ReceiveCardState::Live)) {
+        (target.state == ReceiveCardState::Starting || target.state == ReceiveCardState::Live ||
+         target.state == ReceiveCardState::Reconnecting)) {
         return;
     }
     target.restartCount = 0;
@@ -752,12 +765,17 @@ void ReceiverSupervisor::startProcess(int card)
 
     WorkerCommand start;
     start.kind = WorkerCommandKind::Start;
+    start.card = card;
     start.streamId = target.config.streamId;
     start.room = target.config.room;
     start.password = target.config.password;
     start.passwordDisabled = target.config.passwordDisabled;
     start.salt = target.config.salt;
     start.senderName = target.config.senderName;
+    start.audioDeviceId = target.config.audioDeviceId;
+    start.volume = target.config.volume;
+    start.mute = target.config.mute;
+    start.bufferMs = target.config.bufferMs;
     start.wss = target.config.wss;
     start.logPath = target.logPath.toStdString();
     start.splitFraction = target.config.splitFraction;
@@ -982,7 +1000,8 @@ void ReceiverSupervisor::handleStdout(int card, bool drainingAfterExit)
                     qWarning("[Receiver] card %d: state '%s' ignored after failure (detail '%s')",
                              card, event->state.c_str(), event->detail.c_str());
                 } else if (target.stopping &&
-                           (event->state == "starting" || event->state == "live")) {
+                           (event->state == "starting" || event->state == "live" ||
+                            event->state == "reconnecting")) {
                     // The card is leaving: a worker that claims to be starting or live on its way
                     // out must not put it back into a running state the user did not ask for.
                     qWarning("[Receiver] card %d: state '%s' ignored while stopping", card,
@@ -991,6 +1010,8 @@ void ReceiverSupervisor::handleStdout(int card, bool drainingAfterExit)
                     transition(card, ReceiveCardState::Starting, detail);
                 } else if (event->state == "live") {
                     transition(card, ReceiveCardState::Live, detail);
+                } else if (event->state == "reconnecting") {
+                    transition(card, ReceiveCardState::Reconnecting, detail);
                 } else if (event->state == "stopped" && target.stopping) {
                     // The worker says it is done: its clear hold is over. The card may say Stopped now,
                     // but the pid only goes when the process is actually gone (handleFinished), so a

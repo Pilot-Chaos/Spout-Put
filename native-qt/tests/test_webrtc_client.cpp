@@ -983,6 +983,31 @@ class VersusAppTestAccess {
     static std::shared_ptr<VersusApp::PeerSession> cast(const OpaquePeer &opaque) {
         return std::static_pointer_cast<VersusApp::PeerSession>(opaque);
     }
+
+  public:
+    static OpaquePeer createCapacityPeer(VersusApp &app, const std::string &uuid,
+                                         std::int64_t disconnectedSinceMs,
+                                         bool transportRetired,
+                                         bool offerCreationInProgress = false) {
+        auto peer = std::make_shared<VersusApp::PeerSession>();
+        peer->uuid = uuid;
+        peer->session = "capacity-session";
+        peer->activeWireSession = peer->session;
+        peer->sessionInitializing = false;
+        peer->transportRetired = transportRetired;
+        peer->offerCreationInProgress = offerCreationInProgress;
+        peer->disconnectedSinceMs.store(disconnectedSinceMs, std::memory_order_relaxed);
+        {
+            std::lock_guard<std::mutex> lock(app.peerSessionsMutex_);
+            app.peerSessions_.emplace(uuid, peer);
+        }
+        return std::static_pointer_cast<void>(peer);
+    }
+
+    static bool hasViewerCapacity(VersusApp &app, int maxViewers) {
+        std::lock_guard<std::mutex> lock(app.peerSessionsMutex_);
+        return app.hasViewerCapacityLocked(maxViewers);
+    }
 };
 
 }  // namespace versus::app
@@ -1025,6 +1050,7 @@ class TestWebRtcClient : public QObject {
     void testAlphaCapabilityRequiresExactPluginField();
     void testTransportGenerationTokensAdvanceAcrossReset();
     void testPublisherWireSessionOwnershipAndReplacementIsolation();
+    void testViewerLimitCountsOnlyActivePeers();
     void testLocalControlRefreshSchedulesWithoutBlockingCaller();
     void testAdmittedOldFailedStateCannotRetireReplacementTransport();
     void testAdmittedOldSessionlessRestartCannotReplaceReplacementTransport();
@@ -6573,6 +6599,28 @@ void TestWebRtcClient::testVideoSendFailureClassification() {
     client.shutdown();
     QVERIFY(!client.sendVideo(packet, &reason));
     QCOMPARE(reason, VideoSendFailure::TransportUnavailable);
+}
+
+void TestWebRtcClient::testViewerLimitCountsOnlyActivePeers() {
+    using Access = versus::app::VersusAppTestAccess;
+    versus::app::VersusApp app;
+
+    // Terminally retired peers kept for the recovery grace window must not consume slots.
+    for (int i = 0; i < 8; ++i) {
+        Access::createCapacityPeer(app, "capacity-retired-" + std::to_string(i), 1000, true);
+    }
+    // Live peer + transiently disconnected peer + actively rebuilding peer must ALL hold slots
+    // so new viewers cannot steal a slot during an ICE blip or ICE restart.
+    Access::createCapacityPeer(app, "capacity-live-0", 0, false);
+    Access::createCapacityPeer(app, "capacity-blip-1", 1000, false);
+    Access::createCapacityPeer(app, "capacity-rebuilding-2", 1000, true, true);
+
+    QVERIFY2(Access::hasViewerCapacity(app, 10),
+             "terminally retired peers consumed publisher slots");
+    QVERIFY2(!Access::hasViewerCapacity(app, 3),
+             "live, transiently disconnected, or rebuilding peers did not hold their slots");
+    QVERIFY2(Access::hasViewerCapacity(app, 4),
+             "capacity check miscounted active + recovering peers");
 }
 
 QTEST_MAIN(TestWebRtcClient)

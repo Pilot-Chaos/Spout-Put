@@ -26,6 +26,9 @@ enum class WorkerCommandKind {
 struct WorkerCommand {
     WorkerCommandKind kind = WorkerCommandKind::Stop;
 
+    // Start: the card index (0..N-1) so each worker registers its own audio window class.
+    int card = 0;
+
     // Start: the stream to join, the room credentials used to derive the salted ids, and the
     // Spout sender name the worker must register on its first frame.
     std::string streamId;

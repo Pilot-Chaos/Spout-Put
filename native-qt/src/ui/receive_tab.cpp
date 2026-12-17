@@ -272,6 +272,9 @@ void ReceiveTab::applySupervisorState(int index, versus::receiver::ReceiveCardSt
         case versus::receiver::ReceiveCardState::Live:
             target->setState(ReceiveCardUiState::Live, text);
             break;
+        case versus::receiver::ReceiveCardState::Reconnecting:
+            target->setState(ReceiveCardUiState::Reconnecting, text);
+            break;
         case versus::receiver::ReceiveCardState::Failed:
             // The supervisor's words, never a generic "failed": the detail is what an operator acts on.
             target->setState(ReceiveCardUiState::Failed, text);
@@ -288,6 +291,7 @@ void ReceiveTab::applyRunningSettings(int index) {
         return;
     }
     if (supervisor_->state(slot) != versus::receiver::ReceiveCardState::Live &&
+        supervisor_->state(slot) != versus::receiver::ReceiveCardState::Reconnecting &&
         supervisor_->state(slot) != versus::receiver::ReceiveCardState::Starting) {
         return;
     }

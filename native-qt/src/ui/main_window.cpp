@@ -1,6 +1,7 @@
 #include "versus/ui/main_window.h"
 
 #include "versus/video/encoder_output_config.h"
+#include "versus/video/encoder_selection.h"
 
 #include "versus/ui/collapsible_section.h"
 #include "versus/ui/preset_store.h"
@@ -1058,9 +1059,6 @@ MainWindow::~MainWindow() {
     if (diagnosticsTimer_) {
         diagnosticsTimer_->stop();
     }
-    if (!forceQuitRequested_ && recordDiagnosticsJson_ && !activeDiagnosticsJsonPath_.isEmpty() && core_) {
-        writeDiagnosticsJsonSnapshot("gui-exit");
-    }
     if (qApp) {
         qApp->removeEventFilter(this);
     }
@@ -1073,6 +1071,9 @@ MainWindow::~MainWindow() {
     }
     if (!forceQuitRequested_ && stopFuture_.isValid()) {
         stopFuture_.waitForFinished();
+    }
+    if (!forceQuitRequested_ && recordDiagnosticsJson_ && !activeDiagnosticsJsonPath_.isEmpty() && core_) {
+        writeDiagnosticsJsonSnapshot("gui-exit");
     }
 }
 
@@ -3744,8 +3745,7 @@ void MainWindow::onGoLiveClicked() {
             alphaPackingValue.toStdString());
 
         const bool requiresFfmpeg =
-            muxedOutput || codecUsesExternalFfmpeg(config.codec) || config.forceFfmpegNvenc || config.enableAlpha ||
-            (config.explicitEncoderSelection && config.preferredHardware == versus::video::HardwareEncoder::QuickSync);
+            muxedOutput || versus::video::detail::requiresExternalFfmpeg(config) || config.enableAlpha;
 
         const QString streamTargetRaw = externalOutput ? QString() : streamIdInput_->text().trimmed();
         const ParsedStreamTarget parsedTarget = parseStreamTargetInput(streamTargetRaw);

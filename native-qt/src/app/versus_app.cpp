@@ -3130,20 +3130,20 @@ bool VersusApp::writeDiagnosticsJson(const std::string &path) const {
         return false;
     }
     try {
-        const std::filesystem::path outputPath(path);
+        const QString fileName = QString::fromUtf8(path.data(), static_cast<qsizetype>(path.size()));
+        const std::filesystem::path outputPath(fileName.toStdU16String());
         const auto parent = outputPath.parent_path();
         if (!parent.empty()) {
             std::error_code ec;
             std::filesystem::create_directories(parent, ec);
             if (ec) {
                 spdlog::warn("[Diagnostics] Failed to create diagnostics directory '{}': {}",
-                             parent.string(),
+                             QString::fromStdU16String(parent.u16string()).toStdString(),
                              ec.message());
                 return false;
             }
         }
 
-        const auto fileName = QString::fromStdU16String(outputPath.u16string());
         const std::string bytes = buildDiagnosticsJson() + '\n';
 #ifdef _WIN32
         // Windows can reject replacement while an observer reads the previous
@@ -4177,12 +4177,33 @@ void VersusApp::setupSignalingCallbacks() {
         // intentionally outside the map lock; duplicate requests observe the
         // reserved logical peer and no-op until its first offer is ready.
         std::shared_ptr<PeerSession> racedPeer;
+        std::shared_ptr<PeerSession> retiredPeerToEvict;
         bool admitted = false;
         const int maxViewers = maxViewers_.load(std::memory_order_relaxed);
         {
             std::lock_guard<std::mutex> lock(peerSessionsMutex_);
             racedPeer = findPeerSessionForSignalLocked(uuid, {});
-            if (!racedPeer && (maxViewers <= 0 || static_cast<int>(peerSessions_.size()) < maxViewers)) {
+            if (!racedPeer && hasViewerCapacityLocked(maxViewers)) {
+                // Bound total retained zombie sessions so a flapping/hostile client cannot grow
+                // peerSessions_ without limit during the 90 s recovery grace window.
+                const size_t maxRetainedPeers = maxViewers > 0
+                    ? static_cast<size_t>(maxViewers) * 2u
+                    : 64u;
+                if (peerSessions_.size() >= maxRetainedPeers) {
+                    int64_t oldestDisconnectedMs = std::numeric_limits<int64_t>::max();
+                    for (const auto &entry : peerSessions_) {
+                        const auto &candidate = entry.second;
+                        if (!candidate || !isPeerTerminallyRetired(*candidate)) {
+                            continue;
+                        }
+                        const int64_t sinceMs = candidate->disconnectedSinceMs.load(
+                            std::memory_order_relaxed);
+                        if (sinceMs < oldestDisconnectedMs) {
+                            oldestDisconnectedMs = sinceMs;
+                            retiredPeerToEvict = candidate;
+                        }
+                    }
+                }
                 admitted = peerSessions_.emplace(key, peer).second;
                 if (admitted) {
                     int sameUuidOwnerCount = 0;
@@ -4206,6 +4227,9 @@ void VersusApp::setupSignalingCallbacks() {
                     racedPeer = it == peerSessions_.end() ? nullptr : it->second;
                 }
             }
+        }
+        if (retiredPeerToEvict) {
+            removePeerSession(retiredPeerToEvict, "retired-peer-cap-eviction");
         }
         if (racedPeer) {
             handleDuplicatePeerOfferRequest(
@@ -5213,6 +5237,7 @@ bool VersusApp::applyPeerInitFallbackIfPending(const std::shared_ptr<PeerSession
 void VersusApp::pruneTimedOutPeerInits(int64_t nowMs) {
     std::vector<std::shared_ptr<PeerSession>> expired;
     std::vector<std::shared_ptr<PeerSession>> disconnected;
+    std::vector<std::shared_ptr<PeerSession>> unanswered;
     {
         std::lock_guard<std::mutex> lock(peerSessionsMutex_);
         for (const auto &entry : peerSessions_) {
@@ -5224,6 +5249,14 @@ void VersusApp::pruneTimedOutPeerInits(int64_t nowMs) {
             if (disconnectedSinceMs > 0 && (nowMs - disconnectedSinceMs) >= kDisconnectedPeerPruneMs) {
                 disconnected.push_back(peer);
                 continue;
+            }
+            if (disconnectedSinceMs == 0 && (nowMs - peer->createdAtMs) >= kDisconnectedPeerPruneMs) {
+                std::lock_guard<std::mutex> negotiationLock(peer->negotiationMutex);
+                if (!peer->removed && !peer->sessionInitializing && !peer->offerCreationInProgress &&
+                    peer->activeOfferGeneration > 0 && peer->answeredOfferGeneration == 0) {
+                    unanswered.push_back(peer);
+                    continue;
+                }
             }
             if (peer->initReceived.load(std::memory_order_relaxed)) {
                 continue;
@@ -5246,6 +5279,24 @@ void VersusApp::pruneTimedOutPeerInits(int64_t nowMs) {
                      peer->session,
                      nowMs - disconnectedSinceMs);
         removePeerSession(peer, "stale-disconnected-prune");
+    }
+
+    for (const auto &peer : unanswered) {
+        bool stillUnanswered = false;
+        {
+            std::lock_guard<std::mutex> negotiationLock(peer->negotiationMutex);
+            stillUnanswered = !peer->removed && !peer->sessionInitializing &&
+                !peer->offerCreationInProgress && peer->activeOfferGeneration > 0 &&
+                peer->answeredOfferGeneration == 0;
+        }
+        if (!stillUnanswered) {
+            continue;
+        }
+        spdlog::info("[WebRTC] Pruning unanswered peer {}:{} after {}ms",
+                     peer->uuid,
+                     peer->session,
+                     nowMs - peer->createdAtMs);
+        removePeerSession(peer, "unanswered-offer-timeout");
     }
 
     for (const auto &peer : expired) {
@@ -8554,6 +8605,12 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
                 continue;
             }
             std::lock_guard<std::recursive_mutex> clientLock(peer->clientOperationMutex);
+            // Re-check track readiness under clientLock: a concurrent transport rebuild may have
+            // swapped in an unopened generation while this frame was waiting for clientOperationMutex.
+            if (!peer->client || !peer->client->hasActiveVideoTrack()) {
+                peer->lastObservedVideoTrackActive.store(false, std::memory_order_relaxed);
+                continue;
+            }
             const int64_t lastReserved =
                 peer->lastVideoWirePtsReserved.load(std::memory_order_relaxed);
             packet.pts = nextMonotonicVideoTransportPts(
@@ -8850,6 +8907,12 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
                 continue;
             }
             std::lock_guard<std::recursive_mutex> clientLock(peer->clientOperationMutex);
+            // Re-check track readiness under clientLock: a concurrent transport rebuild may have
+            // swapped in an unopened generation while this frame was waiting for clientOperationMutex.
+            if (!peer->client || !peer->client->hasActiveVideoTrack()) {
+                peer->lastObservedVideoTrackActive.store(false, std::memory_order_relaxed);
+                continue;
+            }
             const int64_t lastReserved =
                 peer->lastVideoWirePtsReserved.load(std::memory_order_relaxed);
             packet.pts = nextMonotonicVideoTransportPts(
@@ -11148,6 +11211,17 @@ bool VersusApp::sendPeerOffer(const std::shared_ptr<PeerSession> &peer, const ch
                          wantVideo,
                          wantAudio,
                          wantAlpha);
+            // Clear cached track-active hints before swapping transports so the video/audio threads'
+            // try_to_lock fallback never routes a frame into the brand-new unopened transport.
+            peer->lastObservedVideoTrackActive.store(false, std::memory_order_relaxed);
+            peer->lastObservedAudioTrackActive.store(false, std::memory_order_relaxed);
+            // Forget packed-sbs announcement state for this peer: TransportState::close() detaches
+            // data-channel callbacks before closing, so handlePeerDataChannelState(open=false) will
+            // not fire for the replaced transport.
+            {
+                std::lock_guard<std::mutex> announceLock(g_packedAlphaAnnounceMutex);
+                g_packedAlphaAnnounceTracker.forget(packedAlphaAnnounceKey(peer->uuid, peer->session));
+            }
             // Retire every pair completed before this reset reservation. The
             // operation mutex held by sendPeerOffer also prevents a live pair
             // from being split across the old and replacement transports.
@@ -11794,6 +11868,32 @@ std::shared_ptr<VersusApp::PeerSession> VersusApp::findPeerSessionForSignalLocke
         }
     }
     return peer;
+}
+
+bool VersusApp::isPeerTerminallyRetired(const PeerSession &peer) {
+    if (peer.disconnectedSinceMs.load(std::memory_order_relaxed) <= 0) {
+        return false;
+    }
+    std::lock_guard<std::mutex> negotiationLock(const_cast<std::mutex &>(peer.negotiationMutex));
+    return peer.transportRetired &&
+        !peer.sessionInitializing &&
+        !peer.offerCreationInProgress &&
+        !peer.queuedOfferTransition;
+}
+
+bool VersusApp::hasViewerCapacityLocked(int maxViewers) const {
+    if (maxViewers <= 0) {
+        return true;
+    }
+    int activePeers = 0;
+    for (const auto &entry : peerSessions_) {
+        const auto &peer = entry.second;
+        if (!peer || isPeerTerminallyRetired(*peer)) {
+            continue;
+        }
+        ++activePeers;
+    }
+    return activePeers < maxViewers;
 }
 
 void VersusApp::handlePeerRemoteCandidate(const std::shared_ptr<PeerSession> &peer,

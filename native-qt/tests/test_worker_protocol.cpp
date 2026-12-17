@@ -198,6 +198,13 @@ void TestWorkerProtocol::decodesStateEvent()
     QVERIFY(event.has_value());
     QCOMPARE(event->kind, WorkerEventKind::State);
     QCOMPARE(QString::fromStdString(event->state), QStringLiteral("live"));
+
+    const std::optional<WorkerEvent> reconnecting =
+        decodeWorkerEvent(R"({"event":"state","state":"reconnecting","detail":"attempt 1/15"})");
+    QVERIFY(reconnecting.has_value());
+    QCOMPARE(reconnecting->kind, WorkerEventKind::State);
+    QCOMPARE(QString::fromStdString(reconnecting->state), QStringLiteral("reconnecting"));
+    QCOMPARE(QString::fromStdString(reconnecting->detail), QStringLiteral("attempt 1/15"));
 }
 
 void TestWorkerProtocol::decodesStatsEvent()
@@ -376,7 +383,7 @@ void TestWorkerProtocol::outOfRangeCommandsAndEventsAreRefused()
     QVERIFY(decodeWorkerCommand(R"({"cmd":"set_buffer","ms":250})").has_value());
 
     QVERIFY(!decodeWorkerEvent(R"({"event":"state","state":"zombie"})").has_value());
-    QVERIFY(!decodeWorkerEvent(R"({"event":"state","state":"reconnecting"})").has_value());
+    QVERIFY(decodeWorkerEvent(R"({"event":"state","state":"reconnecting"})").has_value());
     QVERIFY(decodeWorkerEvent(R"({"event":"state","state":"live"})").has_value());
     QVERIFY(!decodeWorkerEvent(R"({"event":"stats","fps":-1.0})").has_value());
     QVERIFY(!decodeWorkerEvent(R"({"event":"stats","bitrate_kbps":-5})").has_value());

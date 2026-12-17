@@ -17,7 +17,7 @@
 #include <thread>
 #include <vector>
 
-#include <spdlog/sinks/basic_file_sink.h>
+#include <spdlog/sinks/ostream_sink.h>
 #include <spdlog/spdlog.h>
 
 #include "signaling_lifecycle/fake_websocket_control.h"
@@ -452,15 +452,8 @@ int runViewerLogMask() {
     const std::string scenario = "viewer-log-mask";
     rtc::signaling_lifecycle_test::reset();
 
-    QTemporaryDir logDir;
-    if (!logDir.isValid()) {
-        return failScenario(scenario, "temp-log-dir-unavailable");
-    }
-    const std::string logPath = (logDir.path() + QStringLiteral("/signaling.log")).toStdString();
-    // spdlog opens its sinks with spdlog::filename_t, which is a wide string in this project
-    // (SPDLOG_WCHAR_FILENAMES), so the path goes through the same UTF-8 boundary the product uses.
-    auto sink = std::make_shared<spdlog::sinks::basic_file_sink_mt>(
-        versus::diagnostics::spdlogFilename(logPath), true);
+    std::ostringstream logStream;
+    auto sink = std::make_shared<spdlog::sinks::ostream_sink_mt>(logStream, true);
     auto capture = std::make_shared<spdlog::logger>("lifecycle-capture", sink);
     auto previous = spdlog::default_logger();
     spdlog::set_default_logger(capture);
@@ -483,8 +476,7 @@ int runViewerLogMask() {
     spdlog::default_logger()->flush();
     spdlog::set_default_logger(previous);
 
-    std::ifstream logFile(logPath);
-    const std::string logged((std::istreambuf_iterator<char>(logFile)), std::istreambuf_iterator<char>());
+    const std::string logged = logStream.str();
     if (logged.find("guest7") == std::string::npos) {
         return failScenario(scenario, "stream-not-named-in-log");
     }
@@ -829,13 +821,8 @@ int runConnectEmptyServerRefused() {
     const std::string scenario = "connect-empty-server-refused";
     rtc::signaling_lifecycle_test::reset();
 
-    QTemporaryDir logDir;
-    if (!logDir.isValid()) {
-        return failScenario(scenario, "temp-log-dir-unavailable");
-    }
-    const std::string logPath = (logDir.path() + QStringLiteral("/signaling.log")).toStdString();
-    auto sink = std::make_shared<spdlog::sinks::basic_file_sink_mt>(
-        versus::diagnostics::spdlogFilename(logPath), true);
+    std::ostringstream logStream;
+    auto sink = std::make_shared<spdlog::sinks::ostream_sink_mt>(logStream, true);
     auto capture = std::make_shared<spdlog::logger>("empty-server-capture", sink);
     auto previous = spdlog::default_logger();
     spdlog::set_default_logger(capture);
@@ -852,8 +839,7 @@ int runConnectEmptyServerRefused() {
     spdlog::set_default_logger(previous);
 
     const std::size_t sockets = rtc::signaling_lifecycle_test::socketCount();
-    std::ifstream logFile(logPath);
-    const std::string logged((std::istreambuf_iterator<char>(logFile)), std::istreambuf_iterator<char>());
+    const std::string logged = logStream.str();
     signaling.disconnect();
 
     if (threw) {

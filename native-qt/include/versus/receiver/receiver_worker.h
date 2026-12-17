@@ -112,6 +112,9 @@ class WorkerFrameSink {
     virtual ~WorkerFrameSink() = default;
     virtual bool submit(const WorkerVideoFrame &frame) = 0;
     virtual void clear() = 0;
+    // Non-blocking clear for mid-stream stall wipes so pump() and pumpAudio() are not stalled.
+    // Test fakes default to clear() so existing assertions keep observing the wipe.
+    virtual void clearAsync() { clear(); }
     [[nodiscard]] virtual bool cleared() const = 0;
     // Returns true and fills `detail` when the sink hit a terminal refusal (such as a Spout `_1`
     // name collision or a foreign-device texture) that should transition the worker to Failed.
@@ -197,6 +200,18 @@ class ReceiverWorker {
     static constexpr int kRingSize = 3;
     // No offer and no frame by this point is a named failure, not a card that sits on "Connecting".
     static constexpr int kFirstFrameTimeoutMs = 8000;
+    // No video for this long means the sender link is gone: retries start while the last frame is
+    // still being held.
+    static constexpr int kVideoSilenceMs = 2000;
+    // Then keep holding the last frame until this point, where a transparent frame is published.
+    // Matches the browser source's visible fade on a dropped sender.
+    static constexpr int kVideoHoldMs = 5000;
+    // Interval between full-session reconnect attempts while stalled. 4 s gives WSS + offer/answer +
+    // ICE/DTLS + first HEVC/H.264 keyframe time to land without tearing down an in-flight handshake.
+    static constexpr int kReconnectRetryMs = 4000;
+    // 15 attempts * 4 s = 60 s total retry window, then the card fails and the supervisor
+    // deactivates it with the attempt count.
+    static constexpr int kReconnectAttempts = 15;
 
     ReceiverWorker();
     ~ReceiverWorker();
@@ -362,6 +377,15 @@ class ReceiverWorker {
 
   private:
     void setState(WorkerState state, std::string detail);
+    // Wires the session's track callbacks; extracted so a reconnect builds the same session the first
+    // open did.
+    void wireSessionCallbacks();
+    // Stops the dead session and starts a fresh one through the existing signalling port. Keeps the
+    // Spout sender and audio path alive; a new offer rebuilds the decode pipeline.
+    bool restartVideoSession(std::string *error);
+    // Called from pump() while Live: wipes the texture after kVideoHoldMs without a frame, then
+    // retries restartVideoSession() every kReconnectRetryMs.
+    void serviceVideoStall(std::int64_t nowMs);
     // Closes the stats window when a second has passed, so stats() reports a measured rate.
     void latchStatsWindow(std::int64_t nowMs);
     // Creates the decoder and unpacker on the worker device, and sizes the ring for `packed`/`display`.
@@ -390,7 +414,10 @@ class ReceiverWorker {
     std::unique_ptr<WorkerFrameSink> sink_;
 
     std::unique_ptr<ViewerSignalingPort> signaling_;
-    std::unique_ptr<ViewerSession> session_;
+    // Shared so onVideoTrack/onAudioTrack callbacks on the signalling thread can lock a weak_ptr
+    // instead of dereferencing `this->session_` concurrently with restartVideoSession()/closeVideoPath().
+    std::shared_ptr<ViewerSession> session_;
+    std::shared_ptr<bool> callbackAlive_ = std::make_shared<bool>(true);
     // The active receive pipeline, kept so setBuffer() reaches it at runtime.
     std::shared_ptr<ReceiveMediaPipeline> pipeline_;
     // The publisher's packed-sbs-v1 announcement is applied once, when acknowledged.
@@ -459,6 +486,12 @@ class ReceiverWorker {
     WorkerConfig config_;
     std::int64_t startedAtMs_ = -1;
     bool firstFrameSeen_ = false;
+    // Stall/reconnect bookkeeping. lastVideoFrameMs_ is the last successfully published video frame.
+    std::int64_t lastVideoFrameMs_ = -1;
+    bool stallStarted_ = false;
+    bool stallWiped_ = false;
+    int reconnectAttempts_ = 0;
+    std::int64_t nextReconnectAtMs_ = -1;
     std::uint64_t framesFetched_ = 0;
     std::uint64_t framesAccepted_ = 0;
     std::uint64_t framesSubmitted_ = 0;

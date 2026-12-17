@@ -111,6 +111,15 @@ class SpoutVideoSink final : public WorkerFrameSink {
         cleared_ = true;
     }
 
+    void clearAsync() override
+    {
+        if (!opened_) {
+            return;
+        }
+        sender_.clearAsync(openWidth_, openHeight_);
+        cleared_ = true;
+    }
+
     [[nodiscard]] bool cleared() const override { return cleared_; }
 
     [[nodiscard]] bool fatalError(std::string *detail) const override
@@ -250,6 +259,10 @@ class Av1AccessUnitSource final : public WorkerAccessUnitSource {
             }
             while (auto assembled = depacketizer.pop()) {
                 if (!assembled->data.empty()) {
+                    constexpr std::size_t kMaxReadyUnits = 60;
+                    while (ready.size() >= kMaxReadyUnits) {
+                        ready.pop_front();
+                    }
                     ready.push_back(std::move(*assembled));
                 }
             }
@@ -371,6 +384,10 @@ class QueueAudioSource final : public WorkerAudioSource {
             packet.lost = true;
         }
         packet.ptsMicroseconds = ptsMicroseconds;
+        constexpr std::size_t kMaxAudioPackets = 200;
+        while (queue_.size() >= kMaxAudioPackets) {
+            queue_.pop_front();
+        }
         queue_.push_back(std::move(packet));
     }
 
@@ -439,6 +456,7 @@ ReceiverWorker::ReceiverWorker() = default;
 
 ReceiverWorker::~ReceiverWorker()
 {
+    callbackAlive_.reset();
     shutdown();
 }
 
@@ -636,7 +654,28 @@ void ReceiverWorker::closeVideoPath()
     preparedPackedHeight_ = 0;
     fatalVideoError_ = false;
     videoPathOpen_ = false;
+    lastVideoFrameMs_ = -1;
+    stallStarted_ = false;
+    stallWiped_ = false;
+    reconnectAttempts_ = 0;
+    nextReconnectAtMs_ = -1;
 }
+
+namespace {
+
+ViewerConfig viewerConfigFrom(const WorkerConfig &config)
+{
+    ViewerConfig viewer;
+    viewer.streamId = config.streamId;
+    viewer.room = config.room;
+    viewer.password = config.password;
+    viewer.salt = config.salt;
+    viewer.wss = config.wss;
+    viewer.passwordDisabled = config.passwordDisabled;
+    return viewer;
+}
+
+}  // namespace
 
 bool ReceiverWorker::openVideoPath(const WorkerConfig &config, std::string *error)
 {
@@ -677,24 +716,39 @@ bool ReceiverWorker::openVideoPath(const WorkerConfig &config, std::string *erro
         sink_ = std::move(spout);
     }
 
-    ViewerConfig viewer;
-    viewer.streamId = config.streamId;
-    viewer.room = config.room;
-    viewer.password = config.password;
-    viewer.salt = config.salt;
-    viewer.wss = config.wss;
-    viewer.passwordDisabled = config.passwordDisabled;
-    session_ = std::make_unique<ViewerSession>(signaling_.get(), viewer);
+    ViewerConfig viewer = viewerConfigFrom(config);
+    session_ = std::make_shared<ViewerSession>(signaling_.get(), viewer);
+    wireSessionCallbacks();
 
+    std::string startError;
+    if (!session_->start(&startError)) {
+        return failOpen(startError.empty() ? "the viewer session did not start" : startError);
+    }
+    videoPathOpen_ = true;
+    return true;
+}
+
+void ReceiverWorker::wireSessionCallbacks()
+{
+    if (session_ == nullptr) {
+        return;
+    }
+    const std::weak_ptr<bool> weakAlive = callbackAlive_;
+    const std::weak_ptr<ViewerSession> weakSession = session_;
     // A received track creates exactly one receive path, chosen from the codec the SDP offer actually
     // negotiated. Pre-picking H.264 before the offer (review 03#3) routed HEVC and AV1 into an H.264
     // pipeline and decoder, which produced nothing at all.
-    session_->setOnVideoTrack([this] {
-        auto track = session_ ? session_->videoTrack() : nullptr;
+    session_->setOnVideoTrack([this, weakAlive, weakSession] {
+        const auto alive = weakAlive.lock();
+        const auto session = weakSession.lock();
+        if (!alive || !session) {
+            return;
+        }
+        auto track = session->videoTrack();
         if (!track) {
             return;
         }
-        const ViewerCodec negotiated = session_ != nullptr ? session_->codec() : ViewerCodec::H264;
+        const ViewerCodec negotiated = session->codec();
         const VideoCodec negotiatedVideo = videoCodecForViewerCodec(negotiated);
         if (negotiated == ViewerCodec::AV1) {
             auto av1 = std::make_shared<Av1AccessUnitSource>();
@@ -730,8 +784,13 @@ bool ReceiverWorker::openVideoPath(const WorkerConfig &config, std::string *erro
     // recvonly and surfaces the track here, so the worker depacketizes it with
     // rtc::OpusRtpDepacketizer (03#3 audio). Installed before start(), because the track arrives with
     // the answer; the immediate check covers a session that already had it.
-    session_->setOnAudioTrack([this] {
-        auto track = session_ ? session_->audioTrack() : nullptr;
+    session_->setOnAudioTrack([this, weakAlive, weakSession] {
+        const auto alive = weakAlive.lock();
+        const auto session = weakSession.lock();
+        if (!alive || !session) {
+            return;
+        }
+        auto track = session->audioTrack();
         if (track) {
             attachAudioTrack(track);
         }
@@ -739,13 +798,94 @@ bool ReceiverWorker::openVideoPath(const WorkerConfig &config, std::string *erro
     if (auto audioTrack = session_->audioTrack()) {
         attachAudioTrack(audioTrack);
     }
+}
 
-    std::string startError;
-    if (!session_->start(&startError)) {
-        return failOpen(startError.empty() ? "the viewer session did not start" : startError);
+bool ReceiverWorker::restartVideoSession(std::string *error)
+{
+    if (signaling_ == nullptr) {
+        if (error != nullptr) {
+            *error = "no signalling port is available";
+        }
+        return false;
     }
-    videoPathOpen_ = true;
+    if (session_ != nullptr) {
+        session_->stop();
+        session_.reset();
+    }
+    {
+        std::lock_guard<std::mutex> lock(trackMutex_);
+        source_.reset();
+        pipeline_.reset();
+    }
+    // A new offer may negotiate a different codec or geometry, and prepareVideoPath() returns early
+    // when the decoder already exists at the old size. Dropping the decoder and unpacker is what makes
+    // the next first frame build the path for the new stream.
+    decoder_.reset();
+    unpacker_.reset();
+    unpackerReady_ = false;
+    preparedPackedWidth_ = 0;
+    preparedPackedHeight_ = 0;
+    videoError_.clear();
+    fatalVideoError_ = false;
+    announcementApplied_ = false;
+
+    session_ = std::make_shared<ViewerSession>(signaling_.get(), viewerConfigFrom(config_));
+    wireSessionCallbacks();
+    if (!session_->start(error)) {
+        session_.reset();
+        return false;
+    }
     return true;
+}
+
+void ReceiverWorker::serviceVideoStall(std::int64_t nowMs)
+{
+    if (state_ != WorkerState::Live || !videoPathOpen_ || lastVideoFrameMs_ < 0) {
+        return;
+    }
+    const std::int64_t silentMs = nowMs - lastVideoFrameMs_;
+    if (silentMs < kVideoSilenceMs) {
+        return;
+    }
+    if (!stallStarted_) {
+        stallStarted_ = true;
+        nextReconnectAtMs_ = nowMs;
+        spdlog::warn("[Reconnect] no video for {} ms; starting reconnect attempts", silentMs);
+    }
+    if (silentMs >= kVideoHoldMs) {
+        if (!stallWiped_) {
+            stallWiped_ = true;
+            // Hold the last frame for kVideoHoldMs, then publish a transparent frame. The clear holds
+            // for one second and the last zero frame remains in the shared texture, so OBS fades to
+            // nothing instead of freezing the avatar forever.
+            if (sink_ != nullptr) {
+                sink_->clearAsync();
+            }
+            spdlog::warn("[Reconnect] no video for {} ms; wiped the Spout frame", silentMs);
+        }
+    }
+    if (reconnectAttempts_ >= kReconnectAttempts) {
+        setState(WorkerState::Failed,
+                 "sender stopped responding: " + std::to_string(kReconnectAttempts) +
+                     " reconnect attempts every " + std::to_string(kReconnectRetryMs / 1000) +
+                     "s failed; card deactivated");
+        return;
+    }
+    if (nowMs < nextReconnectAtMs_) {
+        return;
+    }
+    ++reconnectAttempts_;
+    nextReconnectAtMs_ = nowMs + kReconnectRetryMs;
+    stateDetail_ = "attempt " + std::to_string(reconnectAttempts_) + "/" +
+                   std::to_string(kReconnectAttempts);
+    std::string error;
+    if (!restartVideoSession(&error)) {
+        spdlog::warn("[Reconnect] attempt {}/{} failed: {}", reconnectAttempts_,
+                     kReconnectAttempts, error);
+    } else {
+        spdlog::info("[Reconnect] viewer session restarted (attempt {}/{})", reconnectAttempts_,
+                     kReconnectAttempts);
+    }
 }
 
 bool ReceiverWorker::stageDecodedSlice(const DecodedFrame &frame)
@@ -817,7 +957,7 @@ bool ReceiverWorker::publishFrame(const DecodedFrame &frame, std::int64_t ptsMic
     // Validate the announcement against that layout instead of trusting it. A peer that says
     // "packed 320x180, display 160x90" is describing 2W x 2H, which is not this wire format, and a
     // packed frame larger than the codec's encoder can emit describes a sender that never produced it.
-    const std::string refusal = geometryRefusal(config_.codec, packedWidth, packedHeight, displayWidth,
+    const std::string refusal = geometryRefusal(videoCodec(), packedWidth, packedHeight, displayWidth,
                                                 displayHeight, sbs);
     if (!refusal.empty()) {
         videoError_ = refusal;
@@ -993,6 +1133,11 @@ bool ReceiverWorker::start(const WorkerConfig &config, std::string *error)
                     config_.alphaLift);
     startedAtMs_ = -1;
     firstFrameSeen_ = false;
+    lastVideoFrameMs_ = -1;
+    stallStarted_ = false;
+    stallWiped_ = false;
+    reconnectAttempts_ = 0;
+    nextReconnectAtMs_ = -1;
     framesFetched_ = 0;
     framesAccepted_ = 0;
     framesSubmitted_ = 0;
@@ -1019,6 +1164,11 @@ void ReceiverWorker::stop()
     closeAudioPath();
     setState(WorkerState::Idle, {});
     startedAtMs_ = -1;
+    lastVideoFrameMs_ = -1;
+    stallStarted_ = false;
+    stallWiped_ = false;
+    reconnectAttempts_ = 0;
+    nextReconnectAtMs_ = -1;
 }
 
 void ReceiverWorker::setAudio(const std::string &deviceId, int volume, bool mute)
@@ -1473,6 +1623,15 @@ bool ReceiverWorker::pump(std::int64_t nowMs)
                 firstFrameSeen_ = true;
                 setState(WorkerState::Live, {});
             }
+            if (stallStarted_ || stallWiped_ || reconnectAttempts_ > 0) {
+                spdlog::info("[Reconnect] video recovered after {} attempt(s)", reconnectAttempts_);
+                stallStarted_ = false;
+                stallWiped_ = false;
+                reconnectAttempts_ = 0;
+                nextReconnectAtMs_ = -1;
+                stateDetail_.clear();
+            }
+            lastVideoFrameMs_ = nowMs;
             if (fatalVideoError_ && !videoError_.empty()) {
                 setState(WorkerState::Failed, videoError_);
                 return false;
@@ -1482,6 +1641,7 @@ bool ReceiverWorker::pump(std::int64_t nowMs)
         if (!videoError_.empty() && (decoder_ == nullptr || fatalVideoError_)) {
             setState(WorkerState::Failed, videoError_);
         }
+        serviceVideoStall(nowMs);
         return false;
     }
 
@@ -1489,6 +1649,7 @@ bool ReceiverWorker::pump(std::int64_t nowMs)
         setState(WorkerState::Failed,
                  "no first frame within " + std::to_string(kFirstFrameTimeoutMs) + " ms");
     }
+    serviceVideoStall(nowMs);
     return false;
 }
 
@@ -1500,7 +1661,7 @@ std::string ReceiverWorker::stateName() const
         case WorkerState::Starting:
             return "starting";
         case WorkerState::Live:
-            return "live";
+            return stallStarted_ ? "reconnecting" : "live";
         case WorkerState::Failed:
             return "failed";
     }
@@ -1551,13 +1712,18 @@ WorkerStats ReceiverWorker::stats() const
     stats.fps = statsFps_;
     stats.bitrateKbps = statsBitrateKbps_;
     stats.framesDropped = reachedDecoder;
-    stats.bufferMs = config_.bufferMs;
+    VideoCodec currentCodec = VideoCodec::H264;
+    {
+        std::lock_guard<std::mutex> lock(trackMutex_);
+        stats.bufferMs = config_.bufferMs;
+        currentCodec = config_.codec;
+    }
     // The live output's own meter: after gain and mute, so a muted card reads as silence.
     stats.audioLevelRms = audioOutput_ != nullptr ? audioOutput_->levelRms() : 0.0;
     // Facts the worker already holds: the negotiated codec, the selected decoder, and the geometry
     // from the last delivered frame. Empty/zero until the video path has opened, which the diagnostics
     // present as unknown instead of a guess.
-    stats.codec = videoCodecName(config_.codec);
+    stats.codec = videoCodecName(currentCodec);
     stats.decoderBackend = decoderBackend_ == DecoderBackend::Auto
                                ? std::string()
                                : std::string(decoderBackendName(decoderBackend_));
@@ -1590,6 +1756,11 @@ PackedAlphaLayout packedAlphaLayoutFrom(const PackedAlphaMeta &meta)
 std::string ReceiverWorker::geometryRefusal(VideoCodec codec, int packedWidth, int packedHeight,
                                             int displayWidth, int displayHeight, bool packedAlpha)
 {
+    if (packedWidth <= 0 || packedHeight <= 0 || displayWidth <= 0 || displayHeight <= 0) {
+        return "the announced geometry must be positive: packed " + std::to_string(packedWidth) +
+               "x" + std::to_string(packedHeight) + ", display " + std::to_string(displayWidth) +
+               "x" + std::to_string(displayHeight);
+    }
     if (packedAlpha) {
         if (packedWidth != 2 * displayWidth || packedHeight != displayHeight) {
             return "the announced SBS geometry is not 2W x H: packed " + std::to_string(packedWidth) +

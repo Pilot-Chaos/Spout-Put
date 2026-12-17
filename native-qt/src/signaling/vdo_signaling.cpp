@@ -460,6 +460,7 @@ std::string effectivePassword(const std::string &password, bool encryptionDisabl
 // always come from the same configuration. A revert to unlocked field reads hands this parser
 // references into the live Impl fields instead, and a hook that mutates them here then changes what
 // the message decrypts to. Empty in production: one uncontended lock per inbound message.
+std::atomic<bool> g_hasCredentialParseHook{false};
 std::mutex g_credentialParseHookMutex;
 std::function<void()> g_credentialParseHook;
 
@@ -469,7 +470,7 @@ bool parseSignalPayloadJson(const json &msg,
                             bool encryptionDisabled,
                             ParsedSignalMessage &parsed) {
     parsed = ParsedSignalMessage{};
-    {
+    if (g_hasCredentialParseHook.load(std::memory_order_acquire)) {
         std::function<void()> credentialHook;
         {
             std::lock_guard<std::mutex> lock(g_credentialParseHookMutex);
@@ -732,6 +733,7 @@ class ActiveSocketCallbackLease {
 void setParseCredentialHookForTesting(std::function<void()> hook) {
     std::lock_guard<std::mutex> lock(g_credentialParseHookMutex);
     g_credentialParseHook = std::move(hook);
+    g_hasCredentialParseHook.store(static_cast<bool>(g_credentialParseHook), std::memory_order_release);
 }
 
 struct VdoSignaling::Impl {
@@ -1462,10 +1464,10 @@ bool VdoSignaling::sendAnswer(const SignalAnswer &answer) {
     desc["type"] = "answer";
     desc["sdp"] = answer.sdp;
 
-    // No fabricated id: when neither the caller nor the session names a stream, the key is omitted
-    // rather than filled with hashedStreamId("") (review 02#11). A named id goes through the same
-    // sanitize-then-hash path as every other outbound message (628a769).
-    const std::string streamIdToSend = answerStreamId(answer.streamId, creds.streamId);
+    // No fabricated id: sanitize before checking emptiness so a punctuation-only streamId does not
+    // collapse to "" and emit hashedStreamId("") (review 02#11).
+    const std::string streamIdToSend =
+        answerStreamId(sanitizeId(answer.streamId, 64), creds.streamId);
 
     json msg;
     msg["UUID"] = answer.uuid;

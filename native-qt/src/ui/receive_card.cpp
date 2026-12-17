@@ -527,13 +527,17 @@ void ReceiveCard::applySettings(const ReceiveCardSettings &settings)
     // card back over the store that is being read.
     const QSignalBlocker blocker(this);
     urlEdit_->setText(QString::fromStdString(settings.streamId));
+    const QString derived = labelFromLink();
     if (settings.label.empty()) {
         // An empty saved label is "derive it": show what the link says so the field is not blank.
-        labelEdit_->setText(labelFromLink());
-        labelAuto_ = labelEdit_->text();
+        labelEdit_->setText(derived);
+        labelAuto_ = derived;
     } else {
-        labelEdit_->setText(QString::fromStdString(settings.label));
-        labelAuto_.clear();
+        const QString loaded = QString::fromStdString(settings.label);
+        labelEdit_->setText(loaded);
+        // If the saved label still matches what the link derives, keep auto-labeling active across
+        // restarts instead of freezing it as a custom override.
+        labelAuto_ = (!derived.isEmpty() && loaded.trimmed() == derived) ? derived : QString();
     }
     spoutNameEdit_->setText(QString::fromStdString(settings.spoutName));
     preserveSelection(QString::fromStdString(settings.audioDeviceId));

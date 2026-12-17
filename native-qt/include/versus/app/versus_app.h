@@ -608,6 +608,10 @@ class VersusApp : public ProcessMediaRuntime {
     std::string makePeerKey(const std::string &uuid, const std::string &session) const;
     std::shared_ptr<PeerSession> findPeerSessionForSignalLocked(const std::string &uuid,
                                                                 const std::string &session) const;
+    // Count only peers that still hold or are actively rebuilding a transport. Terminally retired
+    // peers kept for the recovery grace period must not consume max_viewers slots.
+    bool hasViewerCapacityLocked(int maxViewers) const;
+    static bool isPeerTerminallyRetired(const PeerSession &peer);
     void handlePeerRemoteCandidate(const std::shared_ptr<PeerSession> &peer,
                                    const signaling::SignalCandidate &cand,
                                    const char *source);

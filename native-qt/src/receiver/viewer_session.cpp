@@ -149,6 +149,7 @@ std::string withoutUnsupportedAudioPayloads(std::string_view sdp)
                 tokenStart = tokenEnd + 1;
             }
             std::string rewritten;
+            int keptFormats = 0;
             for (std::size_t i = 0; i < tokens.size(); ++i) {
                 bool keep = true;
                 if (i >= 3) {
@@ -156,6 +157,9 @@ std::string withoutUnsupportedAudioPayloads(std::string_view sdp)
                         keep = !isRed(std::stoi(tokens[i]));
                     } catch (const std::exception &) {
                         keep = true;
+                    }
+                    if (keep) {
+                        ++keptFormats;
                     }
                 }
                 if (!keep) {
@@ -166,7 +170,8 @@ std::string withoutUnsupportedAudioPayloads(std::string_view sdp)
                 }
                 rewritten += tokens[i];
             }
-            kept.push_back(rewritten);
+            // Never emit an invalid m=audio line with zero <fmt> tokens.
+            kept.push_back(keptFormats > 0 ? rewritten : line);
             continue;
         }
         if (audio && (attributeBelongsToRed(line, "a=rtpmap:") ||
@@ -427,7 +432,7 @@ ViewerCodec viewerCodecFromSdp(std::string_view sdp)
         const std::string_view line =
             sdp.substr(start, end == std::string_view::npos ? std::string_view::npos : end - start);
         if (line.starts_with("m=")) {
-            inVideo = line.starts_with("m=video");
+            inVideo = line.starts_with("m=video ");
         } else if (inVideo && line.starts_with("a=rtpmap:")) {
             const std::size_t slash = line.find('/');
             if (slash != std::string_view::npos) {
@@ -486,7 +491,7 @@ OfferAudio findOfferAudio(std::string_view sdp)
             line.remove_suffix(1);
         }
         if (line.starts_with("m=")) {
-            inAudio = line.starts_with("m=audio");
+            inAudio = line.starts_with("m=audio ");
         } else if (inAudio && line.starts_with("a=mid:")) {
             audio.mid = std::string(line.substr(6));
         } else if (inAudio && line.starts_with("a=rtpmap:")) {
@@ -623,6 +628,10 @@ struct ViewerSession::Impl : std::enable_shared_from_this<ViewerSession::Impl> {
     PackedAlphaMeta meta;
     bool acknowledged = false;
     mutable std::mutex mutex;
+    // Serializes outbound calls into the caller-owned `signaling` port with stop(), so stop()
+    // never returns while an async callback is still dereferencing `signaling`.
+    // Lock order: signalingCallMutex -> mutex.
+    std::mutex signalingCallMutex;
 
     [[nodiscard]] std::string lastErrorText() const
     {
@@ -646,6 +655,7 @@ struct ViewerSession::Impl : std::enable_shared_from_this<ViewerSession::Impl> {
     void sendLocalCandidate(const std::string &midText, const std::string &candidateText)
     {
         ++g_callbackEntries;
+        std::lock_guard<std::mutex> callLock(signalingCallMutex);
         std::string uuidCopy;
         std::string sessionCopy;
         int index = 0;
@@ -736,7 +746,11 @@ struct ViewerSession::Impl : std::enable_shared_from_this<ViewerSession::Impl> {
         if (!channelCopy || !channelCopy->isOpen()) {
             return false;
         }
-        return channelCopy->send(std::string(text));
+        try {
+            return channelCopy->send(std::string(text));
+        } catch (const std::exception &) {
+            return false;
+        }
     }
 
     void handleOffer(const std::string &uuid, const std::string &session, const std::string &sdp)
@@ -760,18 +774,12 @@ struct ViewerSession::Impl : std::enable_shared_from_this<ViewerSession::Impl> {
         // The m-line index of every mid the offer declares, so a local candidate carries the index of
         // its own section instead of a hardcoded 0 (review 02#11).
         const std::vector<std::string> mids = offerMids(sdp);
+        const std::string videoMidValue = findVideoMid(sdp).value_or(std::string());
         {
             std::lock_guard<std::mutex> lock(mutex);
             if (state == ViewerState::Closed) {
                 return;
             }
-            codec = offered;
-            mid = findVideoMid(sdp).value_or(std::string());
-            audioMid = offerAudio.mid;
-            audioPayloadType = offerAudio.opusPayloadType;
-            offerUuid = uuid;
-            offerSession = session;
-            offerMidsById = mids;
         }
 
         rtc::Configuration configuration;
@@ -881,6 +889,7 @@ struct ViewerSession::Impl : std::enable_shared_from_this<ViewerSession::Impl> {
             }
         });
         std::shared_ptr<rtc::PeerConnection> previousPeer;
+        std::shared_ptr<rtc::DataChannel> previousChannel;
         bool closedBeforeCommit = false;
         {
             std::lock_guard<std::mutex> lock(mutex);
@@ -888,7 +897,21 @@ struct ViewerSession::Impl : std::enable_shared_from_this<ViewerSession::Impl> {
                 closedBeforeCommit = true;
             } else {
                 previousPeer = std::move(peer);
+                previousChannel = std::move(channel);
                 peer = next;
+                // Commit offer metadata atomically with the replacement peer and reset data-channel /
+                // packed-alpha state so a renegotiated or ICE-restarted peer re-sends alpha_hello.
+                codec = offered;
+                mid = videoMidValue;
+                audioMid = offerAudio.mid;
+                audioPayloadType = offerAudio.opusPayloadType;
+                offerUuid = uuid;
+                offerSession = session;
+                offerMidsById = mids;
+                channelOpen = false;
+                alphaHelloSent = false;
+                acknowledged = false;
+                meta = {};
             }
         }
         auto teardownPeer = [](const std::shared_ptr<rtc::PeerConnection> &target) {
@@ -908,6 +931,15 @@ struct ViewerSession::Impl : std::enable_shared_from_this<ViewerSession::Impl> {
         if (closedBeforeCommit) {
             teardownPeer(next);
             return;
+        }
+        if (previousChannel) {
+            previousChannel->onOpen(nullptr);
+            previousChannel->onMessage(nullptr);
+            try {
+                previousChannel->close();
+            } catch (const std::exception &) {
+            }
+            previousChannel.reset();
         }
         teardownPeer(previousPeer);
         previousPeer.reset();
@@ -937,20 +969,25 @@ struct ViewerSession::Impl : std::enable_shared_from_this<ViewerSession::Impl> {
             }
             return;
         }
-        ViewerSignalingPort *port = nullptr;
+        bool answerSent = false;
         {
-            // Never overwrite Live or Closed: onTrack may have promoted the session, or stop() may
-            // have closed it while the answer was being built.
-            std::lock_guard<std::mutex> lock(mutex);
-            if (state == ViewerState::Closed) {
-                return;
+            std::lock_guard<std::mutex> callLock(signalingCallMutex);
+            ViewerSignalingPort *port = nullptr;
+            {
+                // Never overwrite Live or Closed: onTrack may have promoted the session, or stop() may
+                // have closed it while the answer was being built.
+                std::lock_guard<std::mutex> lock(mutex);
+                if (state == ViewerState::Closed) {
+                    return;
+                }
+                if (state != ViewerState::Live) {
+                    state = ViewerState::WaitingOffer;
+                }
+                port = signaling;
             }
-            if (state != ViewerState::Live) {
-                state = ViewerState::WaitingOffer;
-            }
-            port = signaling;
+            answerSent = port != nullptr && port->sendAnswer(uuid, session, answerSdp);
         }
-        if (port == nullptr || !port->sendAnswer(uuid, session, answerSdp)) {
+        if (!answerSent) {
             std::lock_guard<std::mutex> lock(mutex);
             if (state != ViewerState::Closed) {
                 state = ViewerState::Failed;
@@ -1031,6 +1068,13 @@ bool ViewerSession::start(std::string *error)
             std::shared_ptr<rtc::PeerConnection> peer;
             {
                 std::lock_guard<std::mutex> lock(self->mutex);
+                if (!uuid.empty() && !self->offerUuid.empty() && uuid != self->offerUuid) {
+                    return;
+                }
+                if (!session.empty() && !self->offerSession.empty() &&
+                    session != self->offerSession) {
+                    return;
+                }
                 peer = self->peer;
             }
             if (!peer) {
@@ -1043,8 +1087,6 @@ bool ViewerSession::start(std::string *error)
                 // bad line from the publisher cannot abort the whole session.
                 (void)error_;
             }
-            (void)uuid;
-            (void)session;
             (void)mline;
         }});
 
@@ -1145,8 +1187,13 @@ void ViewerSession::stop()
         }
         --g_livePeers;
     }
-    if (started && port != nullptr) {
-        port->disconnect();
+    // Wait for any in-flight sendCandidate/sendAnswer call on `port` to finish before disconnecting
+    // and returning so the caller can safely destroy `signaling` right after stop().
+    {
+        std::lock_guard<std::mutex> callLock(d_->signalingCallMutex);
+        if (started && port != nullptr) {
+            port->disconnect();
+        }
     }
 }
 

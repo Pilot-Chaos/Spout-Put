@@ -80,10 +80,12 @@ WindowInfo makeSenderInfo(SPOUTLIBRARY *spout, const char *name) {
     unsigned int height = 0;
     HANDLE shareHandle = nullptr;
     DWORD format = 0;
-    if (spout && spout->GetSenderInfo(name, width, height, shareHandle, format)) {
-        info.width = static_cast<int>(width);
-        info.height = static_cast<int>(height);
+    if (!spout || !spout->GetSenderInfo(name, width, height, shareHandle, format) ||
+        width == 0 || height == 0) {
+        return info;
     }
+    info.width = static_cast<int>(width);
+    info.height = static_cast<int>(height);
     info.id = name;
     info.name = name;
     info.executableName = "Spout2 sender";

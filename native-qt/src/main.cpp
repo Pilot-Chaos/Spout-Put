@@ -215,6 +215,8 @@ QString receiveStateName(versus::receiver::ReceiveCardState state)
             return QStringLiteral("starting");
         case versus::receiver::ReceiveCardState::Live:
             return QStringLiteral("live");
+        case versus::receiver::ReceiveCardState::Reconnecting:
+            return QStringLiteral("reconnecting");
         case versus::receiver::ReceiveCardState::Failed:
             return QStringLiteral("failed");
     }

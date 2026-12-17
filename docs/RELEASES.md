@@ -35,7 +35,7 @@ Start from a configured Release build with `-DVERSUS_BUILD_TESTS=ON` and commit 
 
 This runs:
 
-- A fresh build, packaging, FFmpeg bundle validation/source-info packaging, and optional code signing.
+- A fresh build, packaging, FFmpeg bundle validation/source-info packaging, and code signing (required by `release-and-publish.ps1`; `build-release.ps1` can sign best-effort or with `-RequireSigning`).
 - Packaged-application readiness, including browser workflows and two 30-minute soaks.
 - Packaged desktop sound/responsiveness and notification workflows (interactive Windows desktop and 64-bit Python 3 with Tk required).
 - Packaged update-footer workflows, including GitHub HTTPS checks, Releases link, caching, network failures, timeouts, and shutdown (packages must include Qt's Schannel TLS backend).
@@ -81,7 +81,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\native-qt\qa\build-release
 
 VirusTotal behavior during this step:
 
-- If signing certs are available, EXE artifacts are code-signed before VirusTotal submission.
+- `release-and-publish.ps1` requires valid signatures: it passes `-RequireSigning` to `build-release.ps1` and verifies the staged publisher plus both release EXEs before publishing. `build-release.ps1` remains best-effort unless `-RequireSigning` is passed.
 - If `VT_API_KEY` is set, release EXEs are submitted automatically (best effort).
 - If no key is set, VirusTotal submission is skipped.
 - To skip explicitly: add `-SkipVirusTotal`.
@@ -116,10 +116,26 @@ Use one of:
 
 ## 2.6) Configure code-signing (optional)
 
-`native-qt/qa/sign-artifacts.ps1` signs `spout-put-<version>-setup.exe` and `spout-put-<version>-portable.exe` before copying their stable aliases (`spout-put-setup.exe`, `spout-put-portable.exe`). Provide:
+`native-qt/qa/sign-artifacts.ps1` signs `spout-put-<version>-setup.exe` and `spout-put-<version>-portable.exe` before copying their stable aliases (`spout-put-setup.exe`, `spout-put-portable.exe`). Choose either:
 
-- `-CodeSigningRepo <path>` pointing to your local signing directory (see `native-qt/qa/sign-artifacts.ps1` for the expected PFX layout), or sign the EXEs directly with your own PFX certificate via `signtool.exe`.
-- Certificate password via `WIN_CSC_KEY_PASSWORD` (environment variable or `secrets\decrypted\build-config.env` under `-CodeSigningRepo`).
+- **Azure Artifact Signing (recommended):** Install `Microsoft.Azure.ArtifactSigningClientTools` (`winget install -e --id Microsoft.Azure.ArtifactSigningClientTools`) and set:
+  ```powershell
+  $env:AZURE_TENANT_ID        = "<your-entra-tenant-id>"
+  $env:AZURE_SIGNING_ENDPOINT = "https://<region>.codesigning.azure.net"
+  $env:AZURE_SIGNING_ACCOUNT  = "<your-signing-account>"
+  $env:AZURE_SIGNING_PROFILE  = "<your-certificate-profile>"
+  ```
+  *(Or pass `-AzureSigningMetadata <path-to-metadata.json>` / `AZURE_SIGNING_METADATA`.)*
+
+  Authenticate the Azure CLI with the **Entra ID work/school account** that owns the signing account:
+  ```powershell
+  az login --tenant "<your-entra-tenant-id>"
+  ```
+  `sign-artifacts.ps1` adds the standard Azure CLI directory to `PATH` itself, so a build launched
+  from a shell without `az` on `PATH` still uses `AzureCliCredential`. A cached personal Microsoft
+  account makes signing fail with `AADSTS9002332` (`/consumers` endpoint); sign in with the work
+  account or use a service principal (`AZURE_CLIENT_ID` / `AZURE_CLIENT_SECRET`).
+- **Local PFX fallback:** Pass `-CodeSigningRepo <path>` and set `WIN_CSC_KEY_PASSWORD` (environment variable or `secrets\decrypted\build-config.env` under `-CodeSigningRepo`).
 
 ## 2.7) Run signing manually (optional verification)
 

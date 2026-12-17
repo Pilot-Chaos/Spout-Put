@@ -121,6 +121,7 @@ int main(int argc, char **argv)
     std::mutex workerMutex;
     // The last state announced, so the pump reports transitions and not a line per tick.
     std::string lastAnnouncedState = "starting";
+    std::string lastAnnouncedDetail;
     // One Start per worker process: the supervisor spawns a fresh process for every activation, so a
     // second Start is a caller error and would re-enter a session that already exists (review 01#7).
     bool startAccepted = false;
@@ -136,13 +137,20 @@ int main(int argc, char **argv)
         while (running.load(std::memory_order_relaxed)) {
             // One snapshot per tick, all of it taken under the same lock the command loop uses, so the
             // announced state, its detail, the stats and the stats gate cannot disagree (review 03#12).
-            const versus::receiver::PumpTick<ReceiverWorker> tick =
-                versus::receiver::pumpTick(worker, workerMutex, monotonicMs(), lastAnnouncedState);
-
+            versus::receiver::PumpTick<ReceiverWorker> tick = versus::receiver::pumpTick(
+                worker, workerMutex, monotonicMs(), lastAnnouncedState, &lastAnnouncedDetail);
             if (!tick.announce.empty()) {
-                // Live on the first frame, Failed with the worker's own words (the first-frame
-                // timeout, a decoder refusal). Never a fabricated Live: pump() decides.
                 announce(tick.announce, tick.detail);
+            }
+            // Drain up to 3 additional queued frames per wake so ~15.6 ms Windows timer resolution
+            // does not cap 60 fps streams.
+            for (int extra = 0; extra < 3 && tick.published && running.load(std::memory_order_relaxed);
+                 ++extra) {
+                tick = versus::receiver::pumpTick(worker, workerMutex, monotonicMs(),
+                                                  lastAnnouncedState, &lastAnnouncedDetail);
+                if (!tick.announce.empty()) {
+                    announce(tick.announce, tick.detail);
+                }
             }
 
             const std::int64_t now = monotonicMs();
@@ -242,6 +250,7 @@ int main(int argc, char **argv)
                 installLogger(command->logPath);
 
                 WorkerConfig config;
+                config.card = command->card;
                 config.streamId = command->streamId;
                 config.room = command->room;
                 config.password = command->password;
@@ -300,6 +309,7 @@ int main(int argc, char **argv)
                 {
                     std::lock_guard<std::mutex> lock(workerMutex);
                     lastAnnouncedState = "starting";
+                    lastAnnouncedDetail.clear();
                 }
                 // Only now: installLogger() above already swapped the default logger, and the session
                 // this Start created is the first thing the pump can log about.

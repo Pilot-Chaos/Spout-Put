@@ -82,6 +82,10 @@ class SpoutReceiverSender {
     // content frame, which is how a restarted worker wipes whatever a consumer still caches.
     bool clear(int width, int height);
 
+    // Schedules the same kClearHoldMs all-zero wipe on the sender thread without blocking the caller.
+    // A subsequent send() cancels the wipe immediately.
+    bool clearAsync(int width, int height);
+
     // Stops the sender thread, releases the registration and the device. Idempotent, and safe to
     // call on an object that was never opened.
     void close();

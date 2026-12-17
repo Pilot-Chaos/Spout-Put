@@ -1,4 +1,4 @@
-﻿param(
+param(
     [string]$BuildDir = "build-review2",
     [string]$Configuration = "Release",
     [string]$Version = "0.2.65",
@@ -14,7 +14,8 @@
     [string]$FfmpegBundleRoot = "",
     [switch]$AllowMissingFfmpeg = $false,
     [switch]$SkipVirusTotal = $false,
-    [switch]$RequireReleaseArtifacts = $false
+    [switch]$RequireReleaseArtifacts = $false,
+    [switch]$RequireSigning = $false
 )
 
 $ErrorActionPreference = "Stop"
@@ -423,6 +424,12 @@ $stagedCopySha256 = (Get-FileHash -LiteralPath $stagedExecutablePath -Algorithm 
 if ($stagedCopySha256 -ne $sourceExecutableSha256) {
     throw "Staged spout-put.exe does not match the selected build executable before signing."
 }
+$receiverSourcePath = Join-Path (Split-Path -Parent $exePath) "spout-put-receiver.exe"
+if (-not (Test-Path -LiteralPath $receiverSourcePath -PathType Leaf)) {
+    throw "Required receiver worker executable is missing next to spout-put.exe: $receiverSourcePath"
+}
+$stagedReceiverPath = Join-Path $stageDir "spout-put-receiver.exe"
+Copy-Item -LiteralPath $receiverSourcePath -Destination $stagedReceiverPath -Force
 Copy-Item -Path (Join-Path $repoRoot "resources/spout-put.ico") -Destination (Join-Path $stageDir "spout-put.ico") -Force
 
 $windeployqt = Resolve-Windeployqt
@@ -606,19 +613,30 @@ Plugins=.
     $qtConfiguration.Replace("`r`n", "`n") + "`n",
     $utf8WithoutBom)
 
-Write-Step "Code Signing (Best Effort - Staged Binary)"
+Write-Step "Code Signing (Best Effort - Staged Binaries)"
 $signScript = Join-Path $PSScriptRoot "sign-artifacts.ps1"
 if (Test-Path $signScript) {
     try {
-        & $signScript -FilePaths @($stagedExecutablePath)
+        $stagedSignArgs = @{ FilePaths = @($stagedExecutablePath, $stagedReceiverPath) }
+        if ($RequireSigning) { $stagedSignArgs.FailOnError = $true }
+        & $signScript @stagedSignArgs
         if ($LASTEXITCODE -ne 0) {
+            if ($RequireSigning) {
+                throw "Code-signing the staged binary failed with exit code $LASTEXITCODE."
+            }
             Write-Warning "Code-signing staged binary reported errors; continuing."
         }
     } catch {
+        if ($RequireSigning) {
+            throw
+        }
         Write-Warning "Code-signing staged binary failed: $($_.Exception.Message)"
         Write-Warning "Continuing without failing release packaging."
     }
 } else {
+    if ($RequireSigning) {
+        throw "Code-signing script not found ($signScript) and -RequireSigning was requested."
+    }
     Write-Host "Code-signing script not found ($signScript); skipped signing."
 }
 
@@ -712,9 +730,18 @@ if ((Test-Path $sevenZipExe) -and (Test-Path $sevenZipSfx) -and (Test-Path $port
     if ($LASTEXITCODE -ne 0) {
         throw "Failed to create portable archive via 7-Zip."
     }
-    cmd /c "copy /b `"$sevenZipSfx`" + `"$portableConfig`" + `"$portableArchive`" `"$portableVersionedPath`" >nul"
-    if ($LASTEXITCODE -ne 0) {
-        throw "Failed to create portable executable SFX."
+    $outStream = [System.IO.File]::Create($portableVersionedPath)
+    try {
+        foreach ($part in @($sevenZipSfx, $portableConfig, $portableArchive)) {
+            $inStream = [System.IO.File]::OpenRead($part)
+            try {
+                $inStream.CopyTo($outStream)
+            } finally {
+                $inStream.Dispose()
+            }
+        }
+    } finally {
+        $outStream.Dispose()
     }
     Remove-Item -Force $portableArchive
 } else {
@@ -736,15 +763,26 @@ Write-Step "Code Signing (Best Effort - Release EXEs)"
 $releaseExePaths = @($portableVersionedPath, $installerVersionedPath)
 if (Test-Path $signScript) {
     try {
-        & $signScript -FilePaths $releaseExePaths
+        $releaseSignArgs = @{ FilePaths = $releaseExePaths }
+        if ($RequireSigning) { $releaseSignArgs.FailOnError = $true }
+        & $signScript @releaseSignArgs
         if ($LASTEXITCODE -ne 0) {
+            if ($RequireSigning) {
+                throw "Code-signing the release EXEs failed with exit code $LASTEXITCODE."
+            }
             Write-Warning "Code-signing script reported errors; continuing."
         }
     } catch {
+        if ($RequireSigning) {
+            throw
+        }
         Write-Warning "Code-signing step failed: $($_.Exception.Message)"
         Write-Warning "Continuing without failing release packaging."
     }
 } else {
+    if ($RequireSigning) {
+        throw "Code-signing script not found ($signScript) and -RequireSigning was requested."
+    }
     Write-Host "Code-signing script not found ($signScript); skipped signing."
 }
 

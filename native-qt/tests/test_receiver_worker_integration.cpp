@@ -728,6 +728,7 @@ class TestReceiverWorkerIntegration : public QObject {
     void firstFrameTimeoutNamesFailed();
     void setAudioAndBufferAreClamped();
     void openVideoPathOwnsAStartedSession();
+    void stallWipesAndRestartsTheSession();
     void decodesEncodedOpusIntoTheAudioOutput();
     void muteProducesZeros();
     void lossSubmitsOneFrameForTheGap();
@@ -1219,6 +1220,85 @@ void TestReceiverWorkerIntegration::openVideoPathOwnsAStartedSession()
 
     worker.closeVideoPath();
     QVERIFY(!worker.videoPathOpen());
+}
+
+void TestReceiverWorkerIntegration::stallWipesAndRestartsTheSession()
+{
+    ReceiverWorker worker;
+    std::string error;
+    QVERIFY2(worker.initialize(&error), error.c_str());
+
+    auto port = std::make_unique<FakeSignaling>();
+    FakeSignaling *signaling = port.get();
+    worker.setSignalingPort(std::move(port));
+
+    auto sink = std::make_unique<StubFrameSink>();
+    StubFrameSink *sinkRaw = sink.get();
+    worker.setFrameSink(std::move(sink));
+    worker.setAccessUnitSource(std::make_unique<FakeAccessUnitSource>(1));
+    worker.setDecoderForTesting(
+        std::make_unique<ScriptedDecoder>(worker.device(), 320, 180, 1), 0, 0);
+
+    WorkerConfig config;
+    config.streamId = "reconnect-test";
+    config.senderName = "SpoutPut: reconnect-test";
+    QVERIFY2(worker.start(config, &error), error.c_str());
+    QVERIFY2(worker.openVideoPath(config, &error), error.c_str());
+    const std::size_t callsAfterOpen = signaling->calls.size();
+
+    QVERIFY2(worker.pump(1000), "the first frame must publish");
+    QCOMPARE(worker.state(), WorkerState::Live);
+
+    // Below the silence threshold the card does nothing: the last frame is held.
+    QVERIFY(!worker.pump(1000 + ReceiverWorker::kVideoSilenceMs - 1));
+    QCOMPARE(signaling->calls.size(), callsAfterOpen);
+    QCOMPARE(static_cast<int>(std::count(sinkRaw->operations.begin(), sinkRaw->operations.end(),
+                                         "clear")),
+             0);
+
+    // At 2 s the retry starts DURING the hold; the frame is still there, and the card reports
+    // "reconnecting" with the attempt counter.
+    QVERIFY(!worker.pump(1000 + ReceiverWorker::kVideoSilenceMs));
+    QVERIFY(signaling->calls.size() > callsAfterOpen);
+    QCOMPARE(QString::fromStdString(worker.stateName()), QStringLiteral("reconnecting"));
+    QCOMPARE(QString::fromStdString(worker.stateDetail()),
+             QStringLiteral("attempt 1/%1").arg(ReceiverWorker::kReconnectAttempts));
+    QCOMPARE(static_cast<int>(std::count(sinkRaw->operations.begin(), sinkRaw->operations.end(),
+                                         "clear")),
+             0);
+
+    // One attempt every kReconnectRetryMs (4 s), kReconnectAttempts (15) total (~60 s window).
+    // The 5 s tick also replaces the held frame with a transparent one.
+    const std::int64_t lastAttemptSec =
+        (ReceiverWorker::kVideoSilenceMs +
+         static_cast<std::int64_t>(ReceiverWorker::kReconnectAttempts - 1) *
+             ReceiverWorker::kReconnectRetryMs) /
+        1000;
+    for (std::int64_t second = 3; second <= lastAttemptSec; ++second) {
+        QVERIFY(!worker.pump(1000 + second * 1000));
+        if (second == 5) {
+            QCOMPARE(static_cast<int>(std::count(sinkRaw->operations.begin(),
+                                                 sinkRaw->operations.end(), "clear")),
+                     1);
+        }
+    }
+    QCOMPARE(worker.state(), WorkerState::Live);  // final attempt just ran; no frame came back
+
+    // The next tick gives up, deactivates the card, and names the count for the supervisor/UI.
+    QVERIFY(!worker.pump(1000 + (lastAttemptSec + 1) * 1000));
+    QCOMPARE(worker.state(), WorkerState::Failed);
+    QVERIFY2(worker.stateDetail().find(std::to_string(ReceiverWorker::kReconnectAttempts) +
+                                       " reconnect attempts") != std::string::npos,
+             worker.stateDetail().c_str());
+    QVERIFY2(worker.stateDetail().find("deactivated") != std::string::npos,
+             worker.stateDetail().c_str());
+    // The wipe happens once, not once per retry.
+    QCOMPARE(static_cast<int>(std::count(sinkRaw->operations.begin(), sinkRaw->operations.end(),
+                                         "clear")),
+             1);
+
+    worker.closeVideoPath();
+    worker.stop();
 }
 
 void TestReceiverWorkerIntegration::decodesEncodedOpusIntoTheAudioOutput()

@@ -671,7 +671,10 @@ struct AudioRenderer::Impl {
         // The worker delivers audio in bursts (its pump runs on a ~15.6 ms Windows sleep while the
         // endpoint asks for ~10 ms periods), so a bare period-sized sink starves at almost every
         // boundary and fill() writes a zero block - the ticking this cushion removes.
-        sink.setPrebufferFrames(static_cast<std::size_t>(bufferFrames) * 3);
+        {
+            std::lock_guard<std::mutex> lock(sinkMutex);
+            sink.setPrebufferFrames(static_cast<std::size_t>(bufferFrames) * 3);
+        }
         if (FAILED(client->Start())) {
             setError("IAudioClient::Start failed");
             releaseDevice();
@@ -962,11 +965,11 @@ void AudioRenderer::close()
         return;
     }
 
-    // Fade first, then leave the endpoint running through the grace window so Streamlabs never sees
-    // the process's render stream vanish mid-frame and the tail cannot click.
+    // Fade first over kDefaultFadeMs (20 ms), then leave the endpoint running for kStopSilenceMs
+    // (200 ms) of trailing silence so Streamlabs never sees the render stream vanish mid-frame.
     {
         std::lock_guard<std::mutex> lock(state.sinkMutex);
-        state.sink.beginFadeOut(kDefaultFadeMs + kStopSilenceMs);
+        state.sink.beginFadeOut(kDefaultFadeMs);
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(kDefaultFadeMs + kStopSilenceMs));
 

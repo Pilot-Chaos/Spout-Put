@@ -37,26 +37,35 @@ struct PumpTick {
     decltype(std::declval<Worker &>().stats()) stats{};
     std::string announce;
     bool statsWorthReporting = false;
+    bool published = false;
 };
 
 template <typename Worker, typename Mutex>
 PumpTick<Worker> pumpTick(Worker &worker, Mutex &locked, std::int64_t nowMs,
-                          std::string &lastAnnouncedState)
+                          std::string &lastAnnouncedState,
+                          std::string *lastAnnouncedDetail = nullptr)
 {
     std::lock_guard<Mutex> lock(locked);
-    worker.pump(nowMs);
+    const bool published = worker.pump(nowMs);
     PumpTick<Worker> tick;
+    tick.published = published;
     tick.name = worker.stateName();
     tick.detail = worker.stateDetail();
     tick.stats = worker.stats();
-    if (tick.name != lastAnnouncedState && tick.name != "stopped") {
+    const bool detailChanged = lastAnnouncedDetail != nullptr && tick.name == "reconnecting" &&
+                               tick.detail != *lastAnnouncedDetail;
+    if ((tick.name != lastAnnouncedState || detailChanged) && tick.name != "stopped") {
         lastAnnouncedState = tick.name;
+        if (lastAnnouncedDetail != nullptr) {
+            *lastAnnouncedDetail = tick.detail;
+        }
         tick.announce = tick.name;
     }
     // Stats describe a running stream. Before Start and after Failed they described zeros, which read
     // as "the card is fine and doing nothing" (review 03#12), so the gate is taken from the same
     // snapshot the announcement came from.
-    tick.statsWorthReporting = tick.name == "starting" || tick.name == "live";
+    tick.statsWorthReporting =
+        tick.name == "starting" || tick.name == "live" || tick.name == "reconnecting";
     return tick;
 }
 

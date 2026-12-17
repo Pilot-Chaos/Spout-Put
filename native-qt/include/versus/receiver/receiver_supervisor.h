@@ -23,24 +23,22 @@ enum class ReceiveCardState {
     Stopped,
     Starting,
     Live,
+    Reconnecting,
     Failed,
 };
 
 // Worker event state -> card state. The worker's vocabulary is fixed by the protocol, the card's is
 // what the UI renders, and this is the whole mapping:
 //
-//   worker "starting" -> Starting   (including a restart: the card re-enters Starting)
-//   worker "live"     -> Live
-//   worker "stopped"  -> Stopped    only while the supervisor is stopping the card; otherwise an
-//                                   unsolicited "stopped" is logged and does not move the card
-//   worker "failed"   -> Failed     terminal, through failCard()
-//   anything else     -> no state change, logged at warning level with the raw value, so a worker
-//                                   that reports a state the parent does not know is visible in the
-//                                   log instead of silently dropped
-//
-// There is no Reconnecting card state in 0.3.0: the worker owns its reconnect loop and keeps
-// reporting "live", so a mid-stream recover does not flicker the card. Adding the state before the
-// worker can report a distinct one would create a state nothing can enter.
+//   worker "starting"     -> Starting     (including a restart: the card re-enters Starting)
+//   worker "live"         -> Live
+//   worker "reconnecting" -> Reconnecting (video stalled; worker is retrying the viewer session)
+//   worker "stopped"      -> Stopped      only while the supervisor is stopping the card; otherwise
+//                                         an unsolicited "stopped" is logged and does not move the card
+//   worker "failed"       -> Failed       terminal, through failCard()
+//   anything else         -> no state change, logged at warning level with the raw value, so a worker
+//                                         that reports a state the parent does not know is visible in
+//                                         the log instead of silently dropped
 
 struct ReceiveCardConfig {
     std::string streamId;

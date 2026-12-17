@@ -1017,13 +1017,18 @@ void TestViewerSession::answersAnOfferWithoutTheRedPayloadType()
     QVERIFY2(answerAudio.find("opus/48000") != std::string::npos, answerAudio.c_str());
 
     // The RED payload type must also be gone from the m=audio format list, not just its rtpmap.
+    // Check only the <fmt> list after the protocol token so an ephemeral UDP port like 63439 does
+    // not false-positive against payload type 63.
     const std::size_t mlineStart = answerAudio.find("m=audio ");
     QVERIFY(mlineStart != std::string::npos);
     const std::size_t mlineEnd = answerAudio.find("\r\n", mlineStart);
     const std::string mline = answerAudio.substr(mlineStart, mlineEnd - mlineStart);
-    QVERIFY2(mline.find(" 63") == std::string::npos, mline.c_str());
+    const std::size_t protoPos = mline.find("SAVPF");
+    QVERIFY2(protoPos != std::string::npos, mline.c_str());
+    const std::string fmtList = mline.substr(protoPos + 5) + " ";
+    QVERIFY2(fmtList.find(" 63 ") == std::string::npos, mline.c_str());
     // The Opus payload type must survive the rewrite.
-    QVERIFY2(mline.find("111") != std::string::npos, mline.c_str());
+    QVERIFY2(fmtList.find(" 111 ") != std::string::npos, mline.c_str());
 }
 
 void TestViewerSession::answersAnOfferWithoutTheMultiopusPayloadType()
@@ -1050,8 +1055,11 @@ void TestViewerSession::answersAnOfferWithoutTheMultiopusPayloadType()
     QVERIFY(mlineStart != std::string::npos);
     const std::size_t mlineEnd = answerAudio.find("\r\n", mlineStart);
     const std::string mline = answerAudio.substr(mlineStart, mlineEnd - mlineStart);
-    QVERIFY2(mline.find(" 112") == std::string::npos, mline.c_str());
-    QVERIFY2(mline.find("111") != std::string::npos, mline.c_str());
+    const std::size_t protoPos = mline.find("SAVPF");
+    QVERIFY2(protoPos != std::string::npos, mline.c_str());
+    const std::string fmtList = mline.substr(protoPos + 5) + " ";
+    QVERIFY2(fmtList.find(" 112 ") == std::string::npos, mline.c_str());
+    QVERIFY2(fmtList.find(" 111 ") != std::string::npos, mline.c_str());
 }
 
 void TestViewerSession::audioFirstOfferIsNotMisclassified()

@@ -294,11 +294,16 @@ void RtpReorderBuffer::collect(std::int64_t nowMs)
         // for a frame that was arriving normally. With a window, a packet that arrives bufferMs after
         // the frame started also counts as "later".
         const bool zeroWindow = bufferMs_ <= 0;
-        const bool newerFrameWaiting = zeroWindow && std::next(frame) != frames_.end();
+        const bool newerFrameWaiting = std::next(frame) != frames_.end();
+        // A frame that has neither seen its marker nor been superseded by a newer frame is still
+        // actively arriving (e.g. a paced keyframe taking longer than bufferMs_ on the wire). Never
+        // let a frame's own in-flight packets expire it before its marker arrives.
+        const bool canExpire = newerFrameWaiting || frame->second.markerSeen;
         const bool expired =
-            !complete && (zeroWindow ? newerFrameWaiting
-                                     : (nowMs > frame->second.firstArrivalMs &&
-                                        (nowMs - frame->second.firstArrivalMs) >= bufferMs_));
+            !complete && canExpire &&
+            (zeroWindow ? newerFrameWaiting
+                        : (nowMs > frame->second.firstArrivalMs &&
+                           (nowMs - frame->second.firstArrivalMs) >= bufferMs_));
         if (!complete && !expired) {
             return;
         }

@@ -218,6 +218,7 @@ class TestRtpReorder : public QObject {
     void holdsFrameWhoseFirstPacketIsAContinuation();
     void reanchorsH265AfterALostFrame();
     void reorderedKeyframePiecesWaitForTheBuffer();
+    void pacedKeyframeLongerThanBufferMsCompletesIntact();
 };
 
 void TestRtpReorder::parseRtpPacketRecordsThePayloadOffsetAndPadding()
@@ -1432,6 +1433,28 @@ void TestRtpReorder::reorderedKeyframePiecesWaitForTheBuffer()
     QCOMPARE(unit->data[13], std::uint8_t(0x05));
     QVERIFY(unit->keyframe);
     QCOMPARE(pipeline.lateDropped(), std::uint64_t(0));
+}
+
+void TestRtpReorder::pacedKeyframeLongerThanBufferMsCompletesIntact()
+{
+    RtpReorderBuffer buffer;
+    buffer.setBufferMs(30);
+
+    // A 60-packet paced keyframe arriving over 75 ms (longer than the 30 ms jitter buffer) with no
+    // newer frame behind it must never be expired by its own in-flight packets.
+    for (int i = 0; i < 60; ++i) {
+        const bool isLast = (i == 59);
+        const std::int64_t arrivalMs = (i * 75) / 59;
+        buffer.push(packet(static_cast<std::uint16_t>(1 + i), 900, isLast, {0x65, 0x01},
+                           kH264PayloadType, arrivalMs));
+    }
+
+    const auto frames = buffer.takeFrames();
+    QCOMPARE(frames.size(), std::size_t(1));
+    QVERIFY2(frames[0].complete, "paced keyframe was expired mid-arrival before its marker packet");
+    QCOMPARE(frames[0].packets.size(), std::size_t(60));
+    QCOMPARE(buffer.framesLost(), std::uint64_t(0));
+    QCOMPARE(buffer.lateDropped(), std::uint64_t(0));
 }
 
 QTEST_MAIN(TestRtpReorder)

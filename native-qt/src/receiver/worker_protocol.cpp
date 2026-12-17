@@ -154,12 +154,17 @@ std::string encodeWorkerCommand(const WorkerCommand &command)
     switch (command.kind) {
         case WorkerCommandKind::Start:
             object["cmd"] = "start";
+            object["card"] = command.card;
             object["stream"] = command.streamId;
             object["room"] = command.room;
             object["password"] = command.password;
             object["password_disabled"] = command.passwordDisabled;
             object["salt"] = command.salt;
             object["sender"] = command.senderName;
+            object["device"] = command.audioDeviceId;
+            object["volume"] = command.volume;
+            object["mute"] = command.mute;
+            object["ms"] = command.bufferMs;
             if (!command.wss.empty()) {
                 object["wss"] = command.wss;
             }
@@ -245,12 +250,33 @@ std::optional<WorkerCommand> decodeWorkerCommand(std::string_view line)
             return std::nullopt;
         }
         decoded.kind = WorkerCommandKind::Start;
+        int card = 0;
+        if (object.contains("card") && (!intFieldChecked(object, "card", card) || card < 0)) {
+            return std::nullopt;
+        }
+        decoded.card = card;
         decoded.streamId = stringField(object, "stream");
         decoded.room = stringField(object, "room");
         decoded.password = stringField(object, "password");
         decoded.passwordDisabled = boolField(object, "password_disabled", false);
         decoded.salt = stringField(object, "salt", "vdo.ninja");
         decoded.senderName = stringField(object, "sender");
+        decoded.audioDeviceId = stringField(object, "device");
+        int volume = 100;
+        if (object.contains("volume")) {
+            if (!intFieldChecked(object, "volume", volume) || volume < 0 || volume > 100) {
+                return std::nullopt;
+            }
+        }
+        decoded.volume = volume;
+        decoded.mute = boolField(object, "mute", false);
+        int bufferMs = 0;
+        if (object.contains("ms")) {
+            if (!intFieldChecked(object, "ms", bufferMs) || bufferMs < 0) {
+                return std::nullopt;
+            }
+        }
+        decoded.bufferMs = bufferMs;
         decoded.wss = stringField(object, "wss");
         decoded.logPath = stringField(object, "log_path");
         // Optional on both Start and set_unpack: a sender from before these fields keeps today's
@@ -323,7 +349,8 @@ std::optional<WorkerEvent> decodeWorkerEvent(std::string_view line)
         }
         // Only the states the supervisor models: an unknown word would paint a card into a state nothing
         // knows how to leave.
-        if (state != "starting" && state != "live" && state != "stopped" && state != "failed") {
+        if (state != "starting" && state != "live" && state != "reconnecting" &&
+            state != "stopped" && state != "failed") {
             return std::nullopt;
         }
         decoded.kind = WorkerEventKind::State;

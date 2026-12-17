@@ -329,6 +329,9 @@ bool SpoutReceiverSender::open(const std::string &name, ID3D11Device *device, in
 
     {
         std::lock_guard<std::mutex> lock(d_->mutex);
+        if (d_->running) {
+            return false;
+        }
         d_->sender = std::move(sender);
         d_->device = device;
         d_->refusal = SendRefusal::None;
@@ -420,50 +423,57 @@ bool SpoutReceiverSender::send(ID3D11Texture2D *texture, int x, int y, int width
     d_->pending.height = height;
     d_->pending.sequence = ++d_->published;
     d_->hasPending = true;
+    d_->clearing = false;
     d_->refusal = SendRefusal::None;
+    d_->wake.notify_all();
+    return true;
+}
+
+bool SpoutReceiverSender::clearAsync(int width, int height)
+{
+    std::unique_lock<std::mutex> lock(d_->mutex);
+    if (width <= 0 || height <= 0) {
+        d_->rejected.fetch_add(1);
+        d_->refusal = SendRefusal::BadRectangle;
+        return false;
+    }
+    if (!d_->running || d_->stop) {
+        d_->rejected.fetch_add(1);
+        d_->refusal = SendRefusal::Closed;
+        return false;
+    }
+    if (d_->mismatch) {
+        d_->rejected.fetch_add(1);
+        d_->refusal = SendRefusal::NameRejected;
+        return false;
+    }
+    // A clear replaces content: nothing that was queued before it may land after it.
+    //
+    // Discarding the pending frame must also release the send() that queued it. send() waits for
+    // consumedSequence == published before it publishes, and only the sender thread advances
+    // consumedSequence - by consuming a frame. A frame dropped here never reaches that thread, so
+    // without this the bookkeeping stays one behind and the next send() waits for a consumption
+    // that cannot happen: the deadlock this guard closes.
+    if (d_->hasPending) {
+        d_->consumedSequence = d_->published;
+        d_->consumed.notify_all();
+    }
+    d_->pending = Impl::Frame();
+    d_->hasPending = false;
+    d_->clearing = true;
+    d_->clearingWidth = width;
+    d_->clearingHeight = height;
+    const auto now = std::chrono::steady_clock::now();
+    d_->clearUntil = now + std::chrono::milliseconds(kClearHoldMs);
+    d_->nextClearAt = now;
     d_->wake.notify_all();
     return true;
 }
 
 bool SpoutReceiverSender::clear(int width, int height)
 {
-    {
-        std::unique_lock<std::mutex> lock(d_->mutex);
-        if (width <= 0 || height <= 0) {
-            d_->rejected.fetch_add(1);
-            d_->refusal = SendRefusal::BadRectangle;
-            return false;
-        }
-        if (!d_->running || d_->stop) {
-            d_->rejected.fetch_add(1);
-            d_->refusal = SendRefusal::Closed;
-            return false;
-        }
-        if (d_->mismatch) {
-            d_->rejected.fetch_add(1);
-            d_->refusal = SendRefusal::NameRejected;
-            return false;
-        }
-        // A clear replaces content: nothing that was queued before it may land after it.
-        //
-        // Discarding the pending frame must also release the send() that queued it. send() waits for
-        // consumedSequence == published before it publishes, and only the sender thread advances
-        // consumedSequence - by consuming a frame. A frame dropped here never reaches that thread, so
-        // without this the bookkeeping stays one behind and the next send() waits for a consumption
-        // that cannot happen: the deadlock this guard closes.
-        if (d_->hasPending) {
-            d_->consumedSequence = d_->published;
-            d_->consumed.notify_all();
-        }
-        d_->pending = Impl::Frame();
-        d_->hasPending = false;
-        d_->clearing = true;
-        d_->clearingWidth = width;
-        d_->clearingHeight = height;
-        const auto now = std::chrono::steady_clock::now();
-        d_->clearUntil = now + std::chrono::milliseconds(kClearHoldMs);
-        d_->nextClearAt = now;
-        d_->wake.notify_all();
+    if (!clearAsync(width, height)) {
+        return false;
     }
 
     // Wait out the window. The sender thread does the publishing; this loop only watches for a stop

@@ -101,10 +101,12 @@ Section "Install"
 
     ; Best effort cleanup of stale/legacy file names before copy.
     Delete /REBOOTOK "$INSTDIR\spout-put.exe"
+    Delete /REBOOTOK "$INSTDIR\spout-put-receiver.exe"
 
-    ; Main executable
+    ; Main executable and receiver worker
     ClearErrors
     File "${BUILD_BIN_DIR}\spout-put.exe"
+    File "${BUILD_BIN_DIR}\spout-put-receiver.exe"
     IfErrors 0 +3
     MessageBox MB_ICONSTOP|MB_OK "Spout Put is still running or files are locked. Close the app and retry setup."
     Abort
