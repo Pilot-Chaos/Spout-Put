@@ -2,6 +2,7 @@
 
 #include "versus/ui/preset_store.h"
 
+#include <QHBoxLayout>
 #include <QIcon>
 #include <QPainter>
 #include <QPixmap>
@@ -69,7 +70,12 @@ CollapsibleSection::CollapsibleSection(const QString &id, const QString &title, 
     toggle_->setStyleSheet(QStringLiteral(
         "QToolButton { font-size: 18px; font-weight: 700; padding: 4px 0; border: none; "
         "background: transparent; }"));
-    layout->addWidget(toggle_);
+    headerLayout_ = new QHBoxLayout();
+    headerLayout_->setContentsMargins(0, 0, 0, 0);
+    headerLayout_->setSpacing(8);
+    headerLayout_->addWidget(toggle_);
+    headerLayout_->addStretch(1);
+    layout->addLayout(headerLayout_);
 
     if (content_) {
         content_->setParent(this);
@@ -113,6 +119,19 @@ bool CollapsibleSection::isOpen() const
 void CollapsibleSection::setOpen(bool open)
 {
     applyOpen(open, true);
+}
+
+void CollapsibleSection::setHeaderAccessoryWidget(QWidget *widget)
+{
+    if (accessory_ != nullptr && headerLayout_ != nullptr) {
+        headerLayout_->removeWidget(accessory_);
+        accessory_->setParent(nullptr);
+    }
+    accessory_ = widget;
+    if (accessory_ != nullptr && headerLayout_ != nullptr) {
+        accessory_->setParent(this);
+        headerLayout_->addWidget(accessory_);
+    }
 }
 
 }  // namespace versus::ui

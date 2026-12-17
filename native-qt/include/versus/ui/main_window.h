@@ -22,6 +22,7 @@
 
 #include "versus/app/versus_app.h"
 #include "versus/receiver/receive_settings.h"
+#include "versus/receiver/scene_setup_settings.h"
 #include "versus/ui/preset_store.h"
 #include "versus/ui/window_list_widget.h"
 #include "versus/ui/stats_panel.h"
@@ -33,6 +34,7 @@ namespace versus::ui {
 class MainWindowTestAccess;
 class CollapsibleSection;
 class ReceiveTab;
+class SettingsTab;
 
 class MainWindow : public QMainWindow {
     Q_OBJECT
@@ -308,8 +310,11 @@ class MainWindow : public QMainWindow {
     // System tray
     // The Receive page, so shutdown and the window's own actions can reach it later.
     ReceiveTab *receiveTab_ = nullptr;
+    SettingsTab *settingsTab_ = nullptr;
     versus::receiver::ReceiveSettings receiveSettings_;
+    versus::receiver::SceneSetupSettings sceneSetupSettings_;
     void saveReceiveSettings();
+    void saveSceneSetupSettings();
     // Stops every receive card through the tab's supervisor: the clear-frame teardown, in one place.
     void stopReceiveWorkers();
 

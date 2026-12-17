@@ -10,9 +10,17 @@
 #include <algorithm>
 #include <functional>
 
+#include <QCheckBox>
+#include <QClipboard>
 #include <QCoreApplication>
-#include <QHash>
+#include <QDialog>
 #include <QDir>
+#include <QGuiApplication>
+#include <QHash>
+#include <QMetaObject>
+#include <QPointer>
+#include <QPushButton>
+#include <QThread>
 
 #include "versus/receiver/audio_renderer.h"
 #include "versus/receiver/receive_url.h"
@@ -50,6 +58,9 @@ ReceiveTab::ReceiveTab(QWidget *parent)
         QStringLiteral("Floor for every card: a card runs with max(global, its own buffer)."));
     headerRow->addWidget(globalBufferSpin_);
     headerRow->addStretch();
+    sceneSetupAllButton_ = new QPushButton(QStringLiteral("Copy Spout names for Lua"), this);
+    sceneSetupAllButton_->setObjectName(QStringLiteral("receiveSceneSetupAll"));
+    headerRow->addWidget(sceneSetupAllButton_);
     pageLayout->addLayout(headerRow);
 
     warningLabel_ = new QLabel(this);
@@ -86,9 +97,30 @@ ReceiveTab::ReceiveTab(QWidget *parent)
         emit settingsEdited(-1);
     });
 
+    connect(sceneSetupAllButton_, &QPushButton::clicked, this, [this]() {
+        if (sceneSetupConfig_.backend == receiver::SceneSetupBackend::None) {
+            const int copied = copyLuaSenderNamesToClipboard();
+            if (copied > 0) {
+                sceneSetupAllButton_->setText(
+                    QStringLiteral("Copied %1 Spout name%2").arg(copied).arg(copied == 1 ? "" : "s"));
+                QTimer::singleShot(2000, this, [this]() { updateSceneSetupUi(); });
+            }
+            return;
+        }
+        QVector<int> configured;
+        for (int i = 0; i < configuredCount_; ++i) {
+            ReceiveCard *c = card(i);
+            if (c != nullptr && c->hasValidLink()) {
+                configured.append(i);
+            }
+        }
+        triggerSceneSetup(configured);
+    });
+
     refreshAudioDevices();
     ensureCards(countSpin_->value());
     updateCountWarning();
+    updateSceneSetupUi();
 }
 
 void ReceiveTab::refreshAudioDevices()
@@ -120,8 +152,13 @@ void ReceiveTab::ensureCards(int count)
             // A field that reaches the worker is pushed while the card runs; the rest is persisted by
             // MainWindow. A stale value must not come back on the next re-activation.
             applyRunningSettings(index);
+            updateSceneSetupUi();
+        });
+        connect(card, &ReceiveCard::sceneSetupRequested, this, [this](int index) {
+            triggerSceneSetup({index});
         });
         card->setAudioDevices(renderDevices_);
+        card->setSceneSetupBackend(sceneSetupConfig_.backend);
         cards_.append(card);
     }
     for (int index = wanted; index < cards_.size(); ++index) {
@@ -156,6 +193,7 @@ void ReceiveTab::setCardCount(int count)
     }
     ensureCards(clamped);
     updateCountWarning();
+    updateSceneSetupUi();
 }
 
 ReceiveCard *ReceiveTab::card(int index) const
@@ -513,6 +551,7 @@ void ReceiveTab::loadFromSettings(const receiver::ReceiveSettings &settings)
     for (int index = 0; index < configuredCount_ && index < cards_.size(); ++index) {
         cards_.at(index)->applySettings(settings.card(index));
     }
+    updateSceneSetupUi();
 }
 
 void ReceiveTab::saveToSettings(receiver::ReceiveSettings *settings) const
@@ -550,6 +589,247 @@ int ReceiveTab::effectiveBufferMs(int index, int globalMs) const
     }
     return receiver::ReceiveSettings::effectiveBufferMs(globalMs,
                                                         target->settings().bufferMs);
+}
+
+void ReceiveTab::setSceneSetupConfig(const receiver::SceneSetupConfig &config)
+{
+    sceneSetupConfig_ = config;
+    for (ReceiveCard *c : cards_) {
+        if (c != nullptr) {
+            c->setSceneSetupBackend(sceneSetupConfig_.backend);
+        }
+    }
+    updateSceneSetupUi();
+}
+
+QString ReceiveTab::formattedLuaSenderNames() const
+{
+    QStringList names;
+    for (int i = 0; i < configuredCount_; ++i) {
+        ReceiveCard *c = card(i);
+        if (c != nullptr && c->hasValidLink()) {
+            names.append(c->effectiveSpoutName());
+        }
+    }
+    return names.join(QStringLiteral("\n"));
+}
+
+int ReceiveTab::copyLuaSenderNamesToClipboard()
+{
+    QStringList names;
+    for (int i = 0; i < configuredCount_; ++i) {
+        ReceiveCard *c = card(i);
+        if (c != nullptr && c->hasValidLink()) {
+            names.append(c->effectiveSpoutName());
+        }
+    }
+    if (names.isEmpty()) {
+        return 0;
+    }
+    if (QClipboard *clipboard = QGuiApplication::clipboard()) {
+        clipboard->setText(names.join(QStringLiteral("\n")));
+    }
+    return names.size();
+}
+
+void ReceiveTab::updateSceneSetupUi()
+{
+    if (sceneSetupAllButton_ == nullptr) {
+        return;
+    }
+    int validCount = 0;
+    for (int i = 0; i < configuredCount_; ++i) {
+        ReceiveCard *c = card(i);
+        if (c != nullptr && c->hasValidLink()) {
+            ++validCount;
+        }
+    }
+
+    switch (sceneSetupConfig_.backend) {
+        case receiver::SceneSetupBackend::Obs:
+            sceneSetupAllButton_->setText(QStringLiteral("Setup all in OBS"));
+            sceneSetupAllButton_->setToolTip(
+                QStringLiteral("Create or update OBS Spout sources for every configured receive card."));
+            sceneSetupAllButton_->setEnabled(validCount > 0 && !sceneSetupInFlight_);
+            break;
+        case receiver::SceneSetupBackend::Streamlabs:
+            sceneSetupAllButton_->setText(QStringLiteral("Setup all in Streamlabs"));
+            sceneSetupAllButton_->setToolTip(QStringLiteral(
+                "Create or update Streamlabs Desktop Spout sources for every configured receive card."));
+            sceneSetupAllButton_->setEnabled(validCount > 0 && !sceneSetupInFlight_);
+            break;
+        case receiver::SceneSetupBackend::None:
+            sceneSetupAllButton_->setText(QStringLiteral("Copy Spout names for Lua"));
+            sceneSetupAllButton_->setToolTip(QStringLiteral(
+                "Copy configured Spout sender names for the manual OBS Lua script, or enable OBS / "
+                "Streamlabs in the Settings tab."));
+            sceneSetupAllButton_->setEnabled(validCount > 0);
+            break;
+    }
+}
+
+void ReceiveTab::triggerSceneSetup(const QVector<int> &cardIndices)
+{
+    if (sceneSetupInFlight_ || sceneSetupConfig_.backend == receiver::SceneSetupBackend::None) {
+        return;
+    }
+
+    std::vector<receiver::SceneSetupTarget> targets;
+    QStringList previewLines;
+    for (int index : cardIndices) {
+        ReceiveCard *c = card(index);
+        if (c == nullptr || !c->hasValidLink()) {
+            continue;
+        }
+        receiver::SceneSetupTarget target;
+        target.slot = index + 1;
+        target.inputName = receiver::buildSourceName(sceneSetupConfig_.sourcePrefix, target.slot);
+        target.spoutSender = c->effectiveSpoutName().toStdString();
+        previewLines.append(QStringLiteral("• %1  →  %2")
+                                .arg(QString::fromStdString(target.inputName),
+                                     QString::fromStdString(target.spoutSender)));
+        targets.push_back(std::move(target));
+    }
+
+    if (targets.empty()) {
+        return;
+    }
+
+    const QString appName = (sceneSetupConfig_.backend == receiver::SceneSetupBackend::Obs)
+                                ? QStringLiteral("OBS Studio")
+                                : QStringLiteral("Streamlabs Desktop");
+    const QString sceneName = sceneSetupConfig_.sceneName.empty()
+                                  ? QStringLiteral("Spout Put Receiver")
+                                  : QString::fromStdString(sceneSetupConfig_.sceneName);
+
+    // Single dialog for both confirmation and inline result so the user always sees what is being
+    // changed without clicking through a second popup for a one-line result.
+    QDialog dialog(this);
+    dialog.setObjectName(QStringLiteral("sceneSetupDialog"));
+    dialog.setWindowTitle(QStringLiteral("%1 Scene Setup").arg(appName));
+    dialog.setMinimumWidth(460);
+
+    auto *dialogLayout = new QVBoxLayout(&dialog);
+    dialogLayout->setContentsMargins(16, 16, 16, 16);
+    dialogLayout->setSpacing(10);
+
+    auto *headerLabel = new QLabel(
+        QStringLiteral("Create or update %1 Spout source%2 in %3\n\nScene: %4\n\n%5")
+            .arg(targets.size())
+            .arg(targets.size() == 1 ? QString() : QStringLiteral("s"))
+            .arg(appName, sceneName, previewLines.join(QStringLiteral("\n"))),
+        &dialog);
+    headerLabel->setWordWrap(true);
+    dialogLayout->addWidget(headerLabel);
+
+    auto *noteLabel = new QLabel(
+        QStringLiteral("Existing source positions, filters, and your active scene will not be changed."),
+        &dialog);
+    noteLabel->setWordWrap(true);
+    noteLabel->setStyleSheet(QStringLiteral("color: #89a2ba;"));
+    dialogLayout->addWidget(noteLabel);
+
+    auto *statusLabel = new QLabel(&dialog);
+    statusLabel->setObjectName(QStringLiteral("sceneSetupDialogStatus"));
+    statusLabel->setWordWrap(true);
+    statusLabel->setVisible(false);
+    dialogLayout->addWidget(statusLabel);
+
+    auto *skipConfirmCheck =
+        new QCheckBox(QStringLiteral("Skip confirmation and run immediately next time"), &dialog);
+    skipConfirmCheck->setObjectName(QStringLiteral("sceneSetupSkipConfirm"));
+    skipConfirmCheck->setChecked(sceneSetupConfig_.skipConfirm);
+    dialogLayout->addWidget(skipConfirmCheck);
+
+    auto *buttonRow = new QHBoxLayout();
+    buttonRow->addStretch(1);
+    auto *runButton = new QPushButton(QStringLiteral("Run Setup"), &dialog);
+    runButton->setObjectName(QStringLiteral("sceneSetupConfirmButton"));
+    runButton->setDefault(true);
+    auto *closeButton = new QPushButton(QStringLiteral("Cancel"), &dialog);
+    closeButton->setObjectName(QStringLiteral("sceneSetupCloseButton"));
+    buttonRow->addWidget(runButton);
+    buttonRow->addWidget(closeButton);
+    dialogLayout->addLayout(buttonRow);
+
+    connect(skipConfirmCheck, &QCheckBox::toggled, this, [this](bool checked) {
+        if (sceneSetupConfig_.skipConfirm != checked) {
+            sceneSetupConfig_.skipConfirm = checked;
+            emit sceneSetupConfigChanged(sceneSetupConfig_);
+        }
+    });
+
+    auto running = std::make_shared<bool>(false);
+    connect(closeButton, &QPushButton::clicked, &dialog, [&dialog, running]() {
+        if (!*running) {
+            dialog.reject();
+        }
+    });
+
+    auto startRun = [this, &dialog, targets, appName, statusLabel, runButton, closeButton,
+                     running]() {
+        if (*running) return;
+        *running = true;
+        sceneSetupInFlight_ = true;
+        updateSceneSetupUi();
+        runButton->setEnabled(false);
+        closeButton->setEnabled(false);
+        statusLabel->setStyleSheet(QStringLiteral("color: #89a2ba;"));
+        statusLabel->setText(QStringLiteral("Applying changes to %1...").arg(appName));
+        statusLabel->setVisible(true);
+
+        const receiver::SceneSetupConfig snapshot = sceneSetupConfig_;
+        QPointer<ReceiveTab> self(this);
+        QPointer<QDialog> dlg(&dialog);
+        QThread *worker = QThread::create([self, dlg, snapshot, targets, statusLabel, runButton,
+                                           closeButton, running]() {
+            const receiver::SceneSetupResult res = receiver::runSceneSetup(snapshot, targets);
+            QMetaObject::invokeMethod(
+                self,
+                [self, dlg, res, statusLabel, runButton, closeButton, running]() {
+                    *running = false;
+                    if (self) {
+                        self->sceneSetupInFlight_ = false;
+                        self->updateSceneSetupUi();
+                    }
+                    if (!dlg) return;
+                    runButton->setVisible(false);
+                    closeButton->setText(QStringLiteral("Close"));
+                    closeButton->setEnabled(true);
+                    closeButton->setDefault(true);
+
+                    if (!res.ok) {
+                        statusLabel->setStyleSheet(QStringLiteral("color: #ff4d5a;"));
+                        statusLabel->setText(QString::fromStdString(res.error));
+                        return;
+                    }
+                    QString message = QString::fromStdString(res.summary);
+                    if (!res.warnings.empty()) {
+                        QStringList warnLines;
+                        for (const auto &w : res.warnings) {
+                            warnLines.append(QStringLiteral("• %1").arg(QString::fromStdString(w)));
+                        }
+                        message += QStringLiteral("\n\nWarnings:\n") +
+                                   warnLines.join(QStringLiteral("\n"));
+                        statusLabel->setStyleSheet(QStringLiteral("color: #f0b84d;"));
+                    } else {
+                        statusLabel->setStyleSheet(QStringLiteral("color: #00c2ff;"));
+                    }
+                    statusLabel->setText(message);
+                },
+                Qt::QueuedConnection);
+        });
+        connect(worker, &QThread::finished, worker, &QObject::deleteLater);
+        worker->start();
+    };
+
+    connect(runButton, &QPushButton::clicked, &dialog, startRun);
+
+    if (sceneSetupConfig_.skipConfirm) {
+        QTimer::singleShot(0, &dialog, startRun);
+    }
+
+    dialog.exec();
 }
 
 }  // namespace versus::ui

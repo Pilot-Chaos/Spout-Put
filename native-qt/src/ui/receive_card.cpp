@@ -155,7 +155,14 @@ ReceiveCard::ReceiveCard(int index, QWidget *parent)
     layout->addWidget(header);
     advanced_ = new CollapsibleSection(sectionId(), QStringLiteral("Advanced"),
                                        buildAdvancedSection(), false, this);
+    sceneSetupButton_ = new QPushButton(QStringLiteral("Setup in OBS"), this);
+    sceneSetupButton_->setObjectName(objectNameFor(index_, "SceneSetup"));
+    sceneSetupButton_->setVisible(false);
+    advanced_->setHeaderAccessoryWidget(sceneSetupButton_);
     layout->addWidget(advanced_);
+
+    connect(sceneSetupButton_, &QPushButton::clicked, this,
+            [this]() { emit sceneSetupRequested(index_); });
 
     connect(activateButton_, &QPushButton::clicked, this, [this]() {
         if (isRunningState(state_)) {
@@ -166,6 +173,7 @@ ReceiveCard::ReceiveCard(int index, QWidget *parent)
     });
     connect(urlEdit_, &QLineEdit::textEdited, this, [this]() {
         updateAutoLabel();
+        updateSceneSetupButton();
         emit settingsEdited(index_);
     });
     connect(labelEdit_, &QLineEdit::textEdited, this, [this]() { emit settingsEdited(index_); });
@@ -520,6 +528,44 @@ QString ReceiveCard::effectiveSpoutName() const
     return QStringLiteral("SpoutPut: %1").arg(derivedLabel());
 }
 
+bool ReceiveCard::hasValidLink() const
+{
+    const QString text = link();
+    if (text.isEmpty()) {
+        return false;
+    }
+    return versus::receiver::parseReceiveUrl(text.toStdString()).has_value();
+}
+
+void ReceiveCard::setSceneSetupBackend(versus::receiver::SceneSetupBackend backend)
+{
+    sceneSetupBackend_ = backend;
+    updateSceneSetupButton();
+}
+
+void ReceiveCard::updateSceneSetupButton()
+{
+    if (sceneSetupButton_ == nullptr) {
+        return;
+    }
+    switch (sceneSetupBackend_) {
+        case versus::receiver::SceneSetupBackend::Obs:
+            sceneSetupButton_->setText(QStringLiteral("Setup in OBS"));
+            sceneSetupButton_->setVisible(true);
+            sceneSetupButton_->setEnabled(hasValidLink());
+            break;
+        case versus::receiver::SceneSetupBackend::Streamlabs:
+            sceneSetupButton_->setText(QStringLiteral("Setup in Streamlabs"));
+            sceneSetupButton_->setVisible(true);
+            sceneSetupButton_->setEnabled(hasValidLink());
+            break;
+        case versus::receiver::SceneSetupBackend::None:
+            sceneSetupButton_->setVisible(false);
+            sceneSetupButton_->setEnabled(false);
+            break;
+    }
+}
+
 void ReceiveCard::applySettings(const ReceiveCardSettings &settings)
 {
     // Loading a card is not the user editing it: every widget below is here to be filled in, and
@@ -554,6 +600,7 @@ void ReceiveCard::applySettings(const ReceiveCardSettings &settings)
     alphaLiftSlider_->setValue(qRound(settings.alphaLift * 100.0));
     senderPacksSbsCheck_->setChecked(settings.senderPacksSbs);
     autoStartCheck_->setChecked(settings.autoStart);
+    updateSceneSetupButton();
 }
 
 }  // namespace versus::ui

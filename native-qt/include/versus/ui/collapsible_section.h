@@ -3,6 +3,7 @@
 #include <QString>
 #include <QWidget>
 
+class QHBoxLayout;
 class QToolButton;
 
 namespace versus::ui {
@@ -19,6 +20,8 @@ class CollapsibleSection : public QWidget {
     QWidget *contentWidget() const;
     bool isOpen() const;
     void setOpen(bool open);
+    // Optional widget placed right-aligned on the same header row as the expand/collapse toggle.
+    void setHeaderAccessoryWidget(QWidget *widget);
 
   signals:
     void expandedChanged(bool open);
@@ -28,8 +31,10 @@ class CollapsibleSection : public QWidget {
 
     QString id_;
     QString title_;
+    QHBoxLayout *headerLayout_ = nullptr;
     QToolButton *toggle_ = nullptr;
     QWidget *content_ = nullptr;
+    QWidget *accessory_ = nullptr;
 };
 
 }  // namespace versus::ui

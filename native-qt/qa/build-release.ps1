@@ -431,6 +431,12 @@ if (-not (Test-Path -LiteralPath $receiverSourcePath -PathType Leaf)) {
 $stagedReceiverPath = Join-Path $stageDir "spout-put-receiver.exe"
 Copy-Item -LiteralPath $receiverSourcePath -Destination $stagedReceiverPath -Force
 Copy-Item -Path (Join-Path $repoRoot "resources/spout-put.ico") -Destination (Join-Path $stageDir "spout-put.ico") -Force
+$luaScriptSource = Join-Path (Split-Path -Parent $repoRoot) "receiver\obs\setup-receiver-spout.lua"
+if (Test-Path -LiteralPath $luaScriptSource -PathType Leaf) {
+    $obsScriptsStage = Join-Path $stageDir "obs-scripts"
+    New-Item -ItemType Directory -Path $obsScriptsStage -Force | Out-Null
+    Copy-Item -LiteralPath $luaScriptSource -Destination (Join-Path $obsScriptsStage "setup-receiver-spout.lua") -Force
+}
 
 $windeployqt = Resolve-Windeployqt
 if ($windeployqt) {

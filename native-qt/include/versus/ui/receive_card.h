@@ -7,6 +7,7 @@
 
 #include "versus/audio/window_audio_capture_core.h"
 #include "versus/receiver/receive_settings.h"
+#include "versus/receiver/scene_setup_client.h"
 
 class QCheckBox;
 class QComboBox;
@@ -82,17 +83,21 @@ class ReceiveCard : public QWidget {
     // label falls back to the stream id.
     [[nodiscard]] QString effectiveSpoutName() const;
     [[nodiscard]] QString derivedLabel() const;
+    [[nodiscard]] bool hasValidLink() const;
+    void setSceneSetupBackend(versus::receiver::SceneSetupBackend backend);
 
   signals:
     // Requests only: the tab decides what, if anything, happens. No worker is wired yet.
     void activateRequested(int index);
     void stopRequested(int index);
     void settingsEdited(int index);
+    void sceneSetupRequested(int index);
 
   private:
     [[nodiscard]] QWidget *buildAdvancedSection();
     void preserveSelection(const QString &selected);
     void refreshStatusAppearance();
+    void updateSceneSetupButton();
     // The label the URL implies, without consulting the label field (derivedLabel() prefers a typed
     // label; the auto-fill must not read itself).
     [[nodiscard]] QString labelFromLink() const;
@@ -110,6 +115,9 @@ class ReceiveCard : public QWidget {
     QLineEdit *labelEdit_ = nullptr;
     QPushButton *activateButton_ = nullptr;
     QPushButton *muteButton_ = nullptr;
+    QPushButton *sceneSetupButton_ = nullptr;
+    versus::receiver::SceneSetupBackend sceneSetupBackend_ =
+        versus::receiver::SceneSetupBackend::None;
     QLabel *statusLabel_ = nullptr;
     QCheckBox *autoStartCheck_ = nullptr;
     CollapsibleSection *advanced_ = nullptr;

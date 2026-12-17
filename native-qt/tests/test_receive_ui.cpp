@@ -20,6 +20,7 @@
 #include "versus/ui/receive_card.h"
 #include "versus/receiver/receiver_supervisor.h"
 #include "versus/ui/receive_tab.h"
+#include "versus/ui/settings_tab.h"
 
 using versus::ui::MainWindow;
 using versus::ui::ReceiveCard;
@@ -93,12 +94,15 @@ void TestReceiveUi::mainWindowHasTabsAroundTheSendPage()
     MainWindow window(nullptr);
     auto *tabs = window.findChild<QTabWidget *>(QStringLiteral("mainTabs"));
     QVERIFY2(tabs != nullptr, "the main window has no mainTabs widget");
-    QCOMPARE(tabs->count(), 2);
+    QCOMPARE(tabs->count(), 3);
     QCOMPARE(tabs->tabText(0), QStringLiteral("Send"));
     QCOMPARE(tabs->tabText(1), QStringLiteral("Receive"));
+    QCOMPARE(tabs->tabText(2), QStringLiteral("Settings"));
     QVERIFY2(window.findChild<QWidget *>(QStringLiteral("mainScrollArea")) != nullptr,
              "the Send page lost its scroll area");
     QVERIFY2(window.findChild<ReceiveTab *>() != nullptr, "no ReceiveTab on the tab widget");
+    QVERIFY2(window.findChild<versus::ui::SettingsTab *>() != nullptr,
+             "no SettingsTab on the tab widget");
 }
 
 void TestReceiveUi::tabStartsAtTheDefaultCardCount()

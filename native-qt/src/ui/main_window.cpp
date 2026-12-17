@@ -7,6 +7,7 @@
 #include "versus/ui/preset_store.h"
 #include "versus/receiver/receiver_supervisor.h"
 #include "versus/ui/receive_tab.h"
+#include "versus/ui/settings_tab.h"
 
 #include "versus/receiver/receive_settings.h"
 #include "versus/ui/share_link.h"
@@ -1479,8 +1480,13 @@ bool MainWindow::resetPersistedSettingsToDefaults() {
         receiveTab_->deactivateAll();
     }
     receiveSettings_.clear();
+    sceneSetupSettings_.clear();
     if (receiveTab_ != nullptr) {
         receiveTab_->loadFromSettings(receiveSettings_);
+        receiveTab_->setSceneSetupConfig(receiver::SceneSetupConfig{});
+    }
+    if (settingsTab_ != nullptr) {
+        settingsTab_->applyConfig(receiver::SceneSetupConfig{});
     }
     loadPersistedSettings();
     if (roomSection_) roomSection_->setOpen(true);
@@ -2984,6 +2990,46 @@ void MainWindow::setupUI() {
         });
     }
     tabs->addTab(receiveTab_, QStringLiteral("Receive"));
+    settingsTab_ = new SettingsTab(tabs);
+    if (runtimeOptions_.persistedSettingsEnabled) {
+        const receiver::SceneSetupConfig loadedSceneConfig = sceneSetupSettings_.load();
+        settingsTab_->applyConfig(loadedSceneConfig);
+        receiveTab_->setSceneSetupConfig(loadedSceneConfig);
+    } else {
+        receiveTab_->setSceneSetupConfig(settingsTab_->config());
+    }
+    connect(settingsTab_, &SettingsTab::settingsChanged, this,
+            [this](const receiver::SceneSetupConfig &cfg) {
+                receiver::SceneSetupConfig merged = cfg;
+                if (receiveTab_ != nullptr) {
+                    // Preserve the dialog's skipConfirm preference when SettingsTab edits other fields.
+                    merged.skipConfirm = sceneSetupSettings_.load().skipConfirm;
+                    receiveTab_->setSceneSetupConfig(merged);
+                }
+                if (runtimeOptions_.persistedSettingsEnabled) {
+                    sceneSetupSettings_.save(merged);
+                }
+            });
+    connect(receiveTab_, &ReceiveTab::sceneSetupConfigChanged, this,
+            [this](const receiver::SceneSetupConfig &cfg) {
+                if (runtimeOptions_.persistedSettingsEnabled) {
+                    sceneSetupSettings_.save(cfg);
+                }
+            });
+    connect(settingsTab_, &SettingsTab::copyLuaNamesRequested, this, [this]() {
+        if (receiveTab_ == nullptr || settingsTab_ == nullptr) return;
+        const int copied = receiveTab_->copyLuaSenderNamesToClipboard();
+        if (copied > 0) {
+            settingsTab_->showLuaCopyFeedback(
+                QStringLiteral("Copied %1 Spout sender name%2 to clipboard.")
+                    .arg(copied)
+                    .arg(copied == 1 ? "" : "s"));
+        } else {
+            settingsTab_->showLuaCopyFeedback(
+                QStringLiteral("No configured receive cards with a valid link to copy."));
+        }
+    });
+    tabs->addTab(settingsTab_, QStringLiteral("Settings"));
     setCentralWidget(tabs);
     resize(980, 720);
     setMinimumSize(760, 520);
@@ -6211,6 +6257,14 @@ void MainWindow::saveReceiveSettings()
         return;
     }
     receiveTab_->saveToSettings(&receiveSettings_);
+}
+
+void MainWindow::saveSceneSetupSettings()
+{
+    if (settingsTab_ == nullptr || !runtimeOptions_.persistedSettingsEnabled) {
+        return;
+    }
+    sceneSetupSettings_.save(settingsTab_->config());
 }
 
 void MainWindow::stopReceiveWorkers() {

@@ -1,0 +1,76 @@
+#pragma once
+
+#include <QWidget>
+
+#include "versus/receiver/scene_setup_client.h"
+
+class QCheckBox;
+class QGroupBox;
+class QLabel;
+class QLineEdit;
+class QPushButton;
+class QSpinBox;
+
+namespace versus::ui {
+
+// Third main tab ("Settings"): holds scene-setup target selection (OBS Studio vs Streamlabs
+// Desktop, mutually exclusive and off by default) and the low-trust Lua script helper.
+class SettingsTab : public QWidget {
+    Q_OBJECT
+
+  public:
+    explicit SettingsTab(QWidget *parent = nullptr);
+
+    [[nodiscard]] receiver::SceneSetupConfig config() const;
+    void applyConfig(const receiver::SceneSetupConfig &config);
+    void showLuaCopyFeedback(const QString &message);
+
+    // Resolves the bundled static setup-receiver-spout.lua script directory if present.
+    [[nodiscard]] static QString resolveLuaScriptPath();
+
+  signals:
+    void settingsChanged(const versus::receiver::SceneSetupConfig &config);
+    void copyLuaNamesRequested();
+
+  private:
+    void syncCardEnabledStates();
+    void emitConfigChanged();
+    void runConnectionTest(receiver::SceneSetupBackend backend);
+    void openLuaScriptFolder();
+
+    QLineEdit *sceneNameEdit_ = nullptr;
+    QLineEdit *sourcePrefixEdit_ = nullptr;
+    QLabel *safetyNoticeLabel_ = nullptr;
+
+    // OBS Studio card
+    QGroupBox *obsCard_ = nullptr;
+    QCheckBox *obsEnableCheck_ = nullptr;
+    QWidget *obsFieldsHost_ = nullptr;
+    QCheckBox *obsAutoConfigCheck_ = nullptr;
+    QWidget *obsManualHost_ = nullptr;
+    QLineEdit *obsHostEdit_ = nullptr;
+    QSpinBox *obsPortSpin_ = nullptr;
+    QLineEdit *obsPasswordEdit_ = nullptr;
+    QPushButton *obsTestButton_ = nullptr;
+    QLabel *obsTestStatus_ = nullptr;
+
+    // Streamlabs Desktop card
+    QGroupBox *streamlabsCard_ = nullptr;
+    QCheckBox *streamlabsEnableCheck_ = nullptr;
+    QWidget *streamlabsFieldsHost_ = nullptr;
+    QLineEdit *streamlabsHostEdit_ = nullptr;
+    QSpinBox *streamlabsPortSpin_ = nullptr;
+    QLineEdit *streamlabsTokenEdit_ = nullptr;
+    QPushButton *streamlabsTestButton_ = nullptr;
+    QLabel *streamlabsTestStatus_ = nullptr;
+
+    // Low-trust Lua script card
+    QGroupBox *luaCard_ = nullptr;
+    QPushButton *luaCopyNamesButton_ = nullptr;
+    QPushButton *luaOpenFolderButton_ = nullptr;
+    QLabel *luaFeedbackLabel_ = nullptr;
+
+    bool testInFlight_ = false;
+};
+
+}  // namespace versus::ui

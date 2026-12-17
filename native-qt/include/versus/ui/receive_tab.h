@@ -10,8 +10,10 @@
 
 #include "versus/receiver/receive_settings.h"
 #include "versus/receiver/receiver_supervisor.h"
+#include "versus/receiver/scene_setup_client.h"
 
 class QLabel;
+class QPushButton;
 class QScrollArea;
 class QSpinBox;
 class QVBoxLayout;
@@ -78,6 +80,11 @@ class ReceiveTab : public QWidget {
     // is fixed at addCard(), so a changed link gets a fresh slot instead of silently keeping the old.
     void ensureSupervisorCards();
 
+    // Automatic scene setup (OBS / Streamlabs) and low-trust Lua sender-name export.
+    void setSceneSetupConfig(const receiver::SceneSetupConfig &config);
+    [[nodiscard]] QString formattedLuaSenderNames() const;
+    int copyLuaSenderNamesToClipboard();
+
   signals:
     // A card was activated or stopped. Nothing is connected yet: this is the seam Task 12 wires to
     // the supervisor.
@@ -85,6 +92,8 @@ class ReceiveTab : public QWidget {
     void stopRequested(int index);
     // A field on a card changed: the window persists the cards when this fires.
     void settingsEdited(int index);
+    // Fired when the user toggles the "run immediately" option in the scene setup dialog.
+    void sceneSetupConfigChanged(const versus::receiver::SceneSetupConfig &config);
 
   private:
     void ensureCards(int count);
@@ -96,7 +105,10 @@ class ReceiveTab : public QWidget {
     QVBoxLayout *cardsLayout_ = nullptr;
     QSpinBox *countSpin_ = nullptr;
     QSpinBox *globalBufferSpin_ = nullptr;
+    QPushButton *sceneSetupAllButton_ = nullptr;
     QLabel *warningLabel_ = nullptr;
+    receiver::SceneSetupConfig sceneSetupConfig_;
+    bool sceneSetupInFlight_ = false;
     // Cards are built once and reused (the preset-bar reasoning): the vector only grows, while
     // configuredCount_ is what the user asked for and what cardCount() reports.
     int configuredCount_ = receiver::ReceiveSettings::kDefaultCardCount;
@@ -117,6 +129,8 @@ class ReceiveTab : public QWidget {
     void ensureSupervisor();
     void connectSupervisor();
     void applySupervisorState(int index, versus::receiver::ReceiveCardState state, const QString &detail);
+    void updateSceneSetupUi();
+    void triggerSceneSetup(const QVector<int> &cardIndices);
 };
 
 }  // namespace versus::ui
