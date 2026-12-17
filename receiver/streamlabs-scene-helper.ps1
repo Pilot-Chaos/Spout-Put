@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
     Adds one Spout2 Capture source per published Spout sender to a Streamlabs Desktop scene.
 
@@ -7,8 +7,10 @@
     JSON-RPC API: newline-delimited JSON over the named pipe \\.\pipe\slobs (or loopback TCP
     127.0.0.1:28194). This script reads that API only — it never edits scene collection files.
 
-    Dry run is the default: it prints the exact JSON-RPC calls it would send and changes nothing.
-    Pass -Apply to actually create the scene and the sources.
+    Dry run is the default: it prints the mutation calls it would send and changes nothing. A new
+    scene has no id yet, so those planned calls show a placeholder scene resource and their ids
+    are renumbered rather than matching the ids -Apply will use. Pass -Apply to actually create
+    the scene and the sources.
 
     What it creates, once per sender:
         {"jsonrpc":"2.0","id":N,"method":"createAndAddSource","params":{
@@ -41,7 +43,7 @@
 .EXAMPLE
     .\streamlabs-scene-helper.ps1 -Senders "spout-put-1" -Apply
 
-    Creates the "Spout Put" scene if needed and one pinned source for that sender.
+    Creates the "Spout Put Receiver" scene if needed and one pinned source for that sender.
 
 .EXAMPLE
     .\streamlabs-scene-helper.ps1 -SelfTest
@@ -56,7 +58,7 @@ param(
     [switch]$Json,
     [switch]$Reuse,
     [string[]]$Senders,
-    [string]$Scene = 'Spout Put',
+    [string]$Scene = 'Spout Put Receiver',
     [string]$Pipe = 'slobs',
     [string]$Tcp,
     [int]$TimeoutMs = 5000,
@@ -95,7 +97,7 @@ streamlabs-scene-helper.ps1 - add Spout2 Capture sources to one Streamlabs Deskt
 
 Usage:
   powershell -NoProfile -ExecutionPolicy Bypass -File streamlabs-scene-helper.ps1 `
-      -Senders <name>[,<name>...] [-Scene "Spout Put"] [-Pipe slobs | -Tcp 127.0.0.1:28194]
+      -Senders <name>[,<name>...] [-Scene "Spout Put Receiver"] [-Pipe slobs | -Tcp 127.0.0.1:28194]
       [-Apply] [-Reuse] [-Json] [-TimeoutMs 5000] [-ConnectTimeoutMs 2000]
 
   powershell -NoProfile -ExecutionPolicy Bypass -File streamlabs-scene-helper.ps1 -SelfTest
@@ -104,7 +106,7 @@ Usage:
 Options:
   -Senders     Exact Spout sender names, comma separated. A name may contain spaces; surrounding
                whitespace is trimmed and a name cannot contain a comma. Required unless -SelfTest.
-  -Scene       Scene to use or create. Default "Spout Put".
+  -Scene       Scene to use or create. Default "Spout Put Receiver" (same as the app and Lua script).
   -Apply       Write the changes. Without it the script only prints what it would send. Each exact
                call is printed immediately before it is sent.
   -Reuse       When a sender is already captured in another scene, add that existing source to
@@ -191,7 +193,9 @@ function ConvertFrom-OptionTokens {
 function Split-SenderList {
     # One rule in help, docs and parser: commas separate names. Spaces belong to the name, so
     # "stream one,stream two" is two names and never four. An empty entry is a typo, not a name to
-    # silently drop, because silently dropping it could quietly skip a stream.
+    # silently drop, because silently dropping it could quietly skip a stream. Names are also
+    # checked against the Spout limits here so a bad name never reaches a live mutation: the app's
+    # C++ validator and the Lua script reject the same cases.
     param([string[]]$Tokens)
     $names = New-Object System.Collections.Generic.List[string]
     foreach ($token in @($Tokens)) {
@@ -200,6 +204,15 @@ function Split-SenderList {
             $name = $part.Trim()
             if ($name.Length -eq 0) {
                 throw [HelperError]::new('Usage', 'empty sender name in -Senders. Use comma-separated names, for example -Senders "stream one,stream two"; spaces inside a name are kept.')
+            }
+            if ($name -match '[\x00-\x1F\x7F]') {
+                throw [HelperError]::new('Usage', "sender name '$name' contains control characters")
+            }
+            if ([System.Text.Encoding]::UTF8.GetByteCount($name) -gt 255) {
+                throw [HelperError]::new('Usage', "sender name '$name' exceeds 255 bytes")
+            }
+            if ($name -ieq 'usefirstavailablesender') {
+                throw [HelperError]::new('Usage', "sender '$name' is the Spout fallback sentinel 'usefirstavailablesender'; pass the exact sender name instead")
             }
             $names.Add($name)
         }
@@ -286,6 +299,10 @@ function Convert-KindToExitCode {
         'Protocol' { return 3 }
         'Conflict' { return 4 }
         'Mutation' { return 5 }
+        # A malformed reply or a rejected read is a failed call, not an unsupported feature:
+        # the help and docs map those to exit 5.
+        'Malformed' { return 5 }
+        'Rejected' { return 5 }
         'Usage' { return 64 }
         default { return 5 }
     }
@@ -342,7 +359,7 @@ function Read-RpcLine {
             if ($text.EndsWith("`r")) { $text = $text.Substring(0, $text.Length - 1) }
             return $text
         }
-        if ($Pending.Count -gt 8MB) { throw [HelperError]::new('Protocol', 'reply line exceeded 8 MiB') }
+        if ($Pending.Count -gt 8MB) { throw [HelperError]::new('Malformed', 'reply line exceeded 8 MiB') }
         $remaining = $TimeoutMs - [int]$watch.ElapsedMilliseconds
         if ($remaining -le 0) {
             throw [HelperError]::new('Timeout', 'no reply from Streamlabs within the timeout, or the connection closed')
@@ -452,7 +469,7 @@ function Invoke-Rpc {
             try {
                 $reply = $replyLine | ConvertFrom-Json
             } catch {
-                throw [HelperError]::new('Protocol', "Streamlabs sent a line that is not JSON: $replyLine")
+                throw [HelperError]::new('Malformed', "Streamlabs sent a line that is not JSON: $replyLine")
             }
 
             $hasId = ($null -ne $reply) -and ($reply.PSObject.Properties.Match('id').Count -gt 0) -and ($null -ne $reply.id)
@@ -492,10 +509,10 @@ function Invoke-Rpc {
                 }
                 if ($code -eq -32602 -or $message -like '*INVALID_PARAMS*') {
                     if ($Context -eq 'mutate') { throw [HelperError]::new('Mutation', "'$Method' was rejected: $message") }
-                    throw [HelperError]::new('Protocol', "'$Method' was rejected: $message")
+                    throw [HelperError]::new('Rejected', "'$Method' was rejected: $message")
                 }
                 if ($Context -eq 'mutate') { throw [HelperError]::new('Mutation', "'$Method' failed: $message") }
-                throw [HelperError]::new('Protocol', "'$Method' failed: $message")
+                throw [HelperError]::new('Rejected', "'$Method' failed: $message")
             }
 
             $result = $null
@@ -620,8 +637,17 @@ function Invoke-HelperCore {
         $target = $null
         if ($exact.Count -eq 1) { $target = $exact[0] }
 
-        # 3. Existing sources: settings are the only reliable binding (display names are cosmetic).
+        # 3. Existing sources: settings are the only reliable binding (display names are cosmetic),
+        #    but a source name is still checked when a new source would reuse it.
         $sources = @(Invoke-Rpc -Client $client -Method 'getSources' -Resource 'SourcesService' -Arguments @())
+        $sourceByName = New-Object System.Collections.Hashtable ([System.StringComparer]::Ordinal)
+        foreach ($source in $sources) {
+            if ($null -eq $source) { continue }
+            $existingName = [string]$source.name
+            if ($existingName.Length -gt 0 -and -not $sourceByName.ContainsKey($existingName)) {
+                $sourceByName[$existingName] = $source
+            }
+        }
         $spoutSources = @($sources | Where-Object { $null -ne $_ -and [string]$_.type -ceq 'spout_capture' })
         $senderOf = @{}
         $modeOf = @{}
@@ -634,11 +660,11 @@ function Invoke-HelperCore {
         $sceneSourceIds = @()
         if ($null -ne $target) { $sceneSourceIds = @(Get-NodeSourceIds $target.nodes) }
 
-        # 4. Plan one action per sender. Identity is (target scene, spoutsenders value). The
-        #    dedupe is case-insensitive because two names differing only by case would bind the
-        #    same sender twice.
+        # 4. Plan one action per sender. Identity is (target scene, spoutsenders value). Sender
+        #    names are matched exactly (case-sensitive), matching the app's C++/Lua validation and
+        #    the literal value the Spout2 Capture setting stores.
         $senders = New-Object System.Collections.Generic.List[string]
-        $seenSenders = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+        $seenSenders = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
         foreach ($candidate in @($Options.Senders)) {
             $name = ([string]$candidate).Trim()
             if ($name.Length -eq 0) { continue }
@@ -652,7 +678,7 @@ function Invoke-HelperCore {
             foreach ($sourceId in $senderOf.Keys) {
                 $bound = [string]$senderOf[$sourceId]
                 if ([string]::IsNullOrWhiteSpace($bound)) { continue }
-                if ($bound -ine $sender) { continue }
+                if ($bound -cne $sender) { continue }
                 if ($sceneSourceIds -contains $sourceId) { $inScene += $sourceId } else { $elsewhere += $sourceId }
             }
             if ($inScene.Count -gt 0) {
@@ -668,9 +694,25 @@ function Invoke-HelperCore {
                 $action.action = 'reuse'
                 $action.sourceId = $elsewhere[0]
                 $action.reason = 'existing capture source in another scene'
+                $storedMode = $modeOf[$elsewhere[0]]
+                if ($null -ne $storedMode -and [int]$storedMode -ne 3) {
+                    $state.Warnings.Add("'$sender' is already captured by $($elsewhere[0]) with stored compositemode $storedMode (expected 3). Reusing it leaves that mode; set Composite mode to Default in Streamlabs.") | Out-Null
+                    $action.reason = "$($action.reason); stored compositemode $storedMode (expected 3)"
+                }
             } else {
                 $action.action = 'create'
-                if ($elsewhere.Count -gt 0) {
+                $plannedName = '{0} {1}' -f $state.SceneName, $sender
+                $collision = $null
+                if ($sourceByName.ContainsKey($plannedName)) { $collision = $sourceByName[$plannedName] }
+                $collisionId = if ($null -ne $collision) { [string]$collision.sourceId } else { '' }
+                if ($null -ne $collision -and -not ($elsewhere -contains $collisionId)) {
+                    # The planned display name is taken by a source that is not this sender's
+                    # existing capture. Refuse to create a duplicate name and leave it untouched.
+                    $action.action = 'skip'
+                    $action.sourceId = $collisionId
+                    $action.reason = "a source named '$plannedName' already exists (source $collisionId) but is not pinned to this sender; refusing to create a duplicate name"
+                    $state.Warnings.Add("'$sender' skipped: a source named '$plannedName' already exists (source $collisionId) and is not pinned to this sender. Rename or remove it in Streamlabs, or use another -Scene.") | Out-Null
+                } elseif ($elsewhere.Count -gt 0) {
                     $action.reason = "a source for this sender already exists elsewhere ($($elsewhere[0])); a second capture source will be created unless you pass -Reuse"
                     $state.Warnings.Add("'$sender' is already captured by $($elsewhere[0]) in another scene; creating a second Spout2 Capture source for it (pass -Reuse to add the existing source instead).") | Out-Null
                 }
@@ -892,6 +934,7 @@ function Invoke-MockServer {
     $subscriptions = Get-ScenarioValue $ScenarioObject 'subscription' $null
     $closeOn = @(Get-ScenarioValue $ScenarioObject 'closeOn' @())
     $silentOn = @(Get-ScenarioValue $ScenarioObject 'silentOn' @())
+    $malformedOn = @(Get-ScenarioValue $ScenarioObject 'malformedOn' @())
     $injectEvent = [bool](Get-ScenarioValue $ScenarioObject 'injectEvent' $false)
     $omitSpoutType = [bool](Get-ScenarioValue $ScenarioObject 'omitSpoutType' $false)
     $counters = @{ Scene = 0; Source = 0; Item = 0; Event = 0; Injected = $false }
@@ -935,6 +978,13 @@ function Invoke-MockServer {
             }
             $method = [string]$request.method
             $id = $request.id
+
+            if ($malformedOn -contains $method) {
+                $badLine = 'not-json reply for ' + $method
+                Send-RpcLine -Stream $stream -Line $badLine
+                [System.IO.File]::AppendAllText($TranscriptPath, (ConvertTo-JsonLine ([ordered]@{ dir = 'out'; line = $badLine })) + "`n")
+                continue
+            }
 
             if ($injectEvent -and -not $counters.Injected) {
                 $counters.Injected = $true
@@ -1098,9 +1148,9 @@ function Assert-NoMutation {
 
 function Assert-Action {
     param($State, [string]$Sender, [string]$Action)
-    $match = @($State.Actions | Where-Object { $_.sender -eq $Sender })
+    $match = @($State.Actions | Where-Object { $_.sender -ceq $Sender })
     Assert-SelfTest ($match.Count -eq 1) ("expected exactly one action for '$Sender', got $($match.Count)")
-    Assert-SelfTest ($match[0].action -eq $Action) ("action for '$Sender' is '$($match[0].action)', expected '$Action'")
+    Assert-SelfTest ($match[0].action -ceq $Action) ("action for '$Sender' is '$($match[0].action)', expected '$Action'")
 }
 
 function Assert-PlanHas {
@@ -1519,7 +1569,7 @@ function Invoke-SelfTest {
         }
     }) | Out-Null
 
-    # 18. Repeated senders collapse to one action and one planned source.
+    # 18. Repeated identical senders collapse; names differing only by case stay distinct.
     $cases.Add(@{
         Name    = 'duplicate senders deduped'
         Senders = @('alpha', 'alpha', 'ALPHA')
@@ -1527,8 +1577,10 @@ function Invoke-SelfTest {
         Check = {
             param($state, $log, $transcript)
             Assert-ExitCode $state 0
-            Assert-SelfTest (@($state.Actions).Count -eq 1) "expected one action, got $(@($state.Actions).Count)"
-            Assert-SelfTest (@($state.PlannedRequests | Where-Object { $_.Method -eq 'createAndAddSource' }).Count -eq 1) 'planned duplicate sources'
+            Assert-SelfTest (@($state.Actions).Count -eq 2) "expected two actions, got $(@($state.Actions).Count)"
+            Assert-Action $state 'alpha' 'create'
+            Assert-Action $state 'ALPHA' 'create'
+            Assert-SelfTest (@($state.PlannedRequests | Where-Object { $_.Method -eq 'createAndAddSource' }).Count -eq 2) 'planned duplicate sources'
         }
     }) | Out-Null
 
@@ -1546,6 +1598,37 @@ function Invoke-SelfTest {
             Assert-ExitCode $state 4
             Assert-NoMutation $state
             Assert-SelfTest ((@($state.Errors) -join ' ') -match 'differs in case') 'case conflict was not named'
+        }
+    }) | Out-Null
+
+    # 20. A malformed reply line is a failed call (exit 5), never an unsupported build (exit 3).
+    $cases.Add(@{
+        Name    = 'malformed reply'
+        Senders = @('alpha')
+        Scenario = @{ scenes = @(); sources = @(); malformedOn = @('getScenes') }
+        Check = {
+            param($state, $log, $transcript)
+            Assert-ExitCode $state 5
+            Assert-SelfTest ((@($state.Errors) -join ' ') -match 'not JSON') 'malformed reply was not named'
+        }
+    }) | Out-Null
+
+    # 21. The planned source name is taken by a source not pinned to this sender: skip, warn,
+    #     never create a duplicate display name and never rewrite the existing source.
+    $cases.Add(@{
+        Name    = 'source name collision'
+        Senders = @('alpha')
+        Apply   = $true
+        Scenario = @{
+            scenes  = @(@{ id = 'scene_1'; name = 'Spout Put'; nodeSourceIds = @() })
+            sources = @(@{ sourceId = 'spout_capture_1'; name = 'Spout Put alpha'; type = 'spout_capture'; settings = @{ spoutsenders = 'beta' } })
+        }
+        Check = {
+            param($state, $log, $transcript)
+            Assert-ExitCode $state 0
+            Assert-Action $state 'alpha' 'skip'
+            Assert-NoMutation $state
+            Assert-SelfTest ((@($state.Warnings) -join ' ') -match 'already exists') 'name collision was not warned'
         }
     }) | Out-Null
 
@@ -1615,6 +1698,11 @@ function Invoke-SelfTest {
         foreach ($bad in @('alpha,,beta', 'alpha, ,beta', 'alpha,', ',alpha', ' , ')) {
             Assert-UsageError -Action ({ Split-SenderList -Tokens @($bad) }.GetNewClosure()) -Label "-Senders '$bad'"
         }
+        foreach ($badName in @('usefirstavailablesender', 'UseFirstAvailableSender', ('bad' + [char]10 + 'name'), ('x' * 256))) {
+            Assert-UsageError -Action ({ Split-SenderList -Tokens @($badName) }.GetNewClosure()) -Label "-Senders '$badName'"
+        }
+        Assert-SelfTest ((Convert-KindToExitCode 'Malformed') -eq 5) 'Malformed did not map to exit 5'
+        Assert-SelfTest ((Convert-KindToExitCode 'Rejected') -eq 5) 'Rejected did not map to exit 5'
         $endpoint = Resolve-TcpEndpoint '127.0.0.1:28194'
         Assert-SelfTest ($endpoint.Port -eq 28194) 'loopback endpoint port was not parsed'
         Assert-SelfTest ((Resolve-TcpEndpoint 'localhost:28194').Host -eq 'localhost') 'localhost was not accepted'
@@ -1638,7 +1726,11 @@ function Invoke-SelfTest {
         Assert-SelfTest ($LASTEXITCODE -eq 64) "empty sender token exit code was $LASTEXITCODE, expected 64"
         & $cliExe -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath -Senders 'alpha' -Tcp '192.168.1.10:28194' 2>&1 | Out-Null
         Assert-SelfTest ($LASTEXITCODE -eq 64) "non-loopback -Tcp exit code was $LASTEXITCODE, expected 64"
-        Write-Host '  PASS  cli rejections (empty sender token, non-loopback -Tcp)'
+        & $cliExe -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath -Pipe 'slobs-mock-missing-args' 2>&1 | Out-Null
+        Assert-SelfTest ($LASTEXITCODE -eq 64) "missing -Senders exit code was $LASTEXITCODE, expected 64"
+        & $cliExe -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath -Senders 'usefirstavailablesender' -Pipe 'slobs-mock-missing-args' 2>&1 | Out-Null
+        Assert-SelfTest ($LASTEXITCODE -eq 64) "fallback-sentinel sender exit code was $LASTEXITCODE, expected 64"
+        Write-Host '  PASS  cli rejections (empty sender token, missing -Senders, fallback sentinel, non-loopback -Tcp)'
         $passed++
     } catch {
         $failed.Add('cli rejections') | Out-Null
@@ -1685,7 +1777,7 @@ if ($resolved.SelfTest) {
     exit (Invoke-SelfTest)
 }
 
-if (@($resolved.Senders).Count -eq 0) {
+if ($null -eq $resolved.Senders -or @($resolved.Senders).Count -eq 0) {
     Write-Host 'error: -Senders is required (comma-separated exact Spout sender names).' -ForegroundColor Red
     Show-Usage
     exit 64

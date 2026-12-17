@@ -25,6 +25,20 @@
 
 using namespace versus::ui;
 
+namespace versus::ui {
+
+class MainWindowTestAccess {
+  public:
+    static void setSendTabLive(SendTab *tab, bool live)
+    {
+        if (tab != nullptr) {
+            tab->isLive_ = live;
+        }
+    }
+};
+
+}  // namespace versus::ui
+
 class TestMultistreamSendUi : public QObject {
     Q_OBJECT
 
@@ -104,7 +118,9 @@ class TestMultistreamSendUi : public QObject {
             QCOMPARE(tabs->count(), 10);  // 8 sender tabs + Receive + Settings
 
             // Slot 1+ has a close button; closing slot 1 restores "+ New sender" and retains slot 1 settings.
-            QVERIFY(tabs->tabBar()->tabButton(1, QTabBar::LeftSide) != nullptr);
+            QWidget *closeButton = tabs->tabBar()->tabButton(1, QTabBar::LeftSide);
+            QVERIFY(closeButton != nullptr);
+            QCOMPARE(closeButton->accessibleName(), QStringLiteral("Close Send 2"));
             QVERIFY(window.closeSenderTab(1, /*promptIfLive=*/false));
             QCOMPARE(window.senderTabCount(), 7);
             QCOMPARE(tabs->count(), 10);  // 7 sender tabs + "+ New sender" + Receive + Settings
@@ -130,7 +146,36 @@ class TestMultistreamSendUi : public QObject {
         }
     }
 
-    void destinationValidationSharedPresetsAndSupportBundle()
+    void duplicateLiveDestinationIsRejected()
+    {
+        MainWindow::RuntimeOptions opts;
+        opts.persistedSettingsEnabled = false;
+        opts.systemIntegrationsEnabled = false;
+
+        MainWindow window(nullptr, opts);
+        SendTab *first = window.primarySendTab();
+        SendTab *second = window.addSenderTab(-1, true);
+        QVERIFY(first != nullptr);
+        QVERIFY(second != nullptr);
+
+        auto *firstStream = first->findChild<QLineEdit *>(QStringLiteral("streamIdInput"));
+        auto *secondStream = second->findChild<QLineEdit *>(QStringLiteral("streamIdInput"));
+        QVERIFY(firstStream && secondStream);
+        firstStream->setText(QStringLiteral("same_destination"));
+        secondStream->setText(QStringLiteral("same_destination"));
+        const QString destination = second->normalizedLiveDestinationKey();
+        QVERIFY(!destination.isEmpty());
+
+        QVERIFY2(window.validateUniqueDestination(second->slot(), destination).isEmpty(),
+                 "an idle tab must not block a destination");
+        MainWindowTestAccess::setSendTabLive(first, true);
+        const QString conflict = window.validateUniqueDestination(second->slot(), destination);
+        QCOMPARE(conflict, QStringLiteral("Destination already live on Send 1."));
+        MainWindowTestAccess::setSendTabLive(first, false);
+        QVERIFY(window.validateUniqueDestination(second->slot(), destination).isEmpty());
+    }
+
+    void presetsSyncAndSupportBundle()
     {
         MainWindow::RuntimeOptions opts;
         opts.persistedSettingsEnabled = true;

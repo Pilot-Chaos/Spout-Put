@@ -1,10 +1,12 @@
 #include <QtTest>
 
 #include <QCheckBox>
+#include <QLabel>
 #include <QLineEdit>
 #include <QPushButton>
 #include <QSettings>
 #include <QSpinBox>
+#include <QTemporaryDir>
 
 #include "versus/receiver/scene_setup_settings.h"
 #include "versus/ui/preset_store.h"
@@ -18,8 +20,14 @@ class SettingsTabTest : public QObject {
   private slots:
     void initTestCase()
     {
+        QVERIFY(settingsDir_.isValid());
         QCoreApplication::setOrganizationName(QStringLiteral("SpoutPutTest"));
         QCoreApplication::setApplicationName(QStringLiteral("SettingsTabTest"));
+        // Redirect QSettings into a temp directory: the real profile must not be touched by a
+        // test. uiSettings() uses a fixed organization/application name, so only the format and
+        // path redirection keeps these writes out of the user's registry.
+        QSettings::setDefaultFormat(QSettings::IniFormat);
+        QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, settingsDir_.path());
     }
 
     void cleanup()
@@ -36,6 +44,7 @@ class SettingsTabTest : public QObject {
         cfg.sceneName = "Custom Receiver Scene";
         cfg.sourcePrefix = "Custom Prefix";
         cfg.skipConfirm = true;
+        cfg.allowLan = true;
         cfg.obs.autoReadConfig = false;
         cfg.obs.host = "127.0.0.1";
         cfg.obs.port = 4466;
@@ -58,11 +67,65 @@ class SettingsTabTest : public QObject {
         QCOMPARE(loaded.sceneName, std::string("Custom Receiver Scene"));
         QCOMPARE(loaded.sourcePrefix, std::string("Custom Prefix"));
         QCOMPARE(loaded.skipConfirm, true);
+        QCOMPARE(loaded.allowLan, true);
+        QCOMPARE(raw.value(QStringLiteral("sceneSetup/allowLan")).toBool(), true);
         QCOMPARE(loaded.obs.autoReadConfig, false);
         QCOMPARE(loaded.obs.port, 4466);
         QCOMPARE(loaded.obs.password, std::string("obs-secret-pw"));
         QCOMPARE(loaded.streamlabs.port, 59651);
         QCOMPARE(loaded.streamlabs.token, std::string("sl-secret-token"));
+    }
+
+    void sceneSetupControlsExposeAllowLanAndKeepSkipConfirm()
+    {
+        versus::ui::SettingsTab tab;
+        auto *allowLan = tab.findChild<QCheckBox *>(QStringLiteral("sceneAllowLanCheck"));
+        auto *warning = tab.findChild<QLabel *>(QStringLiteral("sceneAllowLanWarning"));
+        auto *sceneName = tab.findChild<QLineEdit *>(QStringLiteral("sceneSetupSceneName"));
+        auto *prefix = tab.findChild<QLineEdit *>(QStringLiteral("sceneSetupSourcePrefix"));
+        auto *obsCheck = tab.findChild<QCheckBox *>(QStringLiteral("obsEnableCheck"));
+        auto *obsTest = tab.findChild<QPushButton *>(QStringLiteral("obsTestButton"));
+        QVERIFY(allowLan && warning && sceneName && prefix && obsCheck && obsTest);
+
+        // Loopback-only by default, with no warning shown until the opt-in is ticked.
+        QVERIFY(!allowLan->isChecked());
+        QVERIFY(!warning->isVisibleTo(&tab));
+        QVERIFY(!tab.config().allowLan);
+        QVERIFY(!tab.config().skipConfirm);
+
+        // Accessible names and label buddies for the scene controls.
+        QCOMPARE(sceneName->accessibleName(), QStringLiteral("Dedicated scene name"));
+        QCOMPARE(prefix->accessibleName(), QStringLiteral("Source name prefix"));
+        QCOMPARE(obsCheck->accessibleName(), QStringLiteral("Enable OBS Studio scene setup"));
+        QCOMPARE(obsTest->accessibleName(), QStringLiteral("Test OBS connection"));
+        QCOMPARE(allowLan->accessibleName(),
+                 QStringLiteral("Allow non-loopback (LAN) connections to OBS or Streamlabs"));
+        bool sceneNameHasBuddy = false;
+        bool prefixHasBuddy = false;
+        for (QLabel *label : tab.findChildren<QLabel *>()) {
+            if (label->buddy() == sceneName) sceneNameHasBuddy = true;
+            if (label->buddy() == prefix) prefixHasBuddy = true;
+        }
+        QVERIFY(sceneNameHasBuddy);
+        QVERIFY(prefixHasBuddy);
+
+        allowLan->setChecked(true);
+        QVERIFY(tab.config().allowLan);
+        QVERIFY(warning->isVisibleTo(&tab));
+
+        // skipConfirm is forwarded through applyConfig() and survives unrelated Settings edits.
+        versus::receiver::SceneSetupConfig cfg = tab.config();
+        cfg.skipConfirm = true;
+        tab.applyConfig(cfg);
+        QVERIFY(tab.config().skipConfirm);
+        sceneName->setText(QStringLiteral("Another Receiver Scene"));
+        QVERIFY(tab.config().skipConfirm);
+
+        cfg.allowLan = false;
+        tab.applyConfig(cfg);
+        QVERIFY(!tab.config().allowLan);
+        QVERIFY(!allowLan->isChecked());
+        QVERIFY(!warning->isVisibleTo(&tab));
     }
 
     void settingsTabCardsStartOffAndAreMutuallyExclusive()
@@ -151,6 +214,9 @@ class SettingsTabTest : public QObject {
         QCOMPARE(topBtn->text(), QStringLiteral("Setup all in Streamlabs"));
         QCOMPARE(card0Btn->text(), QStringLiteral("Setup in Streamlabs"));
     }
+
+  private:
+    QTemporaryDir settingsDir_;
 };
 
 QTEST_MAIN(SettingsTabTest)

@@ -22,6 +22,14 @@
 #include <string>
 #include <thread>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <timeapi.h>
+#endif
+
 #include <spdlog/sinks/null_sink.h>
 #include <spdlog/spdlog.h>
 
@@ -133,40 +141,62 @@ int main(int argc, char **argv)
     // (t196's crash dump: spdlog::logger::log_ with this == nullptr).
     std::thread pump;
     auto startPump = [&]() {
+#ifdef _WIN32
+        struct ScopedTimerResolution {
+            bool active = false;
+            ScopedTimerResolution() { active = (timeBeginPeriod(1) == TIMERR_NOERROR); }
+            ~ScopedTimerResolution()
+            {
+                if (active) {
+                    timeEndPeriod(1);
+                }
+            }
+        } timerResolution;
+#endif
         std::int64_t nextStatsAt = monotonicMs() + 1000;
         while (running.load(std::memory_order_relaxed)) {
+            const std::int64_t tickNow = monotonicMs();
+            const bool needStats = (tickNow >= nextStatsAt);
             // One snapshot per tick, all of it taken under the same lock the command loop uses, so the
             // announced state, its detail, the stats and the stats gate cannot disagree (review 03#12).
-            versus::receiver::PumpTick<ReceiverWorker> tick = versus::receiver::pumpTick(
-                worker, workerMutex, monotonicMs(), lastAnnouncedState, &lastAnnouncedDetail);
-            if (!tick.announce.empty()) {
-                announce(tick.announce, tick.detail);
+            versus::receiver::PumpTick<ReceiverWorker> firstTick = versus::receiver::pumpTick(
+                worker, workerMutex, tickNow, lastAnnouncedState, &lastAnnouncedDetail, needStats);
+            if (!firstTick.announce.empty()) {
+                announce(firstTick.announce, firstTick.detail);
             }
             // Drain up to 3 additional queued frames per wake so ~15.6 ms Windows timer resolution
             // does not cap 60 fps streams.
-            for (int extra = 0; extra < 3 && tick.published && running.load(std::memory_order_relaxed);
+            bool published = firstTick.published;
+            for (int extra = 0; extra < 3 && published && running.load(std::memory_order_relaxed);
                  ++extra) {
-                tick = versus::receiver::pumpTick(worker, workerMutex, monotonicMs(),
-                                                  lastAnnouncedState, &lastAnnouncedDetail);
+                versus::receiver::PumpTick<ReceiverWorker> tick = versus::receiver::pumpTick(
+                    worker, workerMutex, monotonicMs(), lastAnnouncedState, &lastAnnouncedDetail,
+                    false);
                 if (!tick.announce.empty()) {
                     announce(tick.announce, tick.detail);
                 }
+                published = tick.published;
             }
 
-            const std::int64_t now = monotonicMs();
             // Stats describe a running stream. Before Start and after Failed they described zeros, which
             // read as "the card is fine and doing nothing" (review 03#12).
-            if (now >= nextStatsAt) {
-                nextStatsAt = now + 1000;
-                if (!tick.statsWorthReporting) {
-                    continue;
+            if (needStats) {
+                nextStatsAt = tickNow + 1000;
+                if (firstTick.statsWorthReporting) {
+                    WorkerEvent event;
+                    event.kind = WorkerEventKind::Stats;
+                    event.stats = firstTick.stats;
+                    writeEvent(event);
                 }
-                WorkerEvent event;
-                event.kind = WorkerEventKind::Stats;
-                event.stats = tick.stats;
-                writeEvent(event);
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            int waitMs = 10;
+            {
+                std::lock_guard<std::mutex> lock(workerMutex);
+                waitMs = worker.recommendedPumpWaitMs(monotonicMs());
+            }
+            if (waitMs > 0) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(waitMs));
+            }
         }
     };
 
@@ -272,10 +302,8 @@ int main(int argc, char **argv)
                 config.allowedVideoCodecs = command->allowedVideoCodecs;
                 config.testTone = testTone;
 
-                if (config.streamId.empty()) {
-                    announce("failed", "start: no stream id in the command");
-                    break;
-                }
+                // decodeWorkerCommand already refuses a Start with no stream, so config.streamId
+                // cannot be empty here.
 
                 // The port stays with this process: the worker never links the app's signalling
                 // library, which is what keeps this binary Qt-free.

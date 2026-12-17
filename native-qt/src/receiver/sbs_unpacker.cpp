@@ -559,6 +559,20 @@ bool SbsUnpacker::unpack(ID3D11Texture2D *packed, UINT packedSlice, const Unpack
         return false;
     }
 
+    // The dispatch writes through a UAV, so the output must be at least the displayed size and in
+    // the format the shader stores. An undersized output still gets a UAV and the out-of-range
+    // writes are dropped by D3D11, so without this check a partial frame would report success.
+    D3D11_TEXTURE2D_DESC outputDesc{};
+    outputBgra->GetDesc(&outputDesc);
+    if (outputDesc.Format != DXGI_FORMAT_B8G8R8A8_UNORM ||
+        static_cast<int>(outputDesc.Width) < geometry.displayWidth ||
+        static_cast<int>(outputDesc.Height) < geometry.displayHeight) {
+        d_->lastError = "output texture is not B8G8R8A8_UNORM at least " +
+                        std::to_string(geometry.displayWidth) + "x" +
+                        std::to_string(geometry.displayHeight);
+        return false;
+    }
+
     // Views are cached per (texture, slice, depth) and per output texture; the entry holds the
     // resource, which is also the owner check.
     Impl::InputViews *input = d_->viewsFor(packed, packedSlice, bitDepth);
@@ -620,7 +634,7 @@ bool SbsUnpacker::unpack(ID3D11Texture2D *packed, UINT packedSlice, const Unpack
     d_->context->Dispatch(groupsX, groupsY, 1);
     ++d_->stats.dispatches;
     if (stripFastPath) {
-        ++d_->stats.quadDispatches;
+        ++d_->stats.stripDispatches;
     } else {
         ++d_->stats.perPixelDispatches;
     }

@@ -28,6 +28,11 @@ struct IMFTransform;
 
 namespace versus::receiver {
 
+// Bound on access units a decoder may retain after refusing them (EAGAIN / MF_E_NOTACCEPTING). A
+// decoder that never frees capacity must cost frames, not memory: when the queue is full the oldest
+// retained unit is dropped to make room for the new one. 8 units is ~0.13 s at 60 fps.
+inline constexpr std::size_t kMaxRetainedInputs = 8;
+
 enum class VideoCodec {
     H264,
     H265,
@@ -82,7 +87,9 @@ class VideoDecoder {
   public:
     virtual ~VideoDecoder() = default;
 
-    // width/height are the display size from the stream; the decoder sizes its pool from them.
+    // width/height are the stream size hint; the decoder sizes its initial pool from them. Zero or
+    // negative means unknown (the first access unit carries the real size): a decoder must treat
+    // that as "use its default pool" rather than build an invalid zero-sized media type.
     virtual bool init(ID3D11Device *device, VideoCodec codec, int width, int height) = 0;
     // One access unit, Annex B for H.264/H.265 and OBUs for AV1.
     virtual bool decode(const std::uint8_t *data, std::size_t size, std::int64_t ptsUs) = 0;
@@ -96,7 +103,7 @@ class VideoDecoder {
     // known once the first packet has been parsed, so it can differ from the value at init().
     [[nodiscard]] virtual PoolFormat poolFormat() const { return PoolFormat::Nv12; }
 
-    // Test seam: make the next 	imes input offers be refused as if the decoder were full. A real
+    // Test seam: make the next N input offers be refused as if the decoder were full. A real
     // hardware decoder on a fast host accepts everything, so the retention path cannot otherwise be
     // driven; the refusal is the same one AVERROR(EAGAIN) produces.
     virtual void refuseInputForTesting(int /*times*/) {}
@@ -134,6 +141,25 @@ std::unique_ptr<VideoDecoder> makeDecoder(ID3D11Device *device, VideoCodec codec
                                           DecoderBackend preferred = DecoderBackend::Auto,
                                           std::string *reason = nullptr,
                                           DecoderBackend *chosen = nullptr);
+
+// The decoder factory shape, injectable so the init-fallback policy below can be tested without a
+// GPU. Empty means makeDecoder().
+using DecoderMaker = std::function<std::unique_ptr<VideoDecoder>(
+    ID3D11Device *device, VideoCodec codec, DecoderBackend preferred, std::string *reason,
+    DecoderBackend *chosen)>;
+
+// Builds and initialises one decoder. `width`/`height` are the stream size hint: zero means unknown
+// and is passed through (both backends accept it); a negative value is refused before any decoder is
+// built. Auto is Media Foundation first, then FFmpeg; when the selected backend enumerates but its
+// init() fails (a common driver/MFT outcome), Auto tries FFmpeg once and reports both errors in
+// `reason` when that fails too. An explicit backend never falls back. Returns an initialised decoder,
+// or null with `reason` naming what refused.
+std::unique_ptr<VideoDecoder> makeInitializedDecoder(ID3D11Device *device, VideoCodec codec,
+                                                      int width, int height,
+                                                      DecoderBackend preferred = DecoderBackend::Auto,
+                                                      std::string *reason = nullptr,
+                                                      DecoderBackend *chosen = nullptr,
+                                                      const DecoderMaker &maker = {});
 
 // The backends themselves, also used directly by diagnostics and the tests.
 std::unique_ptr<VideoDecoder> makeMfDecoder();

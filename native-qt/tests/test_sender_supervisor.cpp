@@ -107,6 +107,49 @@ class TestSenderSupervisor : public QObject {
         QVERIFY(!sup.workerRunning(0));
     }
 
+    void liveBitratePersistsAcrossWorkerRestart()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+
+        SenderSupervisor sup(fakeWorkerPath(), {QStringLiteral("--mode=crash-on-bitrate")});
+        sup.setLogDirectory(dir.path());
+        QVERIFY(sup.start(0, sampleConfig(0, dir.path(), "bitrate")));
+        QTRY_COMPARE_WITH_TIMEOUT(sup.state(0), SenderSlotState::Live, 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(sup.lastStats(0).has_value() &&
+                                     qFuzzyCompare(sup.lastStats(0)->metrics.videoBitrateKbps, 6000.0),
+                                 5000);
+
+        sup.setLiveBitrate(0, 7500);
+
+        // The fake worker exits on the bitrate command; the supervisor's one restart must hand
+        // the replacement the persisted bitrate rather than the pre-live 6000 kbps.
+        QTRY_COMPARE_WITH_TIMEOUT(sup.restartCount(0), 1, 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(sup.lastStats(0).has_value() &&
+                                     qFuzzyCompare(sup.lastStats(0)->metrics.videoBitrateKbps, 7500.0),
+                                 10000);
+        QTRY_COMPARE_WITH_TIMEOUT(sup.state(0), SenderSlotState::Live, 10000);
+        sup.stopAll();
+    }
+
+    void stopKillsAWorkerThatIgnoresStop()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+
+        SenderSupervisor sup(fakeWorkerPath(), {QStringLiteral("--mode=ignore-stop")});
+        sup.setLogDirectory(dir.path());
+        QVERIFY(sup.start(0, sampleConfig(0, dir.path(), "ignore-stop")));
+        QTRY_COMPARE_WITH_TIMEOUT(sup.state(0), SenderSlotState::Live, 10000);
+        QVERIFY(sup.workerRunning(0));
+
+        sup.stop(0);
+        // The worker ignores Stop; only the stop-grace kill can end it and return the slot to
+        // Stopped.
+        QTRY_COMPARE_WITH_TIMEOUT(sup.state(0), SenderSlotState::Stopped, 15000);
+        QVERIFY(!sup.workerRunning(0));
+    }
+
     void cleanProtocolFailureNeverRestarts()
     {
         QTemporaryDir dir;

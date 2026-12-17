@@ -55,7 +55,8 @@ ReceiveCardSettings fromJson(const QJsonObject &object)
     settings.limitedRange = object.value(QStringLiteral("limitedRange")).toBool(true);
     settings.alphaGain = std::clamp(object.value(QStringLiteral("alphaGain")).toDouble(1.0), 0.0, 4.0);
     settings.alphaLift =
-        std::clamp(object.value(QStringLiteral("alphaLift")).toDouble(0.0),
+        std::clamp(object.value(QStringLiteral("alphaLift"))
+                       .toDouble(ReceiveSettings::kDefaultAlphaLift),
                    ReceiveSettings::kMinAlphaLift, ReceiveSettings::kMaxAlphaLift);
     // Absent means off: a card saved before this option existed must not start unpacking a stream
     // nobody said was packed.
@@ -163,13 +164,7 @@ int ReceiveSettings::effectiveBufferMs(int globalMs, int perCardMs)
 {
     const int global = std::clamp(globalMs, 0, kMaxBufferMs);
     const int perCard = std::clamp(perCardMs, 0, kMaxBufferMs);
-    if (perCard == 0) {
-        return global;
-    }
-    if (global == 0) {
-        return perCard;
-    }
-    return std::max(global, perCard);
+    return perCard > 0 ? perCard : global;
 }
 
 }  // namespace versus::receiver

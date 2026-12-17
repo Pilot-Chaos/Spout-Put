@@ -31,10 +31,9 @@ namespace versus::receiver {
 enum class ReceiveCodec {
     H264,
     H265,
-    // AV1 rides this enum so a caller can carry one codec value for all three streams, but it has no
-    // libdatachannel depacketizer: Av1Depacketizer owns the aggregation header and the OBU size field.
-    // Constructing the pipeline for AV1 is allowed and codecSupported() is false, so the caller is
-    // told by name instead of receiving silent nullopt forever.
+    // AV1 rides this enum so a caller can carry one codec value for all three streams. It has no
+    // libdatachannel depacketizer: Av1Depacketizer owns the aggregation header and the OBU size
+    // field, and the pipeline's depacketize() drives it directly, so AV1 is fully supported.
     AV1,
 };
 
@@ -48,7 +47,7 @@ struct AccessUnit {
 
 class ReceiveMediaPipeline {
   public:
-    explicit ReceiveMediaPipeline(ReceiveCodec codec, std::size_t maxQueuedAccessUnits = 8);
+    explicit ReceiveMediaPipeline(ReceiveCodec codec, std::size_t maxQueuedAccessUnits = 48);
     ~ReceiveMediaPipeline();
     ReceiveMediaPipeline(const ReceiveMediaPipeline &) = delete;
     ReceiveMediaPipeline &operator=(const ReceiveMediaPipeline &) = delete;
@@ -66,12 +65,15 @@ class ReceiveMediaPipeline {
     void pushRtp(const std::uint8_t *data, std::size_t size, std::int64_t arrivalMs);
 
     std::optional<AccessUnit> popAccessUnit();
+    std::optional<AccessUnit> popAccessUnitAt(std::int64_t nowMs);
+    [[nodiscard]] std::optional<std::int64_t> nextReleaseDelayMs(std::int64_t nowMs) const;
+    [[nodiscard]] double estimatedFrameIntervalMs() const;
 
     void setBufferMs(int ms);
     int bufferMs() const;
 
-    // False only for AV1: this pipeline depacketizes H.264 and H.265, and AV1 belongs to
-    // Av1Depacketizer. codecRefusal() then names that in words a log or a card can show.
+    // Every ReceiveCodec value has a depacketizer (AV1 via Av1Depacketizer), so both always answer
+    // supported/empty. They remain as a query seam for callers that ask before constructing.
     [[nodiscard]] bool codecSupported() const;
     [[nodiscard]] std::string codecRefusal() const;
 
@@ -92,12 +94,12 @@ class ReceiveMediaPipeline {
     std::uint64_t duplicatesDropped() const;
     std::uint64_t rtxPacketsRestored() const;
     // How often the depacketizer had to be rebuilt after it threw on a malformed access unit. Each
-    // restart costs one frame and one keyframe request. 0.3 increments it and nothing reads it yet:
-    // the per-card diagnostics that will carry it are Task 10's. It is a counter, not dead code —
-    // the value is already in the worker's state for that task to publish.
+    // restart costs one frame and one keyframe request. The pipeline counts it; the worker does not
+    // publish it in WorkerStats yet, so today only tests read it.
     std::uint64_t depacketizerRestarts() const;
     // How often the transport's send callback threw while delivering one RTCP packet. Feedback is
-    // best effort, so the burst continues; this counter tells the worker it happened.
+    // best effort, so the burst continues; this counter tells a caller it happened. The worker does
+    // not publish it in WorkerStats yet, so today only tests read it.
     std::uint64_t feedbackDeliveryFailures() const;
 
     // Test seams. Run one burst exactly as the track handler does, binding and releasing the send

@@ -53,10 +53,12 @@ struct ExternalFfmpegArgsRequest {
     std::vector<std::string> customOptions;
 };
 
-// The full argv placed after the ffmpeg executable and before the trailing "-"
-// output target. Split out of VideoEncoder::Impl::initializeExternalFfmpegNvenc
-// so the low-latency, adaptive-quantisation, pixel-format and rate-control
-// guarantees can be pinned by a test.
+// A test model of the external-FFmpeg argv placed after the ffmpeg executable and
+// before the trailing "-" output target. The live argv is assembled in
+// VideoEncoder::Impl (video_encoder.cpp) and does not call this function; this
+// mirrors the options the low-latency, adaptive-quantisation, pixel-format and
+// rate-control gates pin, so a production-argument change must update the model
+// by hand or the gates stop describing the shipped command.
 std::vector<std::string> buildExternalFfmpegArgs(const ExternalFfmpegArgsRequest &request);
 
 // Total bytes of one IVF frame packet: 12-byte header plus payload. Compute in

@@ -51,6 +51,8 @@ class MainWindow : public QMainWindow {
         bool systemIntegrationsEnabled = true;
         // Overrides the diagnostics log folder used by Help -> Record Diagnostics JSON.
         QString diagnosticsLogFolderOverride;
+        // Uses an alternate receiver worker binary (tests and non-standard packaged layouts).
+        QString receiverWorkerExecutable;
     };
 
     explicit MainWindow(app::VersusApp *testCore = nullptr,
@@ -83,7 +85,7 @@ class MainWindow : public QMainWindow {
     void refreshPeerTransportsAll();
 
     void initializeCodecCompatibility();
-    void runCodecCompatibilityCheck(bool force = true);
+    void runCodecCompatibilityCheck();
     void applyCodecCompatibilityReport(const diag::CodecCompatibilityReport &report, bool persistResult);
 
   protected:
@@ -108,7 +110,7 @@ class MainWindow : public QMainWindow {
     void setupKeyboardShortcuts();
     void showFirewallWarningIfNeeded();
 
-    SendTab *createSendTabForSlot(int slot, bool loadSettings);
+    SendTab *createSendTabForSlot(int slot);
     void insertSendTabSorted(SendTab *tab, bool switchToNew);
     void updateSenderTabVisuals();
     void updateSenderStatusStrip();
@@ -125,6 +127,7 @@ class MainWindow : public QMainWindow {
     void saveWindowGeometry() const;
     void updateMinimumWindowWidth();
     void saveReceiveSettings();
+    void scheduleReceiveSave();
     void saveSceneSetupSettings();
     void stopReceiveWorkers();
     bool resetPersistedSettingsToDefaults();
@@ -191,14 +194,19 @@ class MainWindow : public QMainWindow {
 
     bool minimizeToTrayOnClose_ = false;
     bool allowWindowClose_ = false;
+    // Test seam: closing must take the same fallback path on a machine with or without a real tray.
+    bool forceTrayUnavailableForTesting_ = false;
     bool forceQuitRequested_ = false;
     bool recordDiagnosticsJson_ = false;
+    int lastTrayLiveCount_ = -1;
     QString activeDiagnosticsJsonPath_;
     QTimer *diagnosticsTimer_ = nullptr;
 
     receiver::ReceiveSettings receiveSettings_;
     receiver::SceneSetupSettings sceneSetupSettings_;
     bool suppressReceiveSave_ = false;
+    bool resettingSettings_ = false;
+    QTimer *receiveSaveTimer_ = nullptr;
 
     QProcess *codecProbeProcess_ = nullptr;
     QByteArray codecProbeStdoutBuffer_;

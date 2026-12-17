@@ -5,6 +5,7 @@
 #include "versus/output/output_session.h"
 #include "versus/receiver/receiver_log.h"
 #include "versus/sender/sender_worker_protocol.h"
+#include "versus/video/encoder_output_config.h"
 #include "versus/video/encoder_selection.h"
 #include "versus/video/video_encoder.h"
 
@@ -13,6 +14,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdlib>
 #include <filesystem>
 #include <iostream>
 #include <memory>
@@ -83,6 +85,16 @@ SenderWorkerStats captureStats(app::VersusApp &core)
 
 }  // namespace
 
+bool senderStartRequiresFfmpeg(const SenderStartConfig &start)
+{
+    const auto &enc = start.encoderConfig;
+    if (isMuxedExternalProtocol(start.startOptions.output.protocol) || enc.enableAlpha) {
+        return true;
+    }
+    return versus::video::detail::requiresExternalFfmpeg(
+        versus::video::primaryVideoEncoderConfig(enc));
+}
+
 int runSenderWorker(int argc, char **argv)
 {
     (void)argc;
@@ -152,10 +164,7 @@ int runSenderWorker(int argc, char **argv)
     emitState("starting");
 
     const auto &enc = startConfig.encoderConfig;
-    const bool muxedOutput = isMuxedExternalProtocol(startConfig.startOptions.output.protocol);
-    const bool requiresFfmpeg =
-        muxedOutput || versus::video::detail::requiresExternalFfmpeg(enc) || enc.enableAlpha;
-    if (requiresFfmpeg) {
+    if (senderStartRequiresFfmpeg(startConfig)) {
         const auto info = versus::video::VideoEncoder::probeFfmpeg(enc.ffmpegPath);
         if (!info.resolved || !info.error.empty()) {
             const std::string reason =
@@ -187,8 +196,57 @@ int runSenderWorker(int argc, char **argv)
     }
 
     auto core = std::make_unique<app::VersusApp>();
+
+    std::atomic<bool> stopRequested{false};
+    std::atomic<bool> fatalTriggered{false};
+    std::mutex fatalReasonMutex;
+    std::string fatalReason;
+    struct CommandState {
+        std::mutex mutex;
+        std::condition_variable cv;
+        std::vector<SenderCommand> commandQueue;
+        bool stdinClosed = false;
+    };
+    auto commandState = std::make_shared<CommandState>();
+    const auto fatalReasonText = [&fatalReasonMutex, &fatalReason]() {
+        std::lock_guard<std::mutex> lock(fatalReasonMutex);
+        return fatalReason;
+    };
+
+    // Install the callback before startup: goLive reports why it failed through this callback, so
+    // registering it afterwards would replace the actionable reason with a generic failure.
+    core->onRuntimeEvent([&emitEvent,
+                          &stopRequested,
+                          &fatalTriggered,
+                          &fatalReasonMutex,
+                          &fatalReason,
+                          commandState](const std::string &message, bool fatal) {
+        if (message.empty()) {
+            return;
+        }
+        SenderEvent ev;
+        ev.kind = SenderEventKind::RuntimeEvent;
+        ev.message = message;
+        ev.fatal = fatal;
+        emitEvent(ev);
+
+        if (fatal && !stopRequested.load(std::memory_order_relaxed)) {
+            {
+                std::lock_guard<std::mutex> lock(fatalReasonMutex);
+                if (fatalReason.empty()) {
+                    fatalReason = message;
+                }
+            }
+            fatalTriggered.store(true, std::memory_order_relaxed);
+            commandState->cv.notify_all();
+        }
+    });
+
     if (!core->initialize()) {
-        const std::string reason = "Failed to initialize sender runtime";
+        std::string reason = fatalReasonText();
+        if (reason.empty()) {
+            reason = "Failed to initialize sender runtime";
+        }
         spdlog::error("[SenderWorker] {}", reason);
         emitState("failed", reason);
         logger->flush();
@@ -231,10 +289,12 @@ int runSenderWorker(int argc, char **argv)
                                           startConfig.audioChannels,
                                           startConfig.pcmAudio,
                                           startConfig.audioRed)) {
-            const std::string reason =
-                (startConfig.audioChannels == 6 && startConfig.pcmAudio)
+            std::string reason = fatalReasonText();
+            if (reason.empty()) {
+                reason = (startConfig.audioChannels == 6 && startConfig.pcmAudio)
                     ? "Six-channel audio requires Opus. Select Opus to start."
                     : "Failed to apply audio encoding settings";
+            }
             cleanupCore();
             emitState("failed", reason);
             logger->flush();
@@ -242,8 +302,13 @@ int runSenderWorker(int argc, char **argv)
         }
 
         if (!core->startCapture(startConfig.videoSourceMode, startConfig.selectedSourceId)) {
-            const std::string detail = core->lastCaptureError();
-            const std::string reason = detail.empty() ? "Failed to start capture" : detail;
+            std::string reason = core->lastCaptureError();
+            if (reason.empty()) {
+                reason = fatalReasonText();
+            }
+            if (reason.empty()) {
+                reason = "Failed to start capture";
+            }
             cleanupCore();
             emitState("failed", reason);
             logger->flush();
@@ -251,8 +316,12 @@ int runSenderWorker(int argc, char **argv)
         }
 
         if (!core->goLive(startConfig.startOptions)) {
+            std::string reason = fatalReasonText();
+            if (reason.empty()) {
+                reason = "Failed to connect";
+            }
             cleanupCore();
-            emitState("failed", "Failed to connect");
+            emitState("failed", reason);
             logger->flush();
             return 0;
         }
@@ -265,47 +334,14 @@ int runSenderWorker(int argc, char **argv)
     } catch (...) {
         spdlog::error("[SenderWorker] Startup unknown exception");
         cleanupCore();
-        emitState("failed", "Startup failed; see log");
+        std::string reason = fatalReasonText();
+        if (reason.empty()) {
+            reason = "Startup failed; see log";
+        }
+        emitState("failed", reason);
         logger->flush();
         return 0;
     }
-
-    std::atomic<bool> stopRequested{false};
-    std::atomic<bool> fatalTriggered{false};
-    std::mutex fatalReasonMutex;
-    std::string fatalReason;
-    std::mutex wakeMutex;
-    std::condition_variable wakeCv;
-    std::vector<SenderCommand> commandQueue;
-    bool stdinClosed = false;
-
-    core->onRuntimeEvent([&emitEvent,
-                          &stopRequested,
-                          &fatalTriggered,
-                          &fatalReasonMutex,
-                          &fatalReason,
-                          &wakeMutex,
-                          &wakeCv](const std::string &message, bool fatal) {
-        if (message.empty()) {
-            return;
-        }
-        SenderEvent ev;
-        ev.kind = SenderEventKind::RuntimeEvent;
-        ev.message = message;
-        ev.fatal = fatal;
-        emitEvent(ev);
-
-        if (fatal && !stopRequested.load(std::memory_order_relaxed)) {
-            {
-                std::lock_guard<std::mutex> lock(fatalReasonMutex);
-                if (fatalReason.empty()) {
-                    fatalReason = message;
-                }
-            }
-            fatalTriggered.store(true, std::memory_order_relaxed);
-            wakeCv.notify_all();
-        }
-    });
 
     emitState("live", {}, captureLiveState(*core));
 
@@ -315,8 +351,7 @@ int runSenderWorker(int argc, char **argv)
                              &fatalTriggered,
                              &fatalReasonMutex,
                              &fatalReason,
-                             &wakeMutex,
-                             &wakeCv]() {
+                             commandState]() {
         while (!stopRequested.load(std::memory_order_relaxed) &&
                !fatalTriggered.load(std::memory_order_relaxed)) {
             SenderEvent ev;
@@ -335,12 +370,12 @@ int runSenderWorker(int argc, char **argv)
                     }
                 }
                 fatalTriggered.store(true, std::memory_order_relaxed);
-                wakeCv.notify_all();
+                commandState->cv.notify_all();
                 break;
             }
 
-            std::unique_lock<std::mutex> waitLock(wakeMutex);
-            wakeCv.wait_for(waitLock, std::chrono::milliseconds(1000), [&]() {
+            std::unique_lock<std::mutex> waitLock(commandState->mutex);
+            commandState->cv.wait_for(waitLock, std::chrono::milliseconds(1000), [&]() {
                 return stopRequested.load(std::memory_order_relaxed) ||
                        fatalTriggered.load(std::memory_order_relaxed);
             });
@@ -348,9 +383,10 @@ int runSenderWorker(int argc, char **argv)
     });
 
     // Read stdin on a dedicated thread so fatal runtime/output errors unwind immediately
-    // even while stdin is idle.
+    // even while stdin is idle. The reader owns shared state only, so detaching it on a fatal exit
+    // cannot leave it touching this function's stack.
     auto readerStopFlag = std::make_shared<std::atomic<bool>>(false);
-    std::thread stdinReader([readerStopFlag, &wakeMutex, &wakeCv, &commandQueue, &stdinClosed]() {
+    std::thread stdinReader([readerStopFlag, commandState]() {
         std::string cmdLine;
         while (!readerStopFlag->load(std::memory_order_relaxed) && std::getline(std::cin, cmdLine)) {
             if (!cmdLine.empty() && cmdLine.back() == '\r') {
@@ -361,34 +397,34 @@ int runSenderWorker(int argc, char **argv)
                 continue;
             }
             {
-                std::lock_guard<std::mutex> lock(wakeMutex);
-                commandQueue.push_back(*parsed);
+                std::lock_guard<std::mutex> lock(commandState->mutex);
+                commandState->commandQueue.push_back(*parsed);
             }
-            wakeCv.notify_all();
+            commandState->cv.notify_all();
             if (parsed->kind == SenderCommandKind::Stop) {
                 return;
             }
         }
         {
-            std::lock_guard<std::mutex> lock(wakeMutex);
-            stdinClosed = true;
+            std::lock_guard<std::mutex> lock(commandState->mutex);
+            commandState->stdinClosed = true;
         }
-        wakeCv.notify_all();
+        commandState->cv.notify_all();
     });
 
     while (!stopRequested.load(std::memory_order_relaxed) &&
            !fatalTriggered.load(std::memory_order_relaxed)) {
         std::vector<SenderCommand> pending;
         {
-            std::unique_lock<std::mutex> lock(wakeMutex);
-            wakeCv.wait(lock, [&]() {
+            std::unique_lock<std::mutex> lock(commandState->mutex);
+            commandState->cv.wait(lock, [&]() {
                 return stopRequested.load(std::memory_order_relaxed) ||
                        fatalTriggered.load(std::memory_order_relaxed) ||
-                       stdinClosed ||
-                       !commandQueue.empty();
+                       commandState->stdinClosed ||
+                       !commandState->commandQueue.empty();
             });
-            pending.swap(commandQueue);
-            if (stdinClosed && pending.empty()) {
+            pending.swap(commandState->commandQueue);
+            if (commandState->stdinClosed && pending.empty()) {
                 stopRequested.store(true, std::memory_order_relaxed);
                 break;
             }
@@ -400,7 +436,7 @@ int runSenderWorker(int argc, char **argv)
                     break;
                 case SenderCommandKind::Stop:
                     stopRequested.store(true, std::memory_order_relaxed);
-                    wakeCv.notify_all();
+                    commandState->cv.notify_all();
                     break;
                 case SenderCommandKind::SetLiveBitrate:
                     if (!core->setRuntimeVideoBitrate(cmd.liveBitrateKbps)) {
@@ -441,14 +477,22 @@ int runSenderWorker(int argc, char **argv)
 
     stopRequested.store(true, std::memory_order_relaxed);
     readerStopFlag->store(true, std::memory_order_relaxed);
-    wakeCv.notify_all();
+    commandState->cv.notify_all();
     if (statsThread.joinable()) {
         statsThread.join();
     }
+    bool stdinClosed = false;
+    {
+        std::lock_guard<std::mutex> lock(commandState->mutex);
+        stdinClosed = commandState->stdinClosed;
+    }
+    bool detachedReader = false;
     if (stdinReader.joinable()) {
-        // If exiting on fatal error while stdin is still open and idle, detach so cleanup never hangs.
+        // If exiting on fatal error while stdin is still open and idle, detach so cleanup never
+        // hangs. The reader holds a shared_ptr to the state it uses, never a pointer here.
         if (fatalTriggered.load(std::memory_order_relaxed) && !stdinClosed) {
             stdinReader.detach();
+            detachedReader = true;
         } else {
             stdinReader.join();
         }
@@ -457,15 +501,17 @@ int runSenderWorker(int argc, char **argv)
     cleanupCore();
 
     if (fatalTriggered.load(std::memory_order_relaxed)) {
-        std::string reason;
-        {
-            std::lock_guard<std::mutex> lock(fatalReasonMutex);
-            reason = fatalReason;
-        }
+        const std::string reason = fatalReasonText();
         emitState("failed", reason.empty() ? "Stream ended unexpectedly" : reason);
-    } else {
-        emitState("stopped");
+        logger->flush();
+        if (detachedReader) {
+            // The detached reader can still be blocked in std::getline on std::cin; exit without
+            // running static destructors underneath it.
+            std::_Exit(0);
+        }
+        return 0;
     }
+    emitState("stopped");
     logger->flush();
     return 0;
 }

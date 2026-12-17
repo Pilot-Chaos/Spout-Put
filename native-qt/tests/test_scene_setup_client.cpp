@@ -2,6 +2,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <deque>
 #include <functional>
 #include <string>
@@ -78,6 +79,44 @@ json obsResponse(const std::string &reqType,
     };
 }
 
+std::string sockReply(int id, const json &result)
+{
+    return "a" + encodeSockJsFrame(
+                     json({{"jsonrpc", "2.0"}, {"id", id}, {"result", result}}).dump());
+}
+
+std::string sockError(int id, int code, const std::string &message)
+{
+    return "a" + encodeSockJsFrame(json({{"jsonrpc", "2.0"},
+                                         {"id", id},
+                                         {"error", {{"code", code}, {"message", message}}}})
+                                             .dump());
+}
+
+// The Streamlabs fake used by the connection/upsert tests below. Replies are looked up by
+// method; anything not listed makes the fake transport report EOF.
+struct StreamlabsFake {
+    FakeSceneTransport transport;
+    std::vector<std::string> methods;
+    std::vector<std::pair<std::string, std::string>> resources;  // method, resource
+    std::vector<std::string> fittedResources;
+    std::vector<std::string> positionedResources;
+
+    void setHandler(std::function<void(const std::string &,
+                                       const json &,
+                                       std::deque<std::string> &)> handler)
+    {
+        transport.onSend = [this, handler](const std::string &raw, std::deque<std::string> &out) {
+            const json arr = json::parse(raw);
+            const json req = json::parse(arr[0].get<std::string>());
+            methods.push_back(req["method"].get<std::string>());
+            resources.emplace_back(req["method"].get<std::string>(),
+                                   req["params"].value("resource", std::string()));
+            handler(req["method"].get<std::string>(), req, out);
+        };
+    }
+};
+
 }  // namespace
 
 class SceneSetupClientTest : public QObject {
@@ -121,6 +160,7 @@ class SceneSetupClientTest : public QObject {
         QVERIFY(!validateSpoutSenderName("").empty());
         QVERIFY(!validateSpoutSenderName("   ").empty());
         QVERIFY(!validateSpoutSenderName("usefirstavailablesender").empty());
+        QVERIFY(!validateSpoutSenderName("UseFirstAvailableSender").empty());
         QVERIFY(!validateSpoutSenderName(std::string(256, 'a')).empty());
         QVERIFY(!validateSpoutSenderName(std::string("bad\nname")).empty());
         QCOMPARE(buildSourceName("Spout Put Receiver", 2), std::string("Spout Put Receiver 2"));
@@ -363,6 +403,373 @@ class SceneSetupClientTest : public QObject {
         QCOMPARE(res.updated, 1);
         QCOMPARE(fitCalls, 1);
         QVERIFY(!sawForbidden);
+    }
+
+    void parseObsConfigRejectsWrongFieldTypes()
+    {
+        auto check = [](const std::string &text) {
+            ObsDiskConfig cfg;
+            try {
+                cfg = parseObsWebSocketConfigJson(text);
+            } catch (const std::exception &ex) {
+                QVERIFY2(false, qPrintable(QString::fromStdString(
+                                      std::string("parse threw instead of returning an error: ") +
+                                      ex.what())));
+            }
+            QVERIFY(!cfg.found);
+            QVERIFY(!cfg.error.empty());
+        };
+        check(R"({"server_enabled":true,"server_port":"4455"})");
+        check(R"({"server_enabled":"yes","server_port":4455})");
+        check(R"({"auth_required":null,"server_port":4455})");
+        check(R"({"server_password":12345,"server_port":4455})");
+    }
+
+    void streamlabsConnectionTestUsesSceneNames()
+    {
+        StreamlabsFake fake;
+        fake.transport.inbox.push_back("o");
+        fake.setHandler([&](const std::string &method, const json &req, std::deque<std::string> &out) {
+            const int id = req["id"];
+            if (method == "auth") {
+                out.push_back(sockReply(id, true));
+            } else if (method == "getSceneNames") {
+                out.push_back(sockReply(id, json::array({"Spout Put Receiver", "Other"})));
+            }
+        });
+
+        StreamlabsConnectionConfig slCfg;
+        slCfg.token = "tok123";
+        const SceneSetupResult res = testStreamlabsConnection(slCfg, &fake.transport);
+        QVERIFY2(res.ok, res.error.c_str());
+        QVERIFY(res.summary.find("2 scenes") != std::string::npos);
+        QVERIFY(std::find(fake.methods.begin(), fake.methods.end(), "getScenes") ==
+                fake.methods.end());
+    }
+
+    void streamlabsConnectionTestFallsBackToGetScenes()
+    {
+        StreamlabsFake fake;
+        fake.transport.inbox.push_back("o");
+        fake.setHandler([&](const std::string &method, const json &req, std::deque<std::string> &out) {
+            const int id = req["id"];
+            if (method == "auth") {
+                out.push_back(sockReply(id, true));
+            } else if (method == "getSceneNames") {
+                out.push_back(sockError(id, -32601, "METHOD_NOT_FOUND getSceneNames"));
+            } else if (method == "getScenes") {
+                out.push_back(sockReply(id, json::array({{{"id", "scene_1"}, {"name", "A"}},
+                                                         {{"id", "scene_2"}, {"name", "B"}}})));
+            }
+        });
+
+        StreamlabsConnectionConfig slCfg;
+        slCfg.token = "tok123";
+        const SceneSetupResult res = testStreamlabsConnection(slCfg, &fake.transport);
+        QVERIFY2(res.ok, res.error.c_str());
+        QVERIFY(res.summary.find("2 scenes") != std::string::npos);
+    }
+
+    void streamlabsUsesReturnedSceneItemResourceForTransform()
+    {
+        StreamlabsFake fake;
+        fake.transport.inbox.push_back("o");
+        std::unordered_map<std::string, std::string> pinned;
+        fake.setHandler([&](const std::string &method, const json &req,
+                            std::deque<std::string> &out) {
+            const int id = req["id"];
+            const std::string resource = req["params"].value("resource", std::string());
+            const json args = req["params"].value("args", json::array());
+            if (method == "auth") {
+                out.push_back(sockReply(id, true));
+            } else if (method == "getScenes") {
+                out.push_back(sockReply(id, json::array({{{"id", "scene_1"},
+                                                         {"name", "Spout Put Receiver"}}})));
+            } else if (method == "getItems") {
+                out.push_back(sockReply(id, json::array()));
+            } else if (method == "getSources") {
+                out.push_back(sockReply(id, json::array()));
+            } else if (method == "createAndAddSource") {
+                pinned["src_1"] = args[2]["spoutsenders"];
+                out.push_back(sockReply(id, {{"sceneId", "scene_1"},
+                                             {"sceneItemId", "item_1"},
+                                             {"sourceId", "src_1"},
+                                             {"resourceId", "SceneItem[\"scene_1\",\"node_1\",\"src_1\"]"}}));
+            } else if (method == "getModel") {
+                out.push_back(sockReply(id, {{"width", 1920}, {"height", 1080}}));
+            } else if (method == "fitToScreen") {
+                fake.fittedResources.push_back(resource);
+                out.push_back(sockReply(id, json()));
+            } else if (method == "setTransform") {
+                fake.positionedResources.push_back(resource);
+                out.push_back(sockReply(id, json()));
+            } else if (method == "getSettings") {
+                out.push_back(sockReply(id, {{"spoutsenders", pinned["src_1"]}}));
+            }
+        });
+
+        SceneSetupConfig cfg;
+        cfg.backend = SceneSetupBackend::Streamlabs;
+        cfg.streamlabs.token = "tok123";
+        const std::vector<SceneSetupTarget> targets = {
+            {1, "Spout Put Receiver 1", "SpoutPut: Pixi1"}};
+        const SceneSetupResult res = runStreamlabsSceneSetup(cfg, targets, &fake.transport);
+        QVERIFY2(res.ok, res.error.c_str());
+        QCOMPARE(res.created, 1);
+        QCOMPARE(fake.fittedResources.size(), size_t{1});
+        QCOMPARE(fake.fittedResources[0],
+                 std::string("SceneItem[\"scene_1\",\"node_1\",\"src_1\"]"));
+        QCOMPARE(fake.positionedResources.size(), size_t{1});
+        QCOMPARE(fake.positionedResources[0],
+                 std::string("SceneItem[\"scene_1\",\"node_1\",\"src_1\"]"));
+    }
+
+    void streamlabsReusesExistingSourceAndUsesReturnedResource()
+    {
+        StreamlabsFake fake;
+        fake.transport.inbox.push_back("o");
+        std::unordered_map<std::string, std::string> pinned;
+        fake.setHandler([&](const std::string &method, const json &req,
+                            std::deque<std::string> &out) {
+            const int id = req["id"];
+            const std::string resource = req["params"].value("resource", std::string());
+            const json args = req["params"].value("args", json::array());
+            if (method == "auth") {
+                out.push_back(sockReply(id, true));
+            } else if (method == "getScenes") {
+                out.push_back(sockReply(id, json::array({{{"id", "scene_1"},
+                                                         {"name", "Spout Put Receiver"}}})));
+            } else if (method == "getItems") {
+                out.push_back(sockReply(id, json::array()));
+            } else if (method == "getSources") {
+                out.push_back(sockReply(id, json::array({{{"name", "Spout Put Receiver 1"},
+                                                         {"sourceId", "src_9"},
+                                                         {"type", "spout_capture"}}})));
+            } else if (method == "updateSettings") {
+                pinned["src_9"] = args[0]["spoutsenders"];
+                out.push_back(sockReply(id, json()));
+            } else if (method == "addSource") {
+                out.push_back(sockReply(id, {{"sourceId", "src_9"},
+                                             {"sceneItemId", "item_9"},
+                                             {"resourceId", "SceneItem[\"scene_1\",\"node_9\",\"src_9\"]"}}));
+            } else if (method == "getModel") {
+                out.push_back(sockReply(id, {{"width", 1920}, {"height", 1080}}));
+            } else if (method == "fitToScreen") {
+                fake.fittedResources.push_back(resource);
+                out.push_back(sockReply(id, json()));
+            } else if (method == "setTransform") {
+                fake.positionedResources.push_back(resource);
+                out.push_back(sockReply(id, json()));
+            } else if (method == "getSettings") {
+                out.push_back(sockReply(id, {{"spoutsenders", pinned["src_9"]}}));
+            }
+        });
+
+        SceneSetupConfig cfg;
+        cfg.backend = SceneSetupBackend::Streamlabs;
+        cfg.streamlabs.token = "tok123";
+        const std::vector<SceneSetupTarget> targets = {
+            {1, "Spout Put Receiver 1", "SpoutPut: Pixi1"}};
+        const SceneSetupResult res = runStreamlabsSceneSetup(cfg, targets, &fake.transport);
+        QVERIFY2(res.ok, res.error.c_str());
+        QCOMPARE(res.created, 0);
+        QCOMPARE(res.updated, 1);
+        QCOMPARE(res.added, 1);
+        QCOMPARE(fake.fittedResources.size(), size_t{1});
+        QCOMPARE(fake.fittedResources[0],
+                 std::string("SceneItem[\"scene_1\",\"node_9\",\"src_9\"]"));
+        QCOMPARE(fake.positionedResources.size(), size_t{1});
+        QCOMPARE(fake.positionedResources[0],
+                 std::string("SceneItem[\"scene_1\",\"node_9\",\"src_9\"]"));
+    }
+
+    void streamlabsAbortsWhenGetSourcesFails()
+    {
+        StreamlabsFake fake;
+        fake.transport.inbox.push_back("o");
+        fake.setHandler([&](const std::string &method, const json &req, std::deque<std::string> &out) {
+            const int id = req["id"];
+            if (method == "auth") {
+                out.push_back(sockReply(id, true));
+            } else if (method == "getScenes") {
+                out.push_back(sockReply(id, json::array({{{"id", "scene_1"},
+                                                         {"name", "Spout Put Receiver"}}})));
+            } else if (method == "getItems") {
+                out.push_back(sockReply(id, json::array()));
+            } else if (method == "getSources") {
+                out.push_back(sockError(id, -32603, "getSources unavailable"));
+            }
+        });
+
+        SceneSetupConfig cfg;
+        cfg.backend = SceneSetupBackend::Streamlabs;
+        cfg.streamlabs.token = "tok123";
+        const std::vector<SceneSetupTarget> targets = {
+            {1, "Spout Put Receiver 1", "SpoutPut: Pixi1"}};
+        const SceneSetupResult res = runStreamlabsSceneSetup(cfg, targets, &fake.transport);
+        QVERIFY(!res.ok);
+        QVERIFY(res.error.find("getSources unavailable") != std::string::npos);
+        QVERIFY(std::find(fake.methods.begin(), fake.methods.end(), "createAndAddSource") ==
+                fake.methods.end());
+        QVERIFY(std::find(fake.methods.begin(), fake.methods.end(), "updateSettings") ==
+                fake.methods.end());
+    }
+
+    void remoteObsHostRefusedWithoutAllowLan()
+    {
+        FakeSceneTransport transport;
+        ObsConnectionConfig obsCfg;
+        obsCfg.autoReadConfig = false;
+        obsCfg.host = "192.168.1.10";
+        obsCfg.port = 4455;
+        const SceneSetupResult res = testObsConnection(obsCfg, &transport);
+        QVERIFY(!res.ok);
+        QVERIFY(res.error.find("loopback") != std::string::npos);
+        QVERIFY(transport.connectedUrl.empty());
+    }
+
+    void remoteStreamlabsHostRefusedWithoutAllowLan()
+    {
+        FakeSceneTransport transport;
+        StreamlabsConnectionConfig slCfg;
+        slCfg.host = "192.168.1.10";
+        slCfg.port = 59650;
+        slCfg.token = "tok123";
+        const SceneSetupResult res = testStreamlabsConnection(slCfg, &transport);
+        QVERIFY(!res.ok);
+        QVERIFY(res.error.find("loopback") != std::string::npos);
+        QVERIFY(transport.connectedUrl.empty());
+    }
+
+    void loopbackIpv6HostIsBracketedInUrl()
+    {
+        FakeSceneTransport transport;
+        transport.failConnect = true;
+        ObsConnectionConfig obsCfg;
+        obsCfg.autoReadConfig = false;
+        obsCfg.host = "::1";
+        const SceneSetupResult res = testObsConnection(obsCfg, &transport);
+        QVERIFY(!res.ok);
+        QCOMPARE(transport.connectedUrl, std::string("ws://[::1]:4455"));
+        QVERIFY(res.error.find("loopback") == std::string::npos);
+    }
+
+    void remoteObsHostAllowedWithAllowLanWarns()
+    {
+        FakeSceneTransport transport;
+        transport.inbox.push_back(
+            R"({"op":0,"d":{"obsWebSocketVersion":"5.7.6","rpcVersion":1}})");
+        transport.onSend = [&](const std::string &raw, std::deque<std::string> &out) {
+            const json msg = json::parse(raw);
+            if (msg.value("op", -1) == 1) {
+                out.push_back(R"({"op":2,"d":{"negotiatedRpcVersion":1}})");
+                return;
+            }
+            const std::string type = msg["d"]["requestType"];
+            const std::string reqId = msg["d"]["requestId"];
+            if (type == "GetVersion") {
+                out.push_back(obsResponse(type, reqId,
+                                          {{"obsVersion", "33.0.1"},
+                                           {"obsWebSocketVersion", "5.7.6"}})
+                                  .dump());
+            } else if (type == "GetInputKindList") {
+                out.push_back(
+                    obsResponse(type, reqId, {{"inputKinds", {"spout_capture"}}}).dump());
+            }
+        };
+
+        ObsConnectionConfig obsCfg;
+        obsCfg.autoReadConfig = false;
+        obsCfg.host = "192.168.1.10";
+        const SceneSetupResult res =
+            testObsConnection(obsCfg, &transport, std::chrono::milliseconds(8000), true);
+        QVERIFY2(res.ok, res.error.c_str());
+        QVERIFY(!res.warnings.empty());
+        QVERIFY(res.warnings[0].find("non-loopback") != std::string::npos);
+        QVERIFY(transport.connectedUrl.find("192.168.1.10") != std::string::npos);
+    }
+
+    void remoteStreamlabsHostAllowedWithAllowLanWarns()
+    {
+        StreamlabsFake fake;
+        fake.transport.inbox.push_back("o");
+        fake.setHandler([&](const std::string &method, const json &req, std::deque<std::string> &out) {
+            const int id = req["id"];
+            if (method == "auth") {
+                out.push_back(sockReply(id, true));
+            } else if (method == "getSceneNames") {
+                out.push_back(sockReply(id, json::array({"Spout Put Receiver"})));
+            }
+        });
+
+        StreamlabsConnectionConfig slCfg;
+        slCfg.host = "192.168.1.10";
+        slCfg.token = "tok123";
+        const SceneSetupResult res =
+            testStreamlabsConnection(slCfg, &fake.transport, std::chrono::milliseconds(8000), true);
+        QVERIFY2(res.ok, res.error.c_str());
+        QVERIFY(!res.warnings.empty());
+        QVERIFY(res.warnings[0].find("non-loopback") != std::string::npos);
+        QVERIFY(fake.transport.connectedUrl.find("192.168.1.10") != std::string::npos);
+    }
+
+    void obsPinsTrimmedSenderName()
+    {
+        FakeSceneTransport transport;
+        transport.inbox.push_back(
+            R"({"op":0,"d":{"obsWebSocketVersion":"5.7.6","rpcVersion":1}})");
+        std::string pinned;
+        transport.onSend = [&](const std::string &raw, std::deque<std::string> &out) {
+            const json msg = json::parse(raw);
+            if (msg.value("op", -1) == 1) {
+                out.push_back(R"({"op":2,"d":{"negotiatedRpcVersion":1}})");
+                return;
+            }
+            const std::string type = msg["d"]["requestType"];
+            const std::string reqId = msg["d"]["requestId"];
+            const json data = msg["d"].value("requestData", json::object());
+            if (type == "GetVersion") {
+                out.push_back(obsResponse(type, reqId,
+                                          {{"obsVersion", "33.0.1"},
+                                           {"obsWebSocketVersion", "5.7.6"}})
+                                  .dump());
+            } else if (type == "GetInputKindList") {
+                out.push_back(
+                    obsResponse(type, reqId, {{"inputKinds", {"spout_capture"}}}).dump());
+            } else if (type == "GetSceneList") {
+                out.push_back(obsResponse(type, reqId,
+                                          {{"scenes", {{{"sceneName", "Spout Put Receiver"}}}}})
+                                  .dump());
+            } else if (type == "GetVideoSettings") {
+                out.push_back(obsResponse(type, reqId,
+                                          {{"baseWidth", 1920}, {"baseHeight", 1080}})
+                                  .dump());
+            } else if (type == "GetInputList") {
+                out.push_back(obsResponse(type, reqId, {{"inputs", json::array()}}).dump());
+            } else if (type == "GetSceneItemList") {
+                out.push_back(obsResponse(type, reqId, {{"sceneItems", json::array()}}).dump());
+            } else if (type == "CreateInput") {
+                pinned = data["inputSettings"]["spoutsenders"];
+                out.push_back(obsResponse(type, reqId, {{"sceneItemId", 7}}).dump());
+            } else if (type == "SetSceneItemTransform") {
+                out.push_back(obsResponse(type, reqId).dump());
+            } else if (type == "GetInputSettings") {
+                out.push_back(
+                    obsResponse(type, reqId, {{"inputSettings", {{"spoutsenders", pinned}}}})
+                        .dump());
+            }
+        };
+
+        SceneSetupConfig cfg;
+        cfg.backend = SceneSetupBackend::Obs;
+        cfg.obs.autoReadConfig = false;
+        cfg.sceneName = "Spout Put Receiver";
+        const std::vector<SceneSetupTarget> targets = {
+            {1, "Spout Put Receiver 1", "  SpoutPut: Pixi1  "}};
+        const SceneSetupResult res = runObsSceneSetup(cfg, targets, &transport);
+        QVERIFY2(res.ok, res.error.c_str());
+        QCOMPARE(pinned, std::string("SpoutPut: Pixi1"));
+        QVERIFY(res.warnings.empty());
     }
 };
 

@@ -530,7 +530,8 @@ void TestLocalControlServer::testReceiveSchemaAndDiscovery() {
     server.setReceiveSnapshotProvider([]() {
         return QJsonObject{
             {"cards", QJsonArray{
-                 QJsonObject{{"index", 0},
+                 QJsonObject{{"card", 0},
+                             {"index", 0},
                              {"label", "Studio A"},
                              {"state", "live"},
                              {"detail", ""},
@@ -538,8 +539,10 @@ void TestLocalControlServer::testReceiveSchemaAndDiscovery() {
                              {"audio_device", "{0.0.0.00000000}.{device}"},
                              {"buffer_ms", 120},
                              {"redacted_url", "https://vdo.ninja/?view=abc123"},
-                             {"auto_start", true}},
-                 QJsonObject{{"index", 1},
+                             {"auto_start", true},
+                             {"congestion", QJsonObject{{"level", "ok"}}}},
+                 QJsonObject{{"card", 1},
+                             {"index", 1},
                              {"label", "Guest"},
                              {"state", "stopped"},
                              {"detail", "waiting"},
@@ -547,7 +550,8 @@ void TestLocalControlServer::testReceiveSchemaAndDiscovery() {
                              {"audio_device", ""},
                              {"buffer_ms", 0},
                              {"redacted_url", ""},
-                             {"auto_start", false}},
+                             {"auto_start", false},
+                             {"congestion", QJsonObject{{"level", "ok"}}}},
              }}};
     });
 
@@ -566,8 +570,8 @@ void TestLocalControlServer::testReceiveSchemaAndDiscovery() {
 
     // Every documented card field, on the first card.
     const QJsonObject first = cards.at(0).toObject();
-    for (const auto &field : {"index", "label", "state", "detail", "spout_name", "audio_device",
-                              "buffer_ms", "redacted_url", "auto_start"}) {
+    for (const auto &field : {"card", "index", "label", "state", "detail", "spout_name", "audio_device",
+                              "buffer_ms", "redacted_url", "auto_start", "congestion"}) {
         QVERIFY2(first.contains(field), field);
     }
     QCOMPARE(first.value("label").toString(), QString("Studio A"));
@@ -577,15 +581,18 @@ void TestLocalControlServer::testReceiveSchemaAndDiscovery() {
     QVERIFY(first.value("auto_start").toBool());
     QCOMPARE(cards.at(1).toObject().value("state").toString(), QString("stopped"));
 
-    // Discovery names the endpoint and the three commands.
+    // Discovery names the endpoint and the two live commands. receive_start is not advertised: the
+    // headless run always owns card 0, so it could never succeed.
     QFile discovery(config.discoveryPath);
     QVERIFY(discovery.open(QIODevice::ReadOnly));
     const QJsonObject disco = QJsonDocument::fromJson(discovery.readAll()).object();
     QVERIFY(disco.value("endpoints").toArray().contains(QString("/receive")));
     const QJsonArray commands = disco.value("commands").toArray();
-    for (const auto &command : {"receive_start", "receive_stop", "receive_restart"}) {
+    for (const auto &command : {"receive_stop", "receive_restart"}) {
         QVERIFY2(commands.contains(QString::fromLatin1(command)), command);
     }
+    QVERIFY2(!commands.contains(QString("receive_start")),
+             "receive_start can never succeed and must not be advertised");
     QVERIFY(!disco.value("receive_schema").toObject().isEmpty());
 
     // And the schema endpoint documents it, including the field list.
@@ -601,7 +608,31 @@ void TestLocalControlServer::testReceiveSchemaAndDiscovery() {
     QVERIFY2(documentsGetReceive, "GET /receive must be documented in /schema");
     const QJsonObject receiveSchema = schema.value("receive_schema").toObject();
     QCOMPARE(receiveSchema.value("schema").toString(), QString("spout-put-receive-v1"));
-    QVERIFY(receiveSchema.value("card_fields").toArray().contains(QString("redacted_url")));
+    // The schema the endpoint serves and the one discovery carries are the same document.
+    QCOMPARE(disco.value("receive_schema").toObject(), receiveSchema);
+    const QJsonArray cardFields = receiveSchema.value("card_fields").toArray();
+    for (const auto &field : {"card", "index", "label", "state", "detail", "spout_name",
+                              "audio_device", "buffer_ms", "redacted_url", "auto_start",
+                              "congestion"}) {
+        QVERIFY2(cardFields.contains(QString::fromLatin1(field)), field);
+    }
+    // The supervisor's Reconnecting state ("reconnecting") is a state /receive really returns.
+    const QStringList states = [&receiveSchema]() {
+        QStringList out;
+        for (const QJsonValue &value : receiveSchema.value("states").toArray()) {
+            out.append(value.toString());
+        }
+        return out;
+    }();
+    for (const auto &expected : {"stopped", "starting", "live", "reconnecting", "failed"}) {
+        QVERIFY2(states.contains(QString::fromLatin1(expected)), expected);
+    }
+    // There must be no command documented that the server will reject as unknown.
+    const QJsonArray documentedCommands = schema.value("commands").toArray();
+    for (const QJsonValue &entry : documentedCommands) {
+        QVERIFY2(entry.toObject().value("command").toString() != QString("receive_start"),
+                 "receive_start is documented but removed");
+    }
 }
 
 void TestLocalControlServer::testReceiveCommandsReachTheRuntime() {
@@ -611,12 +642,11 @@ void TestLocalControlServer::testReceiveCommandsReachTheRuntime() {
     struct Call {
         QString action;
         int card = -1;
-        QString url;
     };
     QVector<Call> calls;
     versus::control::LocalControlServer server;
-    server.setReceiveCommandHandler([&calls](const QString &action, int card, const QString &url) {
-        calls.append({action, card, url});
+    server.setReceiveCommandHandler([&calls](const QString &action, int card) {
+        calls.append({action, card});
         return QString();
     });
 
@@ -626,23 +656,27 @@ void TestLocalControlServer::testReceiveCommandsReachTheRuntime() {
     QVERIFY(server.start(config));
 
     // The bodies live in variables: moc cannot parse a raw string inside a macro argument.
+    // receive_start was removed: it could never succeed (the headless run always owns card 0) and
+    // its url parameter was never read. The server must refuse it as an unknown command and must
+    // not reach the runtime.
     const QByteArray startBody = R"({"command":"receive_start","url":"https://vdo.ninja/?view=abc"})";
-    QCOMPARE(statusCode(httpRequest(server.port(), authPost("/commands", startBody))), 200);
-    QCOMPARE(calls.size(), 1);
-    QCOMPARE(calls.at(0).action, QString("receive_start"));
-    QCOMPARE(calls.at(0).card, 0);
-    QCOMPARE(calls.at(0).url, QString("https://vdo.ninja/?view=abc"));
+    const QByteArray start = httpRequest(server.port(), authPost("/commands", startBody));
+    QCOMPARE(statusCode(start), 400);
+    QVERIFY(responseObject(start).value("error").toString().contains(QString("Unknown command")));
+    QCOMPARE(calls.size(), 0);
 
     // An explicit card is passed through, not ignored.
     const QByteArray stopBody = R"({"command":"receive_stop","card":2})";
     QCOMPARE(statusCode(httpRequest(server.port(), authPost("/commands", stopBody))), 200);
-    QCOMPARE(calls.at(1).action, QString("receive_stop"));
-    QCOMPARE(calls.at(1).card, 2);
+    QCOMPARE(calls.size(), 1);
+    QCOMPARE(calls.at(0).action, QString("receive_stop"));
+    QCOMPARE(calls.at(0).card, 2);
 
     const QByteArray restartBody = R"({"command":"receive_restart","card":1})";
     QCOMPARE(statusCode(httpRequest(server.port(), authPost("/commands", restartBody))), 200);
-    QCOMPARE(calls.at(2).action, QString("receive_restart"));
-    QCOMPARE(calls.at(2).card, 1);
+    QCOMPARE(calls.size(), 2);
+    QCOMPARE(calls.at(1).action, QString("receive_restart"));
+    QCOMPARE(calls.at(1).card, 1);
 }
 
 void TestLocalControlServer::testReceiveWithoutARuntimeIsNamed() {
@@ -661,7 +695,7 @@ void TestLocalControlServer::testReceiveWithoutARuntimeIsNamed() {
     QCOMPARE(statusCode(snapshot), 503);
     QVERIFY(responseObject(snapshot).value("error").toString().contains(QString("Receive runtime")));
 
-    const QByteArray commandBody = R"({"command":"receive_start","url":"https://vdo.ninja/?view=abc"})";
+    const QByteArray commandBody = R"({"command":"receive_stop","card":0})";
     const QByteArray command = httpRequest(server.port(), authPost("/commands", commandBody));
     QCOMPARE(statusCode(command), 503);
     QVERIFY(responseObject(command).value("error").toString().contains(QString("Receive runtime")));
@@ -672,19 +706,13 @@ void TestLocalControlServer::testReceiveCommandErrorsAreNamed() {
     QVERIFY(dir.isValid());
 
     versus::control::LocalControlServer server;
-    server.setReceiveCommandHandler([](const QString &, int card, const QString &) {
+    server.setReceiveCommandHandler([](const QString &, int card) {
         return card == 7 ? QStringLiteral("receive card 7 does not exist") : QString();
     });
     versus::control::LocalControlServerConfig config;
     config.token = "test-token";
     config.discoveryPath = dir.filePath("control.json");
     QVERIFY(server.start(config));
-
-    // A url is required for start; without one the runtime is never asked.
-    const QByteArray noUrlBody = R"({"command":"receive_start"})";
-    const QByteArray noUrl = httpRequest(server.port(), authPost("/commands", noUrlBody));
-    QCOMPARE(statusCode(noUrl), 400);
-    QVERIFY(responseObject(noUrl).value("error").toString().contains(QString("requires a url")));
 
     // A card that is not a number is refused rather than treated as 0.
     const QByteArray badCardBody = R"({"command":"receive_stop","card":"two"})";
@@ -788,9 +816,20 @@ void TestLocalControlServer::testIssueReportKeepsItsShape() {
     workerLog.write("[info] worker-started\n");
     workerLog.close();
 
+    const QString senderLogPath = dir.filePath("sender-0.log");
+    QFile senderLog(senderLogPath);
+    QVERIFY(senderLog.open(QIODevice::WriteOnly));
+    senderLog.write("[info] sender-started\n");
+    senderLog.close();
+
     versus::control::LocalControlServer server;
-    server.setDiagnosticsProvider([]() {
-        return QByteArray(R"({"ok":true,"schema":"spout-put-diagnostics-v1"})");
+    server.setDiagnosticsProvider([senderLogPath]() {
+        QJsonObject document{
+            {"ok", true},
+            {"schema", "spout-put-diagnostics-v1"},
+            {"senders", QJsonArray{QJsonObject{{"slot", 0}, {"log_path", senderLogPath}}}},
+        };
+        return QJsonDocument(document).toJson(QJsonDocument::Compact);
     });
     server.setReceiveDiagnosticsProvider([workerLogPath]() {
         return QJsonArray{QJsonObject{{"card", 0}, {"state", "live"}, {"log_path", workerLogPath}}};
@@ -829,6 +868,12 @@ void TestLocalControlServer::testIssueReportKeepsItsShape() {
     QCOMPARE(receiverLogs.size(), 1);
     QVERIFY(receiverLogs.at(0).toObject().value("lines").toArray().last().toString().contains(
         QString("worker-started")));
+    // Sender worker logs travel in the same report: the bundle builds logs.senders and a report
+    // that keeps only logs.receivers drops the send side on a receive issue.
+    const QJsonArray senderLogs = report.value("sender_logs").toArray();
+    QCOMPARE(senderLogs.size(), 1);
+    QVERIFY(senderLogs.at(0).toObject().value("lines").toArray().last().toString().contains(
+        QString("sender-started")));
     // log_tail is the JSON array of lines the report always wrote, not a string.
     const QJsonArray tail = report.value("log_tail").toArray();
     QVERIFY(!tail.isEmpty());

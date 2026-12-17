@@ -31,14 +31,17 @@
 #include <vector>
 
 namespace versus::diag {
-namespace {
 
 constexpr int kEncodeProbeWidth = 320;
 constexpr int kEncodeProbeHeight = 240;
+
+namespace {
+
 constexpr int kDecodeProbeWidth = 160;
 constexpr int kDecodeProbeHeight = 128;
 
-// 160x128 1-frame IDR Annex-B / OBU keyframes verified with FFmpeg.
+// Verified single-frame keyframes: H.264 Annex-B and AV1 OBU at 160x128, HEVC Annex-B at
+// 320x180 (the HEVC branch below sizes the decoder to match).
 static constexpr uint8_t kProbeH264Frame[] = {
     0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xc0, 0x14, 0x8c, 0x68, 0x28, 0x44, 0xc0, 0x40, 0x78,
     0x44, 0x23, 0x50, 0x00, 0x00, 0x00, 0x01, 0x68, 0xce, 0x3c, 0x80, 0x00, 0x00, 0x00, 0x01,
@@ -117,20 +120,6 @@ void probeHardwareEncode(const std::string &codec, CodecProbeEntry *entry)
         return;
     }
 
-    versus::video::EncoderConfig config;
-    config.codec = *encCodec;
-    config.preferredHardware = versus::video::HardwareEncoder::None;  // Auto across GPU vendors
-    config.explicitEncoderSelection = false;
-    config.preferInProcessMf = true;
-    config.width = kEncodeProbeWidth;
-    config.height = kEncodeProbeHeight;
-    config.frameRate = 30;
-    config.bitrate = 1000;
-    config.minBitrate = 500;
-    config.maxBitrate = 1000;
-    config.gopSize = 30;
-    config.lowLatency = true;
-
     versus::video::CapturedFrame frame;
     frame.width = kEncodeProbeWidth;
     frame.height = kEncodeProbeHeight;
@@ -141,13 +130,13 @@ void probeHardwareEncode(const std::string &codec, CodecProbeEntry *entry)
 
     std::string lastNote;
     std::string lastBackend;
-    // Try explicit GPU hardware vendors (NVENC, QuickSync, AMF) first so H.264 does not
-    // misinterpret HardwareEncoder::None as preferring Microsoft's CPU H264 Encoder MFT.
+    // Probe each hardware vendor with an explicit selection: that is the route a sender uses when
+    // the operator names a vendor, so an in-process vendor MFT and an FFmpeg-only vendor (AMD AMF)
+    // are both reported the way streaming will actually use them.
     for (const auto hw : {versus::video::HardwareEncoder::NVENC,
                           versus::video::HardwareEncoder::QuickSync,
                           versus::video::HardwareEncoder::AMF}) {
-        config.preferredHardware = hw;
-        config.explicitEncoderSelection = true;
+        const versus::video::EncoderConfig config = codecProbeEncoderConfig(*encCodec, hw);
 
         versus::video::VideoEncoder encoder;
         if (!encoder.initialize(config)) {
@@ -322,6 +311,26 @@ void probeHardwareDecode(
 }
 
 }  // namespace
+
+video::EncoderConfig codecProbeEncoderConfig(video::VideoCodec codec, video::HardwareEncoder vendor)
+{
+    video::EncoderConfig config;
+    config.codec = codec;
+    config.preferredHardware = vendor;
+    config.explicitEncoderSelection = true;
+    // Keep the native MFT route eligible so AV1/HEVC probe the in-process encoder first; the
+    // explicit vendor still decides whether the FFmpeg child is the route (AMD) or the fallback.
+    config.preferInProcessMf = true;
+    config.width = kEncodeProbeWidth;
+    config.height = kEncodeProbeHeight;
+    config.frameRate = 30;
+    config.bitrate = 1000;
+    config.minBitrate = 500;
+    config.maxBitrate = 1000;
+    config.gopSize = 30;
+    config.lowLatency = true;
+    return config;
+}
 
 std::vector<std::string> CodecCompatibilityReport::allowedDecodeCodecs() const
 {

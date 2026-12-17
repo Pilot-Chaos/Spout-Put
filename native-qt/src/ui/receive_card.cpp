@@ -1,8 +1,10 @@
 #include "versus/ui/receive_card.h"
 
+#include <QAbstractItemView>
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDoubleSpinBox>
+#include <QEvent>
 #include <QFormLayout>
 #include <QFrame>
 #include <QGridLayout>
@@ -65,6 +67,37 @@ QString statusColor(ReceiveCardUiState state)
     return QStringLiteral("#89a2ba");
 }
 
+// Ignore mouse wheel on ReceiveCard inputs so scrolling over the card scrolls the page rather
+// than accidentally changing settings (open combo popups still scroll their item list).
+class ReceiveWheelIgnoreFilter final : public QObject {
+  public:
+    explicit ReceiveWheelIgnoreFilter(QObject *parent) : QObject(parent) {}
+
+  protected:
+    bool eventFilter(QObject *watched, QEvent *event) override
+    {
+        if (event->type() != QEvent::Wheel) {
+            return QObject::eventFilter(watched, event);
+        }
+        if (auto *combo = qobject_cast<QComboBox *>(watched)) {
+            if (combo->view() && combo->view()->isVisible()) {
+                return QObject::eventFilter(watched, event);
+            }
+        }
+        event->ignore();
+        return true;
+    }
+};
+
+void installWheelIgnore(QWidget *widget)
+{
+    if (widget == nullptr) {
+        return;
+    }
+    widget->setFocusPolicy(Qt::StrongFocus);
+    widget->installEventFilter(new ReceiveWheelIgnoreFilter(widget));
+}
+
 }  // namespace
 
 ReceiveCard::ReceiveCard(int index, QWidget *parent)
@@ -95,8 +128,10 @@ ReceiveCard::ReceiveCard(int index, QWidget *parent)
     headerLayout->setColumnStretch(1, 3);  // Activate
     headerLayout->setColumnStretch(2, 1);  // Mute
 
+    const QString cardName = QStringLiteral("Receive card %1").arg(index_ + 1);
     labelEdit_ = new QLineEdit(header);
     labelEdit_->setObjectName(objectNameFor(index_, "Label"));
+    labelEdit_->setAccessibleName(cardName + QStringLiteral(" label"));
     labelEdit_->setPlaceholderText(QStringLiteral("Label (auto from the link)"));
     headerLayout->addWidget(labelEdit_, 0, 0);
 
@@ -106,6 +141,7 @@ ReceiveCard::ReceiveCard(int index, QWidget *parent)
 
     muteButton_ = new QPushButton(QStringLiteral("Mute"), header);
     muteButton_->setObjectName(objectNameFor(index_, "Mute"));
+    muteButton_->setAccessibleName(cardName + QStringLiteral(" mute"));
     muteButton_->setCheckable(true);
     muteButton_->setToolTip(QStringLiteral("Applied inside the worker, so Streamlabs' capture follows "
                                            "it instead of going silent."));
@@ -113,6 +149,7 @@ ReceiveCard::ReceiveCard(int index, QWidget *parent)
 
     urlEdit_ = new QLineEdit(header);
     urlEdit_->setObjectName(objectNameFor(index_, "Url"));
+    urlEdit_->setAccessibleName(cardName + QStringLiteral(" VDO.Ninja link"));
     urlEdit_->setPlaceholderText(QStringLiteral("VDO.Ninja link or stream id"));
     headerLayout->addWidget(urlEdit_, 1, 0, 1, 3);
 
@@ -125,6 +162,7 @@ ReceiveCard::ReceiveCard(int index, QWidget *parent)
 
     autoStartCheck_ = new QCheckBox(QStringLiteral("Start automatically on launch"), bottomRow);
     autoStartCheck_->setObjectName(objectNameFor(index_, "AutoStart"));
+    autoStartCheck_->setAccessibleName(cardName + QStringLiteral(" start automatically on launch"));
     autoStartCheck_->setChecked(false);
     bottomLayout->addWidget(autoStartCheck_);
     bottomLayout->addStretch(1);
@@ -141,6 +179,7 @@ ReceiveCard::ReceiveCard(int index, QWidget *parent)
     auto *volumeLabel = new QLabel(QStringLiteral("Volume"), volumeHost);
     volumeSlider_ = new QSlider(Qt::Horizontal, volumeHost);
     volumeSlider_->setObjectName(objectNameFor(index_, "Volume"));
+    volumeSlider_->setAccessibleName(cardName + QStringLiteral(" volume"));
     volumeSlider_->setRange(0, 100);
     volumeSlider_->setValue(100);
     volumeValueLabel_ = new QLabel(QStringLiteral("100"), volumeHost);
@@ -157,6 +196,7 @@ ReceiveCard::ReceiveCard(int index, QWidget *parent)
                                        buildAdvancedSection(), false, this);
     sceneSetupButton_ = new QPushButton(QStringLiteral("Setup in OBS"), this);
     sceneSetupButton_->setObjectName(objectNameFor(index_, "SceneSetup"));
+    sceneSetupButton_->setAccessibleName(cardName + QStringLiteral(" scene setup"));
     sceneSetupButton_->setVisible(false);
     advanced_->setHeaderAccessoryWidget(sceneSetupButton_);
     layout->addWidget(advanced_);
@@ -269,50 +309,86 @@ void ReceiveCard::setState(ReceiveCardUiState state, const QString &detail)
 
 void ReceiveCard::refreshStatusAppearance()
 {
-    statusLabel_->setText(statusText());
+    const QString text = statusText();
+    if (statusLabel_->text() != text) {
+        statusLabel_->setText(text);
+    }
     // Same palette as the send side's status line; the class name is not a stylesheet key because the
     // receive page carries no per-class QSS of its own.
     const bool bold = state_ == ReceiveCardUiState::Live;
-    statusLabel_->setStyleSheet(QStringLiteral("color: %1; font-weight: %2;")
-                                    .arg(statusColor(state_), bold ? QStringLiteral("bold")
-                                                                   : QStringLiteral("normal")));
+    const QString style = QStringLiteral("color: %1; font-weight: %2;")
+                              .arg(statusColor(state_), bold ? QStringLiteral("bold")
+                                                             : QStringLiteral("normal"));
+    if (statusLabel_->styleSheet() != style) {
+        statusLabel_->setStyleSheet(style);
+    }
 
     // At rest the card offers Activate; once a stream is starting or live the same button is Stop.
-    // Nothing is ever disabled: a card the user cannot press is the bug this repairs.
+    // The Activate/Stop button is never disabled: a card the user cannot press is the bug this repairs.
     const bool running = isRunningState(state_);
-    activateButton_->setText(running ? QStringLiteral("Stop") : QStringLiteral("Activate"));
-    activateButton_->setEnabled(true);
+    // Link, label and Spout name are baked into the worker Start command; editing them live would
+    // show a new identity while the worker kept the old one, so they are read-only until Stop.
+    if (urlEdit_ != nullptr) {
+        urlEdit_->setEnabled(!running);
+    }
+    if (labelEdit_ != nullptr) {
+        labelEdit_->setEnabled(!running);
+    }
+    if (spoutNameEdit_ != nullptr) {
+        spoutNameEdit_->setEnabled(!running);
+    }
+    const QString btnText = running ? QStringLiteral("Stop") : QStringLiteral("Activate");
+    if (activateButton_->text() != btnText) {
+        activateButton_->setText(btnText);
+    }
+    const QString activateName =
+        QStringLiteral("%1 receive card %2").arg(btnText).arg(index_ + 1);
+    if (activateButton_->accessibleName() != activateName) {
+        activateButton_->setAccessibleName(activateName);
+    }
+    if (!activateButton_->isEnabled()) {
+        activateButton_->setEnabled(true);
+    }
 }
 
 QWidget *ReceiveCard::buildAdvancedSection()
 {
+    const QString cardName = QStringLiteral("Receive card %1").arg(index_ + 1);
     auto *content = new QWidget(this);
     auto *form = new QFormLayout(content);
 
     spoutNameEdit_ = new QLineEdit(content);
     spoutNameEdit_->setObjectName(objectNameFor(index_, "SpoutName"));
+    spoutNameEdit_->setAccessibleName(cardName + QStringLiteral(" Spout sender name"));
     spoutNameEdit_->setPlaceholderText(QStringLiteral("SpoutPut: <label>"));
     form->addRow(QStringLiteral("Spout sender name"), spoutNameEdit_);
 
     audioDeviceCombo_ = new QComboBox(content);
     audioDeviceCombo_->setObjectName(objectNameFor(index_, "AudioDevice"));
+    audioDeviceCombo_->setAccessibleName(cardName + QStringLiteral(" output audio device"));
     // The tab fills the real devices in; the default entry exists from the start so a card without
     // an enumeration still means "system default" rather than "nothing selected".
     audioDeviceCombo_->addItem(QStringLiteral("System default"), QString());
+    installWheelIgnore(audioDeviceCombo_);
     form->addRow(QStringLiteral("Output audio device"), audioDeviceCombo_);
 
     bufferSpin_ = new QSpinBox(content);
     bufferSpin_->setObjectName(objectNameFor(index_, "BufferMs"));
+    bufferSpin_->setAccessibleName(cardName + QStringLiteral(" buffer override"));
     bufferSpin_->setRange(0, versus::receiver::ReceiveSettings::kMaxBufferMs);
     bufferSpin_->setSuffix(QStringLiteral(" ms"));
-    bufferSpin_->setSpecialValueText(QStringLiteral("inherit"));
-    form->addRow(QStringLiteral("Buffer"), bufferSpin_);
+    bufferSpin_->setSpecialValueText(QStringLiteral("Global"));
+    bufferSpin_->setToolTip(QStringLiteral(
+        "Global uses the page-level Global buffer; any positive value overrides it for this card."));
+    installWheelIgnore(bufferSpin_);
+    form->addRow(QStringLiteral("Buffer override"), bufferSpin_);
 
     // The card's explicit layout opt-in. A publisher before 0.3 (the shipped 0.2.82) packs SBS but
     // never sends the packed-sbs-v1 announcement, so the worker has no honest signal; guessing from
     // the geometry would halve a genuine 2:1 opaque source.
     senderPacksSbsCheck_ = new QCheckBox(content);
     senderPacksSbsCheck_->setObjectName(objectNameFor(index_, "SenderPacksSbs"));
+    senderPacksSbsCheck_->setAccessibleName(cardName + QStringLiteral(" sender packs SBS (2W x H)"));
     senderPacksSbsCheck_->setChecked(false);
     senderPacksSbsCheck_->setToolTip(
         QStringLiteral("For publishers that pack SBS 2W x H without sending the packed-sbs-v1 "
@@ -323,6 +399,7 @@ QWidget *ReceiveCard::buildAdvancedSection()
 
     limitedRangeCheck_ = new QCheckBox(content);
     limitedRangeCheck_->setObjectName(objectNameFor(index_, "LimitedRange"));
+    limitedRangeCheck_->setAccessibleName(cardName + QStringLiteral(" expand limited-range alpha"));
     // On by default: the bundled encoders and every browser test so far send limited range.
     limitedRangeCheck_->setChecked(true);
     form->addRow(QStringLiteral("Expand limited-range alpha"), limitedRangeCheck_);
@@ -334,14 +411,18 @@ QWidget *ReceiveCard::buildAdvancedSection()
     gainRow->setContentsMargins(0, 0, 0, 0);
     alphaGainSlider_ = new QSlider(Qt::Horizontal, gainHost);
     alphaGainSlider_->setObjectName(objectNameFor(index_, "AlphaGainSlider"));
+    alphaGainSlider_->setAccessibleName(cardName + QStringLiteral(" alpha gain slider"));
     alphaGainSlider_->setRange(0, 400);
     alphaGainSlider_->setValue(100);
+    installWheelIgnore(alphaGainSlider_);
     alphaGainSpin_ = new QDoubleSpinBox(gainHost);
     alphaGainSpin_->setObjectName(objectNameFor(index_, "AlphaGain"));
+    alphaGainSpin_->setAccessibleName(cardName + QStringLiteral(" alpha gain"));
     alphaGainSpin_->setRange(0.0, 4.0);
     alphaGainSpin_->setDecimals(2);
     alphaGainSpin_->setSingleStep(0.05);
     alphaGainSpin_->setValue(1.0);
+    installWheelIgnore(alphaGainSpin_);
     gainRow->addWidget(alphaGainSlider_, 1);
     gainRow->addWidget(alphaGainSpin_);
     form->addRow(QStringLiteral("Alpha gain"), gainHost);
@@ -351,15 +432,20 @@ QWidget *ReceiveCard::buildAdvancedSection()
     liftRow->setContentsMargins(0, 0, 0, 0);
     alphaLiftSlider_ = new QSlider(Qt::Horizontal, liftHost);
     alphaLiftSlider_->setObjectName(objectNameFor(index_, "AlphaLiftSlider"));
+    alphaLiftSlider_->setAccessibleName(cardName + QStringLiteral(" alpha lift slider"));
     alphaLiftSlider_->setRange(-100, 100);
-    alphaLiftSlider_->setValue(0);
+    alphaLiftSlider_->setValue(
+        qRound(versus::receiver::ReceiveSettings::kDefaultAlphaLift * 100.0));
+    installWheelIgnore(alphaLiftSlider_);
     alphaLiftSpin_ = new QDoubleSpinBox(liftHost);
     alphaLiftSpin_->setObjectName(objectNameFor(index_, "AlphaLift"));
+    alphaLiftSpin_->setAccessibleName(cardName + QStringLiteral(" alpha lift"));
     alphaLiftSpin_->setRange(versus::receiver::ReceiveSettings::kMinAlphaLift,
                              versus::receiver::ReceiveSettings::kMaxAlphaLift);
     alphaLiftSpin_->setDecimals(2);
     alphaLiftSpin_->setSingleStep(0.01);
-    alphaLiftSpin_->setValue(0.0);
+    alphaLiftSpin_->setValue(versus::receiver::ReceiveSettings::kDefaultAlphaLift);
+    installWheelIgnore(alphaLiftSpin_);
     liftRow->addWidget(alphaLiftSlider_, 1);
     liftRow->addWidget(alphaLiftSpin_);
     form->addRow(QStringLiteral("Alpha lift"), liftHost);
@@ -372,16 +458,20 @@ QWidget *ReceiveCard::buildAdvancedSection()
     splitRow->setContentsMargins(0, 0, 0, 0);
     splitSlider_ = new QSlider(Qt::Horizontal, splitHost);
     splitSlider_->setObjectName(objectNameFor(index_, "SplitPointSlider"));
+    splitSlider_->setAccessibleName(cardName + QStringLiteral(" split point slider"));
     splitSlider_->setRange(static_cast<int>(versus::receiver::ReceiveSettings::kMinSplitFraction * 1000.0),
                            static_cast<int>(versus::receiver::ReceiveSettings::kMaxSplitFraction * 1000.0));
     splitSlider_->setValue(500);
+    installWheelIgnore(splitSlider_);
     splitSpin_ = new QDoubleSpinBox(splitHost);
     splitSpin_->setObjectName(objectNameFor(index_, "SplitPoint"));
+    splitSpin_->setAccessibleName(cardName + QStringLiteral(" split point"));
     splitSpin_->setRange(versus::receiver::ReceiveSettings::kMinSplitFraction,
                          versus::receiver::ReceiveSettings::kMaxSplitFraction);
     splitSpin_->setDecimals(3);
     splitSpin_->setSingleStep(0.005);
     splitSpin_->setValue(0.500);
+    installWheelIgnore(splitSpin_);
     splitRow->addWidget(splitSlider_, 1);
     splitRow->addWidget(splitSpin_);
     form->addRow(QStringLiteral("Split point"), splitHost);
@@ -512,7 +602,7 @@ void ReceiveCard::updateAutoLabel()
 
 QString ReceiveCard::derivedLabel() const
 {
-    const QString typed = labelEdit_->text().trimmed();
+    QString typed = labelEdit_->text().trimmed();
     if (!typed.isEmpty()) {
         return typed;
     }

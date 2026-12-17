@@ -25,6 +25,7 @@ class QLabel;
 class QLineEdit;
 class QProgressBar;
 class QPushButton;
+class QShowEvent;
 class QSpinBox;
 class QTimer;
 class QVBoxLayout;
@@ -132,6 +133,9 @@ class SendTab : public QScrollArea {
     void refreshLiveTweaks();
     int selectedBitrateKbps() const;
     int chooseSaveSlot(presets::StoreKind kind);
+
+  protected:
+    void showEvent(QShowEvent *event) override;
 
   signals:
     void stateChanged(int slot);

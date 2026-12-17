@@ -229,6 +229,7 @@ class TestSpoutReceiverSender : public QObject {
     void subRectIsTheOnlyRegionPublishedAndAlphaSurvives();
     void clearBeforeContentPublishesATransparentFrame();
     void clearHoldsAllZeroFramesForTheHoldWindow();
+    void clearWithNoZeroFramePublishedReportsFailure();
     void collidingNameIsRejectedInsteadOfRenamed();
     void closeReleasesTheRegistrationAndRefusesLaterSends();
     void openAndCloseAreIdempotent();
@@ -428,6 +429,22 @@ void TestSpoutReceiverSender::clearHoldsAllZeroFramesForTheHoldWindow()
 
     sender.close();
     texture->Release();
+}
+
+void TestSpoutReceiverSender::clearWithNoZeroFramePublishedReportsFailure()
+{
+    // Review t3 #3: the hold window can pass with no zero frame ever accepted (here the zero texture
+    // cannot even be created at an impossible size). That is a failed clear, not a wrapped one.
+    const std::string requested = uniqueName("SpoutPutTask8ClearFail");
+    SpoutReceiverSender sender;
+    QVERIFY(sender.open(requested, device_, kDisplayWidth, kDisplayHeight));
+
+    QVERIFY2(!sender.clear(20000, 20000),
+             "clear() reported success although no zero frame was ever published");
+
+    // The sender still works after the failed clear: a real one succeeds again.
+    QVERIFY(sender.clear(kDisplayWidth, kDisplayHeight));
+    sender.close();
 }
 
 void TestSpoutReceiverSender::collidingNameIsRejectedInsteadOfRenamed()

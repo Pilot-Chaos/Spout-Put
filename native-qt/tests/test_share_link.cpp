@@ -102,7 +102,7 @@ void TestShareLink::viewerUrlAddsRedAndPcmSuffix()
 
 void TestShareLink::viewerUrlSanitizesStreamIdPunctuation()
 {
-    // e39c868: viewerUrlFor() sends the id through the signalling sanitizer, so a name the push URL
+    // viewerUrlFor() sends the id through the signalling sanitizer, so a name the push URL
     // would sanitize on the wire is not offered to the viewer as a different, dead link.
     share::Link dotted;
     dotted.streamId = QStringLiteral("cam.test");

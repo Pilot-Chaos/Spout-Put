@@ -13,7 +13,9 @@ Only these image names are ever considered:
   * ffmpeg_probe_hang_helper.exe
 
 Anything else - in particular the installed spout-put.exe - is never enumerated
-and never stopped. The caller's own PID and all of its ancestors are skipped, so
+and never stopped. Only processes whose executable lives under this worktree's
+root are considered, so a test running in another worktree on the same machine
+is left alone. The caller's own PID and all of its ancestors are skipped, so
 running this from a wrapper (ctest, a build script, an agent shell) cannot kill
 the thing that launched it.
 
@@ -35,6 +37,11 @@ How long to wait for a stopped process to actually exit. Default 5.
 .PARAMETER ExcludeProcessId
 Extra PIDs to protect (besides the caller and its ancestors).
 
+.PARAMETER WorktreeRoot
+Only stop processes whose executable is under this directory. Defaults to the
+repository/worktree that contains this script, so another worktree's tests are
+not touched.
+
 .EXAMPLE
 ./cleanup-spout-tests.ps1
 
@@ -45,11 +52,35 @@ Extra PIDs to protect (besides the caller and its ancestors).
 param(
     [switch]$DryRun,
     [int]$TimeoutSeconds = 5,
-    [int[]]$ExcludeProcessId = @()
+    [int[]]$ExcludeProcessId = @(),
+    [string]$WorktreeRoot = ""
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+
+if ([string]::IsNullOrWhiteSpace($WorktreeRoot)) {
+    # native-qt/qa -> native-qt -> repository/worktree root.
+    $WorktreeRoot = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
+}
+if (-not (Test-Path -LiteralPath $WorktreeRoot -PathType Container)) {
+    throw "WorktreeRoot is not a directory: $WorktreeRoot"
+}
+$WorktreeRoot = [System.IO.Path]::GetFullPath($WorktreeRoot).TrimEnd([char[]]@('\', '/'))
+
+function Test-ProcessUnderWorktree {
+    param([string]$ExecutablePath)
+    if ([string]::IsNullOrWhiteSpace($ExecutablePath)) {
+        return $false
+    }
+    try {
+        $path = [System.IO.Path]::GetFullPath($ExecutablePath)
+    } catch {
+        return $false
+    }
+    return $path.StartsWith($WorktreeRoot + [System.IO.Path]::DirectorySeparatorChar,
+        [System.StringComparison]::OrdinalIgnoreCase)
+}
 
 $TargetNames = @(
     'test_spout_capture.exe',
@@ -85,30 +116,29 @@ foreach ($extra in $ExcludeProcessId) {
 
 Write-Host ("cleanup-spout-tests: caller PID {0}, protecting PIDs: {1}" -f
     $PID, (($protected | Sort-Object) -join ', '))
+Write-Host ("cleanup-spout-tests: worktree root: {0}" -f $WorktreeRoot)
 
 $filter = ($TargetNames | ForEach-Object { "Name='$_'" }) -join ' OR '
 $candidates = @(Get-CimInstance Win32_Process -Filter $filter -ErrorAction Stop)
 
 $candidates = @($candidates | Where-Object {
         # Defensive: the filter is an exact-name match, but never act on a name
-        # outside the allow list, and never on a protected PID.
-        $TargetNames -contains $_.Name -and -not $protected.Contains([int]$_.ProcessId)
+        # outside the allow list, never on a protected PID, and never on a
+        # process outside this worktree (another task's CTest may be using the
+        # same image name). A process whose path cannot be read is left alone.
+        $TargetNames -contains $_.Name -and
+        -not $protected.Contains([int]$_.ProcessId) -and
+        (Test-ProcessUnderWorktree -ExecutablePath $_.ExecutablePath)
     })
 
 if ($candidates.Count -eq 0) {
-    Write-Host 'nothing to stop: no leaked Spout test process is running.'
+    Write-Host 'nothing to stop: no leaked Spout test process from this worktree is running.'
     exit 0
 }
 
 Write-Host ("found {0} candidate process(es):" -f $candidates.Count)
 foreach ($proc in $candidates) {
-    $path = 'path unavailable'
-    try {
-        $path = (Get-Process -Id $proc.ProcessId -ErrorAction Stop).Path
-        if (-not $path) { $path = 'path unavailable' }
-    } catch {
-        $path = 'path unavailable'
-    }
+    $path = if ($proc.ExecutablePath) { $proc.ExecutablePath } else { 'path unavailable' }
     Write-Host ("  PID {0,6}  {1}  {2}" -f $proc.ProcessId, $proc.Name, $path)
 }
 

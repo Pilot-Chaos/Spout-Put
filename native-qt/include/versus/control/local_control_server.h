@@ -31,11 +31,10 @@ class LocalControlServer : public QObject {
     using QuitCallback = std::function<void()>;
     using RefreshPeerTransportsCallback = std::function<int()>;
     // Receive runtime seam. The server owns no supervisor: the app supplies the /receive body and
-    // performs start/stop/restart, which keeps the single supervisor instance in main.cpp. A handler
+    // performs stop/restart, which keeps the single supervisor instance in main.cpp. A handler
     // returns an empty string on success, or the named error to send back as a 400.
     using ReceiveSnapshotProvider = std::function<QJsonObject()>;
-    using ReceiveCommandHandler =
-        std::function<QString(const QString &action, int card, const QString &url)>;
+    using ReceiveCommandHandler = std::function<QString(const QString &action, int card)>;
     // The receive[] array for /diagnostics, built by the app from the supervisor. A separate provider
     // from the snapshot one because diagnostics carries stats the card view does not.
     using ReceiveDiagnosticsProvider = std::function<QJsonArray()>;

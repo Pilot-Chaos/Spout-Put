@@ -345,9 +345,17 @@ void SenderSupervisor::stopAll()
 
 void SenderSupervisor::setLiveBitrate(int slot, int kbps)
 {
-    if (kbps <= 0 || !workerRunning(slot)) {
+    Slot *target = slotPtr(slot);
+    if (target == nullptr || kbps <= 0 || !workerRunning(slot)) {
         return;
     }
+    // Keep the slot config in step with the live encoder so the supervisor's one crash restart
+    // re-applies the operator's bitrate. Same clamp and derived min/ceiling as the app's
+    // applyRuntimeVideoControl().
+    const int clamped = std::clamp(kbps, 250, 100000);
+    target->config.encoderConfig.bitrate = clamped;
+    target->config.encoderConfig.minBitrate = std::max(250, clamped / 2);
+    target->config.encoderConfig.maxBitrate = clamped;
     SenderCommand cmd;
     cmd.kind = SenderCommandKind::SetLiveBitrate;
     cmd.liveBitrateKbps = kbps;

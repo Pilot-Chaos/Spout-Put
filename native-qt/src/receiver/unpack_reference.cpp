@@ -71,7 +71,10 @@ const char *sbsGeometryError(UnpackLayout layout, int packedWidth, int packedHei
         if (packedWidth != displayWidth) {
             return "packed width differs from the display width";
         }
-    } else if (packedWidth != 2 * displayWidth) {
+    } else if (static_cast<std::int64_t>(packedWidth) !=
+               2 * static_cast<std::int64_t>(displayWidth)) {
+        // Compare in 64 bits: the wire allows any int, and 2 * displayWidth overflows an int at the
+        // top of the range.
         return "packed width is not twice the display width";
     }
     if (packedHeight != displayHeight) {

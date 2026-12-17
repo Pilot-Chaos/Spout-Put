@@ -42,7 +42,7 @@ struct PackedSbsFrame {
     std::size_t chromaStride = 0;  // bytes per chroma row; U at even bytes, V at odd bytes
     UnpackLayout layout = UnpackLayout::SideBySide;
     int packedWidth = 0;
-    int packedHeight = 0;   // rows the texture has, padding included
+    int packedHeight = 0;   // frame rows; equals displayHeight (coded padding is a texture property)
     int displayWidth = 0;   // output columns
     int displayHeight = 0;  // output rows; rows >= this are never read
     UnpackBitDepth bitDepth = UnpackBitDepth::Eight;

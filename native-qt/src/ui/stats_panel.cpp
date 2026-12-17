@@ -98,7 +98,9 @@ void StatsPanel::clear() {
     codecValue_->setText("-");
     encoderValue_->setText("-");
     rttValue_->setText("-");
-    rttValue_->setStyleSheet("");
+    if (!rttValue_->styleSheet().isEmpty()) {
+        rttValue_->setStyleSheet(QString());
+    }
 }
 
 void StatsPanel::updateRttColor(std::optional<int> rtt) {
@@ -109,7 +111,9 @@ void StatsPanel::updateRttColor(std::optional<int> rtt) {
         rttValue_->setText("-");
         rttValue_->setAccessibleDescription(
             QStringLiteral("Network latency has not been measured yet."));
-        rttValue_->setStyleSheet(QString());
+        if (!rttValue_->styleSheet().isEmpty()) {
+            rttValue_->setStyleSheet(QString());
+        }
         return;
     }
 
@@ -133,7 +137,10 @@ void StatsPanel::updateRttColor(std::optional<int> rtt) {
         .arg(latencyMs)
         .arg(severity));
     rttValue_->setAccessibleDescription(QString("Network latency is %1.").arg(severity));
-    rttValue_->setStyleSheet(QString("color: %1;").arg(color));
+    const QString style = QString("color: %1;").arg(color);
+    if (rttValue_->styleSheet() != style) {
+        rttValue_->setStyleSheet(style);
+    }
 }
 
 }  // namespace versus::ui

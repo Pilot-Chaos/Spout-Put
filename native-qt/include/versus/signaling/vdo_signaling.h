@@ -68,12 +68,6 @@ struct ParsedSignalMessage {
     std::string alertMessage;
     bool hasListing = false;
     std::vector<PeerInfo> listing;
-    // Viewer-role room events. The service pushes these at everyone in a room; they name a stream
-    // and are not offers, so the publisher path ignores them.
-    bool hasVideoAdded = false;
-    bool hasVideoRemoved = false;
-    // "someonejoined" carries a UUID and nothing else (P0-C probe): presence, not a stream.
-    bool hasPresence = false;
 };
 
 // The stream id an outbound "play" must carry: the plain id with the six hex characters that the
@@ -106,16 +100,14 @@ class VdoSignaling {
     using IceRestartRequestCallback = std::function<void(const std::string &uuid, const std::string &session, const std::string &streamId)>;
     using PeerCleanupCallback = std::function<void(const std::string &uuid, const std::string &session)>;
     using ListingCallback = std::function<void(const std::vector<PeerInfo> &)>;
-    // Viewer role: a room announced or withdrew a stream, by plain or salted id.
-    using RoomVideoCallback = std::function<void(const std::string &streamId)>;
-    // Viewer role: a room member appeared, identified only by UUID.
-    using RoomPresenceCallback = std::function<void(const std::string &uuid)>;
 
     VdoSignaling();
     ~VdoSignaling();
 
-    // Cancellation is polled while waiting; it must be safe on the caller thread.
-    bool connect(const std::string &server = "wss://wss.vdo.ninja",
+    // Cancellation is polled while waiting; it must be safe on the caller thread. `server` is
+    // mandatory: the caller that knows the link owns the default handshake host (the viewer
+    // substitutes wss://wss.vdo.ninja:443 for a link with no wss=).
+    bool connect(const std::string &server,
                  const std::function<bool()> &shouldCancel = {});
     void disconnect();
     bool isConnected() const;
@@ -181,9 +173,6 @@ class VdoSignaling {
     void onIceRestartRequest(IceRestartRequestCallback cb);
     void onPeerCleanup(PeerCleanupCallback cb);
     void onListing(ListingCallback cb);
-    void onRoomVideoAdded(RoomVideoCallback cb);
-    void onRoomVideoRemoved(RoomVideoCallback cb);
-    void onRoomPresence(RoomPresenceCallback cb);
 
   private:
     struct Impl;

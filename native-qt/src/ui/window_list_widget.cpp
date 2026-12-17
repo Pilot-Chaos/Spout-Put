@@ -440,7 +440,12 @@ void WindowListWidget::updateSelectionVisuals() {
         if (!widget) {
             continue;
         }
-        widget->setProperty("selectedSource", it.key() == selectedWindowId_);
+        const bool selected = (it.key() == selectedWindowId_);
+        const QVariant current = widget->property("selectedSource");
+        if (current.isValid() && current.toBool() == selected) {
+            continue;
+        }
+        widget->setProperty("selectedSource", selected);
         widget->style()->unpolish(widget);
         widget->style()->polish(widget);
         widget->update();

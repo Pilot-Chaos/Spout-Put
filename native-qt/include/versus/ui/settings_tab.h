@@ -46,6 +46,8 @@ class SettingsTab : public QWidget {
     QLineEdit *sceneNameEdit_ = nullptr;
     QLineEdit *sourcePrefixEdit_ = nullptr;
     QLabel *safetyNoticeLabel_ = nullptr;
+    QCheckBox *allowLanCheck_ = nullptr;
+    QLabel *allowLanWarningLabel_ = nullptr;
 
     // OBS Studio card
     QGroupBox *obsCard_ = nullptr;
@@ -81,8 +83,11 @@ class SettingsTab : public QWidget {
     QTableWidget *codecCompatTable_ = nullptr;
     QPushButton *codecCompatRunButton_ = nullptr;
 
+    // skipConfirm is toggled in the Receive tab's setup dialog; the tab forwards it through
+    // applyConfig() and this class returns it from config() so MainWindow persists the current
+    // value instead of losing it on the next Settings edit.
+    bool skipConfirm_ = false;
     bool testInFlight_ = false;
-    bool codecProbeRunning_ = false;
 };
 
 }  // namespace versus::ui

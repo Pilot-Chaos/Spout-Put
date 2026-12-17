@@ -64,8 +64,8 @@ qint64 monotonicMs()
 namespace {
 
 // The protocol ceiling for the operator buffer, and the range the supervisor will ever send. The worker
-// clamps too, but a value outside this range is not a request to clamp: the decoder refuses it, so
-// sending one would make applyBuffer() a silent no-op.
+// and the pipeline clamp too, but a value outside this range is not a request to clamp: the worker
+// protocol refuses it (decodeWorkerCommand), so sending one would make applyBuffer() a silent no-op.
 constexpr int kMaxBufferMs = 250;
 constexpr int kMinVolume = 0;
 constexpr int kMaxVolume = 100;
@@ -108,6 +108,11 @@ struct ReceiverSupervisor::Card {
     std::string runId;
     std::uint64_t workerPid = 0;
     int totalRestarts = 0;
+    // In-process viewer reconnect attempts accumulated across this card's worker processes. The
+    // current worker reports a cumulative count since its own start; reportedViewerReconnects is
+    // that count as last observed, reset when a replacement worker process starts.
+    std::uint64_t totalViewerReconnects = 0;
+    std::uint64_t reportedViewerReconnects = 0;
     std::optional<WorkerStats> lastStats;
     std::string redactedUrl;
     std::string senderName;
@@ -420,7 +425,14 @@ nlohmann::json ReceiverSupervisor::receiveDiagnostics() const
         entry.senderName = card.senderName;
         entry.lastError =
             card.state == ReceiveCardState::Failed ? card.detail.toStdString() : std::string();
-        entry.reconnects = card.totalRestarts;
+        // Worker-process restarts plus in-process viewer reconnect attempts from every worker this
+        // card has run. Saturate at int because the diagnostics field is an int.
+        const std::uint64_t reconnects =
+            static_cast<std::uint64_t>(card.totalRestarts) + card.totalViewerReconnects;
+        entry.reconnects =
+            reconnects > static_cast<std::uint64_t>(std::numeric_limits<int>::max())
+                ? std::numeric_limits<int>::max()
+                : static_cast<int>(reconnects);
         // The stats the worker last reported, not zeros: a diagnostics bundle is the only view a
         // remote tester has, and "0 fps, 0 kbps" reads as a dead stream rather than an unknown one.
         if (card.lastStats.has_value()) {
@@ -435,6 +447,8 @@ nlohmann::json ReceiverSupervisor::receiveDiagnostics() const
             entry.codedHeight = card.lastStats->codedHeight;
             entry.displayWidth = card.lastStats->displayWidth;
             entry.displayHeight = card.lastStats->displayHeight;
+            entry.decodeMs = card.lastStats->decodeMs;
+            entry.avOffsetMs = card.lastStats->avOffsetMs;
             // late_drops used to be published as a permanent 0: the field existed, the worker counted
             // it, and the wiring stopped one line short. A bundle that says "0 late drops" while the
             // worker reports thousands is worse than no field at all.
@@ -678,6 +692,9 @@ void ReceiverSupervisor::startProcess(int card)
     target.stopAttempt = -1;
     target.failureReported = false;
     target.inJob = false;
+    // A replacement worker starts its in-process reconnect count at zero; earlier processes'
+    // attempts stay accumulated in totalViewerReconnects.
+    target.reportedViewerReconnects = 0;
 
     // Kill and reap the old worker *while it still counts as stopping*. If the flags and buffers
     // were reset first, the finished() that the kill produces would look like an unexpected exit and
@@ -1030,6 +1047,16 @@ void ReceiverSupervisor::handleStdout(int card, bool drainingAfterExit)
                 break;
             }
             case WorkerEventKind::Stats:
+                // The worker's count is cumulative since its own process started; fold the delta
+                // into the card total so a worker respawn does not hide earlier in-process
+                // reconnect attempts. A lower count means a new worker generation.
+                if (event->stats.viewerReconnectAttempts >= target.reportedViewerReconnects) {
+                    target.totalViewerReconnects += event->stats.viewerReconnectAttempts -
+                                                    target.reportedViewerReconnects;
+                } else {
+                    target.totalViewerReconnects += event->stats.viewerReconnectAttempts;
+                }
+                target.reportedViewerReconnects = event->stats.viewerReconnectAttempts;
                 // Cached before the signal: a UI that subscribes after the first stats event still
                 // gets the numbers, and the diagnostics read does not depend on signal timing.
                 target.lastStats = event->stats;

@@ -213,7 +213,8 @@ void TestWorkerProtocol::decodesStatsEvent()
         R"({"event":"stats","fps":59.94,"bitrate_kbps":5800,"frames_decoded":1200,)"
         R"("frames_dropped":3,"audio_level_rms":0.125,"buffer_ms":80,)"
         R"("codec":"H.264","decoder_backend":"Media Foundation",)"
-        R"("coded_width":1920,"coded_height":1088,"display_width":1920,"display_height":1080})");
+        R"("coded_width":1920,"coded_height":1088,"display_width":1920,"display_height":1080,)"
+        R"("decode_ms":3.5,"av_offset_ms":-12.25,"viewer_reconnects":4})");
     QVERIFY(event.has_value());
     QCOMPARE(event->kind, WorkerEventKind::Stats);
     QVERIFY(qAbs(event->stats.fps - 59.94) < 0.001);
@@ -229,6 +230,11 @@ void TestWorkerProtocol::decodesStatsEvent()
     QCOMPARE(event->stats.codedHeight, 1088);
     QCOMPARE(event->stats.displayWidth, 1920);
     QCOMPARE(event->stats.displayHeight, 1080);
+    QVERIFY(event->stats.decodeMs.has_value());
+    QVERIFY(qAbs(*event->stats.decodeMs - 3.5) < 0.0001);
+    QVERIFY(event->stats.avOffsetMs.has_value());
+    QVERIFY(qAbs(*event->stats.avOffsetMs - (-12.25)) < 0.0001);
+    QCOMPARE(event->stats.viewerReconnectAttempts, uint64_t{4});
 }
 
 void TestWorkerProtocol::refusesNegativeGeometryInStats()
@@ -275,6 +281,9 @@ void TestWorkerProtocol::encodesStatsEvent()
     event.stats.framesDropped = 1;
     event.stats.audioLevelRms = 0.5;
     event.stats.bufferMs = 40;
+    event.stats.decodeMs = 3.5;
+    event.stats.avOffsetMs = -12.0;
+    event.stats.viewerReconnectAttempts = 2;
 
     const std::optional<WorkerEvent> decoded =
         decodeWorkerEvent(encodeWorkerEvent(event));
@@ -286,6 +295,11 @@ void TestWorkerProtocol::encodesStatsEvent()
     QCOMPARE(decoded->stats.framesDropped, uint64_t{1});
     QVERIFY(qAbs(decoded->stats.audioLevelRms - 0.5) < 0.0001);
     QCOMPARE(decoded->stats.bufferMs, 40);
+    QVERIFY(decoded->stats.decodeMs.has_value());
+    QVERIFY(qAbs(*decoded->stats.decodeMs - 3.5) < 0.0001);
+    QVERIFY(decoded->stats.avOffsetMs.has_value());
+    QVERIFY(qAbs(*decoded->stats.avOffsetMs - (-12.0)) < 0.0001);
+    QCOMPARE(decoded->stats.viewerReconnectAttempts, uint64_t{2});
 }
 
 void TestWorkerProtocol::encodesErrorEvent()
@@ -381,6 +395,13 @@ void TestWorkerProtocol::outOfRangeCommandsAndEventsAreRefused()
     QVERIFY(!decodeWorkerCommand(R"({"cmd":"set_audio","volume":-1})").has_value());
     QVERIFY(!decodeWorkerCommand(R"({"cmd":"set_buffer","ms":251})").has_value());
     QVERIFY(decodeWorkerCommand(R"({"cmd":"set_buffer","ms":250})").has_value());
+    // Start carries the same buffer and must obey the same ceiling: the worker stores what Start
+    // says and reports it back in stats, so accepting 251 would publish a buffer the decoder
+    // never runs with.
+    QVERIFY2(!decodeWorkerCommand(R"({"cmd":"start","stream":"abc","ms":251})").has_value(),
+             "Start ms above 250 must be refused like set_buffer");
+    QVERIFY(decodeWorkerCommand(R"({"cmd":"start","stream":"abc","ms":250})").has_value());
+    QVERIFY(decodeWorkerCommand(R"({"cmd":"start","stream":"abc","ms":0})").has_value());
 
     QVERIFY(!decodeWorkerEvent(R"({"event":"state","state":"zombie"})").has_value());
     QVERIFY(decodeWorkerEvent(R"({"event":"state","state":"reconnecting"})").has_value());
@@ -391,6 +412,28 @@ void TestWorkerProtocol::outOfRangeCommandsAndEventsAreRefused()
     QVERIFY(!decodeWorkerEvent(R"({"event":"stats","buffer_ms":-1})").has_value());
     QVERIFY(!decodeWorkerEvent(R"({"event":"stats","buffer_ms":4294967296})").has_value());
     QVERIFY(decodeWorkerEvent(R"({"event":"stats","fps":30.0,"buffer_ms":60})").has_value());
+
+    // The measured fields are optional: absent means "not measured", never an invented zero.
+    const auto bare = decodeWorkerEvent(R"({"event":"stats"})");
+    QVERIFY(bare.has_value());
+    QVERIFY(!bare->stats.decodeMs.has_value());
+    QVERIFY(!bare->stats.avOffsetMs.has_value());
+    QCOMPARE(bare->stats.viewerReconnectAttempts, uint64_t{0});
+    // Present values must be well formed: a negative decode time or non-numeric metric is a
+    // protocol violation, while a measured zero and a negative A/V offset are real values.
+    QVERIFY(!decodeWorkerEvent(R"({"event":"stats","decode_ms":-1.0})").has_value());
+    QVERIFY(!decodeWorkerEvent(R"({"event":"stats","decode_ms":"3.5"})").has_value());
+    QVERIFY(!decodeWorkerEvent(R"({"event":"stats","av_offset_ms":"-12.0"})").has_value());
+    QVERIFY(!decodeWorkerEvent(R"({"event":"stats","viewer_reconnects":-1})").has_value());
+    QVERIFY(!decodeWorkerEvent(R"({"event":"stats","viewer_reconnects":1.5})").has_value());
+    const auto measured = decodeWorkerEvent(
+        R"({"event":"stats","decode_ms":0.0,"av_offset_ms":-12.5,"viewer_reconnects":2})");
+    QVERIFY(measured.has_value());
+    QVERIFY(measured->stats.decodeMs.has_value());
+    QCOMPARE(*measured->stats.decodeMs, 0.0);
+    QVERIFY(measured->stats.avOffsetMs.has_value());
+    QCOMPARE(*measured->stats.avOffsetMs, -12.5);
+    QCOMPARE(measured->stats.viewerReconnectAttempts, uint64_t{2});
 }
 
 void TestWorkerProtocol::unpackControlsRoundTripWithDefaults()

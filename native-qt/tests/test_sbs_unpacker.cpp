@@ -6,7 +6,6 @@
 #include <cstdint>
 #include <cstring>
 
-#include <QElapsedTimer>
 #include <string>
 #include <vector>
 
@@ -174,6 +173,7 @@ class TestSbsUnpacker : public QObject {
     void geometryFitsRejectsAShortOrWrongFormatTexture();
     void rejectsInitWithoutADevice();
     void rejectsATextureFromAnotherDevice();
+    void rejectsUndersizedOutputTexture();
 };
 
 void TestSbsUnpacker::initTestCase()
@@ -255,7 +255,8 @@ void TestSbsUnpacker::unpackMatchesTheReferenceOnParityRows()
         }
     }
 
-    // Full-range (limitedRange = false) fast path vs reference: 2x2 even SBS with gain 1 / lift 0.
+    // Full-range (limitedRange = false) per-pixel path vs reference: 2x2 packed with a 1x2 (odd
+    // displayed width) frame, so the strip kernel cannot take it.
     {
         const std::vector<std::uint8_t> luma = {98, 200, 98, 0};
         const std::vector<std::uint8_t> chroma = {207, 89};
@@ -276,6 +277,34 @@ void TestSbsUnpacker::unpackMatchesTheReferenceOnParityRows()
             } else {
                 QVERIFY2(qAbs(static_cast<int>(gpu[idx]) - static_cast<int>(reference[idx])) <= 1,
                          qPrintable(QStringLiteral("full-range byte %1").arg(idx)));
+            }
+        }
+    }
+
+    // Full-range strip path vs reference: even display dimensions and split 0.5 take the coalesced
+    // kernel, whose chroma and alpha constants are independent of the per-pixel one.
+    {
+        const std::vector<std::uint8_t> luma = {98, 98, 200, 16, 98, 98, 235, 16};
+        const std::vector<std::uint8_t> chroma = {207, 89, 207, 89};
+        const std::vector<std::uint8_t> bytes = packedBytes(luma, chroma);
+        const UnpackGeometry geometry{4, 2, 2, 2};
+        UnpackParams fullParams;
+        fullParams.limitedRange = false;
+
+        unpacker.resetStats();
+        std::vector<std::uint8_t> gpu;
+        QVERIFY2(unpacker.unpackToBgra(bytes, geometry, UnpackBitDepth::Eight, fullParams, gpu),
+                 unpacker.lastError().c_str());
+        QCOMPARE(unpacker.stats().stripDispatches, std::uint64_t{1});
+        std::vector<std::uint8_t> reference;
+        QVERIFY(unpackSbsReference(viewOf(bytes, geometry), fullParams, reference));
+        QCOMPARE(gpu.size(), reference.size());
+        for (std::size_t idx = 0; idx < gpu.size(); ++idx) {
+            if (idx % 4u == 3u) {
+                QCOMPARE(static_cast<int>(gpu[idx]), static_cast<int>(reference[idx]));
+            } else {
+                QVERIFY2(qAbs(static_cast<int>(gpu[idx]) - static_cast<int>(reference[idx])) <= 1,
+                         qPrintable(QStringLiteral("full-range strip byte %1").arg(idx)));
             }
         }
     }
@@ -868,7 +897,7 @@ void TestSbsUnpacker::viewsAndConstantsAreReused()
     QCOMPARE(second.dispatches, std::uint64_t{2});
     QCOMPARE(second.viewsCreated, std::uint64_t{3});      // nothing rebuilt
     QCOMPARE(second.viewCacheHits, std::uint64_t{2});     // input + output hit
-    QCOMPARE(second.constantUploads, std::uint64_t{1});   // identical 48 bytes, no Map
+    QCOMPARE(second.constantUploads, std::uint64_t{1});   // identical 80 bytes, no Map
 
     params.split = 0.4;
     QVERIFY(unpacker.unpack(packed.Get(), geometry, UnpackBitDepth::Eight, params, output.Get()));
@@ -1010,44 +1039,26 @@ void TestSbsUnpacker::directSliceDispatchAvoidsTheCopy()
 
     const UnpackGeometry geometry{packedWidth, packedHeight, displayWidth, packedHeight};
     constexpr int kFrames = 30;
-    QElapsedTimer timer;
 
-    timer.start();
     for (int frame = 0; frame < kFrames; ++frame) {
         context->CopySubresourceRegion(staged.Get(), 0, 0, 0, 0, decoded.Get(), 1, nullptr);
         QVERIFY(unpacker.unpack(staged.Get(), geometry, UnpackBitDepth::Eight, UnpackParams{},
                                 ring[static_cast<std::size_t>(frame) % ring.size()].Get()));
     }
-    const qint64 copyNanoseconds = timer.nsecsElapsed();
 
     const std::vector<std::uint8_t> copied =
         readBgra(sharedDevice(), ring[static_cast<std::size_t>(kFrames - 1) % ring.size()].Get());
 
-    timer.start();
     for (int frame = 0; frame < kFrames; ++frame) {
         QVERIFY(unpacker.unpack(decoded.Get(), 1, geometry, UnpackBitDepth::Eight, UnpackParams{},
                                 ring[static_cast<std::size_t>(frame) % ring.size()].Get()));
     }
-    const qint64 directNanoseconds = timer.nsecsElapsed();
     const std::vector<std::uint8_t> direct =
         readBgra(sharedDevice(), ring[static_cast<std::size_t>(kFrames - 1) % ring.size()].Get());
 
-    // Parity first: the fast path must produce the same picture as the copy path, byte for byte.
+    // The fast path must produce the same picture as the copy path, byte for byte.
     QCOMPARE(direct.size(), copied.size());
     QCOMPARE(direct, copied);
-
-    // Recorded, not asserted: a timing threshold would be a flake. Both figures are CPU submit time
-    // (submit plus the wait that makes the next frame's read meaningful), a lower bound on the GPU
-    // work - not a GPU window, and not a timestamp-query measurement. The copy itself is
-    // 2560*720*1.5 = 2,764,800 bytes per frame, i.e. 165.9 MB/s at 60 fps that an owned decode pool
-    // would stop moving.
-    const double copyMicroseconds = static_cast<double>(copyNanoseconds) / 1000.0 / kFrames;
-    const double directMicroseconds = static_cast<double>(directNanoseconds) / 1000.0 / kFrames;
-    qInfo("packed 2560x720 NV12 (CPU submit time, lower bound): copy+unpack %.0f us/frame, direct slice %.0f us/frame",
-          copyMicroseconds, directMicroseconds);
-    qInfo("copy a decode pool would elide per frame: %.2f MiB (%.1f MB/s at 60 fps)",
-          static_cast<double>(lumaBytes + chromaBytes) / (1024.0 * 1024.0),
-          static_cast<double>(lumaBytes + chromaBytes) * 60.0 / 1.0e6);
 }
 void TestSbsUnpacker::shaderPathsAreSelectedAndKeepParity()
 {
@@ -1081,111 +1092,6 @@ void TestSbsUnpacker::shaderPathsAreSelectedAndKeepParity()
 
     const UnpackGeometry geometry{packedWidth, packedHeight, displayWidth, packedHeight};
 
-    // Measured with GPU timestamp pairs over a batch, not wall clock: wall clock around submit only
-    // says how fast the CPU can enqueue, and reading back per frame folds a CopyResource + Map into
-    // the number. The disjoint query supplies the GPU frequency, so the figure is a real execution
-    // window for the batch of dispatches.
-    {
-        D3D11_TEXTURE2D_DESC packedDesc{};
-        packedDesc.Width = static_cast<UINT>(packedWidth);
-        packedDesc.Height = static_cast<UINT>(packedHeight);
-        packedDesc.MipLevels = 1;
-        packedDesc.ArraySize = 1;
-        packedDesc.Format = DXGI_FORMAT_NV12;
-        packedDesc.SampleDesc.Count = 1;
-        packedDesc.Usage = D3D11_USAGE_DEFAULT;
-        packedDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-        D3D11_SUBRESOURCE_DATA init{};
-        init.pSysMem = bytes.data();
-        init.SysMemPitch = static_cast<UINT>(packedWidth);
-        Microsoft::WRL::ComPtr<ID3D11Texture2D> packed;
-        QVERIFY(SUCCEEDED(sharedDevice()->CreateTexture2D(&packedDesc, &init, packed.GetAddressOf())));
-        D3D11_TEXTURE2D_DESC outDesc = packedDesc;
-        outDesc.Width = static_cast<UINT>(displayWidth);
-        outDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-        outDesc.BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE;
-        Microsoft::WRL::ComPtr<ID3D11Texture2D> target;
-        QVERIFY(SUCCEEDED(sharedDevice()->CreateTexture2D(&outDesc, nullptr, target.GetAddressOf())));
-        Microsoft::WRL::ComPtr<ID3D11DeviceContext> context;
-        sharedDevice()->GetImmediateContext(context.GetAddressOf());
-
-        D3D11_QUERY_DESC disjointDesc{};
-        disjointDesc.Query = D3D11_QUERY_TIMESTAMP_DISJOINT;
-        D3D11_QUERY_DESC timestampDesc{};
-        timestampDesc.Query = D3D11_QUERY_TIMESTAMP;
-        Microsoft::WRL::ComPtr<ID3D11Query> disjoint;
-        Microsoft::WRL::ComPtr<ID3D11Query> startQuery;
-        Microsoft::WRL::ComPtr<ID3D11Query> endQuery;
-        QVERIFY(SUCCEEDED(sharedDevice()->CreateQuery(&disjointDesc, disjoint.GetAddressOf())));
-        QVERIFY(SUCCEEDED(sharedDevice()->CreateQuery(&timestampDesc, startQuery.GetAddressOf())));
-        QVERIFY(SUCCEEDED(sharedDevice()->CreateQuery(&timestampDesc, endQuery.GetAddressOf())));
-
-        constexpr int kFrames = 60;
-        const auto measure = [&](const UnpackParams &params, double &microsecondsPerFrame) {
-            // Warm the pipeline and empty the queue, so the batch starts from the same state.
-            for (int frame = 0; frame < 8; ++frame) {
-                unpacker.unpack(packed.Get(), geometry, UnpackBitDepth::Eight, params, target.Get());
-            }
-            (void)readBgra(sharedDevice(), target.Get());
-
-            context->Begin(disjoint.Get());
-            context->End(startQuery.Get());
-            for (int frame = 0; frame < kFrames; ++frame) {
-                unpacker.unpack(packed.Get(), geometry, UnpackBitDepth::Eight, params, target.Get());
-            }
-            context->End(endQuery.Get());
-            context->End(disjoint.Get());
-            // Map() on the output waits for the queue to drain, so the queries below are complete by
-            // the time the poll starts instead of being read as zeros.
-            (void)readBgra(sharedDevice(), target.Get());
-
-            D3D11_QUERY_DATA_TIMESTAMP_DISJOINT disjointData{};
-            UINT64 startTicks = 0;
-            UINT64 endTicks = 0;
-            // GetData with no flags returns S_FALSE (not ready) until the GPU reaches the query, and
-            // S_FALSE still passes SUCCEEDED - which is how the first version read zeros. Poll until
-            // S_OK; the batch is bounded, so the spin is bounded too.
-            const auto waitFor = [&](ID3D11Query *query, void *data, UINT size) {
-                for (int attempt = 0; attempt < 20000; ++attempt) {
-                    const HRESULT result = context->GetData(query, data, size, 0);
-                    if (result == S_OK) {
-                        return true;
-                    }
-                    if (FAILED(result)) {
-                        return false;
-                    }
-                }
-                return false;
-            };
-            QVERIFY(waitFor(disjoint.Get(), &disjointData, sizeof(disjointData)));
-            QVERIFY(waitFor(startQuery.Get(), &startTicks, sizeof(startTicks)));
-            QVERIFY(waitFor(endQuery.Get(), &endTicks, sizeof(endTicks)));
-            QVERIFY2(!disjointData.Disjoint, "the GPU counter was disturbed during the batch");
-            QVERIFY(disjointData.Frequency > 0);
-            microsecondsPerFrame =
-                static_cast<double>(endTicks - startTicks) * 1.0e6 /
-                static_cast<double>(disjointData.Frequency) / kFrames;
-        };
-
-        UnpackParams slowSplit;
-        slowSplit.split = 0.4;
-        UnpackParams toneParams;
-        toneParams.gain = 0.5;
-        toneParams.lift = 0.25;
-
-        double quadMicroseconds = 0.0;
-        double perPixelMicroseconds = 0.0;
-        double coverageMicroseconds = 0.0;
-        // Alternate the three paths so no path can win on cache warmth alone.
-        for (int round = 0; round < 3; ++round) {
-            measure(UnpackParams{}, quadMicroseconds);
-            measure(slowSplit, perPixelMicroseconds);
-            measure(toneParams, coverageMicroseconds);
-        }
-        qInfo("2560x720 NV12, GPU timestamp window per dispatch: default %.1f us, 0.4 split %.1f us, "
-              "gain/lift %.1f us",
-              quadMicroseconds, perPixelMicroseconds, coverageMicroseconds);
-    }
     // 1. Default path: coalesced 1x4 column strip for standard 8-bit SBS (split 0.5, even
     //    dimensions, gain 1 / lift 0). Verify the fast-path counter and full parity with reference.
     std::vector<std::uint8_t> quadOut;
@@ -1193,7 +1099,7 @@ void TestSbsUnpacker::shaderPathsAreSelectedAndKeepParity()
     QVERIFY2(unpacker.unpackToBgra(bytes, geometry, UnpackBitDepth::Eight, UnpackParams{}, quadOut),
              unpacker.lastError().c_str());
     UnpackStats stats = unpacker.stats();
-    QCOMPARE(stats.quadDispatches, std::uint64_t{1});
+    QCOMPARE(stats.stripDispatches, std::uint64_t{1});
     QCOMPARE(stats.perPixelDispatches, std::uint64_t{0});
     QCOMPARE(stats.simpleAlphaDispatches, std::uint64_t{1});  // gain 1 / lift 0 by default
 
@@ -1224,7 +1130,7 @@ void TestSbsUnpacker::shaderPathsAreSelectedAndKeepParity()
     unpacker.resetStats();
     QVERIFY(unpacker.unpackToBgra(bytes, geometry, UnpackBitDepth::Eight, splitParams, splitOut));
     stats = unpacker.stats();
-    QCOMPARE(stats.quadDispatches, std::uint64_t{0});
+    QCOMPARE(stats.stripDispatches, std::uint64_t{0});
     QCOMPARE(stats.perPixelDispatches, std::uint64_t{1});
 
     std::vector<std::uint8_t> splitReference;
@@ -1259,7 +1165,7 @@ void TestSbsUnpacker::shaderPathsAreSelectedAndKeepParity()
                                    oddOut),
              unpacker.lastError().c_str());
     stats = unpacker.stats();
-    QCOMPARE(stats.quadDispatches, std::uint64_t{0});
+    QCOMPARE(stats.stripDispatches, std::uint64_t{0});
     QCOMPARE(stats.perPixelDispatches, std::uint64_t{1});
     QCOMPARE(oddOut.size(), static_cast<std::size_t>(oddWidth) * oddHeight * 4u);
 
@@ -1273,7 +1179,7 @@ void TestSbsUnpacker::shaderPathsAreSelectedAndKeepParity()
     QVERIFY(unpacker.unpackToBgra(bytes, geometry, UnpackBitDepth::Eight, tone, toneOut));
     stats = unpacker.stats();
     QCOMPARE(stats.simpleAlphaDispatches, std::uint64_t{0});
-    QCOMPARE(stats.quadDispatches, std::uint64_t{0});
+    QCOMPARE(stats.stripDispatches, std::uint64_t{0});
     QCOMPARE(stats.perPixelDispatches, std::uint64_t{1});
 
     std::vector<std::uint8_t> toneReference;
@@ -1480,6 +1386,59 @@ void TestSbsUnpacker::rejectsATextureFromAnotherDevice()
                               output.Get()),
              "a texture from another device must be refused");
     QVERIFY2(unpacker.lastError().find("foreign device") != std::string::npos,
+             unpacker.lastError().c_str());
+}
+
+void TestSbsUnpacker::rejectsUndersizedOutputTexture()
+{
+    SbsUnpacker unpacker;
+    QVERIFY2(unpacker.init(sharedDevice()), unpacker.lastError().c_str());
+
+    // The output is where the dispatch writes, so a texture that cannot hold the display size has
+    // to be refused by name instead of dispatching into dropped out-of-bounds writes.
+    D3D11_TEXTURE2D_DESC packedDesc{};
+    packedDesc.Width = 8;
+    packedDesc.Height = 4;
+    packedDesc.MipLevels = 1;
+    packedDesc.ArraySize = 1;
+    packedDesc.Format = DXGI_FORMAT_NV12;
+    packedDesc.SampleDesc.Count = 1;
+    packedDesc.Usage = D3D11_USAGE_DEFAULT;
+    packedDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> packed;
+    QVERIFY(SUCCEEDED(sharedDevice()->CreateTexture2D(&packedDesc, nullptr, packed.GetAddressOf())));
+
+    D3D11_TEXTURE2D_DESC outDesc = packedDesc;
+    outDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    outDesc.BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE;
+    const UnpackGeometry geometry{8, 4, 4, 4};
+
+    for (const UINT width : {3u, 4u}) {
+        for (const UINT height : {3u, 4u}) {
+            if (width == 4u && height == 4u) {
+                continue;
+            }
+            outDesc.Width = width;
+            outDesc.Height = height;
+            Microsoft::WRL::ComPtr<ID3D11Texture2D> output;
+            QVERIFY(SUCCEEDED(sharedDevice()->CreateTexture2D(&outDesc, nullptr, output.GetAddressOf())));
+            QVERIFY2(!unpacker.unpack(packed.Get(), geometry, UnpackBitDepth::Eight, UnpackParams{},
+                                      output.Get()),
+                     qPrintable(QStringLiteral("a %1x%2 output must be refused for a 4x4 display")
+                                    .arg(width)
+                                    .arg(height)));
+            QVERIFY2(unpacker.lastError().find("output") != std::string::npos,
+                     unpacker.lastError().c_str());
+        }
+    }
+
+    // The display-sized output dispatches, so the refusal is about the output texture.
+    outDesc.Width = 4;
+    outDesc.Height = 4;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> output;
+    QVERIFY(SUCCEEDED(sharedDevice()->CreateTexture2D(&outDesc, nullptr, output.GetAddressOf())));
+    QVERIFY2(unpacker.unpack(packed.Get(), geometry, UnpackBitDepth::Eight, UnpackParams{},
+                             output.Get()),
              unpacker.lastError().c_str());
 }
 

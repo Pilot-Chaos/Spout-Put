@@ -2,6 +2,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <cmath>
 #include <cstdint>
 #include <limits>
 
@@ -226,6 +227,15 @@ std::string encodeWorkerEvent(const WorkerEvent &event)
             object["coded_height"] = event.stats.codedHeight;
             object["display_width"] = event.stats.displayWidth;
             object["display_height"] = event.stats.displayHeight;
+            // Measured metrics are emitted only when they exist: an absent key is "not measured",
+            // distinct from a real zero.
+            if (event.stats.decodeMs.has_value()) {
+                object["decode_ms"] = *event.stats.decodeMs;
+            }
+            if (event.stats.avOffsetMs.has_value()) {
+                object["av_offset_ms"] = *event.stats.avOffsetMs;
+            }
+            object["viewer_reconnects"] = event.stats.viewerReconnectAttempts;
             break;
         case WorkerEventKind::Error:
             object["event"] = "error";
@@ -275,7 +285,9 @@ std::optional<WorkerCommand> decodeWorkerCommand(std::string_view line)
         decoded.mute = boolField(object, "mute", false);
         int bufferMs = 0;
         if (object.contains("ms")) {
-            if (!intFieldChecked(object, "ms", bufferMs) || bufferMs < 0) {
+            // Same 0-250 range as set_buffer: Start carries the buffer the worker stores and reports
+            // in stats, so a value the decoder clamps would become a lie in diagnostics.
+            if (!intFieldChecked(object, "ms", bufferMs) || bufferMs < 0 || bufferMs > kMaxBufferMs) {
                 return std::nullopt;
             }
         }
@@ -422,6 +434,37 @@ std::optional<WorkerEvent> decodeWorkerEvent(std::string_view line)
         if (decoded.stats.codedWidth < 0 || decoded.stats.codedHeight < 0 ||
             decoded.stats.displayWidth < 0 || decoded.stats.displayHeight < 0) {
             return std::nullopt;
+        }
+        // Measured metrics: absent stays unmeasured, present must be a real number. A negative
+        // decode duration is impossible; a negative A/V offset is legitimate (audio ahead of media).
+        if (object.contains("decode_ms")) {
+            const auto &value = object.at("decode_ms");
+            if (!value.is_number()) {
+                return std::nullopt;
+            }
+            const double measured = value.get<double>();
+            if (!std::isfinite(measured) || measured < 0.0) {
+                return std::nullopt;
+            }
+            decoded.stats.decodeMs = measured;
+        }
+        if (object.contains("av_offset_ms")) {
+            const auto &value = object.at("av_offset_ms");
+            if (!value.is_number()) {
+                return std::nullopt;
+            }
+            const double measured = value.get<double>();
+            if (!std::isfinite(measured)) {
+                return std::nullopt;
+            }
+            decoded.stats.avOffsetMs = measured;
+        }
+        if (object.contains("viewer_reconnects")) {
+            const auto &value = object.at("viewer_reconnects");
+            if (!value.is_number_unsigned()) {
+                return std::nullopt;
+            }
+            decoded.stats.viewerReconnectAttempts = value.get<std::uint64_t>();
         }
         return decoded;
     }

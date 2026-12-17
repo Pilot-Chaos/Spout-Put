@@ -441,11 +441,17 @@ void RenderClock::onWrite(std::int64_t framesPlayed, std::uint32_t clockFrequenc
     const double latencySeconds =
         static_cast<double>(streamLatencyHns) / static_cast<double>(kHnsPerSecond);
     offsetSeconds_ = mediaSeconds - (playedSeconds + latencySeconds);
+    measured_ = true;
 }
 
 int RenderClock::offsetMs() const
 {
     return static_cast<int>(std::lround(offsetSeconds_ * 1000.0));
+}
+
+bool RenderClock::hasMeasurement() const
+{
+    return measured_;
 }
 
 bool RenderClock::withinBudget(int budgetMs) const
@@ -758,6 +764,9 @@ struct AudioRenderer::Impl {
             UINT64 framesPlayed = 0;
             UINT64 qpcPosition = 0;
             if (SUCCEEDED(audioClock->GetPosition(&framesPlayed, &qpcPosition))) {
+                // The base pair is written together under clockMutex (setMediaPositionSeconds /
+                // prepareForReopen), so the media position cannot be half-updated here.
+                std::lock_guard<std::mutex> lock(clockMutex);
                 const double baseSeconds = mediaBaseSeconds.load();
                 const std::uint64_t baseFrames = mediaBaseFrames.load();
                 // Signed difference: a base frame count set between two fills must not wrap.
@@ -767,7 +776,6 @@ struct AudioRenderer::Impl {
                 const double mediaSeconds =
                     baseSeconds + (static_cast<double>(elapsedFrames) /
                                    static_cast<double>(kSampleRate));
-                std::lock_guard<std::mutex> lock(clockMutex);
                 clock.onWrite(static_cast<std::int64_t>(framesPlayed), clockFrequency,
                               static_cast<std::int64_t>(qpcPosition), streamLatencyHns,
                               mediaSeconds);
@@ -832,8 +840,11 @@ struct AudioRenderer::Impl {
             std::lock_guard<std::mutex> lock(clockMutex);
             clock = RenderClock{};
         }
-        mediaBaseFrames.store(0);
-        mediaBaseSeconds.store(0.0);
+        {
+            std::lock_guard<std::mutex> lock(clockMutex);
+            mediaBaseFrames.store(0);
+            mediaBaseSeconds.store(0.0);
+        }
         clockFrequency.store(kSampleRate, std::memory_order_relaxed);
     }
 
@@ -988,9 +999,14 @@ void AudioRenderer::close()
 void AudioRenderer::setMediaPositionSeconds(double seconds)
 {
     auto &state = *impl_;
+    // `seconds` is the media time at the END of the newest submitted block, i.e. at the stream
+    // position written so far (rendered + queued). Anchoring it to framesRendered alone put the
+    // anchor at the start of the queue, so the playhead read `queued` frames too early - a permanent
+    // offset of one prefill cushion. Both values are stored together for pump()'s reader.
+    std::lock_guard<std::mutex> clockLock(state.clockMutex);
     {
         std::lock_guard<std::mutex> lock(state.sinkMutex);
-        state.mediaBaseFrames.store(state.sink.framesRendered());
+        state.mediaBaseFrames.store(state.sink.framesRendered() + state.sink.queuedFrames());
     }
     state.mediaBaseSeconds.store(seconds);
 }
@@ -1045,6 +1061,12 @@ int AudioRenderer::offsetMs() const
     return impl_->clock.offsetMs();
 }
 
+bool AudioRenderer::hasOffset() const
+{
+    std::lock_guard<std::mutex> lock(impl_->clockMutex);
+    return impl_->clock.hasMeasurement();
+}
+
 std::uint64_t AudioRenderer::reconnects() const
 {
     return impl_->reconnects.load();
@@ -1094,6 +1116,7 @@ bool AudioRenderer::isOpen() const { return false; }
 double AudioRenderer::levelRms() const { return 0.0; }
 std::uint64_t AudioRenderer::underruns() const { return 0; }
 int AudioRenderer::offsetMs() const { return 0; }
+bool AudioRenderer::hasOffset() const { return false; }
 std::uint64_t AudioRenderer::reconnects() const { return 0; }
 std::string AudioRenderer::lastError() const { return "Windows only"; }
 

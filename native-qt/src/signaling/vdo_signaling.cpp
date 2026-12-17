@@ -459,7 +459,7 @@ std::string effectivePassword(const std::string &password, bool encryptionDisabl
 // credentialMutex and parses from that copy, so the password and the salt a message is decrypted with
 // always come from the same configuration. A revert to unlocked field reads hands this parser
 // references into the live Impl fields instead, and a hook that mutates them here then changes what
-// the message decrypts to. Empty in production: one uncontended lock per inbound message.
+// the message decrypts to. Empty in production: one atomic load per inbound message and no lock.
 std::atomic<bool> g_hasCredentialParseHook{false};
 std::mutex g_credentialParseHookMutex;
 std::function<void()> g_credentialParseHook;
@@ -515,31 +515,6 @@ bool parseSignalPayloadJson(const json &msg,
 
     if (msg.contains("iceRestartRequest")) {
         parsed.hasIceRestartRequest = true;
-        return true;
-    }
-
-    // Room events. A "someonejoined" carries only a UUID (P0-C probe) and is deliberately not a
-    // stream event; only the video add/remove pair names a stream the viewer can play.
-    if (requestLower == "videoaddedtoroom") {
-        if (streamId.empty()) {
-            // A video add with no streamID names nothing to play. Dispatching it would send the
-            // viewer after an empty id, so it is treated as presence and the listing refetch is the
-            // caller's answer.
-            spdlog::debug("[Signaling] videoaddedtoroom without streamID; treating as presence");
-            parsed.hasPresence = true;
-            return true;
-        }
-        parsed.hasVideoAdded = true;
-        return true;
-    }
-    if (requestLower == "videoremovedfromroom") {
-        parsed.hasVideoRemoved = true;
-        return true;
-    }
-    if (requestLower == "someonejoined") {
-        // Presence only: the live service sends {"request":"someonejoined","UUID":"..."} with no
-        // streamID (P0-C probe). The room's own listing is what names streams.
-        parsed.hasPresence = true;
         return true;
     }
 
@@ -761,9 +736,6 @@ struct VdoSignaling::Impl {
     IceRestartRequestCallback onIceRestartRequest;
     PeerCleanupCallback onPeerCleanup;
     ListingCallback onListing;
-    RoomVideoCallback onRoomVideoAdded;
-    RoomVideoCallback onRoomVideoRemoved;
-    RoomPresenceCallback onRoomPresence;
     // Viewer role: the play id of the pending "play", empty when nothing is requested.
     //
     // Written by the thread calling requestStream and read or cleared by the WSS callback thread
@@ -817,15 +789,6 @@ struct VdoSignaling::Impl {
 
     // Writers. Each one also forgets the pending play, because a play id derived from the old credentials
     // must not suppress the next request for the same stream.
-    void setCredentials(const std::string &newPassword, const std::string &newSalt,
-                        bool disableEncryption) {
-        std::lock_guard<std::mutex> lock(credentialMutex);
-        password = newPassword;
-        salt = newSalt;
-        encryptionDisabled = disableEncryption;
-        viewerStreamId.clear();
-    }
-
     void setRoomState(const std::string &newRoomId, const std::string &newPassword,
                       const std::string &newSalt, bool disableEncryption) {
         std::lock_guard<std::mutex> lock(credentialMutex);
@@ -949,24 +912,6 @@ struct VdoSignaling::Impl {
                 }
                 return;
             }
-            if (parsed.hasVideoAdded) {
-                if (!parsed.streamId.empty() && onRoomVideoAdded) {
-                    onRoomVideoAdded(parsed.streamId);
-                }
-                return;
-            }
-            if (parsed.hasVideoRemoved) {
-                if (!parsed.streamId.empty() && onRoomVideoRemoved) {
-                    onRoomVideoRemoved(parsed.streamId);
-                }
-                return;
-            }
-            if (parsed.hasPresence) {
-                if (onRoomPresence) {
-                    onRoomPresence(parsed.uuid);
-                }
-                return;
-            }
             if (parsed.hasOffer && onOffer) {
                 onOffer(parsed.offer);
             }
@@ -1049,14 +994,6 @@ struct VdoSignaling::Impl {
         return hashedStreamIdFor(creds, sanitized);
     }
 
-    // Convenience wrappers for callers that only need one derived value.
-    std::string hashedRoom(const std::string &room) const {
-        return hashedRoomFor(credentials(), room);
-    }
-
-    std::string hashedStreamId(const std::string &streamId) const {
-        return hashedStreamIdFor(credentials(), streamId);
-    }
 };
 
 VdoSignaling::VdoSignaling() : impl_(std::make_unique<Impl>()) {
@@ -1595,8 +1532,5 @@ void VdoSignaling::onOfferRequest(OfferRequestCallback cb) { impl_->onOfferReque
 void VdoSignaling::onIceRestartRequest(IceRestartRequestCallback cb) { impl_->onIceRestartRequest = std::move(cb); }
 void VdoSignaling::onPeerCleanup(PeerCleanupCallback cb) { impl_->onPeerCleanup = std::move(cb); }
 void VdoSignaling::onListing(ListingCallback cb) { impl_->onListing = std::move(cb); }
-void VdoSignaling::onRoomVideoAdded(RoomVideoCallback cb) { impl_->onRoomVideoAdded = std::move(cb); }
-void VdoSignaling::onRoomVideoRemoved(RoomVideoCallback cb) { impl_->onRoomVideoRemoved = std::move(cb); }
-void VdoSignaling::onRoomPresence(RoomPresenceCallback cb) { impl_->onRoomPresence = std::move(cb); }
 
 }  // namespace versus::signaling

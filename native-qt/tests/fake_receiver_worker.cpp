@@ -23,6 +23,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <optional>
 #include <string>
 #include <thread>
 
@@ -69,6 +70,11 @@ int volume = 100;
 int bufferMs = 0;
 // Set by --frames-dropped; the stats event reports it so diagnostics can be proved end to end.
 int gFramesDropped = 0;
+// Measured metrics are opt-in so the default fake worker reports "not measured" and the supervisor
+// tests can prove both the measured and the unmeasured paths.
+std::optional<double> gDecodeMs;
+std::optional<double> gAvOffsetMs;
+std::uint64_t gViewerReconnects = 0;
 
 // Echoes the settings this worker currently applies; the supervisor tests read them back.
 void announceStats()
@@ -91,6 +97,9 @@ void announceStats()
     event.stats.codedHeight = 1088;
     event.stats.displayWidth = 1920;
     event.stats.displayHeight = 1080;
+    event.stats.decodeMs = gDecodeMs;
+    event.stats.avOffsetMs = gAvOffsetMs;
+    event.stats.viewerReconnectAttempts = gViewerReconnects;
     writeEvent(event);
 }
 
@@ -143,6 +152,15 @@ int main(int argc, char *argv[])
         }
         if (std::strncmp(argv[i], "--frames-dropped=", 17) == 0) {
             gFramesDropped = std::atoi(argv[i] + 17);
+        }
+        if (std::strncmp(argv[i], "--decode-ms=", 12) == 0) {
+            gDecodeMs = std::strtod(argv[i] + 12, nullptr);
+        }
+        if (std::strncmp(argv[i], "--av-offset-ms=", 15) == 0) {
+            gAvOffsetMs = std::strtod(argv[i] + 15, nullptr);
+        }
+        if (std::strncmp(argv[i], "--viewer-reconnects=", 20) == 0) {
+            gViewerReconnects = std::strtoull(argv[i] + 20, nullptr, 10);
         }
     }
 

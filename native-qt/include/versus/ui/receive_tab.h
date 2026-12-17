@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QStringList>
 #include <QVector>
 #include <QWidget>
 
@@ -15,6 +16,7 @@
 class QLabel;
 class QPushButton;
 class QScrollArea;
+class QShowEvent;
 class QSpinBox;
 class QVBoxLayout;
 
@@ -27,8 +29,8 @@ namespace versus::ui {
 class ReceiveCard;
 
 // The Receive page: a scroll area holding one ReceiveCard per configured stream, plus the card-count
-// control and the warning it shows past the recommended ceiling. The tab owns no supervisor and no
-// worker process - it reads and writes settings and renders a state a caller hands it.
+// control and the warning it shows past the recommended ceiling. The tab owns an optional supervisor
+// once a card is activated or auto-started; the supervisor owns the worker processes.
 class ReceiveTab : public QWidget {
     Q_OBJECT
 
@@ -45,11 +47,11 @@ class ReceiveTab : public QWidget {
     void loadFromSettings(const receiver::ReceiveSettings &settings);
     void saveToSettings(receiver::ReceiveSettings *settings) const;
 
-    // max(global, per-card) for one card, through the same rule the settings use.
+    // The per-card override when nonzero, otherwise the global value, through the settings rule.
     [[nodiscard]] int effectiveBufferMs(int index, int globalMs) const;
 
-    // The global floor every card runs with, exposed so a test reads the control instead of poking at
-    // widgets.
+    // The global buffer used by cards without a per-card override, exposed so a test reads the
+    // control instead of poking at widgets.
     [[nodiscard]] int globalBufferMs() const;
     void setGlobalBufferMs(int ms);
 
@@ -87,8 +89,7 @@ class ReceiveTab : public QWidget {
     int copyLuaSenderNamesToClipboard();
 
   signals:
-    // A card was activated or stopped. Nothing is connected yet: this is the seam Task 12 wires to
-    // the supervisor.
+    // Emitted when a card asks to activate or stop; the tab immediately drives the supervisor.
     void activateRequested(int index);
     void stopRequested(int index);
     // A field on a card changed: the window persists the cards when this fires.
@@ -96,8 +97,12 @@ class ReceiveTab : public QWidget {
     // Fired when the user toggles the "run immediately" option in the scene setup dialog.
     void sceneSetupConfigChanged(const versus::receiver::SceneSetupConfig &config);
 
+  protected:
+    void showEvent(QShowEvent *event) override;
+
   private:
     void ensureCards(int count);
+    [[nodiscard]] QStringList luaSenderNames() const;
     std::vector<versus::audio::AudioDeviceInfo> renderDevices_;
     void updateCountWarning();
 

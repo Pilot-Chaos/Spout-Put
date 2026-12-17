@@ -1,6 +1,7 @@
 #pragma once
 
 #include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -28,8 +29,15 @@ struct ReceiverCardDiagnostics {
     int bitrateKbps = 0;
     int bufferMs = 0;
     int lateDrops = 0;
-    double decodeMs = 0.0;
-    double avOffsetMs = 0.0;
+    // Measured time spent inside the decoder's decode()/take() calls for the most recently processed
+    // access unit, in milliseconds. Empty until measured; diagnostics publish null, never a fake 0.
+    std::optional<double> decodeMs;
+    // The audio renderer's measured A/V offset in milliseconds: media position minus played position
+    // plus stream latency. Positive means audio is behind the stream (late), negative ahead. Empty
+    // when no renderer clock has measured an offset; diagnostics publish null.
+    std::optional<double> avOffsetMs;
+    // Total reconnects for the card: worker-process restarts plus in-process viewer-session reconnect
+    // attempts reported by its workers (accumulated by the supervisor). Saturates at INT_MAX.
     int reconnects = 0;
     std::string lastError;
 };
@@ -40,8 +48,8 @@ struct HardwareCapabilities {
     std::string gpuDriver;
     std::string osBuild;
     std::string osVersion;
-    // 1 = an MFT for that codec was found, 0 = none, -1 = the probe did not answer (an enumeration
-    // failure, never a silent "this machine has no decoder").
+    // Count of MFTs found for that codec; -1 = the probe did not answer (an enumeration failure,
+    // never a silent "this machine has no decoder").
     int mfH264 = -1;
     int mfHevc = -1;
     int mfAv1 = -1;
@@ -56,6 +64,9 @@ struct HardwareCapabilities {
     // The bundled FFmpeg DLLs are the source of the in-process decoders; presence is what this
     // machine can actually load at runtime, so it is reported as a file check and labelled so.
     bool ffmpegPresent = false;
+    // The three per-codec values below mirror ffmpegPresent: they are a DLL-presence bit, not a
+    // per-codec capability check, and the report labels their source "dll-presence". Kept so the
+    // additive diagnostics shape has one key per codec.
     int ffmpegH264 = -1;
     int ffmpegHevc = -1;
     int ffmpegAv1 = -1;
@@ -84,7 +95,8 @@ nlohmann::json hardwareReportFrom(const std::function<HardwareCapabilities()> &p
 nlohmann::json hardwareReport();
 
 // receive[]: one object per active card, every field always present (zeros and empty strings when
-// unknown) so a consumer never has to guess whether a key exists.
+// unknown; null for unmeasured decode_ms/av_offset_ms) so a consumer never has to guess whether a
+// key exists.
 nlohmann::json receiveDiagnosticsJson(const std::vector<ReceiverCardDiagnostics> &cards);
 
 }  // namespace versus::receiver

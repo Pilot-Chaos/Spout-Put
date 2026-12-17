@@ -50,6 +50,16 @@ if (-not (Test-Path -LiteralPath $RoomAlphaSpoutSenderPath -PathType Leaf)) {
 }
 
 $nativeQtRoot = Join-Path $repoRoot "native-qt"
+# The release snapshot covers native-qt, so refuse a dirty snapshot scope: a modified or untracked
+# file there would be built and hashed without being committed. Files outside native-qt (docs,
+# ignored local tooling) do not block the release.
+$dirtyNativeQt = @(& git -C $nativeQtRoot status --porcelain=v1 --untracked-files=all -- . 2>$null)
+if ($LASTEXITCODE -ne 0) {
+    throw "Could not determine whether the native-qt source tree is clean."
+}
+if ($dirtyNativeQt.Count -gt 0) {
+    throw "Release source tree has uncommitted changes or untracked files under native-qt; commit or move them before releasing: $($dirtyNativeQt -join '; ')"
+}
 Set-Location $nativeQtRoot
 $preBuildSourceSnapshot = Get-ReleaseSourceSnapshot -SourceRoot $nativeQtRoot
 if ($null -eq $preBuildSourceSnapshot -or
@@ -225,14 +235,36 @@ Set-Content -Path $notesPath -Value $notes -Encoding UTF8
 try {
     Write-Step "Create/Update GitHub Release"
     $releaseExists = $false
-    $viewOutput = & gh release view $tag --repo $Repo --json tagName 2>&1
-    if ($LASTEXITCODE -eq 0) {
+    # Windows PowerShell 5.1 turns a native command's stderr into a terminating error when it is
+    # redirected with 2>&1 under ErrorActionPreference=Stop. `gh release view` reports a missing tag
+    # on stderr with exit 1, so relax the preference for exactly this probe and decide from the
+    # exit code; the message is still kept for an unexpected failure.
+    $viewOutput = @()
+    $viewExit = 1
+    $previousErrorAction = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $viewOutput = & gh release view $tag --repo $Repo --json tagName 2>&1
+        $viewExit = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $previousErrorAction
+    }
+    if ($viewExit -eq 0) {
         $releaseExists = $true
     } elseif (($viewOutput | Out-String) -notmatch 'release not found|HTTP 404') {
-        throw "gh release view failed unexpectedly (exit=$LASTEXITCODE): $($viewOutput | Out-String)"
+        throw "gh release view failed unexpectedly (exit=$viewExit): $($viewOutput | Out-String)"
     }
 
     if ($releaseExists) {
+        # Re-uploading replaces a published tag's assets with --clobber. Refuse when the local tag
+        # already names a different commit than the one this build was made from.
+        $existingTagCommit = @(& git -C $repoRoot rev-parse -q --verify "refs/tags/$tag^{commit}" 2>$null)
+        if ($LASTEXITCODE -eq 0 -and $existingTagCommit.Count -gt 0) {
+            $existingTagCommit = ($existingTagCommit -join '').Trim().ToLowerInvariant()
+            if ($existingTagCommit -and $existingTagCommit -ne $gitCommit) {
+                throw "Release tag $tag already points at $existingTagCommit, not the built commit $gitCommit; refusing to overwrite its assets."
+            }
+        }
         $uploadAssets = @(
             $versionedSetup,
             $versionedPortable,

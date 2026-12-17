@@ -16,7 +16,7 @@ class TestEncoderSelection : public QObject {
     void testAutoOrderPrefersTheOnlyVendor();
     void testAutoOrderMixedAndUnknownVendors();
     void testAutoH264HardwareChildOrderMatchesDetectedVendors();
-    void testExplicitAmfStaysNativeWhenInProcessMfEnabled();
+    void testExplicitAmfTakesTheFfmpegChild();
     void testExplicitQsvStillForcesTheChild();
     void testAutoH265AndAv1StayNative();
     void testForceFfmpegWins();
@@ -103,18 +103,29 @@ void TestEncoderSelection::testAutoH264HardwareChildOrderMatchesDetectedVendors(
     QVERIFY(autoH264HardwareChildOrder({}).empty());
 }
 
-void TestEncoderSelection::testExplicitAmfStaysNativeWhenInProcessMfEnabled() {
-    QVERIFY(!requiresExternalFfmpeg(makeConfig(VideoCodec::H264, HardwareEncoder::AMF, true, false)));
-    QVERIFY(!requiresExternalFfmpeg(makeConfig(VideoCodec::H265, HardwareEncoder::AMF, true, true)));
-    QVERIFY(!requiresExternalFfmpeg(makeConfig(VideoCodec::AV1, HardwareEncoder::AMF, true, true)));
+void TestEncoderSelection::testExplicitAmfTakesTheFfmpegChild() {
+    // Explicit AMD must stay in the AMD category, and FFmpeg exposes AMF on a host that registers
+    // no native AMD MFT, so the explicit route is the FFmpeg AMF child for every codec and every
+    // preferInProcessMf value. Auto still puts AV1/HEVC on the in-process route first.
+    QVERIFY(requiresExternalFfmpeg(makeConfig(VideoCodec::H264, HardwareEncoder::AMF, true, false)));
+    QVERIFY(requiresExternalFfmpeg(makeConfig(VideoCodec::H264, HardwareEncoder::AMF, true, true)));
+    QVERIFY(requiresExternalFfmpeg(makeConfig(VideoCodec::H265, HardwareEncoder::AMF, true, true)));
+    QVERIFY(requiresExternalFfmpeg(makeConfig(VideoCodec::AV1, HardwareEncoder::AMF, true, true)));
 
-    // Bench child arm with preferInProcessMf=false still forces the child.
+    // The child arm with preferInProcessMf=false takes the same route.
     QVERIFY(requiresExternalFfmpeg(makeConfig(VideoCodec::H265, HardwareEncoder::AMF, true, false)));
     QVERIFY(requiresExternalFfmpeg(makeConfig(VideoCodec::AV1, HardwareEncoder::AMF, true, false)));
 
     // VP8/VP9 have no in-process MFT and always require the child.
     QVERIFY(requiresExternalFfmpeg(makeConfig(VideoCodec::VP8, HardwareEncoder::AMF, true, true)));
     QVERIFY(requiresExternalFfmpeg(makeConfig(VideoCodec::VP9, HardwareEncoder::AMF, true, true)));
+
+    // The child fallback gate stays closed for explicit AMF: it must not drop into the software
+    // child if the vendor child fails.
+    QVERIFY(!allowsExternalChildFallback(
+        makeConfig(VideoCodec::H264, HardwareEncoder::AMF, true, false)));
+    QVERIFY(!allowsExternalChildFallback(
+        makeConfig(VideoCodec::H265, HardwareEncoder::AMF, true, true)));
 }
 
 void TestEncoderSelection::testExplicitQsvStillForcesTheChild() {
@@ -140,7 +151,8 @@ void TestEncoderSelection::testForceFfmpegWins() {
 }
 
 void TestEncoderSelection::testAllowsExternalChildFallback() {
-    // Explicit AMF and QuickSync must stay native or fail cleanly; no child fallback.
+    // Explicit AMF is routed to the child by requiresExternalFfmpeg, and QuickSync stays native or
+    // fails cleanly; neither may cross to a software child through this gate.
     for (VideoCodec codec : {VideoCodec::H264, VideoCodec::H265, VideoCodec::AV1}) {
         QVERIFY(!allowsExternalChildFallback(
             makeConfig(codec, HardwareEncoder::AMF, true, codec != VideoCodec::H264)));

@@ -1,9 +1,10 @@
 -- setup-receiver-spout.lua — static OBS Lua script for Spout Put Receive cards.
 --
--- Low-trust, no-network path: runs entirely inside OBS, opens no socket, and never reads
--- external files. Creates/reuses one dedicated scene and upserts one "spout_capture" source
--- per sender name pasted in. It never switches the active scene, never deletes anything, and
--- never repositions sources you have already placed.
+-- Low-trust, no-network path: runs entirely inside OBS and opens no socket. It only checks
+-- whether the known plugin DLL paths exist (io.open, no data is read), and writes nothing to
+-- disk. Creates/reuses one dedicated scene and upserts one "spout_capture" source per sender
+-- name pasted in. It never switches the active scene, never deletes anything, and never
+-- repositions sources you have already placed.
 --
 -- Requirements: the obs-spout2-plugin (win-spout) must be installed in OBS. Unlike the legacy
 -- browser-source script, obs-shaderfilter is NOT required because Spout carries alpha natively.
@@ -15,6 +16,9 @@
 --   3. Press "Create / update Spout sources".
 --   4. Re-run whenever a card's Spout name changes: existing "Spout Put Receiver 1..N" sources
 --      have their sender pin updated in place while keeping your layout, crops, and filters.
+--      Source numbers follow the order of the pasted list (blank and # comment lines skipped),
+--      not the receive card slot; keep the list in card order, and re-paste if you add or
+--      remove a card above an existing one.
 
 local obs = obslua or obs
 if obs == nil then
@@ -322,6 +326,18 @@ local function on_create(properties, property)
     if #senders == 0 then
         log_warn("Paste at least one valid receiver Spout sender name (one per line), then press the button again.")
         return false
+    end
+
+    -- obs_get_scene_by_name() only finds scene sources, so a non-scene source with the same
+    -- name would otherwise make obs_scene_create() create a second, duplicate-named source.
+    local existing = obs.obs_get_source_by_name(scene)
+    if existing ~= nil then
+        local is_scene = obs.obs_scene_from_source(existing)
+        obs.obs_source_release(existing)
+        if is_scene == nil then
+            log_warn("Something in OBS is already called '" .. scene .. "' but it is not a scene, so nothing was created. Rename or remove it and run this again.")
+            return false
+        end
     end
 
     local scene_ref = obs.obs_get_scene_by_name(scene)

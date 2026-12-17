@@ -100,7 +100,7 @@ class WindowAudioCaptureCore {
     uint32_t validBitsPerSample_ = 32;
     bool isFloatFormat_ = true;
     bool sampleFormatKnown_ = true;
-    size_t maxBufferSamples_ = 48000 * 2 * 15;
+    size_t maxBufferSamples_ = static_cast<size_t>(48000) * 2 * 15;
     std::mutex callbackMutex_;
     StreamCallback streamCallback_;
     std::atomic<bool> streaming_{false};

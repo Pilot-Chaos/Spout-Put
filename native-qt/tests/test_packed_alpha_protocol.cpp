@@ -57,6 +57,7 @@ class TestPackedAlphaProtocol : public QObject {
   private slots:
     void sendTokenExactValue();
     void ackTokenExactValue();
+    void ackCarriesPositiveGenerationAndOmitsLegacyGeneration();
     void helloCarriesTheSpoutPutNamespace();
     void helloRejectsOtherValues();
     void announcementsCarryTheSpoutPutToken();
@@ -109,6 +110,34 @@ void TestPackedAlphaProtocol::ackTokenExactValue()
     QCOMPARE(object.value(QStringLiteral("alpha_receive")).toString(),
              QStringLiteral("spoutput-alpha-layer-v1"));
     QCOMPARE(object.value(QStringLiteral("alpha_mid")).toString(), QStringLiteral("0"));
+}
+
+void TestPackedAlphaProtocol::ackCarriesPositiveGenerationAndOmitsLegacyGeneration()
+{
+    // A positive-generation announcement is acknowledged with the generation echoed; legacy peers
+    // keep the original two-field ack and parse as generation 0.
+    const std::string ack = encodePackedAlphaAck("video", kSpoutPutPackedAlphaToken, 7);
+    const QJsonObject object =
+        QJsonDocument::fromJson(QByteArray::fromStdString(ack)).object();
+    QCOMPARE(object.value(QStringLiteral("alpha_gen")).toInt(), 7);
+    const auto parsed = parsePackedAlpha(ack);
+    QVERIFY(parsed.has_value());
+    QCOMPARE(parsed->kind, PackedAlphaKind::Ack);
+    QCOMPARE(parsed->gen, 7);
+
+    const std::string legacy = encodePackedAlphaAck("video");
+    const QJsonObject legacyObject =
+        QJsonDocument::fromJson(QByteArray::fromStdString(legacy)).object();
+    QVERIFY(!legacyObject.contains(QStringLiteral("alpha_gen")));
+    const auto parsedLegacy = parsePackedAlpha(legacy);
+    QVERIFY(parsedLegacy.has_value());
+    QCOMPARE(parsedLegacy->kind, PackedAlphaKind::Ack);
+    QCOMPARE(parsedLegacy->gen, 0);
+
+    const auto wireLegacy = parsePackedAlpha(
+        R"({"alpha_receive":"packed-sbs-v1","alpha_mid":"video"})");
+    QVERIFY(wireLegacy.has_value());
+    QCOMPARE(wireLegacy->gen, 0);
 }
 
 void TestPackedAlphaProtocol::helloCarriesTheSpoutPutNamespace()
@@ -261,6 +290,7 @@ void TestPackedAlphaProtocol::metaCarriesEveryField()
     QVERIFY(parsed.has_value());
     QCOMPARE(parsed->kind, PackedAlphaKind::Send);
     QCOMPARE(QString::fromStdString(parsed->mid), QStringLiteral("video"));
+    QCOMPARE(parsed->gen, 1);
     const PackedAlphaMeta &meta = parsed->meta;
     QCOMPARE(meta.v, 1);
     QCOMPARE(QString::fromStdString(meta.layout), QStringLiteral("sbs-h"));

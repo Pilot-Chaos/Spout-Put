@@ -1051,6 +1051,16 @@ if(VERSUS_BUILD_TESTS)
             spout_test_sender
             ffmpeg_probe_hang_helper
             ffmpeg_encoder_stall_helper)
+
+        # Sender worker startup/teardown: drives the real spout-put.exe --sender-worker with a
+        # real VersusApp and the Spout fixture above, so the runtime-event startup reason and the
+        # fatal-exit stdin reader teardown are exercised through the actual worker process.
+        add_executable(test_sender_worker_startup tests/test_sender_worker_startup.cpp)
+        set_target_properties(test_sender_worker_startup PROPERTIES AUTOMOC ON)
+        target_link_libraries(test_sender_worker_startup PRIVATE versus-lib Qt6::Test)
+        add_dependencies(test_sender_worker_startup game-capture spout_test_sender)
+        add_test(NAME SenderWorkerStartupTest COMMAND test_sender_worker_startup)
+        versus_set_qt_test_environment(SenderWorkerStartupTest)
     endif()
 
 endif()
@@ -1063,6 +1073,10 @@ file(GLOB _versus_component_fragments CONFIGURE_DEPENDS
 foreach(_versus_component_fragment IN LISTS _versus_component_fragments)
     include("${_versus_component_fragment}")
 endforeach()
+
+if(TARGET versus-receiver-av1)
+    target_link_libraries(versus-receiver-protocol PUBLIC versus-receiver-av1)
+endif()
 
 if(TARGET versus-receiver-decoder)
     if(TARGET game-capture)

@@ -1,11 +1,15 @@
 #include <QtTest/QtTest>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <memory>
 #include <string>
+#include <string_view>
+#include <thread>
 #include <vector>
 
 #include <windows.h>
@@ -301,6 +305,9 @@ class ScriptedDecoder final : public versus::receiver::VideoDecoder {
         if (data == nullptr || size == 0 || texture_ == nullptr) {
             return false;
         }
+        if (decodeDelayMs_ > 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(decodeDelayMs_));
+        }
         pending_ = framesPerUnit_;
         ptsUs_ = ptsUs;
         return true;
@@ -316,8 +323,8 @@ class ScriptedDecoder final : public versus::receiver::VideoDecoder {
         frame.texture = texture_.Get();
         frame.width = width_;
         frame.height = height_;
-        frame.visibleWidth = width_;
-        frame.visibleHeight = height_;
+        frame.visibleWidth = visibleWidth_ > 0 ? visibleWidth_ : width_;
+        frame.visibleHeight = visibleHeight_ > 0 ? visibleHeight_ : height_;
         frame.format = DXGI_FORMAT_NV12;
         frame.ptsUs = ptsUs_;
         return frame;
@@ -329,14 +336,115 @@ class ScriptedDecoder final : public versus::receiver::VideoDecoder {
     // The next access unit is refused outright, like a decoder that cannot decode the stream.
     void failNextUnit() { failNext_ = true; }
 
+    // Deterministic decode cost so the measured decode_ms path can be asserted without depending
+    // on how fast the scripted decoder happens to run.
+    void setDecodeDelayMs(int ms) { decodeDelayMs_ = ms; }
+
+    // A decoder's visible picture can differ from its coded texture (conformance crop).
+    void setVisibleSize(int width, int height)
+    {
+        visibleWidth_ = width;
+        visibleHeight_ = height;
+    }
+
   private:
     Microsoft::WRL::ComPtr<ID3D11Texture2D> texture_;
     int width_ = 0;
     int height_ = 0;
+    int visibleWidth_ = 0;
+    int visibleHeight_ = 0;
     int framesPerUnit_ = 0;
     int pending_ = 0;
+    int decodeDelayMs_ = 0;
     std::int64_t ptsUs_ = 0;
     bool failNext_ = false;
+};
+
+// A decoder whose picture sits at a non-centred crop origin inside a larger coded texture. The luma
+// plane is black outside the visible rectangle and bright inside it, so the published top-left pixel
+// proves whether the crop origin was applied.
+class CroppedDecoder final : public versus::receiver::VideoDecoder {
+  public:
+    CroppedDecoder(ID3D11Device *device, int codedWidth, int codedHeight, int cropLeft, int cropTop,
+                   int visibleWidth, int visibleHeight)
+        : codedWidth_(codedWidth)
+        , codedHeight_(codedHeight)
+        , cropLeft_(cropLeft)
+        , cropTop_(cropTop)
+        , visibleWidth_(visibleWidth)
+        , visibleHeight_(visibleHeight)
+    {
+        std::vector<std::uint8_t> bytes(
+            static_cast<std::size_t>(codedWidth) * static_cast<std::size_t>(codedHeight) +
+                static_cast<std::size_t>(codedWidth) *
+                    static_cast<std::size_t>((codedHeight + 1) / 2),
+            0);
+        for (int y = cropTop; y < cropTop + visibleHeight; ++y) {
+            for (int x = cropLeft; x < cropLeft + visibleWidth; ++x) {
+                bytes[static_cast<std::size_t>(y) * static_cast<std::size_t>(codedWidth) +
+                      static_cast<std::size_t>(x)] = 0xC0;
+            }
+        }
+        for (std::size_t i = static_cast<std::size_t>(codedWidth) * static_cast<std::size_t>(codedHeight);
+             i < bytes.size(); ++i) {
+            bytes[i] = 0x80;  // neutral chroma
+        }
+        D3D11_TEXTURE2D_DESC description{};
+        description.Width = static_cast<UINT>(codedWidth);
+        description.Height = static_cast<UINT>(codedHeight);
+        description.MipLevels = 1;
+        description.ArraySize = 1;
+        description.Format = DXGI_FORMAT_NV12;
+        description.SampleDesc.Count = 1;
+        description.Usage = D3D11_USAGE_DEFAULT;
+        description.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        D3D11_SUBRESOURCE_DATA init{};
+        init.pSysMem = bytes.data();
+        init.SysMemPitch = static_cast<UINT>(codedWidth);
+        device->CreateTexture2D(&description, &init, texture_.GetAddressOf());
+    }
+
+    bool init(ID3D11Device *, VideoCodec, int, int) override { return texture_ != nullptr; }
+    bool decode(const std::uint8_t *data, std::size_t size, std::int64_t ptsUs) override
+    {
+        if (data == nullptr || size == 0 || texture_ == nullptr) {
+            return false;
+        }
+        ptsUs_ = ptsUs;
+        pending_ = 1;
+        return true;
+    }
+    std::optional<DecodedFrame> take() override
+    {
+        if (pending_ <= 0) {
+            return std::nullopt;
+        }
+        --pending_;
+        DecodedFrame frame;
+        frame.texture = texture_.Get();
+        frame.width = codedWidth_;
+        frame.height = codedHeight_;
+        frame.visibleWidth = visibleWidth_;
+        frame.visibleHeight = visibleHeight_;
+        frame.cropLeft = cropLeft_;
+        frame.cropTop = cropTop_;
+        frame.format = DXGI_FORMAT_NV12;
+        frame.ptsUs = ptsUs_;
+        return frame;
+    }
+    DecoderBackend backend() const override { return DecoderBackend::Ffmpeg; }
+    std::string lastError() const override { return {}; }
+
+  private:
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> texture_;
+    int codedWidth_ = 0;
+    int codedHeight_ = 0;
+    int cropLeft_ = 0;
+    int cropTop_ = 0;
+    int visibleWidth_ = 0;
+    int visibleHeight_ = 0;
+    int pending_ = 0;
+    std::int64_t ptsUs_ = 0;
 };
 
 // A signalling port that records what the worker asked for and never touches a socket, so the
@@ -572,12 +680,19 @@ class RecordingAudioOutput final : public WorkerAudioOutput {
         events.push_back("volume:" + std::to_string(percent));
     }
 
+    void setMediaPositionSeconds(double seconds) override
+    {
+        mediaPositions.push_back(seconds);
+    }
+
     void setMuted(bool value) override
     {
         muted = value;
         mutes.push_back(value);
         events.push_back(value ? "mute:1" : "mute:0");
     }
+
+    [[nodiscard]] std::optional<int> avOffsetMs() const override { return reportedOffset; }
 
     [[nodiscard]] double levelRms() const override
     {
@@ -598,12 +713,14 @@ class RecordingAudioOutput final : public WorkerAudioOutput {
     std::vector<std::vector<float>> blocks;
     std::vector<float> volumes;
     std::vector<bool> mutes;
+    std::vector<double> mediaPositions;
     std::vector<std::string> events;
     float volumePercent = 100.0f;
     bool muted = false;
     std::size_t totalFrames = 0;
     int openCount = 0;
     int closeCount = 0;
+    std::optional<int> reportedOffset;
 };
 
 // The injected audio source: the same shape the RTP queue has, so the worker's decode and submit path
@@ -726,6 +843,11 @@ class TestReceiverWorkerIntegration : public QObject {
     void rejectsAnAnnouncementThatIsNotTwoWByH();
     void opaqueFrameIsWideAsTheAnnouncedFrame();
     void firstFrameTimeoutNamesFailed();
+    void sessionFailureReachesTheWorkerBeforeTheFirstFrameTimeout();
+    void trackCallbackGateSerialisesTeardownAndRejectsStaleCallbacks();
+    void staleAnnouncementDoesNotOverrideDecodedGeometry();
+    void decodedCropOriginIsAppliedToThePublishedFrame();
+    void reconnectResetsThePreviousStreamsAnnouncementLayout();
     void setAudioAndBufferAreClamped();
     void openVideoPathOwnsAStartedSession();
     void stallWipesAndRestartsTheSession();
@@ -735,6 +857,7 @@ class TestReceiverWorkerIntegration : public QObject {
     void onePumpDrainsTheWholeAudioBurst();
     void statsReportDroppedAccessUnits();
     void statsReportFpsAndBitrate();
+    void statsReportMeasuredDecodeTimeAndAudioOffset();
     void statsDoNotCountARejectedUnitAsADrop();
     void statsDoNotCountAHeldUnitAsADrop();
     void statsCountARejectedUnitWhileOneStaysRetained();
@@ -745,6 +868,7 @@ class TestReceiverWorkerIntegration : public QObject {
     void setAudioChangesReachTheOutput();
     void captureWindowHasTheFlagsStreamlabsRequires();
     void audioQueueMeasuresGapsWithTheLearnedPacketLength();
+    void audioQueueUsesTheOpusPacketDurationNotAFixedTenMs();
     void audioQueueKeepsTheClockMonotonicAcrossWrapAndReorder();
     void av1SbsDecodesThroughTheWorker();
     void hevcSbsDecodesThroughTheWorker();
@@ -1116,6 +1240,211 @@ void TestReceiverWorkerIntegration::firstFrameTimeoutNamesFailed()
              worker.stateDetail().c_str());
 }
 
+void TestReceiverWorkerIntegration::sessionFailureReachesTheWorkerBeforeTheFirstFrameTimeout()
+{
+    // t2 M3 / review F3: a viewer session that rejected the offer used to stay invisible to the
+    // worker, which waited the full 8 s first-frame timeout and reported an anonymous failure. The
+    // session's own error must become the worker's failure detail on the next pump tick.
+    ReceiverWorker worker;
+    std::string error;
+    QVERIFY2(worker.initialize(&error), error.c_str());
+    worker.setFrameSink(std::make_unique<StubFrameSink>());
+    auto port = std::make_unique<FakeSignaling>();
+    FakeSignaling *portRaw = port.get();
+    worker.setSignalingPort(std::move(port));
+
+    WorkerConfig config;
+    config.streamId = "no-supported-video";
+    config.senderName = "SpoutPutNoCodec";
+    QVERIFY2(worker.start(config, &error), error.c_str());
+    QVERIFY2(worker.openVideoPath(config, &error), error.c_str());
+    QVERIFY2(worker.session() != nullptr, "openVideoPath must own a session");
+
+    // An offer with only VP8: no H.264/HEVC/AV1 video, so the session fails before any track exists.
+    portRaw->deliverOffer(
+        "v=0\r\n"
+        "o=- 1 1 IN IP4 127.0.0.1\r\n"
+        "s=-\r\n"
+        "t=0 0\r\n"
+        "m=video 9 UDP/TLS/RTP/SAVPF 96\r\n"
+        "c=IN IP4 0.0.0.0\r\n"
+        "a=rtpmap:96 VP8/90000\r\n");
+    QCOMPARE(worker.session()->state(), versus::receiver::ViewerState::Failed);
+
+    // One pump tick (well before the 8 s timeout) must surface the session's own reason.
+    QVERIFY(!worker.pump(1000));
+    QCOMPARE(worker.state(), WorkerState::Failed);
+    QVERIFY2(worker.stateDetail().find("offers no H.264, HEVC or AV1") != std::string::npos,
+             worker.stateDetail().c_str());
+    worker.stop();
+}
+
+void TestReceiverWorkerIntegration::trackCallbackGateSerialisesTeardownAndRejectsStaleCallbacks()
+{
+    // t1 H2: teardown must wait for an in-flight track callback and then refuse the stale callback.
+    versus::receiver::TrackCallbackGate gate;
+    QVERIFY(gate.enter());
+    std::atomic<bool> closed{false};
+    std::thread closer([&gate, &closed] {
+        gate.closeAndWait();
+        closed.store(true);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    QVERIFY2(!closed.load(), "closeAndWait returned while a callback was still in flight");
+    gate.leave();
+    QTRY_VERIFY_WITH_TIMEOUT(closed.load(), 2000);
+    closer.join();
+
+    QVERIFY2(!gate.enter(), "a callback from the old session was admitted after closeAndWait");
+    gate.reopen();
+    QVERIFY2(gate.enter(), "a new session's callback must be admitted after reopen");
+    gate.leave();
+}
+
+void TestReceiverWorkerIntegration::staleAnnouncementDoesNotOverrideDecodedGeometry()
+{
+    // t3 R1: the sender can change resolution without re-announcing. The decoded visible picture is
+    // authoritative; a stale 1280x720 announcement must not crop the 1920x1080 frame, and a stale
+    // 1920x1080 announcement must not fail the 1280x720 frame.
+    struct Case {
+        int announcedPackedWidth;
+        int announcedPackedHeight;
+        int announcedDisplayWidth;
+        int announcedDisplayHeight;
+        int decodedWidth;
+        int decodedHeight;
+        int expectedDisplayWidth;
+        int expectedDisplayHeight;
+    };
+    const Case cases[] = {
+        {1280, 720, 640, 720, 1920, 1080, 960, 1080},
+        {1920, 1080, 960, 1080, 1280, 720, 640, 720},
+    };
+    for (const Case &testCase : cases) {
+        ReceiverWorker worker;
+        std::string error;
+        QVERIFY2(worker.initialize(&error), error.c_str());
+        QVERIFY(worker.device() != nullptr);
+        auto sink = std::make_unique<StubFrameSink>();
+        StubFrameSink *sinkRaw = sink.get();
+        worker.setFrameSink(std::move(sink));
+        worker.setDecoderForTesting(std::make_unique<ScriptedDecoder>(worker.device(),
+                                                                       testCase.decodedWidth,
+                                                                       testCase.decodedHeight, 1),
+                                    testCase.announcedPackedWidth, testCase.announcedPackedHeight);
+        worker.setAccessUnitSource(std::make_unique<FakeAccessUnitSource>(1));
+
+        WorkerConfig config;
+        config.streamId = "stale-announcement";
+        config.packedAlpha = true;
+        config.announcedPackedWidth = testCase.announcedPackedWidth;
+        config.announcedPackedHeight = testCase.announcedPackedHeight;
+        config.announcedDisplayWidth = testCase.announcedDisplayWidth;
+        config.announcedDisplayHeight = testCase.announcedDisplayHeight;
+        QVERIFY2(worker.start(config, &error), error.c_str());
+        QVERIFY2(worker.pump(1000), worker.videoError().c_str());
+        QCOMPARE(worker.state(), WorkerState::Live);
+        QCOMPARE(sinkRaw->lastFrame.width, testCase.expectedDisplayWidth);
+        QCOMPARE(sinkRaw->lastFrame.height, testCase.expectedDisplayHeight);
+        QCOMPARE(worker.displayWidth(), testCase.expectedDisplayWidth);
+        QCOMPARE(worker.displayHeight(), testCase.expectedDisplayHeight);
+        QCOMPARE(worker.packedWidth(), testCase.decodedWidth);
+        QCOMPARE(worker.packedHeight(), testCase.decodedHeight);
+        worker.stop();
+    }
+}
+
+void TestReceiverWorkerIntegration::decodedCropOriginIsAppliedToThePublishedFrame()
+{
+    // t3 #2: the decoder's picture sits at (4,4) inside a 16x16 coded texture; the published 8x8
+    // top-left pixel must come from the visible rectangle, not from the black (0,0) corner.
+    ReceiverWorker worker;
+    std::string error;
+    QVERIFY2(worker.initialize(&error), error.c_str());
+    QVERIFY(worker.device() != nullptr);
+    auto sink = std::make_unique<StubFrameSink>();
+    StubFrameSink *sinkRaw = sink.get();
+    worker.setFrameSink(std::move(sink));
+    worker.setDecoderForTesting(
+        std::make_unique<CroppedDecoder>(worker.device(), 16, 16, 4, 4, 8, 8), 0, 0);
+    worker.setAccessUnitSource(std::make_unique<FakeAccessUnitSource>(1));
+
+    WorkerConfig config;
+    config.streamId = "crop-origin";
+    config.packedAlpha = false;  // opaque: the whole visible 8x8 frame is colour
+    QVERIFY2(worker.start(config, &error), error.c_str());
+    QVERIFY2(worker.pump(1000), worker.videoError().c_str());
+    QCOMPARE(worker.state(), WorkerState::Live);
+    QCOMPARE(sinkRaw->lastFrame.width, 8);
+    QCOMPARE(sinkRaw->lastFrame.height, 8);
+    QCOMPARE(worker.stagedSliceFrames(), std::uint64_t{1});
+
+    FixtureResult pixel;
+    readTextureTopLeft(worker.device(), sinkRaw->lastFrame.texture, pixel);
+    QVERIFY2(pixel.blue > 80,
+             qPrintable(QStringLiteral("published top-left blue %1 is the uncropped corner")
+                            .arg(int(pixel.blue))));
+    QCOMPARE(int(pixel.alpha), 255);
+    worker.stop();
+}
+
+void TestReceiverWorkerIntegration::reconnectResetsThePreviousStreamsAnnouncementLayout()
+{
+    // t1 M1: an acknowledged SBS announcement belongs to the stream that sent it. A session restart
+    // for a new stream must fall back to the card's own declaration and drop the old geometry.
+    ReceiverWorker worker;
+    std::string error;
+    QVERIFY2(worker.initialize(&error), error.c_str());
+    QVERIFY(worker.device() != nullptr);
+    auto sink = std::make_unique<StubFrameSink>();
+    worker.setFrameSink(std::move(sink));
+    auto port = std::make_unique<FakeSignaling>();
+    FakeSignaling *portRaw = port.get();
+    worker.setSignalingPort(std::move(port));
+
+    WorkerConfig config;
+    config.streamId = "announcement-reconnect";
+    config.senderName = "SpoutPutAnnounce";
+    QVERIFY2(worker.start(config, &error), error.c_str());
+    QVERIFY2(worker.openVideoPath(config, &error), error.c_str());
+    const std::string offer = makeLocalOffer(/*withAudio=*/false);
+    QVERIFY2(!offer.empty(), "the local publisher could not produce an offer");
+    portRaw->deliverOffer(offer);
+
+    // The decoder seam runs after the offer: the session's track replaced source_ with its pipeline.
+    worker.setDecoderForTesting(std::make_unique<ScriptedDecoder>(worker.device(), 320, 180, 1), 0,
+                                0);
+    worker.setAccessUnitSource(std::make_unique<FakeAccessUnitSource>(1));
+    QVERIFY2(worker.pump(1000), worker.videoError().c_str());
+    QCOMPARE(worker.state(), WorkerState::Live);
+
+    // The publisher acknowledges a packed-sbs-v1 announcement and the worker adopts it.
+    PackedAlphaMeta packed;
+    packed.carrier = "2w";
+    packed.layout = "sbs-h";
+    packed.packedW = 640;
+    packed.packedH = 180;
+    packed.displayW = 320;
+    packed.displayH = 180;
+    worker.session()->setDataChannelSenderForTesting([](std::string_view) { return true; });
+    worker.session()->handleDataChannelMessage(
+        versus::receiver::encodePackedAlphaSend(worker.session()->videoMid(), packed));
+    QVERIFY(worker.session()->alphaAcknowledged());
+    worker.applyPackedAlphaAnnouncement();
+    QVERIFY2(worker.packedAlpha(), "the acknowledged announcement must be adopted");
+    QCOMPARE(worker.config().announcedPackedWidth, 640);
+
+    // No frames for 2 s while Live: serviceVideoStall starts the reconnect, whose new session has
+    // not announced anything. The card's declaration (opaque) is back in force.
+    QVERIFY(!worker.pump(3000));
+    QVERIFY2(!worker.packedAlpha(), "the dead stream's SBS announcement survived the reconnect");
+    QCOMPARE(worker.config().announcedPackedWidth, 0);
+    QCOMPARE(worker.config().announcedPackedHeight, 0);
+    QCOMPARE(worker.config().announcedDisplayWidth, 0);
+    QCOMPARE(worker.config().announcedDisplayHeight, 0);
+    worker.stop();
+}
+
 void TestReceiverWorkerIntegration::spoutSinkPublishesMultipleFramesAndReopensOnChange()
 {
     // The real sink, not a stub: review 03#2 found submit() reopening the sender on every frame, so
@@ -1263,6 +1592,7 @@ void TestReceiverWorkerIntegration::stallWipesAndRestartsTheSession()
     QCOMPARE(QString::fromStdString(worker.stateName()), QStringLiteral("reconnecting"));
     QCOMPARE(QString::fromStdString(worker.stateDetail()),
              QStringLiteral("attempt 1/%1").arg(ReceiverWorker::kReconnectAttempts));
+    QCOMPARE(worker.stats().viewerReconnectAttempts, std::uint64_t{1});
     QCOMPARE(static_cast<int>(std::count(sinkRaw->operations.begin(), sinkRaw->operations.end(),
                                          "clear")),
              0);
@@ -1283,6 +1613,8 @@ void TestReceiverWorkerIntegration::stallWipesAndRestartsTheSession()
         }
     }
     QCOMPARE(worker.state(), WorkerState::Live);  // final attempt just ran; no frame came back
+    QCOMPARE(worker.stats().viewerReconnectAttempts,
+             std::uint64_t{ReceiverWorker::kReconnectAttempts});
 
     // The next tick gives up, deactivates the card, and names the count for the supervisor/UI.
     QVERIFY(!worker.pump(1000 + (lastAttemptSec + 1) * 1000));
@@ -1327,6 +1659,13 @@ void TestReceiverWorkerIntegration::decodesEncodedOpusIntoTheAudioOutput()
     QCOMPARE(recorder->totalFrames, std::size_t{960});
     QCOMPARE(recorder->blocks.size(), std::size_t{2});
     QCOMPARE(recorder->blocks.back().size(), std::size_t{480 * 2});  // 10 ms stereo
+    // The renderer's drift trim is wired (review t1 M2): each submitted block carries the media time
+    // at its end, so the 10 ms packets at 0 and 10000 us end at 10 ms and 20 ms.
+    QCOMPARE(recorder->mediaPositions.size(), std::size_t{2});
+    QVERIFY2(std::abs(recorder->mediaPositions[0] - 0.01) < 1e-9,
+             qPrintable(QStringLiteral("first block ended at %1 s").arg(recorder->mediaPositions[0])));
+    QVERIFY2(std::abs(recorder->mediaPositions[1] - 0.02) < 1e-9,
+             qPrintable(QStringLiteral("second block ended at %1 s").arg(recorder->mediaPositions[1])));
     QVERIFY2(blockRms(recorder->blocks.back()) > 0.01, "the decoded tone reached the output silent");
     QVERIFY2(worker.stats().audioLevelRms > 0.01, "stats report silence after a decoded tone");
     QCOMPARE(worker.audioError(), std::string());
@@ -1671,6 +2010,73 @@ void TestReceiverWorkerIntegration::statsReportFpsAndBitrate()
     worker.stop();
 }
 
+void TestReceiverWorkerIntegration::statsReportMeasuredDecodeTimeAndAudioOffset()
+{
+    // decode_ms is the real time spent in the decoder calls for the most recent access unit. The
+    // scripted decoder sleeps 15 ms so a fabricated 0 or a clock that is not running is impossible.
+    {
+        ReceiverWorker worker;
+        std::string error;
+        QVERIFY2(worker.initialize(&error), error.c_str());
+        auto signaling = std::make_unique<FakeSignaling>();
+        worker.setSignalingPort(std::move(signaling));
+        worker.setFrameSink(std::make_unique<StubFrameSink>());
+        worker.setAccessUnitSource(std::make_unique<FakeAccessUnitSource>(1));
+        auto decoder = std::make_unique<ScriptedDecoder>(worker.device(), 320, 180, 1);
+        decoder->setDecodeDelayMs(15);
+        worker.setDecoderForTesting(std::move(decoder), 0, 0);
+
+        WorkerConfig config;
+        config.streamId = "measured-stats";
+        config.senderName = "SpoutPut: measured-stats";
+        QVERIFY2(worker.start(config, &error), error.c_str());
+        QVERIFY2(worker.openVideoPath(config, &error), error.c_str());
+        QVERIFY2(!worker.stats().decodeMs.has_value(),
+                 "before any access unit is processed decode_ms must be unmeasured");
+        QVERIFY2(worker.pump(1000), "the first frame must publish");
+        const auto stats = worker.stats();
+        QVERIFY2(stats.decodeMs.has_value(), "a processed access unit must report a decode time");
+        QVERIFY2(*stats.decodeMs >= 10.0,
+                 qPrintable(QStringLiteral("decode_ms %1 was below the decoder's 15 ms cost")
+                                .arg(*stats.decodeMs)));
+        QVERIFY2(*stats.decodeMs < 5000.0,
+                 qPrintable(QStringLiteral("decode_ms %1 is implausible").arg(*stats.decodeMs)));
+
+        // Closing the video path clears the measurement: no decoder is live any more.
+        worker.closeVideoPath();
+        QVERIFY(!worker.stats().decodeMs.has_value());
+        worker.stop();
+    }
+
+    // av_offset_ms is the renderer's real measured offset; unavailable stays nullopt, while a
+    // measured zero is a value.
+    {
+        ReceiverWorker worker;
+        auto output = std::make_unique<RecordingAudioOutput>();
+        RecordingAudioOutput *recorder = output.get();
+        worker.setAudioOutput(std::move(output));
+        worker.setAudioSource(std::make_unique<ScriptedAudioSource>(std::vector<WorkerAudioPacket>{}));
+
+        WorkerConfig config;
+        config.streamId = "measured-offset";
+        config.senderName = "SpoutPut: measured-offset";
+        std::string error;
+        QVERIFY2(worker.openAudioPath(config, &error), error.c_str());
+        QVERIFY2(!worker.stats().avOffsetMs.has_value(),
+                 "an output with no measured clock must report av_offset_ms as unavailable");
+        recorder->reportedOffset = -12;
+        QVERIFY(worker.stats().avOffsetMs.has_value());
+        QCOMPARE(*worker.stats().avOffsetMs, -12.0);
+        recorder->reportedOffset = 0;
+        QVERIFY2(worker.stats().avOffsetMs.has_value(),
+                 "a measured zero offset is a measurement, not an absent value");
+        QCOMPARE(*worker.stats().avOffsetMs, 0.0);
+        recorder->reportedOffset.reset();
+        QVERIFY(!worker.stats().avOffsetMs.has_value());
+        worker.stop();
+    }
+}
+
 void TestReceiverWorkerIntegration::tailLossIsConcealedWhenNoPacketFollows()
 {
     const auto packets = encodeOpusPackets(480);  // one 10 ms packet
@@ -1834,7 +2240,8 @@ void TestReceiverWorkerIntegration::captureWindowHasTheFlagsStreamlabsRequires()
 void TestReceiverWorkerIntegration::audioQueueMeasuresGapsWithTheLearnedPacketLength()
 {
     ReceiverWorker worker;
-    const std::uint8_t payload[2] = {0xF8, 0xFF};  // bytes only: the queue does not parse Opus
+    // Opus TOC 0x40: config 8 (SILK WB, 10 ms), code 0 (one frame). 10 ms at 48 kHz is 480 ticks.
+    const std::uint8_t payload[2] = {0x40, 0xFF};
 
     // 10 ms at 48 kHz is 480 timestamp units.
     worker.pushAudioRtpForTesting(0, payload, sizeof payload);
@@ -1866,6 +2273,33 @@ void TestReceiverWorkerIntegration::audioQueueMeasuresGapsWithTheLearnedPacketLe
     QCOMPARE(packets.size(), std::size_t{2});
     QVERIFY(packets[0].lost);
     QVERIFY(!packets[1].lost);
+}
+
+void TestReceiverWorkerIntegration::audioQueueUsesTheOpusPacketDurationNotAFixedTenMs()
+{
+    ReceiverWorker worker;
+    // Opus TOC 0xF8: config 31 (CELT FB), code 0 - one 20 ms frame. A 20 ms publisher must not look
+    // like a 10 ms stream with a gap before every packet (review t1 H1).
+    const std::uint8_t payload[2] = {0xF8, 0xFF};
+    worker.pushAudioRtpForTesting(0, payload, sizeof payload);
+    worker.pushAudioRtpForTesting(960, payload, sizeof payload);
+    worker.pushAudioRtpForTesting(1920, payload, sizeof payload);
+    auto packets = worker.drainAudioPacketsForTesting();
+    QCOMPARE(packets.size(), std::size_t{3});
+    for (const auto &packet : packets) {
+        QVERIFY2(!packet.lost, "a 20 ms stream produced a fake loss on a consecutive packet");
+    }
+    QCOMPARE(packets[1].ptsMicroseconds, std::int64_t{20000});
+    QCOMPARE(packets[2].ptsMicroseconds, std::int64_t{40000});
+
+    // A 60 ms jump is three 20 ms frames, so two frames are missing and one packet follows.
+    worker.pushAudioRtpForTesting(1920 + 3 * 960, payload, sizeof payload);
+    packets = worker.drainAudioPacketsForTesting();
+    QCOMPARE(packets.size(), std::size_t{3});
+    QVERIFY(packets[0].lost);
+    QVERIFY(packets[1].lost);
+    QVERIFY(!packets[2].lost);
+    QCOMPARE(packets[2].ptsMicroseconds, std::int64_t{100000});
 }
 
 void TestReceiverWorkerIntegration::audioQueueKeepsTheClockMonotonicAcrossWrapAndReorder()
@@ -2307,7 +2741,7 @@ void TestReceiverWorkerIntegration::audioClockSurvivesAnAudioPathReopen()
     portRaw->deliverOffer(offer);
     QVERIFY(worker.audioTrackAttached());
 
-    const std::uint8_t payload[2] = {0xF8, 0xFF};  // bytes only: the queue does not parse Opus
+    const std::uint8_t payload[2] = {0x40, 0xFF};  // Opus TOC: one 10 ms frame
     worker.pushAudioRtpForTesting(0, payload, sizeof payload);
     worker.pushAudioRtpForTesting(480, payload, sizeof payload);
     auto packets = worker.drainAudioPacketsForTesting();
@@ -2328,9 +2762,9 @@ void TestReceiverWorkerIntegration::audioClockSurvivesAnAudioPathReopen()
 
 void TestReceiverWorkerIntegration::openVideoPathUsesTheCardSbsDeclaration()
 {
-    // 0.2.82 compatibility: the shipped publisher packs SBS 2W x H and never sends the packed-sbs-v1
-    // announcement, so the card's explicit "sender packs SBS" declaration is what sets the session's
-    // initial layout. openVideoPath() must carry it instead of forcing opaque.
+    // The card's explicit "sender packs SBS" declaration sets the session's initial layout for an
+    // unannounced publisher; an acknowledged packed-sbs-v1 announcement is the other layout source.
+    // openVideoPath() must carry the declaration instead of forcing opaque.
     ReceiverWorker worker;
     std::string error;
     QVERIFY2(worker.initialize(&error), error.c_str());
@@ -2355,8 +2789,8 @@ void TestReceiverWorkerIntegration::openVideoPathUsesTheCardSbsDeclaration()
     QVERIFY2(worker.packedAlpha(), "the explicit SBS declaration must be the initial layout");
 
     // A packed-sbs-v1 announcement decides the layout once acknowledged, even against the
-    // declaration; one the viewer cannot acknowledge changes nothing. The path stays dormant for
-    // 0.3 peers (they no longer announce), but a peer that does must still be honoured.
+    // declaration; one the viewer cannot acknowledge changes nothing. The announcement handshake is
+    // active, so a peer that announces is honoured.
     const std::string offer = makeLocalOffer(/*withAudio=*/false);
     QVERIFY2(!offer.empty(), "the local publisher could not produce an offer");
     portRaw->deliverOffer(offer);

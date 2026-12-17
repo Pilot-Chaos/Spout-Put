@@ -22,7 +22,7 @@ class TestReceiveSettings : public QObject {
     void cardRoundTripsThroughTheProtectedBlob();
     void storedBlobIsNotReadableText();
     void cardCountClampsAndWarnsAboveEight();
-    void effectiveBufferIsTheHigherOfGlobalAndCard();
+    void effectiveBufferIsThePerCardOverrideOrGlobal();
     void clearRemovesEveryCard();
     void outOfRangeValuesAreClamped();
     void corruptBlobFallsBackToDefaults();
@@ -62,6 +62,8 @@ void TestReceiveSettings::defaultsAreSafe()
     QVERIFY(!card.mute);
     QCOMPARE(card.bufferMs, 0);
     QCOMPARE(card.alphaGain, 1.0);
+    QCOMPARE(card.alphaLift, ReceiveSettings::kDefaultAlphaLift);
+    QCOMPARE(card.alphaLift, 0.25);
     QVERIFY2(card.limitedRange, "limited-range expansion is on by default");
     QVERIFY2(!card.autoStart, "no card may activate on launch by default");
     QVERIFY2(!card.senderPacksSbs,
@@ -138,13 +140,14 @@ void TestReceiveSettings::cardCountClampsAndWarnsAboveEight()
     QVERIFY(!settings.isAboveRecommended());
 }
 
-void TestReceiveSettings::effectiveBufferIsTheHigherOfGlobalAndCard()
+void TestReceiveSettings::effectiveBufferIsThePerCardOverrideOrGlobal()
 {
     QCOMPARE(ReceiveSettings::effectiveBufferMs(0, 0), 0);
     QCOMPARE(ReceiveSettings::effectiveBufferMs(60, 0), 60);
     QCOMPARE(ReceiveSettings::effectiveBufferMs(0, 90), 90);
     QCOMPARE(ReceiveSettings::effectiveBufferMs(60, 90), 90);
-    QCOMPARE(ReceiveSettings::effectiveBufferMs(120, 90), 120);
+    QCOMPARE(ReceiveSettings::effectiveBufferMs(120, 90), 90);
+    QCOMPARE(ReceiveSettings::effectiveBufferMs(250, 30), 30);
     QCOMPARE(ReceiveSettings::effectiveBufferMs(-5, -5), 0);
 }
 

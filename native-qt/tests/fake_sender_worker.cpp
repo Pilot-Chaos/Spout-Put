@@ -120,6 +120,10 @@ int main(int argc, char *argv[])
                 break;
             }
             case SenderCommandKind::SetLiveBitrate:
+                if (mode == "crash-on-bitrate") {
+                    return 11;
+                }
+                break;
             case SenderCommandKind::SetMutes:
             case SenderCommandKind::SetSendPacing:
             case SenderCommandKind::SetShoulderClamp:

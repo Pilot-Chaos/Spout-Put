@@ -12,14 +12,18 @@
 
 #include <QCheckBox>
 #include <QClipboard>
+#include <QCloseEvent>
 #include <QCoreApplication>
 #include <QDialog>
 #include <QDir>
+#include <QEvent>
 #include <QGuiApplication>
 #include <QHash>
+#include <QKeyEvent>
 #include <QMetaObject>
 #include <QPointer>
 #include <QPushButton>
+#include <QShowEvent>
 #include <QThread>
 
 #include "versus/receiver/audio_renderer.h"
@@ -28,6 +32,70 @@
 #include "versus/ui/receive_card.h"
 
 namespace versus::ui {
+
+namespace {
+
+class WheelIgnoreFilter final : public QObject {
+  public:
+    explicit WheelIgnoreFilter(QObject *parent) : QObject(parent) {}
+
+  protected:
+    bool eventFilter(QObject *watched, QEvent *event) override
+    {
+        if (event->type() != QEvent::Wheel) {
+            return QObject::eventFilter(watched, event);
+        }
+        event->ignore();
+        return true;
+    }
+};
+
+void installWheelIgnore(QWidget *widget)
+{
+    if (widget == nullptr) {
+        return;
+    }
+    widget->setFocusPolicy(Qt::StrongFocus);
+    widget->installEventFilter(new WheelIgnoreFilter(widget));
+}
+
+// The scene-setup worker cannot be cancelled; keep its dialog alive until the result arrives so an
+// Esc or title-bar close cannot hide a running change or drop its success/failure message.
+class SceneSetupDialog final : public QDialog {
+  public:
+    explicit SceneSetupDialog(QWidget *parent) : QDialog(parent) {}
+    void setRunning(std::shared_ptr<bool> running) { running_ = std::move(running); }
+    void reject() override
+    {
+        if (running_ != nullptr && *running_) {
+            return;
+        }
+        QDialog::reject();
+    }
+
+  protected:
+    void closeEvent(QCloseEvent *event) override
+    {
+        if (running_ != nullptr && *running_) {
+            event->ignore();
+            return;
+        }
+        QDialog::closeEvent(event);
+    }
+    void keyPressEvent(QKeyEvent *event) override
+    {
+        if (running_ != nullptr && *running_ && event->key() == Qt::Key_Escape) {
+            event->ignore();
+            return;
+        }
+        QDialog::keyPressEvent(event);
+    }
+
+  private:
+    std::shared_ptr<bool> running_;
+};
+
+}  // namespace
 
 ReceiveTab::ReceiveTab(QWidget *parent)
     : QWidget(parent)
@@ -43,19 +111,22 @@ ReceiveTab::ReceiveTab(QWidget *parent)
     headerRow->addWidget(headerLabel);
     countSpin_ = new QSpinBox(this);
     countSpin_->setObjectName(QStringLiteral("receiveCardCount"));
+    countSpin_->setAccessibleName(QStringLiteral("Receive card count"));
     countSpin_->setRange(0, receiver::ReceiveSettings::kMaxCardCount);
     countSpin_->setValue(std::min(receiver::ReceiveSettings::kDefaultCardCount,
                                   receiver::ReceiveSettings::kMaxCardCount));
+    installWheelIgnore(countSpin_);
     headerRow->addWidget(countSpin_);
     headerRow->addSpacing(12);
     auto *bufferLabel = new QLabel(QStringLiteral("Global buffer"), this);
     headerRow->addWidget(bufferLabel);
     globalBufferSpin_ = new QSpinBox(this);
     globalBufferSpin_->setObjectName(QStringLiteral("receiveGlobalBuffer"));
+    globalBufferSpin_->setAccessibleName(QStringLiteral("Global receive buffer"));
     globalBufferSpin_->setRange(0, receiver::ReceiveSettings::kMaxBufferMs);
     globalBufferSpin_->setSuffix(QStringLiteral(" ms"));
     globalBufferSpin_->setToolTip(
-        QStringLiteral("Floor for every card: a card runs with max(global, its own buffer)."));
+        QStringLiteral("Default buffer for cards set to Global. Setting a per-card buffer overrides this value."));
     headerRow->addWidget(globalBufferSpin_);
     headerRow->addStretch();
     sceneSetupAllButton_ = new QPushButton(QStringLiteral("Copy Spout names for Lua"), this);
@@ -88,7 +159,7 @@ ReceiveTab::ReceiveTab(QWidget *parent)
     });
     connect(globalBufferSpin_, qOverload<int>(&QSpinBox::valueChanged), this, [this](int ms) {
         Q_UNUSED(ms);
-        // Push the updated global floor immediately to every running card.
+        // Push the updated global default immediately to every running card.
         for (int index = 0; index < configuredCount_; ++index) {
             applyRunningSettings(index);
         }
@@ -130,6 +201,13 @@ void ReceiveTab::refreshAudioDevices()
     for (ReceiveCard *card : cards_) {
         card->setAudioDevices(renderDevices_);
     }
+}
+
+void ReceiveTab::showEvent(QShowEvent *event)
+{
+    QWidget::showEvent(event);
+    // Pick up headsets/speakers plugged in after launch; preserveSelection keeps a saved endpoint.
+    refreshAudioDevices();
 }
 
 void ReceiveTab::ensureCards(int count)
@@ -269,7 +347,7 @@ void ReceiveTab::connectSupervisor() {
                 applySupervisorState(index, state, detail);
             });
     connect(supervisor_, &versus::receiver::ReceiverSupervisor::cardStats, this,
-            [this](int slot, versus::receiver::WorkerStats stats) {
+            [this](int slot, const versus::receiver::WorkerStats &stats) {
                 const int uiIndex = uiIndexForSlot_.value(slot, -1);
                 if (uiIndex < 0) {
                     return;
@@ -609,7 +687,7 @@ void ReceiveTab::setAllowedVideoCodecs(std::vector<std::string> codecs)
     allowedVideoCodecs_ = std::move(codecs);
 }
 
-QString ReceiveTab::formattedLuaSenderNames() const
+QStringList ReceiveTab::luaSenderNames() const
 {
     QStringList names;
     for (int i = 0; i < configuredCount_; ++i) {
@@ -618,18 +696,17 @@ QString ReceiveTab::formattedLuaSenderNames() const
             names.append(c->effectiveSpoutName());
         }
     }
-    return names.join(QStringLiteral("\n"));
+    return names;
+}
+
+QString ReceiveTab::formattedLuaSenderNames() const
+{
+    return luaSenderNames().join(QStringLiteral("\n"));
 }
 
 int ReceiveTab::copyLuaSenderNamesToClipboard()
 {
-    QStringList names;
-    for (int i = 0; i < configuredCount_; ++i) {
-        ReceiveCard *c = card(i);
-        if (c != nullptr && c->hasValidLink()) {
-            names.append(c->effectiveSpoutName());
-        }
-    }
+    const QStringList names = luaSenderNames();
     if (names.isEmpty()) {
         return 0;
     }
@@ -711,7 +788,7 @@ void ReceiveTab::triggerSceneSetup(const QVector<int> &cardIndices)
 
     // Single dialog for both confirmation and inline result so the user always sees what is being
     // changed without clicking through a second popup for a one-line result.
-    QDialog dialog(this);
+    SceneSetupDialog dialog(this);
     dialog.setObjectName(QStringLiteral("sceneSetupDialog"));
     dialog.setWindowTitle(QStringLiteral("%1 Scene Setup").arg(appName));
     dialog.setMinimumWidth(460);
@@ -767,6 +844,7 @@ void ReceiveTab::triggerSceneSetup(const QVector<int> &cardIndices)
     });
 
     auto running = std::make_shared<bool>(false);
+    dialog.setRunning(running);
     connect(closeButton, &QPushButton::clicked, &dialog, [&dialog, running]() {
         if (!*running) {
             dialog.reject();

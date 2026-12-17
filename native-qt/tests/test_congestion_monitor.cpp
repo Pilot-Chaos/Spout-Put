@@ -11,11 +11,9 @@ using versus::receiver::congestionSampleForInterval;
 
 namespace {
 
-CongestionSample makeSample(double busyPercent, double decodeMs, double dropPercent = 0.0)
+CongestionSample makeSample(double dropPercent)
 {
     CongestionSample sample;
-    sample.gpuBusyPercent = busyPercent;
-    sample.decodeMsAverage = decodeMs;
     sample.frameDropPercent = dropPercent;
     sample.valid = true;
     return sample;
@@ -36,17 +34,13 @@ class TestCongestionMonitor : public QObject {
   private slots:
     void startsUnknownAndNeedsASample();
     void calmSamplesReportClear();
-    void busyGpuAloneReportsBusy();
-    void slowDecoderAloneReportsDecoderSlow();
-    void bothReportCongested();
+    void dropsReportDecoderSlow();
     void oneSpikeDoesNotEscalate();
     void recoveryNeedsMoreSamplesThanEscalation();
     void invalidSamplesNeitherEscalateNorRecover();
     void thresholdsAreConfigurable();
     void diagnosticsTextNamesTheMeasurementAndTheAction();
-    void busyCountsTheVideoEngineToo();
     void reasonSurvivesTheRecoveryRunAndNamesDrops();
-    void congestedNeedsTheRecoveryBarToStepDown();
     void lowFrameRateIsNotASlowDecoder();
     void dropsAreMeasuredPerIntervalNotCumulative();
     void counterResetStartsANewInterval();
@@ -65,82 +59,64 @@ void TestCongestionMonitor::startsUnknownAndNeedsASample()
 void TestCongestionMonitor::calmSamplesReportClear()
 {
     CongestionMonitor monitor;
-    feed(monitor, makeSample(10.0, 2.0), 3);
+    feed(monitor, makeSample(0.0), 3);
     QCOMPARE(monitor.level(), CongestionLevel::Clear);
     QCOMPARE(QString::fromLatin1(monitor.levelName()), QString("clear"));
     QVERIFY(monitor.reason().empty());
     QVERIFY2(monitor.advice().empty(), "nothing to advise when nothing is wrong");
 }
 
-void TestCongestionMonitor::busyGpuAloneReportsBusy()
+void TestCongestionMonitor::dropsReportDecoderSlow()
 {
     CongestionMonitor monitor;
-    // 96% GPU but decode is 2 ms: the desktop is busy, the receiver is fine. Calling this
-    // "congested" would send the operator after the wrong problem.
-    feed(monitor, makeSample(96.0, 2.0), 3);
-    QCOMPARE(monitor.level(), CongestionLevel::Busy);
-    QCOMPARE(QString::fromLatin1(monitor.levelName()), QString("busy"));
-    QVERIFY2(monitor.reason().find("GPU 96%") != std::string::npos, monitor.reason().c_str());
-    QVERIFY2(monitor.advice().find("Another program is using the GPU") != std::string::npos,
-             monitor.advice().c_str());
-}
-
-void TestCongestionMonitor::slowDecoderAloneReportsDecoderSlow()
-{
-    CongestionMonitor monitor;
-    feed(monitor, makeSample(20.0, 12.0), 3);
+    // Drops are the only decode-side measurement the receiver has (review t1 M3): the level names the
+    // problem and its reason quotes the measured drop percentage against the threshold.
+    feed(monitor, makeSample(12.0), 3);
     QCOMPARE(monitor.level(), CongestionLevel::DecoderSlow);
     QCOMPARE(QString::fromLatin1(monitor.levelName()), QString("decoder-slow"));
-    QVERIFY2(monitor.reason().find("decode 12 ms") != std::string::npos, monitor.reason().c_str());
-}
-
-void TestCongestionMonitor::bothReportCongested()
-{
-    CongestionMonitor monitor;
-    feed(monitor, makeSample(95.0, 14.0), 3);
-    QCOMPARE(monitor.level(), CongestionLevel::Congested);
-    QCOMPARE(QString::fromLatin1(monitor.levelName()), QString("congested"));
-    QVERIFY2(monitor.reason().find("GPU 95%") != std::string::npos, monitor.reason().c_str());
-    QVERIFY2(monitor.reason().find("decode 14 ms") != std::string::npos, monitor.reason().c_str());
+    QVERIFY2(monitor.reason().find("drops 12%") != std::string::npos, monitor.reason().c_str());
+    QVERIFY2(monitor.reason().find("2%") != std::string::npos, monitor.reason().c_str());
+    QVERIFY2(monitor.advice().find("decoder is behind") != std::string::npos,
+             monitor.advice().c_str());
 }
 
 void TestCongestionMonitor::oneSpikeDoesNotEscalate()
 {
     CongestionMonitor monitor;
-    feed(monitor, makeSample(20.0, 2.0), 5);
+    feed(monitor, makeSample(0.0), 5);
     QCOMPARE(monitor.level(), CongestionLevel::Clear);
-    monitor.sample(makeSample(99.0, 30.0, 20.0));
+    monitor.sample(makeSample(20.0));
     QVERIFY2(monitor.level() == CongestionLevel::Clear,
              "a single spike must not escalate; the level would flap every second");
-    feed(monitor, makeSample(99.0, 30.0, 20.0), 2);
-    QCOMPARE(monitor.level(), CongestionLevel::Congested);
+    feed(monitor, makeSample(20.0), 2);
+    QCOMPARE(monitor.level(), CongestionLevel::DecoderSlow);
 }
 
 void TestCongestionMonitor::recoveryNeedsMoreSamplesThanEscalation()
 {
     CongestionMonitor monitor;
-    feed(monitor, makeSample(99.0, 30.0), 3);
-    QCOMPARE(monitor.level(), CongestionLevel::Congested);
+    feed(monitor, makeSample(30.0), 3);
+    QCOMPARE(monitor.level(), CongestionLevel::DecoderSlow);
 
     // Two calm samples are not enough: they could be the gap between two saturated windows.
-    feed(monitor, makeSample(10.0, 2.0), 2);
-    QCOMPARE(monitor.level(), CongestionLevel::Congested);
-    feed(monitor, makeSample(10.0, 2.0), 3);
+    feed(monitor, makeSample(0.0), 2);
+    QCOMPARE(monitor.level(), CongestionLevel::DecoderSlow);
+    feed(monitor, makeSample(0.0), 3);
     QCOMPARE(monitor.level(), CongestionLevel::Clear);
 }
 
 void TestCongestionMonitor::invalidSamplesNeitherEscalateNorRecover()
 {
     CongestionMonitor monitor;
-    feed(monitor, makeSample(99.0, 30.0), 3);
-    QCOMPARE(monitor.level(), CongestionLevel::Congested);
+    feed(monitor, makeSample(30.0), 3);
+    QCOMPARE(monitor.level(), CongestionLevel::DecoderSlow);
 
     CongestionSample gap;
     gap.valid = false;
     for (int i = 0; i < 10; ++i) {
         monitor.sample(gap);
     }
-    QVERIFY2(monitor.level() == CongestionLevel::Congested,
+    QVERIFY2(monitor.level() == CongestionLevel::DecoderSlow,
              "a missing measurement is not evidence of calm");
     QCOMPARE(monitor.samplesSeen(), std::uint64_t{13});
     QVERIFY2(monitor.lastSample().valid, "the last real sample is kept for the report");
@@ -148,79 +124,51 @@ void TestCongestionMonitor::invalidSamplesNeitherEscalateNorRecover()
 
 void TestCongestionMonitor::thresholdsAreConfigurable()
 {
-    versus::receiver::CongestionThresholds thresholds;
-    thresholds.busyPercent = 50.0;
-    thresholds.decodeMsAverage = 4.0;
+    CongestionThresholds thresholds;
+    thresholds.dropPercent = 1.0;
     thresholds.samplesToEscalate = 1;
     thresholds.samplesToRecover = 1;
     CongestionMonitor monitor(thresholds);
 
-    monitor.sample(makeSample(60.0, 1.0));
-    QCOMPARE(monitor.level(), CongestionLevel::Busy);
-    monitor.sample(makeSample(10.0, 1.0));
+    monitor.sample(makeSample(5.0));
+    QCOMPARE(monitor.level(), CongestionLevel::DecoderSlow);
+    monitor.sample(makeSample(0.0));
     QCOMPARE(monitor.level(), CongestionLevel::Clear);
 
     monitor.setThresholds(thresholds);
-    QCOMPARE(monitor.thresholds().busyPercent, 50.0);
+    QCOMPARE(monitor.thresholds().dropPercent, 1.0);
 }
 
 void TestCongestionMonitor::diagnosticsTextNamesTheMeasurementAndTheAction()
 {
     CongestionMonitor monitor;
-    feed(monitor, makeSample(10.0, 2.0), 1);
+    feed(monitor, makeSample(0.0), 1);
     monitor.reset();
     QCOMPARE(monitor.level(), CongestionLevel::Unknown);
     QCOMPARE(monitor.samplesSeen(), std::uint64_t{0});
 
-    // Drops alone are a decoder problem: the reason names drops, not decode time.
+    // Drops alone are a decoder problem: the reason names drops, and the advice says what to do.
     CongestionMonitor drops;
-    feed(drops, makeSample(20.0, 2.0, 5.0), 3);
+    feed(drops, makeSample(5.0), 3);
     QCOMPARE(drops.level(), CongestionLevel::DecoderSlow);
     QVERIFY2(drops.reason().find("drops 5%") != std::string::npos, drops.reason().c_str());
-}
-
-void TestCongestionMonitor::busyCountsTheVideoEngineToo()
-{
-    // Review 04#12: videoEnginePercent was carried in the sample and never read. A video engine pinned
-    // while the 3D engine idles is the exact case this monitor exists to name.
-    CongestionMonitor monitor;
-    CongestionSample sample = makeSample(10.0, 2.0);
-    sample.videoEnginePercent = 92.0;
-    feed(monitor, sample, 3);
-    QCOMPARE(monitor.level(), CongestionLevel::Busy);
-    QVERIFY2(monitor.reason().find("GPU 92%") != std::string::npos, monitor.reason().c_str());
+    QVERIFY2(!drops.advice().empty(), "a set level must carry its advice");
 }
 
 void TestCongestionMonitor::reasonSurvivesTheRecoveryRunAndNamesDrops()
 {
     // The reason used to be recomputed from the newest sample, so during the recovery run - when the
-    // sample is already calm - a "congested" level explained nothing. It is latched now.
+    // sample is already calm - a "decoder-slow" level explained nothing. It is latched now.
     CongestionMonitor monitor;
-    feed(monitor, makeSample(10.0, 2.0, 9.0), 3);
+    feed(monitor, makeSample(9.0), 3);
     QCOMPARE(monitor.level(), CongestionLevel::DecoderSlow);
     const std::string latched = monitor.reason();
-    QVERIFY2(latched.find("drops 9%") != std::string::npos,
-             "drops are named even when the decode time is the other axis");
+    QVERIFY2(latched.find("drops 9%") != std::string::npos, latched.c_str());
 
     // One calm sample is not enough to clear, and the reason must still be the one that set the level.
-    monitor.sample(makeSample(5.0, 1.0));
+    monitor.sample(makeSample(0.0));
     QCOMPARE(monitor.level(), CongestionLevel::DecoderSlow);
     QCOMPARE(monitor.reason(), latched);
-}
-
-void TestCongestionMonitor::congestedNeedsTheRecoveryBarToStepDown()
-{
-    // Congested is the two-axis judgement; leaving it used to take a single single-axis sample.
-    CongestionMonitor monitor;
-    feed(monitor, makeSample(95.0, 14.0), 3);
-    QCOMPARE(monitor.level(), CongestionLevel::Congested);
-
-    monitor.sample(makeSample(95.0, 2.0));
-    QCOMPARE(monitor.level(), CongestionLevel::Congested);
-    for (int i = 0; i < 4; ++i) {
-        monitor.sample(makeSample(95.0, 2.0));
-    }
-    QCOMPARE(monitor.level(), CongestionLevel::Busy);
 }
 
 void TestCongestionMonitor::lowFrameRateIsNotASlowDecoder()
@@ -235,7 +183,6 @@ void TestCongestionMonitor::lowFrameRateIsNotASlowDecoder()
         current.framesDecoded += 15;  // one second at 15 fps, nothing dropped
         const CongestionSample sample = congestionSampleForInterval(previous, current);
         QVERIFY2(sample.valid, "an interval of real counters is a usable sample");
-        QCOMPARE(sample.decodeMsAverage, 0.0);
         QCOMPARE(sample.frameDropPercent, 0.0);
         monitor.sample(sample);
         previous = current;
@@ -279,12 +226,10 @@ void TestCongestionMonitor::counterResetStartsANewInterval()
     const CongestionSample afterReset =
         congestionSampleForInterval(CongestionCounters{4000, 25}, CongestionCounters{3, 1});
     QCOMPARE(afterReset.frameDropPercent, 25.0);  // 3 decoded, 1 dropped after the restart
-    QCOMPARE(afterReset.decodeMsAverage, 0.0);
 
     const CongestionSample unchanged =
         congestionSampleForInterval(CongestionCounters{4000, 25}, CongestionCounters{4000, 25});
     QCOMPARE(unchanged.frameDropPercent, 0.0);
-    QCOMPARE(unchanged.decodeMsAverage, 0.0);
 }
 
 void TestCongestionMonitor::constructorClampsInvalidThresholds()
@@ -296,9 +241,9 @@ void TestCongestionMonitor::constructorClampsInvalidThresholds()
     invalid.samplesToEscalate = 0;
     CongestionMonitor monitor(invalid);
     QCOMPARE(monitor.thresholds().samplesToEscalate, 1);
-    monitor.sample(makeSample(10.0, 2.0));
-    QVERIFY2(monitor.level() != CongestionLevel::Congested,
-             "an unclamped zero escalation bar would call a calm sample congested");
+    monitor.sample(makeSample(0.0));
+    QVERIFY2(monitor.level() != CongestionLevel::DecoderSlow,
+             "an unclamped zero escalation bar would call a calm sample slow");
 
     CongestionThresholds noRecovery;
     noRecovery.samplesToRecover = -7;

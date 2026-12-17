@@ -107,6 +107,9 @@ class RenderClock {
                  std::int64_t streamLatencyHns, double mediaSeconds);
 
     [[nodiscard]] int offsetMs() const;
+    // True once onWrite() has compared a real IAudioClock position with media time. offsetMs() is
+    // only meaningful (0 is a measurement, not "never measured") when this is true.
+    [[nodiscard]] bool hasMeasurement() const;
     [[nodiscard]] bool withinBudget(int budgetMs = kBudgetMs) const;
     // 1.0 inside the deadband, otherwise 1.0 +- up to kMaxRateCorrection. A positive offset means the
     // render position is behind the media, so the engine must run faster (rate > 1); a negative one
@@ -115,6 +118,7 @@ class RenderClock {
 
   private:
     double offsetSeconds_ = 0.0;
+    bool measured_ = false;
 };
 
 // One WASAPI render stream for one card. open() is synchronous: it starts the render thread and
@@ -137,8 +141,9 @@ class AudioRenderer {
     void beginFadeOut(int milliseconds = 20);
     void close();
 
-    // Media time of the newest submitted sample, supplied by the pipeline. Without it the renderer
-    // assumes 1:1 playback, which is what --test-tone needs.
+    // Media time at the END of the newest submitted block, supplied by the worker from the audio
+    // packet's RTP timestamp. The renderer compares it with its played position and trims drift by up
+    // to 0.5 %. Without a call the renderer assumes 1:1 playback, which is what --test-tone needs.
     void setMediaPositionSeconds(double seconds);
 
     // The reopen bookkeeping every fresh endpoint needs: restart the sink (undo the stop fade, drop
@@ -164,6 +169,9 @@ class AudioRenderer {
     [[nodiscard]] double levelRms() const;
     [[nodiscard]] std::uint64_t underruns() const;
     [[nodiscard]] int offsetMs() const;
+    // True once the render clock has a real IAudioClock comparison. Until then offsetMs() is 0
+    // because nothing was measured, and diagnostics must say null instead of a false zero.
+    [[nodiscard]] bool hasOffset() const;
     [[nodiscard]] std::uint64_t reconnects() const;
     [[nodiscard]] std::string lastError() const;
 

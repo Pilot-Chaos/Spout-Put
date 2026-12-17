@@ -79,6 +79,11 @@ struct SpoutReceiverSender::Impl {
     int clearingHeight = 0;
     std::chrono::steady_clock::time_point clearUntil;
     std::chrono::steady_clock::time_point nextClearAt;
+    // Per clear window: zero frames actually accepted by SpoutDX, and clear attempts that failed
+    // (zero texture not creatable, or SendTexture refused). clear() reports success only when at
+    // least one zero frame reached the sender and the sender is still healthy (review t3 #3).
+    std::uint64_t clearZeroFrames = 0;
+    std::uint64_t clearZeroFailures = 0;
 
     // Owned by the sender thread once it starts; released in close() after the join.
     ID3D11Texture2D *zero = nullptr;
@@ -293,10 +298,29 @@ void SpoutReceiverSender::Impl::run()
                                                     static_cast<unsigned>(clearHeight));
                 if (ok) {
                     submitted.fetch_add(1);
+                    std::lock_guard<std::mutex> lock(mutex);
+                    ++clearZeroFrames;
+                    consecutiveSendFailures = 0;
+                    if (refusal == SendRefusal::SendFailed) {
+                        refusal = SendRefusal::None;
+                    }
                 } else {
                     rejected.fetch_add(1);
+                    std::lock_guard<std::mutex> lock(mutex);
+                    ++clearZeroFailures;
+                    // A device loss makes zero-frame sends fail too; count them toward the same
+                    // fatal bar as content frames so the card can report the dead sender.
+                    ++consecutiveSendFailures;
+                    if (!sendFailed && consecutiveSendFailures >= kFatalSendFailures) {
+                        sendFailed = true;
+                        refusal = SendRefusal::SendFailed;
+                    }
                 }
                 recordName();
+            } else {
+                rejected.fetch_add(1);
+                std::lock_guard<std::mutex> lock(mutex);
+                ++clearZeroFailures;
             }
         }
     }
@@ -463,6 +487,8 @@ bool SpoutReceiverSender::clearAsync(int width, int height)
     d_->clearing = true;
     d_->clearingWidth = width;
     d_->clearingHeight = height;
+    d_->clearZeroFrames = 0;
+    d_->clearZeroFailures = 0;
     const auto now = std::chrono::steady_clock::now();
     d_->clearUntil = now + std::chrono::milliseconds(kClearHoldMs);
     d_->nextClearAt = now;
@@ -483,7 +509,10 @@ bool SpoutReceiverSender::clear(int width, int height)
             std::unique_lock<std::mutex> lock(d_->mutex);
             if (d_->stop || d_->mismatch || std::chrono::steady_clock::now() >= d_->clearUntil) {
                 d_->clearing = false;
-                return !d_->stop && !d_->mismatch;
+                // A hold window that published no zero frame - or a sender that has failed or lost
+                // its registration - is a failed clear, not a silently wrapped one (review t3 #3).
+                return !d_->stop && !d_->mismatch && !d_->sendFailed && !d_->notRegistered &&
+                       d_->clearZeroFrames > 0;
             }
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(10));

@@ -92,6 +92,8 @@ class TestReceiverSupervisor : public QObject {
     void redactedUrlAndLogPathReachTheLogLines();
     void statsAreCachedAndWorkerPidClearsOnStop();
     void diagnosticsReportTotalsStatsAndConfiguredLogPath();
+    void diagnosticsPublishMeasuredMetrics();
+    void diagnosticsReconnectsCombineWorkerRestartsAndViewerReconnects();
     void liveDuringReapDoesNotEmitLive();
     void reapTimeoutFailsWithNamedDetailInsteadOfRestarting();
 
@@ -860,6 +862,57 @@ void TestReceiverSupervisor::diagnosticsReportTotalsStatsAndConfiguredLogPath()
     QCOMPARE(entry["display_width"].get<int>(), 1920);
     QCOMPARE(entry["display_height"].get<int>(), 1080);
     QCOMPARE(entry["reconnects"].get<int>(), 0);
+    // A worker that has not measured these reports them absent; diagnostics must say null rather
+    // than dressing an invented zero up as a measurement.
+    QVERIFY(entry.contains("decode_ms"));
+    QVERIFY(entry["decode_ms"].is_null());
+    QVERIFY(entry.contains("av_offset_ms"));
+    QVERIFY(entry["av_offset_ms"].is_null());
+    supervisor.deactivate(card);
+}
+
+void TestReceiverSupervisor::diagnosticsPublishMeasuredMetrics()
+{
+    // The fake worker reports a measured decode time, A/V offset and in-process viewer reconnect
+    // count; all three must reach diagnostics unchanged.
+    ReceiverSupervisor supervisor(fakeWorkerPath(),
+                                  {QStringLiteral("--mode=live"), QStringLiteral("--decode-ms=3.5"),
+                                   QStringLiteral("--av-offset-ms=-12.25"),
+                                   QStringLiteral("--viewer-reconnects=2")});
+    const int card = supervisor.addCard(cardConfig());
+    supervisor.activate(card);
+    QTRY_COMPARE_WITH_TIMEOUT(supervisor.state(card), ReceiveCardState::Live, 15000);
+    QTRY_VERIFY_WITH_TIMEOUT(supervisor.lastStats(card).has_value(), 5000);
+    QTRY_VERIFY_WITH_TIMEOUT(
+        supervisor.receiveDiagnostics()[0]["decode_ms"].is_number(), 5000);
+
+    const nlohmann::json receive = supervisor.receiveDiagnostics();
+    const nlohmann::json &entry = receive[0];
+    QCOMPARE(entry["decode_ms"].get<double>(), 3.5);
+    QCOMPARE(entry["av_offset_ms"].get<double>(), -12.25);
+    // No worker-process restart happened; the 2 is the in-process viewer reconnect attempt count.
+    QCOMPARE(entry["reconnects"].get<int>(), 2);
+    supervisor.deactivate(card);
+}
+
+void TestReceiverSupervisor::diagnosticsReconnectsCombineWorkerRestartsAndViewerReconnects()
+{
+    // crash-once lets the first worker report its viewer reconnect count and exit; the replacement
+    // worker reports its own count. Diagnostics must sum both worker-process restart(s) and both
+    // workers' in-process reconnect attempts instead of reporting only one of them.
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString marker = dir.filePath(QStringLiteral("crashed.marker"));
+    ReceiverSupervisor supervisor(
+        fakeWorkerPath(),
+        {QStringLiteral("--mode=crash-once"), QStringLiteral("--marker=") + marker,
+         QStringLiteral("--viewer-reconnects=2")});
+    const int card = supervisor.addCard(cardConfig());
+    supervisor.activate(card);
+    QTRY_COMPARE_WITH_TIMEOUT(supervisor.state(card), ReceiveCardState::Live, 15000);
+    QTRY_COMPARE_WITH_TIMEOUT(supervisor.totalRestartCount(card), 1, 15000);
+    // 1 worker-process restart + 2 viewer attempts from the first process + 2 from the current one.
+    QTRY_COMPARE_WITH_TIMEOUT(supervisor.receiveDiagnostics()[0]["reconnects"].get<int>(), 5, 15000);
     supervisor.deactivate(card);
 }
 

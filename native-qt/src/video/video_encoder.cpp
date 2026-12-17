@@ -2030,10 +2030,9 @@ class VideoEncoder::Impl {
     }
 
     // Which codecs need the external FFmpeg child. H.264 keeps its measured
-    // route: the in-process MFT unless FFmpeg is forced or an explicit QSV
-    // selection is requested. Explicit AMD tries the in-process AMD MFT only
-    // (the FFmpeg AMF child is an Auto fallback). AV1/HEVC prefer the
-    // in-process MFT once the derivation asks for it. Everything else
+    // route: the in-process MFT unless FFmpeg is forced or an explicit QSV/AMF
+    // vendor is requested. AV1/HEVC prefer the in-process MFT once the derivation
+    // asks for it, with the same explicit-vendor exception. Everything else
     // (VP8/VP9) has no in-process encoder at all.
     bool initialize(const EncoderConfig &config, bool prepareHandover = false) {
         config_ = config;
@@ -2180,13 +2179,7 @@ class VideoEncoder::Impl {
         if (candidates.empty()) {
             if (tryAutoHardwareChild()) return true;
             if (fallbackToExternalChild()) return true;
-            if (config_.explicitEncoderSelection && config_.preferredHardware == HardwareEncoder::AMF) {
-                spdlog::error("[VideoEncoder] AMD AMF requested but no in-process AMD MFT was found for {}; "
-                              "select Auto to allow the FFmpeg AMF child",
-                              videoCodecName(config_.codec));
-            } else {
-                spdlog::error("[VideoEncoder] No {} encoder found", videoCodecName(config_.codec));
-            }
+            spdlog::error("[VideoEncoder] No {} encoder found", videoCodecName(config_.codec));
             shutdownMf();
             releaseCom();
             return false;
@@ -2317,15 +2310,8 @@ class VideoEncoder::Impl {
 
         if (tryAutoHardwareChild()) return true;
         if (fallbackToExternalChild()) return true;
-        if (config_.explicitEncoderSelection && config_.preferredHardware == HardwareEncoder::AMF) {
-            spdlog::error("[VideoEncoder] AMD AMF requested but no in-process AMD MFT succeeded for {} "
-                          "(last hr=0x{:08x}); select Auto to allow the FFmpeg AMF child",
-                          videoCodecName(config_.codec),
-                          static_cast<unsigned>(lastHr));
-        } else {
-            spdlog::error("[VideoEncoder] Failed to initialize any encoder candidate (last hr=0x{:08x})",
-                          static_cast<unsigned>(lastHr));
-        }
+        spdlog::error("[VideoEncoder] Failed to initialize any encoder candidate (last hr=0x{:08x})",
+                      static_cast<unsigned>(lastHr));
         resetCurrentTransform();
         shutdownCurrentActivation();
         setActiveEncoderName("");
@@ -6858,11 +6844,6 @@ bool VideoEncoder::initialize(const EncoderConfig &config, const CapturedFrame *
         impl_->shutdown();
         config_ = requestedConfig;
         initialized_ = false;
-    }
-    if (!initialized_ &&
-        requestedConfig.explicitEncoderSelection &&
-        requestedConfig.preferredHardware == HardwareEncoder::AMF) {
-        fallbackReason_ = "AMD AMF requested but no native AMD MFT is available.";
     }
     if (initialized_ && !requestedConfig.explicitEncoderSelection &&
         !impl_->isHardwareEncoder()) {

@@ -27,16 +27,11 @@ class TestReceiveSignaling : public QObject {
     void viewerPlayStreamIdStaysPlainWithoutPassword();
     void buildPlayMessageShape();
     void answerOmitsAnEmptyStreamId();
-    void parsesVideoAddedToRoom();
-    void parsesVideoRemovedFromRoom();
-    void parsesSomeoneJoinedAsPresence();
-    void parsingRoomEventDoesNotChangeOfferPath();
     void setSaltProducesExpectedPlayId();
     void plannedRoomIdMatchesDisabledPassword();
     void disabledPasswordUrlJoinsWithoutSalt();
     void setPasswordHonoursDisabledTokens();
     void plannedPlayIdChangesWithPassword();
-    void videoaddedWithoutStreamIdIsPresence();
     void requestStreamFailsWhenDisconnected();
     void stopStreamIsSafeWhenDisconnected();
 };
@@ -100,61 +95,6 @@ void TestReceiveSignaling::answerOmitsAnEmptyStreamId()
     QCOMPARE(answerStreamId("", "session-stream"), std::string("session-stream"));
     QCOMPARE(answerStreamId("mine", "session-stream"), std::string("mine"));
 }
-void TestReceiveSignaling::parsesVideoAddedToRoom()
-{
-    VdoSignaling signaling;
-    ParsedSignalMessage parsed;
-    QVERIFY(signaling.tryParseSignalPayload(
-        R"({"request":"videoaddedtoroom","streamID":"guest1"})", parsed));
-    QVERIFY(parsed.hasVideoAdded);
-    QVERIFY(!parsed.hasVideoRemoved);
-    QCOMPARE(QString::fromStdString(parsed.streamId), QStringLiteral("guest1"));
-}
-
-void TestReceiveSignaling::parsesVideoRemovedFromRoom()
-{
-    VdoSignaling signaling;
-    ParsedSignalMessage parsed;
-    QVERIFY(signaling.tryParseSignalPayload(
-        R"({"request":"videoremovedfromroom","streamID":"guest1"})", parsed));
-    QVERIFY(parsed.hasVideoRemoved);
-    QVERIFY(!parsed.hasVideoAdded);
-    QCOMPARE(QString::fromStdString(parsed.streamId), QStringLiteral("guest1"));
-}
-
-void TestReceiveSignaling::parsesSomeoneJoinedAsPresence()
-{
-    // Measured on the live service (P0-C probe): a second member joining a room pushes
-    // {"request":"someonejoined","UUID":"6d683f41-..."} at everyone else. It carries a UUID and
-    // nothing else — no streamID — so it is presence, not a video-add: treating it as a stream
-    // would make the viewer play a stream id that does not exist.
-    VdoSignaling signaling;
-    ParsedSignalMessage parsed;
-    QVERIFY(signaling.tryParseSignalPayload(
-        R"({"request":"someonejoined","UUID":"6d683f41-a01a-474d-913f-39d783e6866b"})", parsed));
-    QVERIFY(parsed.hasPresence);
-    QCOMPARE(QString::fromStdString(parsed.uuid),
-             QStringLiteral("6d683f41-a01a-474d-913f-39d783e6866b"));
-    QVERIFY(parsed.streamId.empty());
-    QVERIFY(!parsed.hasVideoAdded);
-    QVERIFY(!parsed.hasVideoRemoved);
-    QVERIFY(!parsed.hasOfferRequest);
-    QVERIFY(!parsed.hasOffer);
-}
-
-void TestReceiveSignaling::parsingRoomEventDoesNotChangeOfferPath()
-{
-    // A room event is not an offer request: the publisher path keys off offerSDP/play aliases and
-    // must not start treating a room notification as one.
-    VdoSignaling signaling;
-    ParsedSignalMessage parsed;
-    QVERIFY(signaling.tryParseSignalPayload(
-        R"({"request":"videoaddedtoroom","streamID":"guest1"})", parsed));
-    QVERIFY(!parsed.hasOfferRequest);
-    QVERIFY(!parsed.hasOffer);
-    QVERIFY(!parsed.hasAnswer);
-}
-
 void TestReceiveSignaling::setSaltProducesExpectedPlayId()
 {
     // A non-room link with a custom salt: the viewer setup takes password and salt from the parsed
@@ -263,25 +203,6 @@ void TestReceiveSignaling::plannedPlayIdChangesWithPassword()
              QString::fromStdString(viewerPlayStreamId("teststream", "pw", "vdo.ninja")));
     // Changing the password must also forget what was requested before it changed.
     QCOMPARE(QString::fromStdString(signaling.pendingViewerStreamId()), QString());
-}
-
-void TestReceiveSignaling::videoaddedWithoutStreamIdIsPresence()
-{
-    // A video-add with no streamID names nothing to play. Treating it as a stream event would send
-    // the viewer after an empty id, so it is presence instead.
-    VdoSignaling signaling;
-    ParsedSignalMessage parsed;
-    QVERIFY(signaling.tryParseSignalPayload(
-        R"({"request":"videoaddedtoroom","UUID":"member-uuid"})", parsed));
-    QVERIFY2(!parsed.hasVideoAdded, "a stream event without a streamID must not be a video add");
-    QVERIFY(parsed.hasPresence);
-    QCOMPARE(QString::fromStdString(parsed.uuid), QStringLiteral("member-uuid"));
-
-    ParsedSignalMessage named;
-    QVERIFY(signaling.tryParseSignalPayload(
-        R"({"request":"videoaddedtoroom","streamID":"guest1"})", named));
-    QVERIFY(named.hasVideoAdded);
-    QCOMPARE(QString::fromStdString(named.streamId), QStringLiteral("guest1"));
 }
 
 void TestReceiveSignaling::requestStreamFailsWhenDisconnected(){

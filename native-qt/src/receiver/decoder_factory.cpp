@@ -123,4 +123,70 @@ std::unique_ptr<VideoDecoder> makeDecoder(ID3D11Device *device, VideoCodec codec
     return nullptr;
 }
 
+std::unique_ptr<VideoDecoder> makeInitializedDecoder(ID3D11Device *device, VideoCodec codec,
+                                                      int width, int height,
+                                                      DecoderBackend preferred,
+                                                      std::string *reason, DecoderBackend *chosen,
+                                                      const DecoderMaker &maker)
+{
+    const auto setReason = [reason](std::string text) {
+        if (reason != nullptr) {
+            *reason = std::move(text);
+        }
+    };
+    if (device == nullptr) {
+        setReason("no D3D11 device to decode on");
+        return nullptr;
+    }
+    if (width < 0 || height < 0) {
+        setReason("invalid decode size " + std::to_string(width) + "x" + std::to_string(height));
+        return nullptr;
+    }
+
+    const DecoderMaker build =
+        maker ? maker
+              : DecoderMaker([](ID3D11Device *dev, VideoCodec c, DecoderBackend p, std::string *r,
+                                DecoderBackend *ch) { return makeDecoder(dev, c, p, r, ch); });
+
+    std::string selectionReason;
+    auto decoder = build(device, codec, preferred, &selectionReason, chosen);
+    if (!decoder) {
+        setReason(selectionReason);
+        return nullptr;
+    }
+    if (decoder->init(device, codec, width, height)) {
+        setReason(selectionReason);
+        return decoder;
+    }
+
+    const std::string primaryError = decoder->lastError();
+    const DecoderBackend primary = chosen != nullptr ? *chosen : decoder->backend();
+    if (preferred != DecoderBackend::Auto || primary != DecoderBackend::MediaFoundation) {
+        setReason("the " + std::string(decoderBackendName(primary)) +
+                  " decoder did not initialise: " + primaryError);
+        return nullptr;
+    }
+
+    // Media Foundation enumerated a D3D11-aware MFT but its init() refused: try FFmpeg D3D11VA once,
+    // exactly the fallback Auto promises, before failing the card (review t1 H4).
+    std::string fallbackReason;
+    DecoderBackend fallbackChosen = DecoderBackend::Auto;
+    auto fallback = build(device, codec, DecoderBackend::Ffmpeg, &fallbackReason, &fallbackChosen);
+    if (fallback && fallback->init(device, codec, width, height)) {
+        if (chosen != nullptr) {
+            *chosen = fallbackChosen == DecoderBackend::Auto ? DecoderBackend::Ffmpeg : fallbackChosen;
+        }
+        setReason("Media Foundation init failed (" + primaryError + "); " +
+                  (fallbackReason.empty() ? std::string("using FFmpeg D3D11VA") : fallbackReason));
+        return fallback;
+    }
+    const std::string fallbackError =
+        fallback ? fallback->lastError()
+                 : (fallbackReason.empty() ? std::string("no FFmpeg decoder available")
+                                           : fallbackReason);
+    setReason("the Media Foundation decoder did not initialise (" + primaryError +
+              ") and the FFmpeg fallback did not initialise (" + fallbackError + ")");
+    return nullptr;
+}
+
 }  // namespace versus::receiver

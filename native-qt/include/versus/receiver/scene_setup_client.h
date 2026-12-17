@@ -31,6 +31,10 @@ struct SceneSetupConfig {
     std::string sceneName = "Spout Put Receiver";
     std::string sourcePrefix = "Spout Put Receiver";
     bool skipConfirm = false;
+    // Loopback-only by default: OBS and Streamlabs hosts must resolve to 127.0.0.0/8, ::1 or
+    // localhost unless this opt-in is set. A non-loopback Streamlabs host receives the API token
+    // in clear text over ws://, so the UI warns when the opt-in is used.
+    bool allowLan = false;
     ObsConnectionConfig obs;
     StreamlabsConnectionConfig streamlabs;
 };
@@ -94,7 +98,8 @@ class ISceneTransport {
 [[nodiscard]] SceneSetupResult testObsConnection(
     const ObsConnectionConfig &obsConfig,
     ISceneTransport *transport = nullptr,
-    std::chrono::milliseconds timeout = std::chrono::milliseconds(8000));
+    std::chrono::milliseconds timeout = std::chrono::milliseconds(8000),
+    bool allowLan = false);
 
 [[nodiscard]] SceneSetupResult runObsSceneSetup(
     const SceneSetupConfig &config,
@@ -105,7 +110,8 @@ class ISceneTransport {
 [[nodiscard]] SceneSetupResult testStreamlabsConnection(
     const StreamlabsConnectionConfig &slConfig,
     ISceneTransport *transport = nullptr,
-    std::chrono::milliseconds timeout = std::chrono::milliseconds(8000));
+    std::chrono::milliseconds timeout = std::chrono::milliseconds(8000),
+    bool allowLan = false);
 
 [[nodiscard]] SceneSetupResult runStreamlabsSceneSetup(
     const SceneSetupConfig &config,

@@ -838,10 +838,14 @@ struct SnapshotWorker {
             accessorsSawTheLock = false;
         }
     }
-    void pump(std::int64_t nowMs)
+    // pump() reports whether another frame is waiting: receiver_main.cpp drains extra ticks while
+    // this is true, so the stub returns the contract's bool rather than void.
+    bool publishResult = true;
+    bool pump(std::int64_t nowMs)
     {
         checkLock();
         lastPumpNowMs = nowMs;
+        return publishResult;
     }
     std::string stateName()
     {
@@ -876,6 +880,7 @@ void TestReceiveCli::pumpTickTakesOneLockedSnapshotPerTick()
     QVERIFY2(worker.accessorsSawTheLock, "every snapshot read must happen under the caller's lock");
     QCOMPARE(mutex.locks, 1);
     QCOMPARE(worker.lastPumpNowMs, std::int64_t(1234));
+    QVERIFY2(first.published, "pump()'s bool must reach the tick, or the extra-frame drain never runs");
     QCOMPARE(QString::fromStdString(first.name), QStringLiteral("live"));
     QCOMPARE(QString::fromStdString(first.detail), QStringLiteral("first frame"));
     QCOMPARE(first.stats.fps, 30);
@@ -899,7 +904,9 @@ void TestReceiveCli::pumpTickTakesOneLockedSnapshotPerTick()
 
     // "stopped" is the stop path's word, never the pump's.
     worker.name = "stopped";
+    worker.publishResult = false;
     const auto stopped = versus::receiver::pumpTick(worker, mutex, 1237, lastAnnounced);
+    QVERIFY2(!stopped.published, "a false pump() result must stop the extra-frame drain");
     QVERIFY(stopped.announce.empty());
     QVERIFY(!stopped.statsWorthReporting);
     QCOMPARE(QString::fromStdString(lastAnnounced), QStringLiteral("failed"));

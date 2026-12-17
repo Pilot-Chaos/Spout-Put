@@ -87,6 +87,9 @@ class RtpReorderBuffer {
     // Frames in timestamp order. Incomplete frames appear only after they expire.
     std::vector<RtpFrame> takeFrames();
 
+    // Expire any timed-out incomplete frames against `nowMs` even when no new RTP packet arrived.
+    void expire(std::int64_t nowMs);
+
     // Missing sequence numbers to ask for now, each reported once until it arrives.
     std::vector<std::uint16_t> takeNackSequenceNumbers();
 

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "versus/receiver/receiver_diagnostics.h"
+#include "versus/video/video_encoder.h"
 
 #include <functional>
 #include <optional>
@@ -55,6 +56,12 @@ struct CodecProbeOps {
 };
 
 [[nodiscard]] CodecCompatibilityReport runCodecCompatibilityProbeWith(const CodecProbeOps &ops);
+
+// The encoder configuration the hardware-encode probe builds for one vendor. Exposed so the
+// explicit-selection route it exercises (in-process MFT vs. the FFmpeg child) can be pinned
+// without a GPU; the probe itself calls this, so the test and the live probe cannot diverge.
+[[nodiscard]] video::EncoderConfig codecProbeEncoderConfig(video::VideoCodec codec,
+                                                          video::HardwareEncoder vendor);
 
 // Runs a real independent hardware encode (strict hardware, no CPU fallback) and hardware decode
 // (D3D11 Media Foundation first, FFmpeg D3D11VA second) probe for H.264, HEVC, and AV1.

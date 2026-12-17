@@ -85,16 +85,22 @@ struct PackedAlphaMeta {
     std::string srcApp;
     std::string srcVersion;
     int bufferHintMs = 0;
-    // Bumped on every announcement, and only then: it identifies one announcement, not one
-    // configuration. A viewer must not reuse an acknowledgement across generations, which is what
-    // makes a replacement transport safe.
+    // Bumped on every announcement from the same announcer, and only then: it identifies one
+    // announcement, not one configuration. Positive generations are enforced per connection; an
+    // absent/zero generation is the legacy form and is accepted without replay filtering.
     int gen = 0;
 };
 
 // What a receiver may assume about an announcement.
 //
-// - gen identifies the announcement. A new connection produces a new announcement with a higher
-//   gen; an acknowledgement naming an old gen, or an old alpha_mid, grants nothing.
+// - A positive gen must be strictly greater than the last positive gen accepted on this connection.
+//   A duplicate or stale positive gen is ignored: it does not replace the stored metadata and is not
+//   acknowledged. A new peer/offer resets the expected generation. A missing/zero gen (legacy
+//   senders such as Game Capture 0.2.68 and Spout Put 0.2.82) is accepted without that filter; once
+//   a positive gen has been accepted, a zero-gen downgrade is ignored.
+// - The acknowledgement echoes an accepted positive gen as top-level "alpha_gen"; legacy
+//   acknowledgements omit the field and remain valid. The publisher still sends packed frames
+//   without waiting for an acknowledgement, so OBS Browser Source and legacy receivers are unaffected.
 // - The meta describes the configuration at the moment of the announcement and may be stale later
 //   in the same connection: the publisher does not re-announce when only the encoder geometry
 //   changes mid-transport. Treat alpha_meta as a hint, and take the authoritative size and codec
@@ -116,6 +122,9 @@ struct PackedAlphaMessage {
     // The token the message actually carried: our namespace or VDO.Ninja's. An acknowledgement must
     // echo it, so a VDO.Ninja publisher that compares its own spelling still counts the ack.
     std::string token;
+    // Send: the announcement's meta.gen. Ack: the accepted generation echoed by the receiver; 0 when
+    // the peer is legacy or omitted the field.
+    int gen = 0;
     PackedAlphaMeta meta;  // Send only
 };
 
@@ -128,11 +137,13 @@ struct PackedAlphaMessage {
 
 // {"alpha_receive":"<token>","alpha_mid":"<mid>"} - token defaults to Spout Put's namespace; pass the
 // token of the announcement being acknowledged to keep a VDO.Ninja publisher's wording intact.
+// A positive generation is echoed as top-level "alpha_gen"; gen=0 omits it for legacy peers.
 [[nodiscard]] std::string encodePackedAlphaAck(
-    std::string_view mid, std::string_view token = kSpoutPutPackedAlphaToken);
+    std::string_view mid, std::string_view token = kSpoutPutPackedAlphaToken, int gen = 0);
 
-// {"alpha_receive":"","alpha_mid":"<mid>"} — preparation failed or the renderer is going away.
-// This stops packed video; it never authorises ordinary video on that track.
+// {"alpha_receive":"","alpha_mid":"<mid>"} — the documented withdrawal spelling. Nothing sends it
+// today: the receiver has no producer and the Spout Put sender only logs it. When a peer acts on
+// it, it means "stop packed video" and never authorises ordinary video on that track.
 [[nodiscard]] std::string encodePackedAlphaWithdraw(std::string_view mid);
 
 // Parses one data-channel message: a capability hello, an announcement, an acknowledgement or a
@@ -142,8 +153,9 @@ struct PackedAlphaMessage {
 [[nodiscard]] std::optional<PackedAlphaMessage> parsePackedAlpha(std::string_view text,
                                                                  std::string_view expectedMid = {});
 
-// Owns the announcement sequence: each announce() bumps meta.gen so a receiver can tell a fresh
-// announcement from a replayed one, and returns the token to send.
+// Owns the announcement sequence: each announce() bumps meta.gen and returns the token to send.
+// The receiver enforces positive generations per connection and echoes the accepted gen in the ack;
+// zero-gen legacy peers remain accepted.
 class PackedAlphaAnnouncer {
   public:
     void setMeta(const PackedAlphaMeta &meta);
@@ -160,8 +172,9 @@ class PackedAlphaAnnouncer {
 };
 
 // Pure bookkeeping for "announce once per connection", with no sockets, locks or Qt: the caller
-// owns whatever protection its threading needs. A key is normally "uuid:session" and the generation
-// is the transport generation the announcement belongs to.
+// owns whatever protection its threading needs. A key is normally "uuid:session". The generation
+// parameter is part of the map's key comparison; the current caller passes a constant, so in
+// practice this is announce-once-per-key until a real per-transport generation is supplied.
 class PackedAlphaAnnounceTracker {
   public:
     // True when this key has not announced this generation yet.

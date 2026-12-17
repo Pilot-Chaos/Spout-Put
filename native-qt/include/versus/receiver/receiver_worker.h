@@ -6,8 +6,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <atomic>
+#include <condition_variable>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -69,11 +71,19 @@ class WorkerAudioOutput {
     virtual void submit(const float *samples, std::size_t frames) = 0;
     virtual void setVolumePercent(float percent) = 0;
     virtual void setMuted(bool muted) = 0;
+    // Media time, in seconds, at the end of the newest submitted block. The WASAPI renderer compares
+    // it with its played position to trim drift (AudioRenderer::setMediaPositionSeconds); outputs
+    // without a clock ignore it.
+    virtual void setMediaPositionSeconds(double seconds) { (void)seconds; }
     [[nodiscard]] virtual double levelRms() const = 0;
     // Sample-stage misses that reach the endpoint as silence. Default 0 for the test outputs; the
     // WASAPI renderer reports the sink's underrun count, which is what a click in the card log is
     // correlated against.
     [[nodiscard]] virtual std::uint64_t underruns() const { return 0; }
+    // Current measured A/V offset in milliseconds from the render clock (media position minus played
+    // position plus latency; positive = audio behind media). Nullopt for outputs without a real
+    // clock measurement, so diagnostics publish null rather than a false zero.
+    [[nodiscard]] virtual std::optional<int> avOffsetMs() const { return std::nullopt; }
     virtual void close() = 0;
 };
 
@@ -92,6 +102,11 @@ class WorkerAccessUnitSource {
   public:
     virtual ~WorkerAccessUnitSource() = default;
     virtual bool next(WorkerAccessUnit &unit) = 0;
+    virtual bool nextAt(WorkerAccessUnit &unit, std::int64_t nowMs)
+    {
+        (void)nowMs;
+        return next(unit);
+    }
 };
 
 // One unpacked, ready-to-publish frame: a texture in the worker's ring, already cropped to the
@@ -130,6 +145,29 @@ enum class WorkerState {
     Starting,
     Live,
     Failed,
+};
+
+// The guard around the viewer session's track callbacks. A callback enters the gate before it reads
+// the worker's session/pipeline state; teardown calls closeAndWait() before it replaces that state,
+// so an in-flight callback finishes while the worker is still intact and a late callback from the
+// old session is refused. The gate is shared (not a worker member) so a stale callback can still
+// lock it after the worker is gone, and the worker's separate callbackAlive_ token rejects the
+// stale callback before it dereferences `this`.
+class TrackCallbackGate {
+  public:
+    // True when the callback may run; on true the caller must call leave() exactly once.
+    [[nodiscard]] bool enter();
+    void leave();
+    // Rejects further entries, then waits for every in-flight callback to leave.
+    void closeAndWait();
+    // Reopens the gate when a new session's callbacks are installed.
+    void reopen();
+
+  private:
+    std::mutex mutex_;
+    std::condition_variable idle_;
+    int inFlight_ = 0;
+    bool closed_ = false;
 };
 
 // The receive layout a packed-sbs-v1 announcement describes. The meta's carrier decides packing
@@ -173,19 +211,21 @@ struct WorkerConfig {
     VideoCodec codec = VideoCodec::H264;
 
     // True for the packed-sbs-v1 layout (colour left, mask right); false for an opaque stream that
-    // arrives as plain W x H video. The card's explicit "sender packs SBS" option is the only way
-    // this starts true without an announcement (the shipped 0.2.82 publisher packs SBS but never
-    // sends packed-sbs-v1); an acknowledged announcement still overrides it later. No caller may
-    // infer the layout from geometry, so an unannounced stream stays opaque by default. The worker
-    // enforces the confirmed wire layout rather than trusting a peer's numbers:
+    // arrives as plain W x H video. Two sources set it: the card's explicit "sender packs SBS"
+    // option starts the layout true, and an acknowledged packed-sbs-v1 announcement is adopted when
+    // it arrives and overrides the declaration. No caller may infer the layout from geometry alone,
+    // so an unannounced stream stays opaque by default. At publish time the decoded frame's visible
+    // size is authoritative for the wire geometry (a sender can change resolution without
+    // re-announcing); the worker enforces the layout contract on it:
     //   SBS on:  packed = 2W x H, display = W x H
     //   SBS off: packed = W x H,  display = W x H
-    // The packed frame is the coded texture cropped to its visible height (1080 codes as 1088), so
-    // coded padding never becomes packed height.
+    // The packed frame is the decoder's visible picture, not its coded texture (1080 codes as 1088),
+    // so coded padding never becomes packed height.
     bool packedAlpha = false;
 
-    // What the publisher announced over the data channel. Zero means "derive it from the decoded
-    // frame". These are validated against the layout above and refused by name when they disagree.
+    // What the publisher announced over the data channel. Zero means "not announced". These are
+    // validated for internal consistency with the layout above, used as the decoder's initial size
+    // hint, and never allowed to override the decoded frame's visible dimensions.
     int announcedPackedWidth = 0;
     int announcedPackedHeight = 0;
     int announcedDisplayWidth = 0;
@@ -237,9 +277,10 @@ class ReceiverWorker {
 
     // Test-only seam: install a scripted decoder instead of building the hardware one, so a decoder
     // that emits more than one frame for one access unit is deterministic. The worker still unpacks
-    // and publishes through its own ring and sink; `packedWidth`/`packedHeight` are the announced
-    // geometry prepareVideoPath() must treat as already prepared. Call after initialize(): the seam
-    // creates the unpacker on the worker's device. Production never calls it.
+    // and publishes through its own ring and sink. Call after initialize(): the seam creates the
+    // unpacker on the worker's device. Production never calls it. The two geometry arguments are
+    // retained for existing callers but no longer gate prepareVideoPath(): a decoder that exists is
+    // already prepared.
     void setDecoderForTesting(std::unique_ptr<VideoDecoder> decoder, int packedWidth,
                               int packedHeight);
 
@@ -311,9 +352,10 @@ class ReceiverWorker {
     [[nodiscard]] double unpackAlphaGain() const { return unpackGain_.load(); }
     [[nodiscard]] double unpackAlphaLift() const { return unpackLift_.load(); }
 
-    // Reads the session's packed-sbs-v1 acknowledgement once and adopts the negotiated layout:
-    // config().packedAlpha and the announced geometry come from alphaMeta(), never from a hardcoded
-    // default. Called from pump(); a session that never acknowledges leaves the layout opaque.
+    // Reads the session's packed-sbs-v1 acknowledgement once per session and adopts the negotiated
+    // layout: config().packedAlpha and the announced geometry come from alphaMeta(), never from a
+    // hardcoded default. Called from pump(); a session that never acknowledges leaves the layout at
+    // the card's declaration (opaque unless the operator declared SBS).
     void applyPackedAlphaAnnouncement();
     [[nodiscard]] bool packedAlphaApplied() const { return announcementApplied_; }
     // True once an audio track has been attached from the session (or handed over directly).
@@ -321,6 +363,7 @@ class ReceiverWorker {
     // The buffer actually in force: the live pipeline's value once a track arrived, otherwise the
     // configured one.
     [[nodiscard]] int effectiveBufferMs() const;
+    [[nodiscard]] int recommendedPumpWaitMs(std::int64_t nowMs) const;
 
     // One loop tick, driven by receiver_main's pump thread and by the integration test directly.
     // Pulls at most one access unit, decodes it, unpacks it into the ring, publishes it, and enforces
@@ -392,16 +435,21 @@ class ReceiverWorker {
     void serviceVideoStall(std::int64_t nowMs);
     // Closes the stats window when a second has passed, so stats() reports a measured rate.
     void latchStatsWindow(std::int64_t nowMs);
-    // Creates the decoder and unpacker on the worker device, and sizes the ring for `packed`/`display`.
+    // Creates and initialises the decoder and unpacker on the worker device. The two sizes are the
+    // decoder's initial pool hint only (zero = unknown); a decoder that already exists is kept. The
+    // ring is sized per published frame in publishFrame().
     bool prepareVideoPath(int packedWidth, int packedHeight);
-    // Copies the decoded array slice into a plain 2D frame the unpacker can read, because
-    // SbsUnpacker::unpack builds a TEXTURE2D view and would otherwise sample slice 0 of the decoder's
-    // array texture (the decoded frame lives at `arraySlice`, measured 19 for H.264 here).
-    bool stageDecodedSlice(const DecodedFrame &frame);
+    // Copies the decoded picture into a plain 2D texture: the visible rectangle (crop origin
+    // cropLeft/cropTop, size visibleWidth x visibleHeight) when the decoder's picture sits at an
+    // offset, or the whole slice when the decoder texture cannot be viewed directly (no
+    // D3D11_BIND_SHADER_RESOURCE). The unpacker pins a TEXTURE2DARRAY view to the decoded slice, so
+    // the copy exists to apply the crop and the SRV bind, not to reach the right slice.
+    bool stageDecodedSlice(const DecodedFrame &frame, int sourceX, int sourceY, int width, int height);
     bool publishFrame(const DecodedFrame &frame, std::int64_t ptsMicroseconds);
     int deliverAccessUnitFrames(const WorkerAccessUnit &unit);
-    // Task 10c: one packet through the decoder, then to the audio output.
-    bool submitDecodedAudio(int frames);
+    // Task 10c: one block through the decoder, then to the audio output, with the media time at the
+    // end of that block for the renderer's drift trim.
+    bool submitDecodedAudio(int frames, double mediaEndSeconds);
     bool submitToneBlock();
     // Drops the renderer, window and decoder. `dropAttachedSource` is false when openAudioPath()
     // restarts the path, because the RTP queue from the session is still the live feed.
@@ -422,10 +470,11 @@ class ReceiverWorker {
     // instead of dereferencing `this->session_` concurrently with restartVideoSession()/closeVideoPath().
     std::shared_ptr<ViewerSession> session_;
     std::shared_ptr<bool> callbackAlive_ = std::make_shared<bool>(true);
+    // Shared so a stale track callback can still lock it after the worker is gone; closeAndWait()
+    // refuses it without dereferencing `this`.
+    std::shared_ptr<TrackCallbackGate> callbackGate_ = std::make_shared<TrackCallbackGate>();
     // The active receive pipeline, kept so setBuffer() reaches it at runtime.
     std::shared_ptr<ReceiveMediaPipeline> pipeline_;
-    // The publisher's packed-sbs-v1 announcement is applied once, when acknowledged.
-    bool alphaApplied_ = false;
     std::unique_ptr<VideoDecoder> decoder_;
     // The backend makeDecoder actually picked; Auto only while no video path has opened, which is
     // what stats() reports as "unknown" rather than claiming a backend.
@@ -438,8 +487,8 @@ class ReceiverWorker {
     std::atomic<double> unpackLift_{0.0};
     bool unpackerReady_ = false;
     bool videoPathOpen_ = false;
-    // A plain 2D NV12/P010 copy of the decoded slice: the unpacker reads one texture, and the decoder
-    // hands out an array element.
+    // A plain 2D NV12/P010 copy of the decoded picture (or of its visible crop rectangle), used when
+    // the decoder texture cannot be viewed directly or the picture sits at cropLeft/cropTop.
     Microsoft::WRL::ComPtr<ID3D11Texture2D> staged_;
     DXGI_FORMAT stagedFormat_ = DXGI_FORMAT_UNKNOWN;
     int stagedWidth_ = 0;
@@ -471,11 +520,18 @@ class ReceiverWorker {
     // Identity of the track the live queue came from. Weak: a sender restart replaces the session's
     // audio track, and a stale raw pointer must not be compared once its owner is gone.
     std::weak_ptr<rtc::Track> audioTrack_;
-    // The packed-sbs-v1 acknowledgement is adopted once; later meta is a hint, and decoded frames are
-    // authoritative for size anyway.
+    // The card's own "sender packs SBS" declaration, kept so a session restart (which drops the old
+    // stream's announcement state) can restore the per-stream layout instead of carrying the dead
+    // stream's geometry into the replacement (review t1 M1).
+    bool cardSendsSbs_ = false;
+    // The packed-sbs-v1 acknowledgement is adopted once per session; later meta is a hint, and
+    // decoded frames are authoritative for size anyway.
     bool announcementApplied_ = false;
-    // The next packet must also attempt in-band FEC recovery for the frame PLC just concealed.
-    bool awaitingFec_ = false;
+    // The next packet must also attempt in-band FEC recovery for the frame PLC just concealed. Atomic
+    // because attachAudioTrack()/closeAudioPath() reset it from the session thread while pumpAudio()
+    // reads it on the pump thread (review t1 L7). awaitingFecPtsUs_ is the media time of the gap.
+    std::atomic<bool> awaitingFec_{false};
+    std::atomic<std::int64_t> awaitingFecPtsUs_{0};
     std::int64_t tonePhaseFrames_ = 0;
     std::string audioError_;
     std::uint64_t audioFramesSubmitted_ = 0;
@@ -496,6 +552,12 @@ class ReceiverWorker {
     bool stallWiped_ = false;
     int reconnectAttempts_ = 0;
     std::int64_t nextReconnectAtMs_ = -1;
+    // Cumulative in-process viewer reconnect attempts since start(); reconnectAttempts_ is only the
+    // current consecutive-attempt budget and resets when video recovers.
+    std::uint64_t viewerReconnectAttempts_ = 0;
+    // Time spent inside decoder decode()/take() calls for the most recent access unit (ms), empty
+    // until one has been processed.
+    std::optional<double> lastDecodeMs_;
     std::uint64_t framesFetched_ = 0;
     std::uint64_t framesAccepted_ = 0;
     std::uint64_t framesSubmitted_ = 0;

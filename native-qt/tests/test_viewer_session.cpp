@@ -7,6 +7,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -64,6 +65,9 @@ class FakeSignaling final : public ViewerSignalingPort {
     bool connect(const std::string &server) override
     {
         calls.push_back("connect:" + server);
+        if (connectHook) {
+            connectHook();
+        }
         if (throwOnConnect) {
             // A signalling client that refuses the endpoint by throwing. rtc::WebSocket::open("") is
             // exactly that, and the escaping throw terminated the worker (CRASH-1).
@@ -148,6 +152,9 @@ class FakeSignaling final : public ViewerSignalingPort {
     std::string answeredUuid;
     std::string answeredSession;
     std::string answeredSdp;
+    // Test seam: blocks inside connect() so a test can call stop() while the start handshake is in
+    // flight, which is the only way to reach the start/stop race deterministically.
+    std::function<void()> connectHook;
     bool connectResult = true;
     bool throwOnConnect = false;
     bool joinResult = true;
@@ -281,6 +288,8 @@ class TestViewerSession : public QObject {
     void drivesTheSignalingSequence();
     void answersALocalOfferAsRecvOnly();
     void acknowledgesThePublisherAnnouncement();
+    void enforcesMonotonicAnnouncementGenerations();
+    void acceptsLegacyAnnouncements();
     void theCapabilityHelloIsSentOncePerConnection();
     void anAnnouncementInTheVdoNinjaTokenIsStillAcknowledged();
     void aHelloFromThePublisherIsNotAcknowledged();
@@ -294,6 +303,8 @@ class TestViewerSession : public QObject {
     void aThrowingSignallingClientFailsStartInsteadOfTerminating();
     void stopDuringAnOfferLeavesNoAnswerAndNoPeer();
     void aStaleOfferAfterStopBuildsNoPeerAndCannotResurrect();
+    void aRejectedOfferTearsDownItsPeerAndReportsTheReason();
+    void stopDuringStartWaitsForTheHandshakeAndReportsStopped();
     void theProductionPortCopiesCallbacksBeforeInvokingThem();
     void theProductionPortDestroysItsClientBeforeItsCallbackTable();
     void installsRtcpBeforeTheMediaHandler();
@@ -341,12 +352,13 @@ void TestViewerSession::mapsMimeTypesAndSdp()
     QCOMPARE(versus::receiver::viewerCodecFromMimeType("VP9"), ViewerCodec::None);
     QCOMPARE(versus::receiver::viewerCodecFromMimeType(""), ViewerCodec::None);
 
-    // AV1 has no libdatachannel depacketizer, so it is not a ReceiveCodec.
+    // All three video codecs (H.264, H.265, AV1) run through the unified ReceiveMediaPipeline.
     QCOMPARE(versus::receiver::receiveCodecFor(ViewerCodec::H264).value_or(ReceiveCodec::H265),
              ReceiveCodec::H264);
     QCOMPARE(versus::receiver::receiveCodecFor(ViewerCodec::H265).value_or(ReceiveCodec::H264),
              ReceiveCodec::H265);
-    QVERIFY(!versus::receiver::receiveCodecFor(ViewerCodec::AV1).has_value());
+    QCOMPARE(versus::receiver::receiveCodecFor(ViewerCodec::AV1).value_or(ReceiveCodec::H264),
+             ReceiveCodec::AV1);
     QVERIFY(!versus::receiver::receiveCodecFor(ViewerCodec::None).has_value());
 
     const std::string h264 = makeOfferSdp();
@@ -361,12 +373,39 @@ void TestViewerSession::mapsMimeTypesAndSdp()
         "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96 97\r\na=rtpmap:97 rtx/90000\r\n";
     QCOMPARE(versus::receiver::viewerCodecFromSdp(rtxOnly), ViewerCodec::None);
 
-    // AV1 rides ReceiveCodec so the worker carries one codec value, but the pipeline refuses it by
-    // name instead of returning silence: Av1Depacketizer owns that assembly.
+    // Active video section extracts both media payload type and its matching rtx apt= payload type,
+    // while ignoring rejected m=video 0 sections and audio RTX entries.
+    const std::string withRtx =
+        "v=0\r\n"
+        "m=audio 9 UDP/TLS/RTP/SAVPF 111 112\r\n"
+        "a=rtpmap:111 opus/48000/2\r\n"
+        "a=rtpmap:112 rtx/48000\r\n"
+        "a=fmtp:112 apt=111\r\n"
+        "m=video 0 UDP/TLS/RTP/SAVPF 96\r\n"
+        "a=rtpmap:96 H264/90000\r\n"
+        "m=video 9 UDP/TLS/RTP/SAVPF 45 46\r\n"
+        "a=rtpmap:46 rtx/90000\r\n"
+        "a=fmtp:46 x-unused=1; apt=45; rtx-time=3000\r\n"
+        "a=rtpmap:45 AV1/90000\r\n";
+    const auto parsedRtx = versus::receiver::offerVideoCodecFromSdp(withRtx);
+    QCOMPARE(parsedRtx.codec, ViewerCodec::AV1);
+    QCOMPARE(parsedRtx.mediaPayloadType, 45);
+    QCOMPARE(parsedRtx.rtxPayloadType, 46);
+
+    const std::string withoutMatchingRtx =
+        "v=0\r\n"
+        "m=video 9 UDP/TLS/RTP/SAVPF 96 97\r\n"
+        "a=rtpmap:96 H264/90000\r\n"
+        "a=rtpmap:97 rtx/90000\r\n"
+        "a=fmtp:97 apt=102\r\n";
+    const auto parsedNoRtx = versus::receiver::offerVideoCodecFromSdp(withoutMatchingRtx);
+    QCOMPARE(parsedNoRtx.codec, ViewerCodec::H264);
+    QCOMPARE(parsedNoRtx.mediaPayloadType, 96);
+    QCOMPARE(parsedNoRtx.rtxPayloadType, -1);
+
     versus::receiver::ReceiveMediaPipeline av1(ReceiveCodec::AV1);
-    QVERIFY(!av1.codecSupported());
-    QVERIFY2(av1.codecRefusal().find("Av1Depacketizer") != std::string::npos,
-             av1.codecRefusal().c_str());
+    QVERIFY(av1.codecSupported());
+    QVERIFY(av1.codecRefusal().empty());
     versus::receiver::ReceiveMediaPipeline h264Pipeline(ReceiveCodec::H264);
     QVERIFY(h264Pipeline.codecSupported());
     QVERIFY(h264Pipeline.codecRefusal().empty());
@@ -481,6 +520,125 @@ void TestViewerSession::acknowledgesThePublisherAnnouncement()
     QVERIFY(!other.alphaAcknowledged());
 }
 
+void TestViewerSession::enforcesMonotonicAnnouncementGenerations()
+{
+    FakeSignaling signaling;
+    std::vector<std::string> sent;
+    ViewerSession session(&signaling, config());
+    session.setDataChannelSenderForTesting([&sent](std::string_view text) {
+        sent.push_back(std::string(text));
+        return true;
+    });
+    std::string error;
+    QVERIFY2(session.start(&error), error.c_str());
+    signaling.fireOffer("peer-uuid", "session-1", makeOfferSdp());
+    const std::string mid = session.videoMid();
+    QVERIFY(!mid.empty());
+
+    versus::receiver::PackedAlphaMeta first;
+    first.gen = 1;
+    first.displayW = 1280;
+    first.displayH = 720;
+    const std::string ack1 = session.handleDataChannelMessage(
+        versus::receiver::encodePackedAlphaSend(mid, first));
+    QCOMPARE(ack1, versus::receiver::encodePackedAlphaAck(
+                        mid, versus::receiver::kSpoutPutPackedAlphaToken, 1));
+    QCOMPARE(sent.size(), std::size_t(1));
+    QVERIFY(session.alphaAcknowledged());
+    QCOMPARE(session.announcedDisplayWidth(), 1280);
+
+    // A duplicate generation must not overwrite the accepted geometry or be acknowledged.
+    versus::receiver::PackedAlphaMeta duplicate = first;
+    duplicate.displayW = 1440;
+    QVERIFY(session.handleDataChannelMessage(
+                        versus::receiver::encodePackedAlphaSend(mid, duplicate))
+                .empty());
+    QCOMPARE(sent.size(), std::size_t(1));
+    QCOMPARE(session.announcedDisplayWidth(), 1280);
+
+    // A zero-generation message after a positive generation is a stale downgrade.
+    versus::receiver::PackedAlphaMeta stale = first;
+    stale.gen = 0;
+    stale.displayW = 1600;
+    QVERIFY(session.handleDataChannelMessage(
+                        versus::receiver::encodePackedAlphaSend(mid, stale))
+                .empty());
+    QCOMPARE(sent.size(), std::size_t(1));
+    QCOMPARE(session.announcedDisplayWidth(), 1280);
+
+    // A newer generation is accepted and replaces the metadata.
+    versus::receiver::PackedAlphaMeta newer = first;
+    newer.gen = 2;
+    newer.displayW = 1920;
+    const std::string ack2 = session.handleDataChannelMessage(
+        versus::receiver::encodePackedAlphaSend(mid, newer));
+    QCOMPARE(ack2, versus::receiver::encodePackedAlphaAck(
+                        mid, versus::receiver::kSpoutPutPackedAlphaToken, 2));
+    QCOMPARE(sent.size(), std::size_t(2));
+    QCOMPARE(session.announcedDisplayWidth(), 1920);
+
+    QVERIFY(session.handleDataChannelMessage(
+                        versus::receiver::encodePackedAlphaSend(mid, first))
+                .empty());
+    QCOMPARE(sent.size(), std::size_t(2));
+
+    // A new offer is a new connection; the sender may restart its generation at 1.
+    signaling.fireOffer("peer-uuid", "session-2", makeOfferSdp());
+    const std::string newMid = session.videoMid();
+    QVERIFY(!newMid.empty());
+    versus::receiver::PackedAlphaMeta reconnected = first;
+    reconnected.gen = 1;
+    reconnected.displayW = 1024;
+    const std::string ack3 = session.handleDataChannelMessage(
+        versus::receiver::encodePackedAlphaSend(newMid, reconnected));
+    QCOMPARE(ack3, versus::receiver::encodePackedAlphaAck(
+                        newMid, versus::receiver::kSpoutPutPackedAlphaToken, 1));
+    QVERIFY(session.alphaAcknowledged());
+    QCOMPARE(session.announcedDisplayWidth(), 1024);
+}
+
+void TestViewerSession::acceptsLegacyAnnouncements()
+{
+    FakeSignaling signaling;
+    std::vector<std::string> sent;
+    ViewerSession session(&signaling, config());
+    session.setDataChannelSenderForTesting([&sent](std::string_view text) {
+        sent.push_back(std::string(text));
+        return true;
+    });
+    std::string error;
+    QVERIFY2(session.start(&error), error.c_str());
+    signaling.fireOffer("peer-uuid", "session-1", makeOfferSdp());
+    const std::string mid = session.videoMid();
+    QVERIFY(!mid.empty());
+
+    const std::string bare = "{\"alpha_send\":\"packed-sbs-v1\",\"alpha_mid\":\"" + mid + "\"}";
+    const std::string ack = session.handleDataChannelMessage(bare);
+    QCOMPARE(ack, versus::receiver::encodePackedAlphaAck(
+                        mid, versus::receiver::kVdoPackedAlphaToken));
+    QVERIFY2(ack.find("\"alpha_gen\"") == std::string::npos,
+             "a legacy announcement gets the original generation-less ack");
+    QVERIFY(session.alphaAcknowledged());
+    QCOMPARE(sent.size(), std::size_t(1));
+
+    // Legacy peers have no generation filter and may repeat their announcement.
+    QCOMPARE(session.handleDataChannelMessage(bare), ack);
+    QCOMPARE(sent.size(), std::size_t(2));
+
+    // Once a positive-generation peer is seen, a zero-generation downgrade is refused.
+    versus::receiver::PackedAlphaMeta modern;
+    modern.gen = 1;
+    modern.displayW = 1280;
+    const std::string modernAck = session.handleDataChannelMessage(
+        versus::receiver::encodePackedAlphaSend(mid, modern));
+    QCOMPARE(modernAck, versus::receiver::encodePackedAlphaAck(
+                            mid, versus::receiver::kSpoutPutPackedAlphaToken, 1));
+    QVERIFY(session.handleDataChannelMessage(bare).empty());
+    QCOMPARE(sent.size(), std::size_t(3));
+    QVERIFY(session.alphaAcknowledged());
+    QCOMPARE(session.announcedDisplayWidth(), 1280);
+}
+
 void TestViewerSession::theCapabilityHelloIsSentOncePerConnection()
 {
     FakeSignaling signaling;
@@ -537,7 +695,7 @@ void TestViewerSession::anAnnouncementInTheVdoNinjaTokenIsStillAcknowledged()
     const std::string ack = session.handleDataChannelMessage(announcement);
     QVERIFY2(!ack.empty(), "a VDO.Ninja announcement must still be acknowledged");
     QCOMPARE(ack, versus::receiver::encodePackedAlphaAck(session.videoMid(),
-                                                        versus::receiver::kVdoPackedAlphaToken));
+                                                        versus::receiver::kVdoPackedAlphaToken, 3));
     QVERIFY2(ack.find("\"alpha_receive\":\"packed-sbs-v1\"") != std::string::npos, ack.c_str());
     QVERIFY(session.alphaAcknowledged());
     QCOMPARE(session.announcedDisplayWidth(), 1440);
@@ -839,6 +997,87 @@ void TestViewerSession::aStaleOfferAfterStopBuildsNoPeerAndCannotResurrect()
     signaling.fireStaleError("late error");
     QCOMPARE(session.state(), ViewerState::Closed);
     QVERIFY2(session.lastError().empty(), session.lastError().c_str());
+}
+
+// An offer with a decodeable H.264 section that libdatachannel still refuses (here: no ICE user
+// fragment, which validateRemoteDescription rejects). The failure has to leave no live peer behind
+// and has to be readable through state()/lastError(), because that is what the worker surfaces to
+// the card instead of the generic first-frame timeout.
+void TestViewerSession::aRejectedOfferTearsDownItsPeerAndReportsTheReason()
+{
+    FakeSignaling signaling;
+    const int peersBefore = ViewerSession::livePeerCountForTesting();
+    ViewerSession session(&signaling, config());
+    std::string error;
+    QVERIFY2(session.start(&error), error.c_str());
+
+    std::string offer = makeOfferSdp();
+    QVERIFY(!offer.empty());
+    const std::size_t ufrag = offer.find("a=ice-ufrag:");
+    QVERIFY2(ufrag != std::string::npos, offer.c_str());
+    const std::size_t lineEnd = offer.find("\r\n", ufrag);
+    QVERIFY(lineEnd != std::string::npos);
+    offer.erase(ufrag, lineEnd - ufrag + 2);
+
+    signaling.fireOffer("peer-uuid", "session-1", offer);
+
+    QCOMPARE(session.state(), ViewerState::Failed);
+    QVERIFY2(session.lastError().find("rejected the offer") != std::string::npos,
+             session.lastError().c_str());
+    QVERIFY2(session.lastError().find("ICE") != std::string::npos, session.lastError().c_str());
+    QVERIFY2(session.videoTrack() == nullptr, "a failed offer must not expose a track");
+    QVERIFY2(signaling.answeredSdp.empty(), "a rejected offer must not be answered");
+    QCOMPARE(ViewerSession::livePeerCountForTesting(), peersBefore);
+}
+
+// stop() runs while start() is parked inside the signalling client's connect(). It clears the
+// session's port pointer before it waits, so start() must have copied the port and must not touch it
+// after stop() returns; the handshake has to finish, report the stop, and only then does stop()
+// disconnect and return to a caller that may destroy the port.
+void TestViewerSession::stopDuringStartWaitsForTheHandshakeAndReportsStopped()
+{
+    FakeSignaling signaling;
+    std::mutex gate;
+    std::condition_variable gateCv;
+    bool connectEntered = false;
+    bool releaseConnect = false;
+    signaling.connectHook = [&] {
+        std::unique_lock<std::mutex> lock(gate);
+        connectEntered = true;
+        gateCv.notify_all();
+        gateCv.wait(lock, [&] { return releaseConnect; });
+    };
+
+    ViewerSession session(&signaling, config());
+    std::string startError;
+    bool started = true;
+    std::thread starter([&] { started = session.start(&startError); });
+    {
+        std::unique_lock<std::mutex> lock(gate);
+        gateCv.wait_for(lock, std::chrono::seconds(5), [&] { return connectEntered; });
+    }
+    std::thread stopper([&] { session.stop(); });
+    // stop() clears the port's callbacks only after it has marked the session Closed and before it
+    // parks on the call lock start() holds: waiting for that marker makes the interleaving exact.
+    for (int attempt = 0; attempt < 5000 && signaling.clearedCallbacks.load() == 0; ++attempt) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    {
+        std::lock_guard<std::mutex> lock(gate);
+        releaseConnect = true;
+    }
+    gateCv.notify_all();
+    starter.join();
+    stopper.join();
+
+    QVERIFY2(!started, "a session stopped during its handshake must not report a successful start");
+    QCOMPARE(QString::fromStdString(startError), QString("the session was stopped"));
+    QCOMPARE(session.state(), ViewerState::Closed);
+    int disconnects = 0;
+    for (const std::string &call : signaling.calls) {
+        disconnects += call == "disconnect" ? 1 : 0;
+    }
+    QCOMPARE(disconnects, 1);
 }
 
 // The production port is the object the WebSocket thread calls into while the session thread replaces

@@ -1,7 +1,7 @@
 param(
     [string]$BuildDir = "build-review2",
     [string]$Configuration = "Release",
-    [string]$Version = "0.2.65",
+    [string]$Version = "",
     [Parameter(Mandatory = $true)]
     [ValidatePattern('^[0-9a-f]{64}$')]
     [string]$ExpectedSourceSnapshotSha256,
@@ -244,7 +244,10 @@ function Get-ReleaseSourceProvenance([string]$SourceRoot) {
                 $commitText.Trim() -match '^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$') {
                 $gitCommit = $commitText.Trim().ToLowerInvariant()
             }
-            $statusEntries = @(& $git.Source -C $SourceRoot status --porcelain=v1 --untracked-files=all 2>$null)
+            # Match the native-qt scope of the source snapshot and the release guard: edits elsewhere
+            # in the repository (docs, local tooling) are not part of the packaged payload and must
+            # not mark this release dirty.
+            $statusEntries = @(& $git.Source -C $SourceRoot status --porcelain=v1 --untracked-files=all -- . 2>$null)
             if ($LASTEXITCODE -eq 0) {
                 $statusEntryCount = $statusEntries.Count
                 $dirty = $statusEntryCount -gt 0
@@ -257,6 +260,7 @@ function Get-ReleaseSourceProvenance([string]$SourceRoot) {
         gitCommit = $gitCommit
         dirty = $dirty
         statusEntryCount = $statusEntryCount
+        statusScope = 'native-qt'
         snapshotSha256 = if ($snapshot) { $snapshot.sha256 } else { $null }
         snapshotFileCount = if ($snapshot) { $snapshot.fileCount } else { $null }
         snapshotAlgorithm = if ($snapshot) { $snapshot.algorithm } else { $null }
@@ -302,6 +306,18 @@ function Assert-FfmpegBundle([string]$BundleRoot) {
 
 $repoRoot = Resolve-Path (Join-Path $PSScriptRoot "..")
 Set-Location $repoRoot
+
+# The app embeds the CMake project VERSION as APP_VERSION, so a bare run reads that same value
+# instead of defaulting to a stale number that the executable check below would reject.
+if ([string]::IsNullOrWhiteSpace($Version)) {
+    $cmakeLists = Join-Path $repoRoot "CMakeLists.txt"
+    $projectLine = Select-String -LiteralPath $cmakeLists -Pattern '^\s*project\s*\([^)]*\bVERSION\s+([0-9]+\.[0-9]+\.[0-9]+)' |
+        Select-Object -First 1
+    if (-not $projectLine) {
+        throw "Could not read the project VERSION from $cmakeLists; pass -Version explicitly."
+    }
+    $Version = $projectLine.Matches[0].Groups[1].Value
+}
 
 if ($Version -notmatch '^\d+\.\d+\.\d+$') {
     throw "Version must use numeric semantic version format (for example, 0.2.48)."
@@ -432,10 +448,14 @@ $stagedReceiverPath = Join-Path $stageDir "spout-put-receiver.exe"
 Copy-Item -LiteralPath $receiverSourcePath -Destination $stagedReceiverPath -Force
 Copy-Item -Path (Join-Path $repoRoot "resources/spout-put.ico") -Destination (Join-Path $stageDir "spout-put.ico") -Force
 $luaScriptSource = Join-Path (Split-Path -Parent $repoRoot) "receiver\obs\setup-receiver-spout.lua"
-if (Test-Path -LiteralPath $luaScriptSource -PathType Leaf) {
-    $obsScriptsStage = Join-Path $stageDir "obs-scripts"
-    New-Item -ItemType Directory -Path $obsScriptsStage -Force | Out-Null
-    Copy-Item -LiteralPath $luaScriptSource -Destination (Join-Path $obsScriptsStage "setup-receiver-spout.lua") -Force
+if (-not (Test-Path -LiteralPath $luaScriptSource -PathType Leaf)) {
+    throw "Required OBS scene-setup script is missing: $luaScriptSource"
+}
+$obsScriptsStage = Join-Path $stageDir "obs-scripts"
+New-Item -ItemType Directory -Path $obsScriptsStage -Force | Out-Null
+Copy-Item -LiteralPath $luaScriptSource -Destination (Join-Path $obsScriptsStage "setup-receiver-spout.lua") -Force
+if (-not (Test-Path -LiteralPath (Join-Path $obsScriptsStage "setup-receiver-spout.lua") -PathType Leaf)) {
+    throw "Failed to stage required OBS scene-setup script into $obsScriptsStage"
 }
 
 $windeployqt = Resolve-Windeployqt
@@ -557,7 +577,26 @@ if ($ffmpegManifest) {
         Remove-Item -Recurse -Force $ffmpegStageDir
     }
     New-Item -ItemType Directory -Path $ffmpegStageDir -Force | Out-Null
-    Copy-Item -Path (Join-Path $FfmpegBundleRoot "*") -Destination $ffmpegStageDir -Recurse -Force
+    # The build needs FFmpeg's headers (decoder.cmake), but the release runs only bin\ffmpeg.exe and
+    # its DLLs. Keep include/ in the staging bundle root and leave it out of the shipped payload.
+    foreach ($item in @(Get-ChildItem -LiteralPath $FfmpegBundleRoot -Force)) {
+        if ($item.PSIsContainer -and $item.Name -ieq 'include') {
+            continue
+        }
+        Copy-Item -LiteralPath $item.FullName -Destination (Join-Path $ffmpegStageDir $item.Name) -Recurse -Force
+    }
+    if (Test-Path -LiteralPath (Join-Path $ffmpegStageDir "include")) {
+        throw "FFmpeg release bundle must not contain include/ headers: $ffmpegStageDir"
+    }
+    $ffmpegStageBin = Join-Path $ffmpegStageDir "bin"
+    if (-not (Test-Path -LiteralPath (Join-Path $ffmpegStageBin "ffmpeg.exe") -PathType Leaf)) {
+        throw "FFmpeg release bundle is missing required runtime bin\ffmpeg.exe: $ffmpegStageDir"
+    }
+    foreach ($dllPattern in @("avcodec-*.dll", "avdevice-*.dll", "avfilter-*.dll", "avformat-*.dll", "avutil-*.dll", "swresample-*.dll", "swscale-*.dll")) {
+        if (@(Get-ChildItem -LiteralPath $ffmpegStageBin -Filter $dllPattern -File -ErrorAction SilentlyContinue).Count -eq 0) {
+            throw "FFmpeg release bundle is missing required runtime bin\${dllPattern}: $ffmpegStageDir"
+        }
+    }
     Write-Host "Staged FFmpeg: $ffmpegStageDir"
     Write-Host "FFmpeg: $($ffmpegManifest.ffmpeg_version)"
 } else {
@@ -714,6 +753,7 @@ $releaseManifest = [ordered]@{
         gitCommit = $sourceProvenance.gitCommit
         dirty = $sourceProvenance.dirty
         statusEntryCount = $sourceProvenance.statusEntryCount
+        statusScope = $sourceProvenance.statusScope
         snapshotSha256 = $sourceProvenance.snapshotSha256
         snapshotFileCount = $sourceProvenance.snapshotFileCount
         snapshotAlgorithm = $sourceProvenance.snapshotAlgorithm

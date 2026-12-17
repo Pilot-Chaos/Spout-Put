@@ -88,6 +88,18 @@ struct WorkerStats {
     int codedHeight = 0;
     int displayWidth = 0;
     int displayHeight = 0;
+    // Actual time spent inside the decoder's decode()/take() calls for the most recently processed
+    // access unit, in milliseconds. Empty until a unit has been decoded; a diagnostics reader must
+    // see "not measured", never a fabricated zero.
+    std::optional<double> decodeMs;
+    // The audio renderer's current A/V offset in milliseconds: media position minus the endpoint's
+    // played position plus stream latency. Positive means audio is behind the stream (late), negative
+    // means ahead. Empty when no renderer clock has measured an offset (no audio path, or an endpoint
+    // without IAudioClock).
+    std::optional<double> avOffsetMs;
+    // Cumulative in-process viewer-session reconnect attempts since this worker process started. The
+    // supervisor adds worker-process restarts and this count into the diagnostics "reconnects" total.
+    std::uint64_t viewerReconnectAttempts = 0;
 };
 
 enum class WorkerEventKind {
@@ -99,8 +111,8 @@ enum class WorkerEventKind {
 struct WorkerEvent {
     WorkerEventKind kind = WorkerEventKind::State;
 
-    // State: one of "starting", "live", "stopped", "failed"; detail carries the failure reason the
-    // card shows, for example "salt/password mismatch".
+    // State: one of "starting", "live", "reconnecting", "stopped", "failed"; detail carries the
+    // failure reason the card shows, for example "salt/password mismatch", or the reconnect attempt.
     std::string state;
     std::string detail;
 

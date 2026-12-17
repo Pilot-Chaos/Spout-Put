@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <set>
 #include <stdexcept>
@@ -219,6 +220,13 @@ class TestRtpReorder : public QObject {
     void reanchorsH265AfterALostFrame();
     void reorderedKeyframePiecesWaitForTheBuffer();
     void pacedKeyframeLongerThanBufferMsCompletesIntact();
+    void av1PipelineReordersRestoresRtxAndUpdatesBufferLive();
+    void playoutBufferZeroMsReleasesImmediately();
+    void playoutBufferSmoothsJitterBurstsAndUpdatesLive();
+    void playoutBufferReanchorsAfterPauseAndFramerateChange();
+    void playoutBufferDoesNotResetAnchorAtOneSecond();
+    void popAccessUnitAtPreservesPendingPliUntilFeedbackSenderBound();
+    void popAccessUnitAtNeverUsesTheTransientBurstSender();
 };
 
 void TestRtpReorder::parseRtpPacketRecordsThePayloadOffsetAndPadding()
@@ -1455,6 +1463,274 @@ void TestRtpReorder::pacedKeyframeLongerThanBufferMsCompletesIntact()
     QCOMPARE(frames[0].packets.size(), std::size_t(60));
     QCOMPARE(buffer.framesLost(), std::uint64_t(0));
     QCOMPARE(buffer.lateDropped(), std::uint64_t(0));
+}
+
+void TestRtpReorder::av1PipelineReordersRestoresRtxAndUpdatesBufferLive()
+{
+    constexpr std::uint8_t kAv1Pt = 45;
+    constexpr std::uint8_t kAv1RtxPt = 46;
+    ReceiveMediaPipeline pipeline(ReceiveCodec::AV1);
+    QVERIFY(pipeline.codecSupported());
+    QVERIFY(pipeline.codecRefusal().empty());
+    pipeline.setBufferMs(100);
+    pipeline.setRtxPayloadType(kAv1RtxPt, kAv1Pt);
+
+    std::vector<std::vector<std::uint8_t>> sentFeedback;
+    pipeline.setFeedbackSink(
+        [&sentFeedback](std::vector<std::uint8_t> bytes) { sentFeedback.push_back(std::move(bytes)); });
+
+    // Keyframe on seq 1 arrives out-of-band / triggers initial PLI once, releases immediately at buffer=0
+    // or on due time at 100 ms. Here first test RTX repair on fragmented AV1 keyframe (seq 2 + seq 3).
+    const std::vector<std::uint8_t> f1 = makeRtp(
+        1, 900, true, kAv1Pt, {0x18, 0x0A, 0x03, 0x41, 0x42, 0x43});
+    pipeline.pushRtp(f1.data(), f1.size(), 1000);
+    QVERIFY(!pipeline.popAccessUnitAt(1050).has_value());
+    const auto au1 = pipeline.popAccessUnitAt(1100);
+    QVERIFY(au1.has_value());
+    QVERIFY(au1->keyframe);
+    QCOMPARE(au1->data, (std::vector<std::uint8_t>{0x0A, 0x03, 0x41, 0x42, 0x43}));
+
+    // Fragmented frame 2 across seq 2 (Y=1, W=1) and seq 3 (Z=1, W=1): seq 3 arrives first, gap on 2.
+    const std::vector<std::uint8_t> f2Part2 =
+        makeRtp(3, 2400, true, kAv1Pt, {0x90, 0x43});
+    pipeline.pushRtp(f2Part2.data(), f2Part2.size(), 1020);
+    QVERIFY(pipeline.nackPacketsSent() >= 1);
+    QVERIFY(!pipeline.popAccessUnitAt(1110).has_value());
+
+    // Repair seq 2 via RTX (seq 500, apt=2) at t=1035, within the 100 ms buffer window.
+    const std::vector<std::uint8_t> rtxPayload{0x00, 0x02, 0x58, 0x0A, 0x03, 0x41, 0x42};
+    const std::vector<std::uint8_t> rtxPkt =
+        makeRtp(500, 2400, false, kAv1RtxPt, rtxPayload, kSsrc + 1);
+    pipeline.pushRtp(rtxPkt.data(), rtxPkt.size(), 1035);
+    QCOMPARE(pipeline.rtxPacketsRestored(), std::uint64_t(1));
+
+    // Frame 2 PTS delta is (2400-900)/90 = 16.67 ms -> due around 1000 + 17 + 100 = 1117 ms.
+    QVERIFY(!pipeline.popAccessUnitAt(1110).has_value());
+    const auto au2 = pipeline.popAccessUnitAt(1120);
+    QVERIFY(au2.has_value());
+    QVERIFY(au2->keyframe);
+    QCOMPARE(au2->data, (std::vector<std::uint8_t>{0x0A, 0x03, 0x41, 0x42, 0x43}));
+
+    // Live buffer change must apply immediately without reset.
+    pipeline.setBufferMs(30);
+    QCOMPARE(pipeline.bufferMs(), 30);
+}
+
+void TestRtpReorder::playoutBufferZeroMsReleasesImmediately()
+{
+    ReceiveMediaPipeline pipeline(ReceiveCodec::H264);
+    pipeline.setBufferMs(0);
+
+    const std::vector<std::uint8_t> f1 = makeRtp(1, 900, true, kH264PayloadType, h264Nal(5));
+    pipeline.pushRtp(f1.data(), f1.size(), 5000);
+    const auto nextDelay = pipeline.nextReleaseDelayMs(5000);
+    QVERIFY(nextDelay.has_value());
+    QCOMPARE(*nextDelay, std::int64_t(0));
+    const auto au1 = pipeline.popAccessUnitAt(5000);
+    QVERIFY(au1.has_value());
+    QCOMPARE(au1->timestamp, 900u);
+}
+
+void TestRtpReorder::playoutBufferSmoothsJitterBurstsAndUpdatesLive()
+{
+    ReceiveMediaPipeline pipeline(ReceiveCodec::H264);
+    pipeline.setBufferMs(30);
+
+    // 60 fps = 1500 ticks per frame (16.67 ms).
+    // Frame 1 arrives on time at t=1000. Scheduled release = 1000 + 30 = 1030.
+    const std::vector<std::uint8_t> f1 = makeRtp(1, 9000, true, kH264PayloadType, h264Nal(5));
+    pipeline.pushRtp(f1.data(), f1.size(), 1000);
+    QVERIFY(!pipeline.popAccessUnitAt(1010).has_value());
+    const auto delayBeforeDue = pipeline.nextReleaseDelayMs(1010);
+    QVERIFY(delayBeforeDue.has_value());
+    QCOMPARE(*delayBeforeDue, std::int64_t(20));
+    QVERIFY(pipeline.popAccessUnitAt(1030).has_value());
+
+    // Simulate network burst: Frames 2 (ts=10500) and 3 (ts=12000) arrive together at t=1042.
+    // Expected release times: Frame 2 at 1000 + 16.67 + 30 = 1047, Frame 3 at 1000 + 33.33 + 30 = 1063.
+    const std::vector<std::uint8_t> f2 = makeRtp(2, 10500, true, kH264PayloadType, h264Nal(1));
+    const std::vector<std::uint8_t> f3 = makeRtp(3, 12000, true, kH264PayloadType, h264Nal(1));
+    pipeline.pushRtp(f2.data(), f2.size(), 1042);
+    pipeline.pushRtp(f3.data(), f3.size(), 1042);
+
+    // Neither dumps immediately on arrival at t=1042.
+    QVERIFY(!pipeline.popAccessUnitAt(1042).has_value());
+    // Frame 2 releases at t=1048, while Frame 3 still waits smoothly until ~1063.
+    const auto au2 = pipeline.popAccessUnitAt(1048);
+    QVERIFY(au2.has_value());
+    QCOMPARE(au2->timestamp, 10500u);
+    QVERIFY(!pipeline.popAccessUnitAt(1055).has_value());
+    const auto au3 = pipeline.popAccessUnitAt(1065);
+    QVERIFY(au3.has_value());
+    QCOMPARE(au3->timestamp, 12000u);
+
+    // Raise buffer live to 250 ms and queue Frame 4 (ts=13500 -> +50 ms from anchor -> 1000+50+250 = 1300).
+    pipeline.setBufferMs(250);
+    const std::vector<std::uint8_t> f4 = makeRtp(4, 13500, true, kH264PayloadType, h264Nal(1));
+    pipeline.pushRtp(f4.data(), f4.size(), 1050);
+    QVERIFY(!pipeline.popAccessUnitAt(1200).has_value());
+
+    // Lower buffer live back to 30 ms -> due time shifts down to 1080, releasing immediately at t=1200.
+    pipeline.setBufferMs(30);
+    const auto au4 = pipeline.popAccessUnitAt(1200);
+    QVERIFY(au4.has_value());
+    QCOMPARE(au4->timestamp, 13500u);
+}
+
+void TestRtpReorder::playoutBufferReanchorsAfterPauseAndFramerateChange()
+{
+    ReceiveMediaPipeline pipeline(ReceiveCodec::H264);
+    pipeline.setBufferMs(30);
+
+    // Phase 1: 60 fps (1500 ticks / frame) starting at ts=9000, t=1000.
+    for (int i = 0; i < 4; ++i) {
+        const auto pkt = makeRtp(static_cast<std::uint16_t>(1 + i),
+                                 static_cast<std::uint32_t>(9000 + i * 1500), true,
+                                 kH264PayloadType, h264Nal(i == 0 ? 5 : 1));
+        const std::int64_t t = 1000 + static_cast<std::int64_t>(std::llround(i * 16.67));
+        pipeline.pushRtp(pkt.data(), pkt.size(), t);
+        QVERIFY(pipeline.popAccessUnitAt(t + 31).has_value());
+    }
+    QVERIFY(pipeline.estimatedFrameIntervalMs() < 20.0);
+
+    // Simulate stream temporarily taken down & brought back up after 1500 ms with a new timestamp base
+    // and dropped to 30 fps (3000 ticks / frame). Must re-anchor to the new stream rather than wait for
+    // the old clock, and adapt frame interval to ~33.3 ms.
+    const std::int64_t restartAtMs = 2600;
+    for (int i = 0; i < 4; ++i) {
+        const auto pkt = makeRtp(static_cast<std::uint16_t>(100 + i),
+                                 static_cast<std::uint32_t>(500000 + i * 3000), true,
+                                 kH264PayloadType, h264Nal(i == 0 ? 5 : 1));
+        const std::int64_t t = restartAtMs + static_cast<std::int64_t>(std::llround(i * 33.33));
+        pipeline.pushRtp(pkt.data(), pkt.size(), t);
+        // Must NOT release before its 30 ms buffer, and MUST release right at +30 ms.
+        QVERIFY(!pipeline.popAccessUnitAt(t + 10).has_value());
+        const auto au = pipeline.popAccessUnitAt(t + 31);
+        QVERIFY(au.has_value());
+        QCOMPARE(au->timestamp, static_cast<std::uint32_t>(500000 + i * 3000));
+    }
+    QVERIFY2(pipeline.estimatedFrameIntervalMs() > 28.0,
+             "Expected frame interval estimator to adapt from 60 fps to 30 fps after rate drop");
+}
+
+void TestRtpReorder::playoutBufferDoesNotResetAnchorAtOneSecond()
+{
+    ReceiveMediaPipeline pipeline(ReceiveCodec::H264);
+    pipeline.setBufferMs(30);
+
+    // Stream 61 continuous frames (0..60) up to the 1.0 second mark.
+    for (int i = 0; i <= 60; ++i) {
+        const auto pkt = makeRtp(static_cast<std::uint16_t>(1 + i),
+                                 static_cast<std::uint32_t>(9000 + i * 1500), true,
+                                 kH264PayloadType, h264Nal(i == 0 ? 5 : 1));
+        const std::int64_t t = 1000 + static_cast<std::int64_t>(std::llround(i * 1500.0 / 90.0));
+        pipeline.pushRtp(pkt.data(), pkt.size(), t);
+        QVERIFY(pipeline.popAccessUnitAt(t + 31).has_value());
+    }
+
+    // Frame 61 (deltaMs = 1016.67 ms > 1000 ms) arrives 20 ms late (t=2037 instead of 2017).
+    // If the playout anchor falsely reset at deltaMs > 1000 ms, dueMs would become 2037 + 30 = 2067;
+    // with the fix, the existing RTP anchor keeps dueMs near 2017 + 30 = 2047.
+    const auto f61 = makeRtp(62, static_cast<std::uint32_t>(9000 + 61 * 1500), true,
+                             kH264PayloadType, h264Nal(1));
+    pipeline.pushRtp(f61.data(), f61.size(), 2037);
+    QVERIFY(!pipeline.popAccessUnitAt(2040).has_value());
+    const auto au61 = pipeline.popAccessUnitAt(2050);
+    QVERIFY(au61.has_value());
+    QCOMPARE(au61->timestamp, static_cast<std::uint32_t>(9000 + 61 * 1500));
+
+    // Continue through 2.5 seconds (frame 149) verifying steady RTP-anchored release.
+    for (int i = 62; i < 150; ++i) {
+        const auto pkt = makeRtp(static_cast<std::uint16_t>(1 + i),
+                                 static_cast<std::uint32_t>(9000 + i * 1500), true,
+                                 kH264PayloadType, h264Nal(1));
+        const std::int64_t t = 1000 + static_cast<std::int64_t>(std::llround(i * 1500.0 / 90.0));
+        pipeline.pushRtp(pkt.data(), pkt.size(), t);
+        QVERIFY(pipeline.popAccessUnitAt(t + 32).has_value());
+    }
+}
+
+void TestRtpReorder::popAccessUnitAtPreservesPendingPliUntilFeedbackSenderBound()
+{
+    ReceiveMediaPipeline pipeline(ReceiveCodec::H264);
+    pipeline.setBufferMs(30);
+
+    std::vector<std::vector<std::uint8_t>> sentFeedback;
+    auto collectFeedback = [&](std::vector<std::uint8_t> bytes) {
+        sentFeedback.push_back(std::move(bytes));
+    };
+
+    // Frame 1 at t=1000 establishes the SSRC and consumes the initial stream-start PLI.
+    const auto f1 = makeRtp(1, 9000, true, kH264PayloadType, h264Nal(5));
+    pipeline.pushBurstForTesting({f1}, collectFeedback, 1000);
+    QVERIFY(pipeline.popAccessUnitAt(1030).has_value());
+    QCOMPARE(pipeline.keyframeRequests(), std::uint64_t(1));
+    sentFeedback.clear();
+
+    // Frame 2 arrives at t=1500 with seq=3 missing, so it stays incomplete in the reorder buffer
+    // until the 30 ms window expires.
+    const auto f2a = makeRtp(2, 12000, false, kH264PayloadType, h264Nal(1));
+    const auto f2c = makeRtp(4, 12000, true, kH264PayloadType, h264Nal(1));
+    pipeline.pushBurstForTesting({f2a, f2c}, collectFeedback, 1500);
+    QCOMPARE(pipeline.keyframeRequests(), std::uint64_t(1));
+    sentFeedback.clear();
+
+    // Pump thread expires the incomplete frame with no feedbackSender or test sink bound.
+    // The raised PLI must remain queued rather than being discarded before the next RTP burst.
+    QVERIFY(!pipeline.popAccessUnitAt(1535).has_value());
+    QCOMPARE(pipeline.keyframeRequests(), std::uint64_t(1));
+
+    // Next RTP burst binds feedbackSender and delivers the pending PLI.
+    const auto f3 = makeRtp(5, 13500, true, kH264PayloadType, h264Nal(1));
+    pipeline.pushBurstForTesting({f3}, collectFeedback, 1540);
+    QCOMPARE(pipeline.keyframeRequests(), std::uint64_t(2));
+    bool sawPli = false;
+    for (const auto &rtcp : sentFeedback) {
+        if (rtcp.size() >= 2 && rtcp[1] == 206 && (rtcp[0] & 0x1F) == 1) {
+            sawPli = true;
+        }
+    }
+    QVERIFY2(sawPli, "Expected PLI raised inside popAccessUnitAt() to be delivered on next RTP burst");
+}
+
+void TestRtpReorder::popAccessUnitAtNeverUsesTheTransientBurstSender()
+{
+    ReceiveMediaPipeline pipeline(ReceiveCodec::H264);
+    pipeline.setBufferMs(30);
+
+    int senderCalls = 0;
+    int senderCallsDuringNestedPop = -1;
+    bool nestedPop = false;
+    std::uint64_t keyframeRequestsAfterNestedPop = 0;
+    auto sender = [&](std::vector<std::uint8_t> bytes) {
+        ++senderCalls;
+        if (nestedPop) {
+            return;
+        }
+        nestedPop = true;
+        // The test sink is the caller of the RTP burst, so the burst-scoped sender is bound right
+        // now. A popAccessUnitAt() from the pump thread in exactly this window is the review t1 H3
+        // race: it must not deliver through that sender. Expire a frame so it would want to.
+        const int before = senderCalls;
+        pipeline.popAccessUnitAt(1560);
+        senderCallsDuringNestedPop = senderCalls - before;
+        keyframeRequestsAfterNestedPop = pipeline.keyframeRequests();
+        (void)bytes;
+    };
+
+    // Frame 1 at t=1000: establishes the stream and sends the start-of-stream PLI.
+    const auto f1 = makeRtp(1, 9000, true, kH264PayloadType, h264Nal(5));
+    pipeline.pushBurstForTesting({f1}, sender, 1000);
+    QCOMPARE(pipeline.keyframeRequests(), std::uint64_t{1});
+
+    // An incomplete frame at t=1500: seq 10 arrives, seq 11 is missing, seq 12 carries the marker.
+    // Its NACK is what the sender callback sees; the frame itself expires at 1530.
+    const auto f2a = makeRtp(10, 12000, false, kH264PayloadType, h264Nal(1));
+    const auto f2c = makeRtp(12, 12000, true, kH264PayloadType, h264Nal(1));
+    pipeline.pushBurstForTesting({f2a, f2c}, sender, 1500);
+    QVERIFY2(senderCalls >= 1, "the gap must have produced feedback for the sender");
+    QCOMPARE(senderCallsDuringNestedPop, 0);
+    QCOMPARE(keyframeRequestsAfterNestedPop, std::uint64_t{1});
 }
 
 QTEST_MAIN(TestRtpReorder)

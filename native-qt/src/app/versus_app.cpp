@@ -1241,7 +1241,7 @@ bool VersusApp::startCapture(VideoSourceMode mode, const std::string &sourceId) 
                 config.explicitEncoderSelection &&
                 config.preferredHardware == video::HardwareEncoder::AMF;
             const std::string encoderError = explicitAmfFailure
-                ? "AMD AMF was requested but no native AMD encoder was available. Select Auto to allow the FFmpeg AMF fallback."
+                ? "AMD AMF was requested but the FFmpeg AMF encoder could not start. Check that the configured FFmpeg includes AMF and that the AMD driver supports this codec, or select Auto."
                 : ("Requested " + requestedEncoder + " encoder could not start with " +
                    videoCodecName(config.codec) + ". No different encoder category was selected.");
             {
@@ -6109,8 +6109,8 @@ void VersusApp::handlePeerDataMessage(const std::shared_ptr<PeerSession> &peer, 
                          rawToken.empty() ? "(empty)" : rawToken);
             return;
         }
-        spdlog::info("[App] alpha_receive received from {}:{} mid={} token={}",
-                     peer->uuid, peer->session, ack->mid, ack->token);
+        spdlog::info("[App] alpha_receive received from {}:{} mid={} token={} gen={}",
+                     peer->uuid, peer->session, ack->mid, ack->token, ack->gen);
         recordPeerEvent(peer, "packed-alpha-acked");
         return;
     }

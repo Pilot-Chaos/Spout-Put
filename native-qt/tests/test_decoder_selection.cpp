@@ -14,9 +14,11 @@
 #include "versus/receiver/video_decoder.h"
 
 using versus::receiver::DecoderBackend;
+using versus::receiver::DecodedFrame;
 using versus::receiver::DecoderCapabilities;
 using versus::receiver::makeDecoder;
 using versus::receiver::makeFfmpegDecoder;
+using versus::receiver::makeInitializedDecoder;
 using versus::receiver::PoolFormat;
 using versus::receiver::poolFormatForBitDepth;
 using versus::receiver::makeMfDecoderWithTransform;
@@ -140,6 +142,33 @@ std::vector<std::uint8_t> av1ObuPayload(const std::vector<std::uint8_t> &ivf)
     return obus;
 }
 
+// A decoder whose init() outcome is scripted, so the factory's build/fallback policy can be tested
+// without a GPU or an MFT. Every call records which backend was asked for.
+class FakeInitDecoder : public VideoDecoder {
+  public:
+    FakeInitDecoder(DecoderBackend backend, bool initResult)
+        : backend_(backend), initResult_(initResult) {}
+
+    bool init(ID3D11Device *, VideoCodec, int, int) override
+    {
+        ++initCalls;
+        return initResult_;
+    }
+    bool decode(const std::uint8_t *, std::size_t, std::int64_t) override { return true; }
+    std::optional<DecodedFrame> take() override { return std::nullopt; }
+    DecoderBackend backend() const override { return backend_; }
+    std::string lastError() const override
+    {
+        return initResult_ ? std::string() : std::string("the decoder MFT rejected the output type");
+    }
+
+    int initCalls = 0;
+
+  private:
+    DecoderBackend backend_;
+    bool initResult_;
+};
+
 bool createDevice(Microsoft::WRL::ComPtr<ID3D11Device> &device)
 {
     const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
@@ -166,6 +195,11 @@ class TestDecoderSelection : public QObject {
     void softwareOnlyMftIsRejected();
     void probedSelectionUsesTheInjectedProbes();
     void missingDeviceIsANamedFailure();
+    void autoInitFailureFallsBackToFfmpegOnce();
+    void explicitBackendInitFailureDoesNotFallBack();
+    void bothInitFailuresAreNamed();
+    void negativeDecodeSizeIsRejectedBeforeInit();
+    void unknownDecodeSizeIsPassedThrough();
 
     // Real decodes, skipped loudly where the machine cannot do it.
     void sampleDecodePerCodec_data();
@@ -192,6 +226,8 @@ class TestDecoderSelection : public QObject {
     void mfTakeReleasesDeliveredSampleAndTexture();
     void mfReadVisibleSizeUsesMfVideoAreaAperture();
     void mfRetainsInputOnNotAcceptingAndRetriesOnTake();
+    void ffmpegRetainedInputQueueIsBounded();
+    void mfRetainedInputQueueIsBounded();
 };
 
 void TestDecoderSelection::autoPrefersMediaFoundation()
@@ -274,6 +310,179 @@ void TestDecoderSelection::missingDeviceIsANamedFailure()
     const auto decoder = makeDecoder(nullptr, VideoCodec::H264, DecoderBackend::Auto, &reason);
     QVERIFY(decoder == nullptr);
     QVERIFY2(!reason.empty(), "a refused decoder must say why");
+}
+
+void TestDecoderSelection::autoInitFailureFallsBackToFfmpegOnce()
+{
+    Microsoft::WRL::ComPtr<ID3D11Device> device;
+    QVERIFY(SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0,
+                                       D3D11_SDK_VERSION, &device, nullptr, nullptr)));
+
+    std::vector<DecoderBackend> attempts;
+    const versus::receiver::DecoderMaker maker =
+        [&attempts](ID3D11Device *, VideoCodec, DecoderBackend preferred, std::string *reason,
+                    DecoderBackend *chosen) -> std::unique_ptr<VideoDecoder> {
+        attempts.push_back(preferred);
+        if (preferred == DecoderBackend::Auto) {
+            if (chosen != nullptr) {
+                *chosen = DecoderBackend::MediaFoundation;
+            }
+            if (reason != nullptr) {
+                *reason = "Media Foundation selected";
+            }
+            return std::make_unique<FakeInitDecoder>(DecoderBackend::MediaFoundation, false);
+        }
+        if (preferred == DecoderBackend::Ffmpeg) {
+            if (chosen != nullptr) {
+                *chosen = DecoderBackend::Ffmpeg;
+            }
+            if (reason != nullptr) {
+                *reason = "FFmpeg D3D11VA selected";
+            }
+            return std::make_unique<FakeInitDecoder>(DecoderBackend::Ffmpeg, true);
+        }
+        return nullptr;
+    };
+
+    std::string reason;
+    DecoderBackend chosen = DecoderBackend::Auto;
+    auto decoder = makeInitializedDecoder(device.Get(), VideoCodec::H264, 1280, 720,
+                                          DecoderBackend::Auto, &reason, &chosen, maker);
+    QVERIFY2(decoder != nullptr, reason.c_str());
+    QCOMPARE(decoder->backend(), DecoderBackend::Ffmpeg);
+    QCOMPARE(chosen, DecoderBackend::Ffmpeg);
+    QCOMPARE(attempts.size(), std::size_t{2});
+    QCOMPARE(attempts[0], DecoderBackend::Auto);
+    QCOMPARE(attempts[1], DecoderBackend::Ffmpeg);
+    QVERIFY2(reason.find("Media Foundation init failed") != std::string::npos, reason.c_str());
+    QVERIFY2(reason.find("the decoder MFT rejected the output type") != std::string::npos,
+             reason.c_str());
+}
+
+void TestDecoderSelection::explicitBackendInitFailureDoesNotFallBack()
+{
+    Microsoft::WRL::ComPtr<ID3D11Device> device;
+    QVERIFY(SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0,
+                                       D3D11_SDK_VERSION, &device, nullptr, nullptr)));
+
+    int calls = 0;
+    const versus::receiver::DecoderMaker maker =
+        [&calls](ID3D11Device *, VideoCodec, DecoderBackend preferred, std::string *reason,
+                 DecoderBackend *chosen) -> std::unique_ptr<VideoDecoder> {
+        ++calls;
+        if (chosen != nullptr) {
+            *chosen = preferred;
+        }
+        if (reason != nullptr) {
+            *reason = "selected";
+        }
+        return std::make_unique<FakeInitDecoder>(preferred, false);
+    };
+
+    std::string reason;
+    DecoderBackend chosen = DecoderBackend::Auto;
+    auto decoder = makeInitializedDecoder(device.Get(), VideoCodec::H265, 640, 360,
+                                          DecoderBackend::MediaFoundation, &reason, &chosen, maker);
+    QVERIFY(decoder == nullptr);
+    QCOMPARE(calls, 1);
+    QVERIFY2(reason.find("Media Foundation decoder did not initialise") != std::string::npos,
+             reason.c_str());
+}
+
+void TestDecoderSelection::bothInitFailuresAreNamed()
+{
+    Microsoft::WRL::ComPtr<ID3D11Device> device;
+    QVERIFY(SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0,
+                                       D3D11_SDK_VERSION, &device, nullptr, nullptr)));
+
+    std::vector<DecoderBackend> attempts;
+    const versus::receiver::DecoderMaker maker =
+        [&attempts](ID3D11Device *, VideoCodec, DecoderBackend preferred, std::string *reason,
+                    DecoderBackend *chosen) -> std::unique_ptr<VideoDecoder> {
+        attempts.push_back(preferred);
+        const DecoderBackend actual =
+            preferred == DecoderBackend::Auto ? DecoderBackend::MediaFoundation : preferred;
+        if (chosen != nullptr) {
+            *chosen = actual;
+        }
+        if (reason != nullptr) {
+            *reason = preferred == DecoderBackend::Ffmpeg ? "FFmpeg unavailable" : "MF selected";
+        }
+        return std::make_unique<FakeInitDecoder>(actual, false);
+    };
+
+    std::string reason;
+    auto decoder = makeInitializedDecoder(device.Get(), VideoCodec::H264, 640, 360,
+                                          DecoderBackend::Auto, &reason, nullptr, maker);
+    QVERIFY(decoder == nullptr);
+    QCOMPARE(attempts.size(), std::size_t{2});
+    QVERIFY2(reason.find("Media Foundation decoder did not initialise") != std::string::npos,
+             reason.c_str());
+    QVERIFY2(reason.find("FFmpeg fallback did not initialise") != std::string::npos,
+             reason.c_str());
+}
+
+void TestDecoderSelection::negativeDecodeSizeIsRejectedBeforeInit()
+{
+    int calls = 0;
+    const versus::receiver::DecoderMaker maker =
+        [&calls](ID3D11Device *, VideoCodec, DecoderBackend preferred, std::string *,
+                 DecoderBackend *chosen) -> std::unique_ptr<VideoDecoder> {
+        ++calls;
+        if (chosen != nullptr) {
+            *chosen = preferred == DecoderBackend::Auto ? DecoderBackend::MediaFoundation : preferred;
+        }
+        return std::make_unique<FakeInitDecoder>(DecoderBackend::MediaFoundation, true);
+    };
+    std::string reason;
+    // The device pointer is never dereferenced: the injected maker replaces the real backends.
+    auto decoder = makeInitializedDecoder(reinterpret_cast<ID3D11Device *>(1), VideoCodec::H264, -1,
+                                          720, DecoderBackend::Auto, &reason, nullptr, maker);
+    QVERIFY(decoder == nullptr);
+    QCOMPARE(calls, 0);
+    QVERIFY2(reason.find("invalid decode size") != std::string::npos, reason.c_str());
+}
+
+void TestDecoderSelection::unknownDecodeSizeIsPassedThrough()
+{
+    Microsoft::WRL::ComPtr<ID3D11Device> device;
+    QVERIFY(SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0,
+                                       D3D11_SDK_VERSION, &device, nullptr, nullptr)));
+
+    int initWidth = -1;
+    int initHeight = -1;
+    const versus::receiver::DecoderMaker maker =
+        [&initWidth, &initHeight](ID3D11Device *, VideoCodec, DecoderBackend preferred,
+                                  std::string *reason,
+                                  DecoderBackend *chosen) -> std::unique_ptr<VideoDecoder> {
+        if (chosen != nullptr) {
+            *chosen = preferred == DecoderBackend::Auto ? DecoderBackend::MediaFoundation : preferred;
+        }
+        if (reason != nullptr) {
+            *reason = "selected";
+        }
+        class RecordingDecoder final : public FakeInitDecoder {
+          public:
+            RecordingDecoder(int *w, int *h) : FakeInitDecoder(DecoderBackend::MediaFoundation, true), w_(w), h_(h) {}
+            bool init(ID3D11Device *, VideoCodec, int width, int height) override
+            {
+                *w_ = width;
+                *h_ = height;
+                return true;
+            }
+          private:
+            int *w_;
+            int *h_;
+        };
+        return std::make_unique<RecordingDecoder>(&initWidth, &initHeight);
+    };
+
+    std::string reason;
+    auto decoder = makeInitializedDecoder(device.Get(), VideoCodec::H264, 0, 0, DecoderBackend::Auto,
+                                          &reason, nullptr, maker);
+    QVERIFY2(decoder != nullptr, reason.c_str());
+    QCOMPARE(initWidth, 0);
+    QCOMPARE(initHeight, 0);
 }
 
 void TestDecoderSelection::sampleDecodePerCodec_data()
@@ -1043,6 +1252,65 @@ void TestDecoderSelection::mfRetainsInputOnNotAcceptingAndRetriesOnTake()
     QVERIFY2(frame.has_value(), decoder->lastError().c_str());
     QCOMPARE(decoder->retainedInputs(), std::size_t{0});
     QCOMPARE(fake->processInputAcceptedCalls, 1);
+}
+
+void TestDecoderSelection::ffmpegRetainedInputQueueIsBounded()
+{
+    const std::string ffmpeg = ffmpegExecutable();
+    if (ffmpeg.empty() || GetFileAttributesA(ffmpeg.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        QSKIP("the staged FFmpeg bundle is missing; run native-qt/tools/fetch-ffmpeg-lgpl.ps1");
+    }
+    const std::vector<std::uint8_t> bytes =
+        encodeSample(ffmpeg, "hevc_nvenc", "hevc", 320, 180, 10, 30);
+    const auto units = annexbAccessUnits(bytes);
+    QVERIFY2(units.size() > versus::receiver::kMaxRetainedInputs,
+             qPrintable(QStringLiteral("fixture has only %1 units").arg(units.size())));
+
+    Microsoft::WRL::ComPtr<ID3D11Device> device;
+    QVERIFY(createDevice(device));
+    auto decoder = makeFfmpegDecoder();
+    QVERIFY(decoder != nullptr);
+    QVERIFY2(decoder->init(device.Get(), VideoCodec::H265, 320, 180), decoder->lastError().c_str());
+
+    // A decoder that keeps refusing input (EAGAIN) must not queue every offered access unit: the
+    // oldest retained unit makes room for the newest at the cap (review t1 M4).
+    decoder->refuseInputForTesting(1000);
+    std::int64_t pts = 0;
+    for (const auto &unit : units) {
+        QVERIFY2(decoder->decode(unit.data(), unit.size(), pts), decoder->lastError().c_str());
+        pts += 33333;
+    }
+    QCOMPARE(decoder->retainedInputs(), versus::receiver::kMaxRetainedInputs);
+
+    // Once the decoder accepts again, the drained queue empties and stops growing.
+    decoder->refuseInputForTesting(0);
+    for (int guard = 0; guard < 2000 && decoder->retainedInputs() > 0; ++guard) {
+        (void)decoder->take();
+    }
+    QCOMPARE(decoder->retainedInputs(), std::size_t{0});
+}
+
+void TestDecoderSelection::mfRetainedInputQueueIsBounded()
+{
+    auto *fake = new FakeTransform();
+    Microsoft::WRL::ComPtr<FakeTransform> keepAlive(fake);
+    fake->deliverTexture = makeDecodeTexture();
+    QVERIFY(fake->deliverTexture != nullptr);
+    fake->processInputNotAcceptingCount = 1000;
+
+    auto decoder = makeMfDecoderWithTransform(fake, VideoCodec::H264);
+    QVERIFY(decoder != nullptr);
+    const std::uint8_t unit[] = {0x00, 0x00, 0x00, 0x01, 0x65};
+    for (int index = 0; index < static_cast<int>(versus::receiver::kMaxRetainedInputs) + 3; ++index) {
+        QVERIFY2(decoder->decode(unit, sizeof(unit), index * 33333), decoder->lastError().c_str());
+    }
+    QCOMPARE(decoder->retainedInputs(), versus::receiver::kMaxRetainedInputs);
+
+    fake->processInputNotAcceptingCount = 0;
+    for (int guard = 0; guard < 200 && decoder->retainedInputs() > 0; ++guard) {
+        (void)decoder->take();
+    }
+    QCOMPARE(decoder->retainedInputs(), std::size_t{0});
 }
 
 void TestDecoderSelection::processInputFailureIsNamed()

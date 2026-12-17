@@ -145,6 +145,12 @@ Section "Install"
     SetOutPath "$INSTDIR\tls"
     File /nonfatal "${BUILD_BIN_DIR}\tls\*.dll"
 
+    ; Bundled OBS scene-setup script. The app resolves it beside the exe
+    ; (obs-scripts\setup-receiver-spout.lua); build-release.ps1 stages the same file into the zip
+    ; and portable payload, so the installer must ship it too.
+    SetOutPath "$INSTDIR\obs-scripts"
+    File /nonfatal "${BUILD_BIN_DIR}\obs-scripts\setup-receiver-spout.lua"
+
     ; Create shortcuts
     SetOutPath "$INSTDIR"
     CreateDirectory "$SMPROGRAMS\Spout Put"
@@ -180,6 +186,7 @@ Section "Uninstall"
     RMDir /r "$INSTDIR\networkinformation"
     RMDir /r "$INSTDIR\tls"
     RMDir /r "$INSTDIR\ffmpeg"
+    RMDir /r "$INSTDIR\obs-scripts"
     Delete "$INSTDIR\uninstall.exe"
 
     ; Remove directories

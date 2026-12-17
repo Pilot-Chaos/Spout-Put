@@ -35,6 +35,7 @@
 #include <QScrollArea>
 #include <QScrollBar>
 #include <QSettings>
+#include <QShowEvent>
 #include <QSignalBlocker>
 #include <QSpinBox>
 #include <QSplitter>
@@ -64,6 +65,12 @@ const QString COLOR_TEXT = "#eaf4ff";
 const QString COLOR_TEXT_DIM = "#89a2ba";
 const QString COLOR_RED = "#ff4d5a";
 const QString COLOR_YELLOW = "#f0b84d";
+
+void applyStyleSheetIfChanged(QWidget *widget, const QString &style) {
+    if (widget && widget->styleSheet() != style) {
+        widget->setStyleSheet(style);
+    }
+}
 
 QString canonicalResolution(const QString &text) {
     static const QRegularExpression pattern(QStringLiteral("^\\s*([0-9]{1,4})\\s*[xX\\x{00d7}]\\s*([0-9]{1,4})\\s*$"));
@@ -467,7 +474,7 @@ SendTab::SendTab(const Dependencies &deps, QWidget *parent)
     }
 
     previewTimer_ = new QTimer(this);
-    previewTimer_->setInterval(1500);
+    previewTimer_->setInterval(3000);
     connect(previewTimer_, &QTimer::timeout, this, &SendTab::refreshSelectedWindowPreview);
     previewTimer_->start();
 
@@ -476,6 +483,15 @@ SendTab::SendTab(const Dependencies &deps, QWidget *parent)
 }
 
 SendTab::~SendTab() = default;
+
+void SendTab::showEvent(QShowEvent *event) {
+    QScrollArea::showEvent(event);
+    if (event != nullptr && !event->spontaneous() && !isLive_ && !startInProgress_ &&
+        !stopInProgress_ && windowListWidget_ != nullptr) {
+        refreshWindowList();
+        refreshSelectedWindowPreview();
+    }
+}
 
 QString SendTab::settingsKey(const QString &key) const {
     if (deps_.slot <= 0) {
@@ -1975,6 +1991,13 @@ void SendTab::onRefreshWindows() {
 }
 
 void SendTab::onAutoRefreshWindows() {
+    if (isLive_ || startInProgress_ || stopInProgress_) {
+        return;
+    }
+    if (window() != nullptr &&
+        (!window()->isVisible() || window()->isMinimized() || !isVisible())) {
+        return;
+    }
     refreshWindowList();
 }
 
@@ -2086,6 +2109,15 @@ void SendTab::refreshMicrophoneDevices(const QString &preferredDeviceId) {
 
 void SendTab::refreshSelectedWindowPreview() {
     if (!previewLabel_) return;
+    if (sender() == previewTimer_) {
+        if (selectedWindowId_.isEmpty() || isLive_ || startInProgress_ || stopInProgress_) {
+            return;
+        }
+        if (window() != nullptr &&
+            (!window()->isVisible() || window()->isMinimized() || !isVisible())) {
+            return;
+        }
+    }
     const QString sourceMode = sourceModeSelect_ ? sourceModeSelect_->currentData().toString() : QString("window");
     if (selectedWindowId_.isEmpty()) {
         previewLabel_->setPixmap(QPixmap());
@@ -2560,7 +2592,7 @@ void SendTab::syncWithSupervisorState(sender::SenderSlotState state, const QStri
                         .arg(requestedEncoder, activeText, encoderCategory);
                     if (!fallbackReason.isEmpty()) statusText += QString(" | Fallback: %1").arg(fallbackReason);
                     encoderStatusLabel_->setText(statusText);
-                    encoderStatusLabel_->setStyleSheet(fallbackReason.isEmpty()
+                    applyStyleSheetIfChanged(encoderStatusLabel_, fallbackReason.isEmpty()
                         ? QString("color: %1; font-size: 11px;").arg(COLOR_TEXT_DIM)
                         : QString("color: %1; font-size: 11px; font-weight: bold;").arg(COLOR_YELLOW));
                 }
@@ -2612,7 +2644,7 @@ void SendTab::transitionToStoppedUi(const QString &statusText, const QString &st
     resetOperatorHealthUi();
     if (encoderStatusLabel_) {
         encoderStatusLabel_->setText("Active Encoder: (not streaming)");
-        encoderStatusLabel_->setStyleSheet(QString("color: %1; font-size: 11px;").arg(COLOR_TEXT_DIM));
+        applyStyleSheetIfChanged(encoderStatusLabel_, QString("color: %1; font-size: 11px;").arg(COLOR_TEXT_DIM));
     }
     if (windowListWidget_) windowListWidget_->setAutoRefreshEnabled(true);
     setConfigControlsEnabled(true);
@@ -2672,7 +2704,7 @@ void SendTab::applySupervisorStats(const sender::SenderWorkerStats &workerStats)
             .arg(requestedEncoder, activeEncoder, encoderCategory);
         if (!fallbackReason.isEmpty()) statusText += QString(" | Fallback: %1").arg(fallbackReason);
         encoderStatusLabel_->setText(statusText);
-        encoderStatusLabel_->setStyleSheet(fallbackReason.isEmpty()
+        applyStyleSheetIfChanged(encoderStatusLabel_, fallbackReason.isEmpty()
             ? QString("color: %1; font-size: 11px;").arg(COLOR_TEXT_DIM)
             : QString("color: %1; font-size: 11px; font-weight: bold;").arg(COLOR_YELLOW));
     }
@@ -2754,7 +2786,7 @@ void SendTab::updateGoLiveButton() {
         goLiveButton_->setAccessibleDescription("Spout Put is starting the stream.");
         goLiveButton_->setToolTip("Starting the stream...");
         goLiveButton_->setEnabled(false);
-        goLiveButton_->setStyleSheet(QString(
+        applyStyleSheetIfChanged(goLiveButton_, QString(
             "QPushButton:disabled { background-color: %1; color: %2; border: 1px solid #ffd47a; "
             "font-size: 14px; font-weight: bold; }")
             .arg(COLOR_YELLOW, COLOR_ACCENT_TEXT));
@@ -2764,7 +2796,7 @@ void SendTab::updateGoLiveButton() {
         goLiveButton_->setAccessibleDescription("Spout Put is stopping the stream.");
         goLiveButton_->setToolTip("Stopping the stream...");
         goLiveButton_->setEnabled(false);
-        goLiveButton_->setStyleSheet(QString(
+        applyStyleSheetIfChanged(goLiveButton_, QString(
             "QPushButton:disabled { background-color: %1; color: %2; border: 1px solid #ffd47a; "
             "font-size: 14px; font-weight: bold; }")
             .arg(COLOR_YELLOW, COLOR_ACCENT_TEXT));
@@ -2774,7 +2806,7 @@ void SendTab::updateGoLiveButton() {
         goLiveButton_->setAccessibleDescription("Stop the active stream.");
         goLiveButton_->setToolTip("Stop streaming");
         goLiveButton_->setEnabled(true);
-        goLiveButton_->setStyleSheet(QString(
+        applyStyleSheetIfChanged(goLiveButton_, QString(
             "QPushButton { background-color: %1; color: %2; border: 1px solid #ff8991; "
             "font-size: 14px; font-weight: bold; }"
             "QPushButton:hover:enabled { background-color: #ff7a84; }"
@@ -2791,7 +2823,7 @@ void SendTab::updateGoLiveButton() {
             sourceSelected ? QStringLiteral("Start streaming the selected source")
                            : QStringLiteral("Select a video source above before going live"));
         goLiveButton_->setEnabled(sourceSelected);
-        goLiveButton_->setStyleSheet(QString());
+        applyStyleSheetIfChanged(goLiveButton_, QString());
     }
     emit stateChanged(deps_.slot);
 }
@@ -2823,7 +2855,7 @@ void SendTab::updateStatus(const QString &text, const QString &statusClass) {
     else if (statusClass == "connecting") color = COLOR_YELLOW;
     else color = COLOR_TEXT_DIM;
 
-    statusLabel_->setStyleSheet(QString("color: %1; font-weight: %2;")
+    applyStyleSheetIfChanged(statusLabel_, QString("color: %1; font-weight: %2;")
         .arg(color, statusClass == "live" ? "bold" : "normal"));
     if (changed && statusLabel_->isVisible()) {
 #if QT_VERSION >= QT_VERSION_CHECK(6, 8, 0)
@@ -3144,10 +3176,12 @@ void SendTab::refreshFfmpegStatus() {
     const bool needsFfmpeg = codecSelect_ &&
         (muxedOutput || codecUsesExternalFfmpeg(selectedCodec) ||
          (encoderSelect_ && (encoderSelect_->currentData().toString() == "ffmpeg_nvenc" ||
-                             encoderSelect_->currentData().toString() == "qsv")) ||
+                             encoderSelect_->currentData().toString() == "qsv" ||
+                             encoderSelect_->currentData().toString() == "amf")) ||
          alphaWorkflowSelected);
     if (!needsFfmpeg) {
-        ffmpegStatusLabel_->setText("Needed for VP9/AV1/H.265, FFmpeg NVENC, Intel Quick Sync, or OBS alpha.");
+        ffmpegStatusLabel_->setText(
+            "Needed for VP9/AV1/H.265, FFmpeg NVENC, AMD AMF, Intel Quick Sync, or OBS alpha.");
         ffmpegStatusLabel_->setStyleSheet(QString("color: %1; font-size: 11px;").arg(COLOR_TEXT_DIM));
         return;
     }
@@ -3293,7 +3327,7 @@ void SendTab::updateAudioMeter(QProgressBar *meter, QLabel *label, float rms, fl
     QString meterColor = COLOR_ACCENT;
     if (meterPct >= 85) meterColor = COLOR_RED;
     else if (meterPct >= 65) meterColor = COLOR_YELLOW;
-    meter->setStyleSheet(QString(
+    applyStyleSheetIfChanged(meter, QString(
         "QProgressBar { border: 1px solid #2f4254; border-radius: 4px; background: #0d1620; }"
         "QProgressBar::chunk { background-color: %1; border-radius: 3px; }").arg(meterColor));
 }
@@ -3316,13 +3350,13 @@ void SendTab::refreshMuteButtons() {
     primaryMuteButton_->setVisible(show && primaryActive);
     primaryMuteButton_->setEnabled(show && primaryActive);
     primaryMuteButton_->setText(primaryMuted ? QStringLiteral("Unmute") : QStringLiteral("Mute"));
-    primaryMuteButton_->setStyleSheet(primaryMuted ? mutedStyle : liveStyle);
+    applyStyleSheetIfChanged(primaryMuteButton_, primaryMuted ? mutedStyle : liveStyle);
 
     const bool micMuted = microphoneMuteButton_->isChecked();
     microphoneMuteButton_->setVisible(show && micActive);
     microphoneMuteButton_->setEnabled(show && micActive);
     microphoneMuteButton_->setText(micMuted ? QStringLiteral("Unmute") : QStringLiteral("Mute"));
-    microphoneMuteButton_->setStyleSheet(micMuted ? mutedStyle : liveStyle);
+    applyStyleSheetIfChanged(microphoneMuteButton_, micMuted ? mutedStyle : liveStyle);
 
     if (muteHeaderLabel_) muteHeaderLabel_->setVisible(show && (primaryActive || micActive));
 }
@@ -3348,7 +3382,7 @@ void SendTab::applyLiveBitrate(int kbps) {
         return;
     }
     if (liveBitrateCurrentLabel_) liveBitrateCurrentLabel_->setText(QStringLiteral("%1 kbps").arg(kbps));
-    updateStatus(QStringLiteral("Video bitrate set to %1 kbps").arg(kbps), "ready");
+    updateStatus(QStringLiteral("Video bitrate set to %1 kbps").arg(kbps), QStringLiteral("live"));
 }
 
 void SendTab::resetOperatorHealthUi() {
@@ -3356,19 +3390,19 @@ void SendTab::resetOperatorHealthUi() {
         connectionHealthLabel_->setText(outputSelect_ && outputSelect_->currentData().toString() != "vdo"
             ? QString::fromStdString(output::destinationLabel(outputConfigFromUi())) + " | Not publishing"
             : QStringLiteral("ICE: - | Selected path: - | Peers: 0"));
-        connectionHealthLabel_->setStyleSheet(QString("color: %1;").arg(COLOR_TEXT_DIM));
+        applyStyleSheetIfChanged(connectionHealthLabel_, QString("color: %1;").arg(COLOR_TEXT_DIM));
     }
     if (connectionMediaLabel_) {
         connectionMediaLabel_->setText("Codec: - | FPS: - | Resolution: - | Bitrate: -");
-        connectionMediaLabel_->setStyleSheet(QString("color: %1;").arg(COLOR_TEXT_DIM));
+        applyStyleSheetIfChanged(connectionMediaLabel_, QString("color: %1;").arg(COLOR_TEXT_DIM));
     }
     if (systemResourceLabel_) {
         systemResourceLabel_->setText("System: CPU - | RAM -");
-        systemResourceLabel_->setStyleSheet(QString("color: %1;").arg(COLOR_TEXT_DIM));
+        applyStyleSheetIfChanged(systemResourceLabel_, QString("color: %1;").arg(COLOR_TEXT_DIM));
     }
     if (connectionIssueLabel_) {
         connectionIssueLabel_->setText("Drops/encode/video/audio send: 0/0/0/0 | Last disconnect: none");
-        connectionIssueLabel_->setStyleSheet(QString("color: %1;").arg(COLOR_TEXT_DIM));
+        applyStyleSheetIfChanged(connectionIssueLabel_, QString("color: %1;").arg(COLOR_TEXT_DIM));
     }
     if (primaryAudioSourceLabel_) primaryAudioSourceLabel_->setText(audioSourceSummaryText());
     if (microphoneAudioSourceLabel_) microphoneAudioSourceLabel_->setText(microphoneSourceSummaryText());
@@ -3386,7 +3420,7 @@ void SendTab::updateOperatorHealthUi(const versus::app::ConnectionHealth &health
             .arg(health.peerCount).arg(health.hqPeerCount).arg(health.lqPeerCount)
             .arg(health.activeVideoPeers).arg(health.activeAudioPeers));
         const bool relayPath = candidatePath.contains("Relay", Qt::CaseInsensitive);
-        connectionHealthLabel_->setStyleSheet(QString("color: %1;").arg(relayPath ? COLOR_YELLOW : COLOR_TEXT_DIM));
+        applyStyleSheetIfChanged(connectionHealthLabel_, QString("color: %1;").arg(relayPath ? COLOR_YELLOW : COLOR_TEXT_DIM));
     }
     if (connectionMediaLabel_) {
         const QString codec = QString::fromStdString(health.codec.empty() ? std::string("-") : health.codec);
@@ -3395,12 +3429,12 @@ void SendTab::updateOperatorHealthUi(const versus::app::ConnectionHealth &health
         connectionMediaLabel_->setText(QString("Codec: %1 | FPS: %2 | Sent: %3 | Bitrate: %4 kbps video / %5 kbps audio")
             .arg(codec).arg(health.frameRate, 0, 'f', 1).arg(resolution)
             .arg(health.videoBitrateKbps, 0, 'f', 0).arg(health.audioBitrateKbps, 0, 'f', 0));
-        connectionMediaLabel_->setStyleSheet(QString("color: %1;").arg(COLOR_TEXT_DIM));
+        applyStyleSheetIfChanged(connectionMediaLabel_, QString("color: %1;").arg(COLOR_TEXT_DIM));
     }
     if (systemResourceLabel_) {
         systemResourceLabel_->setText(QString("System: CPU %1 | RAM %2")
             .arg(percentText(health.systemCpuPercent), percentText(health.systemMemoryPercent)));
-        systemResourceLabel_->setStyleSheet(
+        applyStyleSheetIfChanged(systemResourceLabel_,
             QString("color: %1;").arg(systemResourceColor(health.systemCpuPercent, health.systemMemoryPercent)));
     }
     if (connectionIssueLabel_) {
@@ -3427,7 +3461,7 @@ void SendTab::updateOperatorHealthUi(const versus::app::ConnectionHealth &health
         const bool hasFailures = health.videoFramesDropped > 0 || health.videoEncodeFailures > 0 ||
                                  health.videoEncodeTimeouts > 0 || health.videoSendFailures > 0 ||
                                  health.audioSendFailures > 0 || pacerReleasedUnpaced;
-        connectionIssueLabel_->setStyleSheet(QString("color: %1;").arg(hasFailures ? COLOR_YELLOW : COLOR_TEXT_DIM));
+        applyStyleSheetIfChanged(connectionIssueLabel_, QString("color: %1;").arg(hasFailures ? COLOR_YELLOW : COLOR_TEXT_DIM));
     }
     if (hasLastWorkerStats_ && lastWorkerStats_.isExternalOutput) {
         const auto &status = lastWorkerStats_.outputStatus;
@@ -3500,12 +3534,12 @@ void SendTab::setConfigControlsEnabled(bool enabled) {
     for (auto *chip : qualityPresetChips_) if (chip) chip->setEnabled(enabled);
     if (qualityPresetSave_) qualityPresetSave_->setEnabled(enabled);
     if (qualityPresetAddSlots_) qualityPresetAddSlots_->setEnabled(enabled);
-    if (qualityPresetReset_ && !enabled) qualityPresetReset_->setEnabled(false);
 
     if (enabled) onBitratePresetChanged(bitrateSelect_ ? bitrateSelect_->currentIndex() : 0);
     refreshMuteButtons();
     refreshLiveTweaks();
     syncCodecUiState();
+    refreshQualityPresetChips();
 }
 
 void SendTab::buildConnectionPresetBar(QVBoxLayout *layout) {
@@ -4215,7 +4249,7 @@ void SendTab::copyShareLink() {
     QGuiApplication::clipboard()->setText(shareLink);
     lastCopiedShareLink_ = shareLink;
     updateShareLinkState();
-    updateStatus("Share link copied to clipboard", "ready");
+    updateStatus("Share link copied to clipboard", isLive_ ? QStringLiteral("live") : QStringLiteral("ready"));
 }
 
 void SendTab::openClipboardCollabLink() {
@@ -4224,7 +4258,8 @@ void SendTab::openClipboardCollabLink() {
     if (!result.url.isEmpty()) {
         QDesktopServices::openUrl(QUrl(result.url));
         if (shareLinkNotice_) shareLinkNotice_->hide();
-        updateStatus(QStringLiteral("Opened a new sender link for this room"), "ready");
+        updateStatus(QStringLiteral("Opened a new sender link for this room"),
+                     isLive_ ? QStringLiteral("live") : QStringLiteral("ready"));
         return;
     }
     if (shareLinkNotice_) {

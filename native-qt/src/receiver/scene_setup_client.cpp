@@ -48,6 +48,86 @@ std::string trimCopy(const std::string &s)
     return s.substr(start, end - start);
 }
 
+std::string asciiLower(std::string text)
+{
+    for (char &c : text) {
+        if (c >= 'A' && c <= 'Z') {
+            c = static_cast<char>(c - 'A' + 'a');
+        }
+    }
+    return text;
+}
+
+bool containsIgnoreCase(const std::string &text, const std::string &needle)
+{
+    return asciiLower(text).find(asciiLower(needle)) != std::string::npos;
+}
+
+// True for 127.0.0.0/8, ::1 (also bracketed or IPv4-mapped) and the name "localhost". Hostnames
+// other than localhost are refused because resolving them could reach any machine.
+bool isLoopbackHost(const std::string &rawHost)
+{
+    std::string host = trimCopy(rawHost);
+    if (host.size() >= 2 && host.front() == '[' && host.back() == ']') {
+        host = host.substr(1, host.size() - 2);
+    }
+    host = asciiLower(host);
+    if (host == "localhost" || host == "::1") {
+        return true;
+    }
+    if (host.rfind("::ffff:", 0) == 0) {
+        host = host.substr(7);
+    }
+    int octets[4] = {0, 0, 0, 0};
+    int index = 0;
+    int value = 0;
+    bool digits = false;
+    for (std::size_t i = 0; i <= host.size(); ++i) {
+        const char c = i < host.size() ? host[i] : '.';
+        if (c >= '0' && c <= '9') {
+            value = value * 10 + (c - '0');
+            digits = true;
+            if (value > 255) {
+                return false;
+            }
+        } else if (c == '.') {
+            if (!digits || index >= 4) {
+                return false;
+            }
+            octets[index++] = value;
+            value = 0;
+            digits = false;
+        } else {
+            return false;
+        }
+    }
+    return index == 4 && octets[0] == 127;
+}
+
+// Bracket a bare IPv6 literal for the ws:// URL; the validator accepts ::1 without brackets.
+std::string urlHost(const std::string &host)
+{
+    const bool bracketed = host.size() >= 2 && host.front() == '[' && host.back() == ']';
+    if (!bracketed && host.find(':') != std::string::npos) {
+        return "[" + host + "]";
+    }
+    return host;
+}
+
+std::string nonLoopbackHostError(const char *appName, const std::string &host)
+{
+    return std::string(appName) + " host '" + host +
+           "' is not a loopback address. Use 127.0.0.1, ::1 or localhost, or enable "
+           "'Allow non-loopback (LAN) connections' in Settings.";
+}
+
+std::string nonLoopbackHostWarning(const char *appName, const std::string &host, bool tokenSent)
+{
+    return std::string("Connecting to ") + appName + " at non-loopback host '" + host +
+           "'; traffic is not protected by loopback" +
+           (tokenSent ? " and the Streamlabs API token is sent without TLS." : ".");
+}
+
 std::string sha256Base64(const std::string &input)
 {
     unsigned char hash[32] = {};
@@ -223,6 +303,8 @@ class RtcWebSocketTransport final : public ISceneTransport {
             try {
                 ws_->close();
             } catch (...) {
+                // Best-effort close; reset() below still releases the socket.
+                (void)0;
             }
             // Give the WebSocket close handshake a brief window to flush cleanly so Streamlabs'
             // SockJS server releases the session immediately instead of holding a half-open socket.
@@ -253,9 +335,10 @@ struct ResolvedObsEndpoint {
     int port = 4455;
     std::string password;
     std::string error;
+    std::string warning;
 };
 
-ResolvedObsEndpoint resolveObsEndpoint(const ObsConnectionConfig &obs)
+ResolvedObsEndpoint resolveObsEndpoint(const ObsConnectionConfig &obs, bool allowLan)
 {
     ResolvedObsEndpoint out;
     if (obs.autoReadConfig) {
@@ -281,6 +364,13 @@ ResolvedObsEndpoint resolveObsEndpoint(const ObsConnectionConfig &obs)
 
     const std::string host = trimCopy(obs.host);
     out.host = host.empty() ? "127.0.0.1" : host;
+    if (!isLoopbackHost(out.host)) {
+        if (!allowLan) {
+            out.error = nonLoopbackHostError("OBS", out.host);
+            return out;
+        }
+        out.warning = nonLoopbackHostWarning("OBS", out.host, false);
+    }
     out.port = (obs.port > 0 && obs.port <= 65535) ? obs.port : 4455;
     out.password = obs.password;
     out.ok = true;
@@ -294,7 +384,8 @@ class ObsSession {
 
     bool connectAndIdentify(const ResolvedObsEndpoint &endpoint, std::string *errorOut)
     {
-        const std::string url = "ws://" + endpoint.host + ":" + std::to_string(endpoint.port);
+        const std::string url =
+            "ws://" + urlHost(endpoint.host) + ":" + std::to_string(endpoint.port);
         std::string err;
         if (!transport_->connect(url, timeout_, &err)) {
             if (errorOut) {
@@ -405,7 +496,12 @@ class ObsSession {
             }
             std::string raw;
             if (!transport_->receiveText(remaining, &raw, &err)) {
-                if (errorOut) *errorOut = "OBS receive failed (" + requestType + "): " + err;
+                if (errorOut) {
+                    *errorOut = "OBS receive failed (";
+                    *errorOut += requestType;
+                    *errorOut += "): ";
+                    *errorOut += err;
+                }
                 return false;
             }
             json msg;
@@ -452,8 +548,23 @@ class StreamlabsSession {
     StreamlabsSession(ISceneTransport *transport, std::chrono::milliseconds timeout)
         : transport_(transport), timeout_(timeout) {}
 
-    bool connectAndAuth(const StreamlabsConnectionConfig &cfg, std::string *errorOut)
+    bool connectAndAuth(const StreamlabsConnectionConfig &cfg,
+                        bool allowLan,
+                        std::string *errorOut,
+                        std::string *warningOut = nullptr)
     {
+        const std::string host = trimCopy(cfg.host).empty() ? "127.0.0.1" : trimCopy(cfg.host);
+        if (!isLoopbackHost(host)) {
+            if (!allowLan) {
+                if (errorOut) {
+                    *errorOut = nonLoopbackHostError("Streamlabs", host);
+                }
+                return false;
+            }
+            if (warningOut) {
+                *warningOut = nonLoopbackHostWarning("Streamlabs", host, true);
+            }
+        }
         if (trimCopy(cfg.token).empty()) {
             if (errorOut) {
                 *errorOut = "Streamlabs API token is empty. Copy it from Streamlabs Desktop "
@@ -462,9 +573,9 @@ class StreamlabsSession {
             return false;
         }
 
-        const std::string host = trimCopy(cfg.host).empty() ? "127.0.0.1" : trimCopy(cfg.host);
         const int port = (cfg.port > 0 && cfg.port <= 65535) ? cfg.port : 59650;
-        const std::string url = "ws://" + host + ":" + std::to_string(port) + randomSockJsPath();
+        const std::string url =
+            "ws://" + urlHost(host) + ":" + std::to_string(port) + randomSockJsPath();
 
         std::string err;
         if (!transport_->connect(url, timeout_, &err)) {
@@ -510,7 +621,7 @@ class StreamlabsSession {
         if (!rpc("auth", "TcpServerService", json::array({cfg.token}), &authResult, &err)) {
             if (errorOut) {
                 *errorOut = "Streamlabs authentication failed: " + err;
-                if (err.find("Timed out") != std::string::npos) {
+                if (containsIgnoreCase(err, "timed out")) {
                     *errorOut +=
                         " (Close any open Properties/Settings window in Streamlabs Desktop, or "
                         "toggle Third Party Connections off and back on.)";
@@ -581,7 +692,12 @@ class StreamlabsSession {
             }
             std::string frame;
             if (!transport_->receiveText(remaining, &frame, &err)) {
-                if (errorOut) *errorOut = "Streamlabs receive failed (" + method + "): " + err;
+                if (errorOut) {
+                    *errorOut = "Streamlabs receive failed (";
+                    *errorOut += method;
+                    *errorOut += "): ";
+                    *errorOut += err;
+                }
                 return false;
             }
             bool isOpen = false;
@@ -624,7 +740,7 @@ std::string validateSpoutSenderName(const std::string &name)
     if (trimmed.size() > kMaxSpoutSenderBytes) {
         return "Spout sender name exceeds 255 bytes.";
     }
-    if (trimmed == kFallbackSenderLiteral) {
+    if (asciiLower(trimmed) == kFallbackSenderLiteral) {
         return "Spout sender name cannot be the reserved fallback 'usefirstavailablesender'.";
     }
     for (unsigned char c : trimmed) {
@@ -657,11 +773,20 @@ ObsDiskConfig parseObsWebSocketConfigJson(const std::string &jsonText)
         cfg.error = "OBS WebSocket config.json is not a JSON object.";
         return cfg;
     }
+    // nlohmann's value<T>() throws type_error when a present key has the wrong type; a corrupt or
+    // future-schema config must produce an error here rather than escape into the worker thread.
+    try {
+        cfg.serverEnabled = root.value("server_enabled", false);
+        cfg.authRequired = root.value("auth_required", false);
+        cfg.port = root.value("server_port", 4455);
+        cfg.password = root.value("server_password", "");
+    } catch (const std::exception &) {
+        cfg.error = "OBS WebSocket config.json has an unexpected value type (expected booleans "
+                    "for server_enabled/auth_required, a number for server_port, and a string "
+                    "for server_password).";
+        return cfg;
+    }
     cfg.found = true;
-    cfg.serverEnabled = root.value("server_enabled", false);
-    cfg.authRequired = root.value("auth_required", false);
-    cfg.port = root.value("server_port", 4455);
-    cfg.password = root.value("server_password", "");
     return cfg;
 }
 
@@ -730,6 +855,8 @@ bool decodeSockJsFrame(const std::string &frame,
                     *closeReasonOut = arr[1].get<std::string>();
                 }
             } catch (...) {
+                // Keep the default close reason when the close frame has no parseable JSON.
+                return false;
             }
         }
         return false;
@@ -745,6 +872,8 @@ bool decodeSockJsFrame(const std::string &frame,
                 }
             }
         } catch (...) {
+            // Drop unparseable SockJS frames; returning true keeps the read loop alive.
+            return true;
         }
         return true;
     }
@@ -753,13 +882,17 @@ bool decodeSockJsFrame(const std::string &frame,
 
 SceneSetupResult testObsConnection(const ObsConnectionConfig &obsConfig,
                                    ISceneTransport *transport,
-                                   std::chrono::milliseconds timeout)
+                                   std::chrono::milliseconds timeout,
+                                   bool allowLan)
 {
     SceneSetupResult result;
-    const ResolvedObsEndpoint endpoint = resolveObsEndpoint(obsConfig);
+    const ResolvedObsEndpoint endpoint = resolveObsEndpoint(obsConfig, allowLan);
     if (!endpoint.ok) {
         result.error = endpoint.error;
         return result;
+    }
+    if (!endpoint.warning.empty()) {
+        result.warnings.push_back(endpoint.warning);
     }
 
     std::unique_ptr<RtcWebSocketTransport> owned;
@@ -830,10 +963,13 @@ SceneSetupResult runObsSceneSetup(const SceneSetupConfig &config,
         return result;
     }
 
-    const ResolvedObsEndpoint endpoint = resolveObsEndpoint(config.obs);
+    const ResolvedObsEndpoint endpoint = resolveObsEndpoint(config.obs, config.allowLan);
     if (!endpoint.ok) {
         result.error = endpoint.error;
         return result;
+    }
+    if (!endpoint.warning.empty()) {
+        result.warnings.push_back(endpoint.warning);
     }
 
     const std::string sceneName =
@@ -958,6 +1094,9 @@ SceneSetupResult runObsSceneSetup(const SceneSetupConfig &config,
             result.warnings.push_back("Skipped '" + target.inputName + "': " + validationErr);
             continue;
         }
+        // Pin the trimmed name that validation checked; surrounding whitespace never matches a
+        // real Spout sender name and would otherwise be stored verbatim.
+        const std::string sender = trimCopy(target.spoutSender);
 
         const std::string inputName =
             target.inputName.empty() ? buildSourceName(config.sourcePrefix, target.slot)
@@ -977,7 +1116,7 @@ SceneSetupResult runObsSceneSetup(const SceneSetupConfig &config,
                     "SetInputSettings",
                     {{"inputName", inputName},
                      {"overlay", true},
-                     {"inputSettings", {{"spoutsenders", target.spoutSender}}}},
+                     {"inputSettings", {{"spoutsenders", sender}}}},
                     nullptr, nullptr, &result.error)) {
                 transport->close();
                 return result;
@@ -1009,7 +1148,7 @@ SceneSetupResult runObsSceneSetup(const SceneSetupConfig &config,
                      {"inputKind", kSpoutInputKind},
                      {"sceneItemEnabled", true},
                      {"inputSettings",
-                      {{"spoutsenders", target.spoutSender},
+                      {{"spoutsenders", sender},
                        {"tickspeedlimit", 1000},
                        {"compositemode", 3}}}},
                     &createResp, nullptr, &result.error)) {
@@ -1041,8 +1180,11 @@ SceneSetupResult runObsSceneSetup(const SceneSetupConfig &config,
                        {"positionY", 0},
                        {"alignment", 5}}}},
                     nullptr, nullptr, &transformErr)) {
-                result.warnings.push_back("Created '" + inputName +
-                                          "' but could not fit to canvas: " + transformErr);
+                std::string warning = "Created '";
+                warning += inputName;
+                warning += "' but could not fit to canvas: ";
+                warning += transformErr;
+                result.warnings.push_back(std::move(warning));
             }
         }
 
@@ -1052,10 +1194,15 @@ SceneSetupResult runObsSceneSetup(const SceneSetupConfig &config,
                             nullptr)) {
             const std::string actual =
                 verifyResp.value("inputSettings", json::object()).value("spoutsenders", "");
-            if (actual != target.spoutSender) {
-                result.warnings.push_back("Pin verification mismatch for '" + inputName +
-                                          "' (expected '" + target.spoutSender + "', got '" +
-                                          actual + "').");
+            if (actual != sender) {
+                std::string warning = "Pin verification mismatch for '";
+                warning += inputName;
+                warning += "' (expected '";
+                warning += sender;
+                warning += "', got '";
+                warning += actual;
+                warning += "').";
+                result.warnings.push_back(std::move(warning));
             }
         }
     }
@@ -1075,7 +1222,8 @@ SceneSetupResult runObsSceneSetup(const SceneSetupConfig &config,
 
 SceneSetupResult testStreamlabsConnection(const StreamlabsConnectionConfig &slConfig,
                                           ISceneTransport *transport,
-                                          std::chrono::milliseconds timeout)
+                                          std::chrono::milliseconds timeout,
+                                          bool allowLan)
 {
     SceneSetupResult result;
     std::unique_ptr<RtcWebSocketTransport> owned;
@@ -1085,14 +1233,24 @@ SceneSetupResult testStreamlabsConnection(const StreamlabsConnectionConfig &slCo
     }
 
     StreamlabsSession session(transport, timeout);
-    if (!session.connectAndAuth(slConfig, &result.error)) {
+    std::string hostWarning;
+    if (!session.connectAndAuth(slConfig, allowLan, &result.error, &hostWarning)) {
         return result;
     }
+    if (!hostWarning.empty()) {
+        result.warnings.push_back(hostWarning);
+    }
 
+    // The live-tested builds answer getSceneNames; older builds expose only getScenes (the call
+    // the setup path already uses), so fall back to that instead of failing the test.
     json namesResp;
-    if (!session.rpc("getSceneNames", "ScenesService", json::array(), &namesResp, &result.error)) {
-        transport->close();
-        return result;
+    std::string methodError;
+    if (!session.rpc("getSceneNames", "ScenesService", json::array(), &namesResp, &methodError)) {
+        namesResp = json();
+        if (!session.rpc("getScenes", "ScenesService", json::array(), &namesResp, &result.error)) {
+            transport->close();
+            return result;
+        }
     }
     transport->close();
 
@@ -1124,8 +1282,12 @@ SceneSetupResult runStreamlabsSceneSetup(const SceneSetupConfig &config,
     }
 
     StreamlabsSession session(transport, timeout);
-    if (!session.connectAndAuth(config.streamlabs, &result.error)) {
+    std::string hostWarning;
+    if (!session.connectAndAuth(config.streamlabs, config.allowLan, &result.error, &hostWarning)) {
         return result;
+    }
+    if (!hostWarning.empty()) {
+        result.warnings.push_back(hostWarning);
     }
 
     // Fetch getScenes at most once per session (Streamlabs rate-limits repeated getScenes calls).
@@ -1187,8 +1349,14 @@ SceneSetupResult runStreamlabsSceneSetup(const SceneSetupConfig &config,
     };
     std::unordered_map<std::string, SlSourceInfo> allSources;
     json sourcesResp;
-    if (session.rpc("getSources", "SourcesService", json::array(), &sourcesResp, nullptr) &&
-        sourcesResp.is_array()) {
+    // Conflict and existing-source checks depend on this list; a failed read must abort instead
+    // of planning against an empty source table (which would write settings to a non-Spout
+    // source and miss sources that already capture this sender).
+    if (!session.rpc("getSources", "SourcesService", json::array(), &sourcesResp, &result.error)) {
+        transport->close();
+        return result;
+    }
+    if (sourcesResp.is_array()) {
         for (const auto &src : sourcesResp) {
             if (!src.is_object()) continue;
             const std::string name = src.value("name", "");
@@ -1206,6 +1374,10 @@ SceneSetupResult runStreamlabsSceneSetup(const SceneSetupConfig &config,
             continue;
         }
 
+        // Pin the trimmed name that validation checked; surrounding whitespace never matches a
+        // real Spout sender name and would otherwise be stored verbatim.
+        const std::string sender = trimCopy(target.spoutSender);
+
         const std::string inputName =
             target.inputName.empty() ? buildSourceName(config.sourcePrefix, target.slot)
                                      : target.inputName;
@@ -1213,6 +1385,7 @@ SceneSetupResult runStreamlabsSceneSetup(const SceneSetupConfig &config,
         bool newlyAddedToScene = false;
         std::string sceneItemId;
         std::string sourceId;
+        std::string sceneItemResourceId;
 
         const auto itemIt = sceneItems.find(inputName);
         if (itemIt != sceneItems.end()) {
@@ -1227,7 +1400,7 @@ SceneSetupResult runStreamlabsSceneSetup(const SceneSetupConfig &config,
             sceneItemId = itemIt->second.sceneItemId;
             const std::string sourceResource = "Source[\"" + sourceId + "\"]";
             if (!session.rpc("updateSettings", sourceResource,
-                             json::array({json{{"spoutsenders", target.spoutSender}}}), nullptr,
+                             json::array({json{{"spoutsenders", sender}}}), nullptr,
                              &result.error)) {
                 transport->close();
                 return result;
@@ -1242,7 +1415,7 @@ SceneSetupResult runStreamlabsSceneSetup(const SceneSetupConfig &config,
             sourceId = srcIt->second.sourceId;
             const std::string sourceResource = "Source[\"" + sourceId + "\"]";
             if (!session.rpc("updateSettings", sourceResource,
-                             json::array({json{{"spoutsenders", target.spoutSender}}}), nullptr,
+                             json::array({json{{"spoutsenders", sender}}}), nullptr,
                              &result.error)) {
                 transport->close();
                 return result;
@@ -1254,6 +1427,7 @@ SceneSetupResult runStreamlabsSceneSetup(const SceneSetupConfig &config,
                 return result;
             }
             sceneItemId = addResp.value("sceneItemId", "");
+            sceneItemResourceId = addResp.value("resourceId", "");
             sceneItems[inputName] = {sceneItemId, sourceId};
             ++result.updated;
             ++result.added;
@@ -1263,7 +1437,7 @@ SceneSetupResult runStreamlabsSceneSetup(const SceneSetupConfig &config,
             if (!session.rpc(
                     "createAndAddSource", sceneResource,
                     json::array({inputName, kSpoutInputKind,
-                                 json{{"spoutsenders", target.spoutSender},
+                                 json{{"spoutsenders", sender},
                                       {"tickspeedlimit", 1000},
                                       {"compositemode", 3}}}),
                     &createResp, &result.error)) {
@@ -1272,6 +1446,7 @@ SceneSetupResult runStreamlabsSceneSetup(const SceneSetupConfig &config,
             }
             sceneItemId = createResp.value("sceneItemId", "");
             sourceId = createResp.value("sourceId", "");
+            sceneItemResourceId = createResp.value("resourceId", "");
             sceneItems[inputName] = {sceneItemId, sourceId};
             allSources[inputName] = {sourceId, kSpoutInputKind};
             ++result.created;
@@ -1279,8 +1454,20 @@ SceneSetupResult runStreamlabsSceneSetup(const SceneSetupConfig &config,
         }
 
         if (newlyAddedToScene && !sceneItemId.empty() && !sourceId.empty()) {
-            const std::string itemResource =
-                "SceneItem[\"" + sceneId + "\",\"" + sceneItemId + "\",\"" + sourceId + "\"]";
+            // Prefer the SceneItem resourceId returned by the app (the published format uses the
+            // node ID in the middle slot, not the sceneItemId). Keep the constructed form as a
+            // fallback for builds whose replies omit resourceId; that form is what the
+            // live-tested builds accepted before this fallback was added.
+            std::string itemResource = sceneItemResourceId;
+            if (itemResource.empty()) {
+                itemResource = "SceneItem[\"";
+                itemResource += sceneId;
+                itemResource += "\",\"";
+                itemResource += sceneItemId;
+                itemResource += "\",\"";
+                itemResource += sourceId;
+                itemResource += "\"]";
+            }
             const std::string sourceResource = "Source[\"" + sourceId + "\"]";
 
             // Streamlabs' fitToScreen() divides canvas by source width/height. Calling it while a
@@ -1307,15 +1494,21 @@ SceneSetupResult runStreamlabsSceneSetup(const SceneSetupConfig &config,
             if (srcWidth > 0 && srcHeight > 0) {
                 std::string fitErr;
                 if (!session.rpc("fitToScreen", itemResource, json::array(), nullptr, &fitErr)) {
-                    result.warnings.push_back("Created '" + inputName +
-                                              "' but fitToScreen failed: " + fitErr);
+                    std::string warning = "Created '";
+                    warning += inputName;
+                    warning += "' but fitToScreen failed: ";
+                    warning += fitErr;
+                    result.warnings.push_back(std::move(warning));
                 }
                 std::string posErr;
                 if (!session.rpc("setTransform", itemResource,
                                  json::array({json{{"position", {{"x", 0}, {"y", 0}}}}}), nullptr,
                                  &posErr)) {
-                    result.warnings.push_back("Created '" + inputName +
-                                              "' but setTransform failed: " + posErr);
+                    std::string warning = "Created '";
+                    warning += inputName;
+                    warning += "' but setTransform failed: ";
+                    warning += posErr;
+                    result.warnings.push_back(std::move(warning));
                 }
             } else {
                 std::string posErr;
@@ -1336,10 +1529,15 @@ SceneSetupResult runStreamlabsSceneSetup(const SceneSetupConfig &config,
             if (session.rpc("getSettings", sourceResource, json::array(), &verifyResp, nullptr) &&
                 verifyResp.is_object()) {
                 const std::string actual = verifyResp.value("spoutsenders", "");
-                if (actual != target.spoutSender) {
-                    result.warnings.push_back("Pin verification mismatch for '" + inputName +
-                                              "' (expected '" + target.spoutSender + "', got '" +
-                                              actual + "').");
+                if (actual != sender) {
+                    std::string warning = "Pin verification mismatch for '";
+                    warning += inputName;
+                    warning += "' (expected '";
+                    warning += sender;
+                    warning += "', got '";
+                    warning += actual;
+                    warning += "').";
+                    result.warnings.push_back(std::move(warning));
                 }
             }
         }
@@ -1363,9 +1561,9 @@ SceneSetupResult testSceneConnection(const SceneSetupConfig &config,
 {
     switch (config.backend) {
         case SceneSetupBackend::Obs:
-            return testObsConnection(config.obs, nullptr, timeout);
+            return testObsConnection(config.obs, nullptr, timeout, config.allowLan);
         case SceneSetupBackend::Streamlabs:
-            return testStreamlabsConnection(config.streamlabs, nullptr, timeout);
+            return testStreamlabsConnection(config.streamlabs, nullptr, timeout, config.allowLan);
         case SceneSetupBackend::None:
             break;
     }

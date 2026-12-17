@@ -53,6 +53,15 @@ enum class ViewerCodec {
 // three codecs the plan names.
 [[nodiscard]] ViewerCodec viewerCodecFromMimeType(std::string_view mimeType);
 
+struct OfferVideoCodecInfo {
+    ViewerCodec codec = ViewerCodec::None;
+    int mediaPayloadType = -1;
+    int rtxPayloadType = -1;
+};
+
+// The codec and payload types (media + associated RTX) an SDP offers for its active m=video section.
+[[nodiscard]] OfferVideoCodecInfo offerVideoCodecFromSdp(std::string_view sdp);
+
 // The codec an SDP offers for video, from its a=rtpmap lines (RTX entries ignored). None when the
 // stream carries none of the three codecs the receiver decodes.
 [[nodiscard]] ViewerCodec viewerCodecFromSdp(std::string_view sdp);
@@ -66,8 +75,7 @@ enum class ViewerCodec {
 // standards-compliant video rejection in the SDP answer.
 [[nodiscard]] std::string rejectVideoMLineInSdp(const std::string &sdp);
 
-// The reorder pipeline's codec for a viewer codec. AV1 has no libdatachannel depacketizer, so the
-// worker drives Av1Depacketizer with its own reorder and this returns nullopt for it.
+// The reorder pipeline's codec for a viewer codec (H.264, HEVC, AV1).
 [[nodiscard]] std::optional<ReceiveCodec> receiveCodecFor(ViewerCodec codec);
 
 // What a received track is, decided from its media description type ("video" / "audio"). The viewer
@@ -212,6 +220,8 @@ class ViewerSession {
     [[nodiscard]] ViewerState state() const;
     [[nodiscard]] std::string lastError() const;
     [[nodiscard]] ViewerCodec codec() const;
+    [[nodiscard]] int videoPayloadType() const;
+    [[nodiscard]] int videoRtxPayloadType() const;
     // The receive video track, once the answer has created it; null before that.
     [[nodiscard]] std::shared_ptr<rtc::Track> videoTrack() const;
     // The receive audio track (Opus), once the answer has created it; null before that. The worker

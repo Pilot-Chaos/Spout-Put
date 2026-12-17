@@ -613,7 +613,12 @@ class FfmpegDecoder final : public VideoDecoder {
         }
         // The unit is retained verbatim when the decoder refuses it: avcodec_send_packet's
         // AVERROR(EAGAIN) means "not now", not "go away", and treating both as success dropped the
-        // access unit entirely (review 02#13).
+        // access unit entirely (review 02#13). The queue is bounded: a decoder that keeps refusing
+        // must cost frames, not memory, so the oldest retained unit makes room for the newest
+        // (review t1 M4).
+        if (pending_.size() >= kMaxRetainedInputs) {
+            pending_.pop_front();
+        }
         pending_.push_back(PendingInput{std::vector<std::uint8_t>(data, data + size), ptsUs});
         return pumpPending();
     }

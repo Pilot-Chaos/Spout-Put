@@ -353,10 +353,9 @@ int runHeadlessReceive(int argc, char **argv, const std::string &urlText, const 
     // interval is current - previous (see congestionSampleForInterval); a restart starts the count
     // again, which is why the baseline is part of the same reset as the monitor itself.
     versus::receiver::CongestionCounters previousCongestionCounters;
-    // The drop-rate half of the congestion judgement is real here: per-interval frame drops drive
-    // the named levels, and diagnostics carry the reason and the advice. decodeMsAverage stays 0.0
-    // until the worker reports real decode_ms (never fabricated from 1000/fps, which false-positives
-    // on healthy <24 fps feeds).
+    // The congestion judgement is drops-only: per-interval frame drops drive Unknown/Clear/DecoderSlow
+    // and diagnostics carry the monitor's reason and advice. No decode time is invented from 1000/fps,
+    // which false-positives on healthy <24 fps feeds.
     versus::receiver::CongestionMonitor congestion;
     auto resetCongestionBaselines = [&]() {
         previousCongestionCounters = {};
@@ -436,7 +435,7 @@ int runHeadlessReceive(int argc, char **argv, const std::string &urlText, const 
             [&cardObject]() { return QJsonArray{cardObject(true)}; });
         localControl->setReceiveCommandHandler(
             [&app, &supervisor, &requestStop, &resetCongestionBaselines](
-                const QString &action, int card, const QString &) {
+                const QString &action, int card) {
                 if (card != 0) {
                     return QStringLiteral("receive card %1 does not exist").arg(card);
                 }
@@ -456,8 +455,9 @@ int runHeadlessReceive(int argc, char **argv, const std::string &urlText, const 
                         Qt::QueuedConnection);
                     return QString();
                 }
-                return QStringLiteral(
-                    "receive card 0 already exists in this run; use receive_restart to restart it");
+                // The control server only forwards receive_stop and receive_restart; this is the
+                // defensive answer for a command it does not know.
+                return QStringLiteral("unknown receive command: %1").arg(action);
             });
         versus::control::LocalControlServerConfig serverConfig;
         serverConfig.port = static_cast<quint16>(localControlPort);
@@ -565,6 +565,8 @@ int main(int argc, char *argv[]) {
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--sender-worker") {
+            // WHIP's QNetworkAccessManager/QEventLoop need a Qt application object; no widgets.
+            QCoreApplication app(argc, argv);
             return versus::sender::runSenderWorker(argc, argv);
         }
         if (arg == "--codec-probe") {

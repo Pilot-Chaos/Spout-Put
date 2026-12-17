@@ -43,7 +43,8 @@ struct PumpTick {
 template <typename Worker, typename Mutex>
 PumpTick<Worker> pumpTick(Worker &worker, Mutex &locked, std::int64_t nowMs,
                           std::string &lastAnnouncedState,
-                          std::string *lastAnnouncedDetail = nullptr)
+                          std::string *lastAnnouncedDetail = nullptr,
+                          bool includeStats = true)
 {
     std::lock_guard<Mutex> lock(locked);
     const bool published = worker.pump(nowMs);
@@ -51,7 +52,9 @@ PumpTick<Worker> pumpTick(Worker &worker, Mutex &locked, std::int64_t nowMs,
     tick.published = published;
     tick.name = worker.stateName();
     tick.detail = worker.stateDetail();
-    tick.stats = worker.stats();
+    if (includeStats) {
+        tick.stats = worker.stats();
+    }
     const bool detailChanged = lastAnnouncedDetail != nullptr && tick.name == "reconnecting" &&
                                tick.detail != *lastAnnouncedDetail;
     if ((tick.name != lastAnnouncedState || detailChanged) && tick.name != "stopped") {

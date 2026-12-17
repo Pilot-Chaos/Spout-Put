@@ -18,6 +18,7 @@ constexpr const char *kBackendKey = "sceneSetup/backend";
 constexpr const char *kSceneNameKey = "sceneSetup/sceneName";
 constexpr const char *kSourcePrefixKey = "sceneSetup/sourcePrefix";
 constexpr const char *kSkipConfirmKey = "sceneSetup/skipConfirm";
+constexpr const char *kAllowLanKey = "sceneSetup/allowLan";
 constexpr const char *kObsAutoConfigKey = "sceneSetup/obsAutoReadConfig";
 constexpr const char *kObsHostKey = "sceneSetup/obsHost";
 constexpr const char *kObsPortKey = "sceneSetup/obsPort";
@@ -65,6 +66,7 @@ SceneSetupConfig SceneSetupSettings::load() const
                            .toString()
                            .toStdString();
     cfg.skipConfirm = settings.value(QString::fromLatin1(kSkipConfirmKey), false).toBool();
+    cfg.allowLan = settings.value(QString::fromLatin1(kAllowLanKey), false).toBool();
 
     cfg.obs.autoReadConfig =
         settings.value(QString::fromLatin1(kObsAutoConfigKey), true).toBool();
@@ -107,6 +109,7 @@ void SceneSetupSettings::save(const SceneSetupConfig &config) const
     settings.setValue(QString::fromLatin1(kSourcePrefixKey),
                       QString::fromStdString(config.sourcePrefix));
     settings.setValue(QString::fromLatin1(kSkipConfirmKey), config.skipConfirm);
+    settings.setValue(QString::fromLatin1(kAllowLanKey), config.allowLan);
 
     settings.setValue(QString::fromLatin1(kObsAutoConfigKey), config.obs.autoReadConfig);
     settings.setValue(QString::fromLatin1(kObsHostKey), QString::fromStdString(config.obs.host));
@@ -136,6 +139,7 @@ void SceneSetupSettings::clear() const
     settings.remove(QString::fromLatin1(kSceneNameKey));
     settings.remove(QString::fromLatin1(kSourcePrefixKey));
     settings.remove(QString::fromLatin1(kSkipConfirmKey));
+    settings.remove(QString::fromLatin1(kAllowLanKey));
     settings.remove(QString::fromLatin1(kObsAutoConfigKey));
     settings.remove(QString::fromLatin1(kObsHostKey));
     settings.remove(QString::fromLatin1(kObsPortKey));

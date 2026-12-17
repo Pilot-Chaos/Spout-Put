@@ -10,8 +10,10 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QComboBox>
+#include <QSlider>
 #include <QSpinBox>
 #include <QStandardItemModel>
+#include <QTimer>
 #include <QCheckBox>
 #include <QMessageBox>
 #include <QToolButton>
@@ -46,6 +48,10 @@
 #include "versus/ui/receive_card.h"
 #include "versus/ui/receive_tab.h"
 #include "versus/ui/preset_store.h"
+#include "versus/ui/settings_tab.h"
+#include "versus/receiver/receive_settings.h"
+#include "versus/ui/send_tab.h"
+#include "versus/ui/source_enumerator.h"
 
 namespace presets = versus::ui::presets;
 #include "versus/ui/window_list_widget.h"
@@ -99,6 +105,16 @@ class MainWindowTestAccess {
     static void setMinimizeToTrayOnClose(MainWindow &window, bool enabled)
     {
         window.minimizeToTrayOnClose_ = enabled;
+    }
+    static void setTrayUnavailableForTesting(MainWindow &window, bool unavailable)
+    {
+        window.forceTrayUnavailableForTesting_ = unavailable;
+    }
+    static void setSendTabPreviewTimerInterval(SendTab *tab, int intervalMs)
+    {
+        if (tab != nullptr && tab->previewTimer_ != nullptr) {
+            tab->previewTimer_->setInterval(intervalMs);
+        }
     }
     static bool resetPersistedSettingsToDefaults(MainWindow &window) {
         return window.resetPersistedSettingsToDefaults();
@@ -427,6 +443,14 @@ private slots:
     void testTemporarySettingsStillGateTheResolutionPresets();
     void resetRefusedWhileSendLiveKeepsTheReceiveCards();
     void resetStopsActiveReceiveCardsAndClearsTheStore();
+    void resetClearsExtraSenderSlotSettings();
+    void resetUnavailableWithTemporarySettings();
+    void qualityResetStaysEnabledAfterConfigGate();
+    void receiveSettingsSaveIsCoalesced();
+    void autoStartReceivesCachedCodecAllowlist();
+    void sceneSetupSkipConfirmPersistsThroughMainWindow();
+    void hiddenSendTabDoesNotAutoRefreshWindowList();
+    void hiddenSendTabDoesNotRefreshPreviewOnTimer();
     void externalOutputForcesH264Gating();
     void qualityWithAnUnsupportedResolutionFallsBackToTheDefaultPreset();
     void testGoLiveButtonDisabledInitially();
@@ -3993,7 +4017,7 @@ void TestMainWindow::testAv1CodecTooltipMentionsAmdVcnFloor()
     QVERIFY2(tooltip.contains(QStringLiteral("RX 7000")), qPrintable(tooltip));
     QVERIFY2(tooltip.contains(QStringLiteral("RX 6000")), qPrintable(tooltip));
 
-    // Explicit AMD H.264 uses the native AMD MFT path and does not require FFmpeg upfront.
+    // Explicit AMD H.264 takes the FFmpeg AMF child route, so FFmpeg must be probed upfront.
     const int h264Index = codec->findData(QStringLiteral("h264"));
     const int amfIndex = encoder->findData(QStringLiteral("amf"));
     QVERIFY(h264Index >= 0);
@@ -4002,8 +4026,7 @@ void TestMainWindow::testAv1CodecTooltipMentionsAmdVcnFloor()
     encoder->setCurrentIndex(amfIndex);
     QCoreApplication::processEvents();
     const QString statusText = ffmpegStatus->text();
-    QVERIFY2(statusText.contains(QStringLiteral("Needed for")), qPrintable(statusText));
-    QVERIFY2(!statusText.contains(QStringLiteral("Checking")), qPrintable(statusText));
+    QVERIFY2(statusText.contains(QStringLiteral("Checking ffmpeg.exe")), qPrintable(statusText));
 }
 
 void TestMainWindow::testShareCopyEnabledBeforeLive()
@@ -4282,11 +4305,13 @@ QString fakeReceiverWorkerPath()
 
 void TestMainWindow::testCloseToTrayKeepsReceiveStreamsRunning()
 {
-    // Review 04#6: a close that only hides the window must not kill the receive streams. The tray is
-    // unavailable in a test session, which exercises the branch that keeps the window visible.
+    // A close that only minimises must not kill the receive streams. Force the fallback path so the
+    // test is deterministic on machines that do and do not have a system tray.
     versus::ui::MainWindow window(nullptr);
     window.show();
+    QCoreApplication::processEvents();
     versus::ui::MainWindowTestAccess::setMinimizeToTrayOnClose(window, true);
+    versus::ui::MainWindowTestAccess::setTrayUnavailableForTesting(window, true);
 
     versus::receiver::ReceiverSupervisor supervisor(fakeReceiverWorkerPath(),
                                                     {QStringLiteral("--mode=live")});
@@ -4300,12 +4325,19 @@ void TestMainWindow::testCloseToTrayKeepsReceiveStreamsRunning()
     QVERIFY(tab->activateCard(0));
     QTRY_COMPARE_WITH_TIMEOUT(supervisor.state(0), versus::receiver::ReceiveCardState::Live, 8000);
 
-    QCloseEvent event;
-    QApplication::sendEvent(&window, &event);
-    // The window was not destroyed and the worker is still publishing: a hide is not a stop.
-    QVERIFY(window.isVisible());
+    QVERIFY2(!window.close(),
+             "a close that cannot be minimised to the tray must be ignored, not accepted");
+    QCoreApplication::processEvents();
+    QVERIFY2(window.isVisible(), "the main window must stay visible when the tray is unavailable");
+    auto *notice = window.findChild<QMessageBox *>(QStringLiteral("trayUnavailableNotice"));
+    QVERIFY2(notice != nullptr, "the user must be told why the window stayed open");
+    QVERIFY(notice->isVisible());
+    notice->close();
+
+    // Give an erroneous async teardown time to start; a close-to-tray must not stop the worker.
+    QTest::qWait(150);
     QVERIFY2(supervisor.workerRunning(0),
-             "a close that only hides the window must not stop the receive worker");
+             "a close that only minimises must not stop the receive worker");
     QCOMPARE(supervisor.state(0), versus::receiver::ReceiveCardState::Live);
 
     // The explicit teardown does stop it, through the supervisor.
@@ -4482,6 +4514,222 @@ void TestMainWindow::resetStopsActiveReceiveCardsAndClearsTheStore()
              "the reset must clear the saved receive cards");
     QCOMPARE(versus::receiver::ReceiveSettings().globalBufferMs(),
              versus::receiver::ReceiveSettings::kDefaultGlobalBufferMs);
+}
+
+void TestMainWindow::resetClearsExtraSenderSlotSettings()
+{
+    versus::ui::SendTab *extra = window_->addSenderTab(-1, /*switchToNew=*/false);
+    QVERIFY(extra != nullptr);
+    QCOMPARE(extra->slot(), 1);
+    auto *stream = extra->findChild<QLineEdit *>(QStringLiteral("streamIdInput"));
+    auto *password = extra->findChild<QLineEdit *>(QStringLiteral("passwordInput"));
+    auto *label = extra->findChild<QLineEdit *>(QStringLiteral("streamLabelInput"));
+    QVERIFY(stream && password && label);
+    stream->setText(QStringLiteral("https://vdo.ninja/?view=old_secret"));
+    password->setText(QStringLiteral("old-password"));
+    label->setText(QStringLiteral("Old Sender"));
+    extra->savePersistedSettings();
+
+    {
+        QSettings settings = presets::uiSettings();
+        QVERIFY(settings.contains(QStringLiteral("senders/1/stream/target")));
+        QVERIFY(settings.contains(QStringLiteral("senders/1/stream/password")));
+    }
+
+    QVERIFY(versus::ui::MainWindowTestAccess::resetPersistedSettingsToDefaults(*window_));
+    QCOMPARE(window_->senderTabCount(), 1);
+
+    {
+        QSettings settings = presets::uiSettings();
+        QVERIFY2(!settings.contains(QStringLiteral("senders/1/stream/target")),
+                 "Reset must not be undone by closeSenderTab re-saving the closed slot");
+        QVERIFY(!settings.contains(QStringLiteral("senders/1/stream/password")));
+        QVERIFY(!settings.contains(QStringLiteral("senders/1/stream/label")));
+    }
+
+    versus::ui::SendTab *reopened = window_->addSenderTab(-1, /*switchToNew=*/false);
+    QVERIFY(reopened != nullptr);
+    QCOMPARE(reopened->slot(), 1);
+    auto *reopenedStream = reopened->findChild<QLineEdit *>(QStringLiteral("streamIdInput"));
+    auto *reopenedPassword = reopened->findChild<QLineEdit *>(QStringLiteral("passwordInput"));
+    auto *reopenedLabel = reopened->findChild<QLineEdit *>(QStringLiteral("streamLabelInput"));
+    QVERIFY(reopenedStream && reopenedPassword && reopenedLabel);
+    QCOMPARE(reopenedStream->text(), QString());
+    QCOMPARE(reopenedPassword->text(), QString());
+    QCOMPARE(reopenedLabel->text(), QString());
+}
+
+void TestMainWindow::resetUnavailableWithTemporarySettings()
+{
+    versus::ui::MainWindow::RuntimeOptions options;
+    options.persistedSettingsEnabled = false;
+    options.systemIntegrationsEnabled = false;
+    versus::ui::MainWindow window(nullptr, options);
+    auto *action = window.findChild<QAction *>(QStringLiteral("resetDefaultsAction"));
+    QVERIFY(action != nullptr);
+    QVERIFY2(!action->isEnabled(), "Reset must be disabled while persistent settings are off");
+    QVERIFY2(!versus::ui::MainWindowTestAccess::resetPersistedSettingsToDefaults(window),
+             "Reset must refuse instead of reporting success with persistence off");
+}
+
+void TestMainWindow::qualityResetStaysEnabledAfterConfigGate()
+{
+    auto *stream = window_->findChild<QLineEdit *>(QStringLiteral("streamIdInput"));
+    QVERIFY(stream != nullptr);
+    stream->setText(QStringLiteral("quality-reset"));
+    versus::ui::MainWindowTestAccess::saveConnectionPresetAs(
+        *window_, 0, QStringLiteral("Quality reset test"));
+    auto *chip = window_->findChild<QPushButton *>(QStringLiteral("qualityPresetChip1"));
+    QVERIFY(chip != nullptr);
+    chip->click();
+    auto *reset = window_->findChild<QPushButton *>(QStringLiteral("qualityPresetReset"));
+    QVERIFY(reset != nullptr);
+    QVERIFY2(reset->isEnabled(), "test setup: a quality override must enable reset");
+
+    versus::ui::MainWindowTestAccess::setConfigControlsEnabled(*window_, false);
+    QVERIFY2(!reset->isEnabled(), "the live config gate must disable quality reset");
+    versus::ui::MainWindowTestAccess::setConfigControlsEnabled(*window_, true);
+    QVERIFY2(reset->isEnabled(),
+             "quality reset must re-enable once the live config gate is lifted");
+}
+
+void TestMainWindow::receiveSettingsSaveIsCoalesced()
+{
+    versus::ui::MainWindow::RuntimeOptions options;
+    options.persistedSettingsEnabled = true;
+    options.systemIntegrationsEnabled = false;
+    versus::ui::MainWindow window(nullptr, options);
+    versus::ui::ReceiveTab *tab = versus::ui::MainWindowTestAccess::receiveTab(window);
+    QVERIFY(tab != nullptr);
+    tab->setCardCount(1);
+    versus::ui::ReceiveCard *card = tab->card(0);
+    QVERIFY(card != nullptr);
+    auto *volume = card->findChild<QSlider *>(QStringLiteral("receiveCard0Volume"));
+    QVERIFY(volume != nullptr);
+    QCOMPARE(versus::receiver::ReceiveSettings().card(0).volume, 100);
+
+    volume->setValue(42);
+    QCoreApplication::processEvents();
+    QCOMPARE(versus::receiver::ReceiveSettings().card(0).volume, 100);
+    QTRY_COMPARE_WITH_TIMEOUT(versus::receiver::ReceiveSettings().card(0).volume, 42, 2000);
+}
+
+void TestMainWindow::autoStartReceivesCachedCodecAllowlist()
+{
+    versus::diag::CodecCompatibilityReport report;
+    report.fingerprint = "ui-test-fingerprint";
+    versus::diag::CodecProbeEntry h264;
+    h264.codec = "H264";
+    h264.hwDecode = true;
+    h264.decodeBackend = "test";
+    report.entries.push_back(h264);
+    {
+        QSettings settings = presets::uiSettings();
+        settings.setValue(QStringLiteral("diagnostics/codecCompatibilityFingerprint"),
+                          QString::fromStdString(report.fingerprint));
+        settings.setValue(QStringLiteral("diagnostics/codecCompatibilityJson"),
+                          QString::fromStdString(
+                              versus::diag::encodeCodecCompatibilityReportJson(report)));
+        settings.sync();
+    }
+    {
+        versus::receiver::ReceiveSettings settings;
+        settings.setCardCount(1);
+        versus::receiver::ReceiveCardSettings card;
+        card.streamId = "https://vdo.ninja/?view=auto_codec";
+        card.autoStart = true;
+        settings.setCard(0, card);
+    }
+
+    versus::ui::MainWindow::RuntimeOptions options;
+    options.persistedSettingsEnabled = true;
+    options.systemIntegrationsEnabled = true;
+    options.receiverWorkerExecutable =
+        QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("fake_receiver_worker.exe"));
+    versus::ui::MainWindow window(nullptr, options);
+    versus::ui::ReceiveTab *tab = versus::ui::MainWindowTestAccess::receiveTab(window);
+    QVERIFY(tab != nullptr);
+    QVERIFY(tab->supervisor() != nullptr);
+    QTRY_COMPARE_WITH_TIMEOUT(tab->card(0)->state(), versus::ui::ReceiveCardUiState::Live, 8000);
+
+    const versus::receiver::ReceiveCardConfig config = tab->supervisor()->cardConfig(0);
+    QVERIFY2(config.allowedVideoCodecs.size() == 1 &&
+                 config.allowedVideoCodecs[0] == "H264",
+             "the cached compatibility allowlist must be on the card before auto-start builds Start");
+
+    tab->deactivateAll();
+    QTRY_COMPARE_WITH_TIMEOUT(tab->supervisor()->state(0),
+                              versus::receiver::ReceiveCardState::Stopped, 15000);
+}
+
+void TestMainWindow::sceneSetupSkipConfirmPersistsThroughMainWindow()
+{
+    versus::ui::ReceiveTab *receiveTab = versus::ui::MainWindowTestAccess::receiveTab(*window_);
+    QVERIFY(receiveTab != nullptr);
+    versus::receiver::SceneSetupConfig config;
+    config.backend = versus::receiver::SceneSetupBackend::Obs;
+    config.skipConfirm = true;
+    emit receiveTab->sceneSetupConfigChanged(config);
+
+    auto *settingsTab = window_->findChild<versus::ui::SettingsTab *>();
+    QVERIFY(settingsTab != nullptr);
+    QVERIFY2(settingsTab->config().skipConfirm,
+             "MainWindow must not drop the dialog's skip-confirm bit while applying it to SettingsTab");
+    QSettings settings = presets::uiSettings();
+    QVERIFY2(settings.value(QStringLiteral("sceneSetup/skipConfirm"), false).toBool(),
+             "the skip-confirm flag must be persisted through MainWindow");
+
+    // A later Settings-tab edit must carry the same flag back into the saved config.
+    versus::receiver::SceneSetupConfig changed = settingsTab->config();
+    changed.sceneName = "Changed Scene";
+    settingsTab->applyConfig(changed);
+    emit settingsTab->settingsChanged(changed);
+    QSettings afterEdit = presets::uiSettings();
+    QVERIFY2(afterEdit.value(QStringLiteral("sceneSetup/skipConfirm"), false).toBool(),
+             "a Settings-tab edit must not clear skipConfirm");
+}
+
+void TestMainWindow::hiddenSendTabDoesNotAutoRefreshWindowList()
+{
+    versus::ui::SourceEnumerator sources;
+    versus::ui::SendTab::Dependencies deps;
+    deps.persistedSettingsEnabled = false;
+    deps.systemIntegrationsEnabled = false;
+    deps.sources = &sources;
+    versus::ui::SendTab tab(deps);
+    auto *sourceMode = tab.findChild<QComboBox *>(QStringLiteral("sourceModeSelect"));
+    auto *status = tab.findChild<QLabel *>(QStringLiteral("statusLabel"));
+    auto *windowList = tab.findChild<versus::ui::WindowListWidget *>();
+    QVERIFY(sourceMode && status && windowList);
+    sourceMode->setCurrentIndex(sourceMode->findData(QStringLiteral("spout")));
+    QCoreApplication::processEvents();
+    status->setText(QStringLiteral("hidden-sentinel"));
+    emit windowList->autoRefreshRequested();
+    QCOMPARE(status->text(), QStringLiteral("hidden-sentinel"));
+}
+
+void TestMainWindow::hiddenSendTabDoesNotRefreshPreviewOnTimer()
+{
+    versus::ui::SendTab::Dependencies deps;
+    deps.persistedSettingsEnabled = false;
+    deps.systemIntegrationsEnabled = false;
+    versus::ui::SendTab tab(deps);
+    auto *windowList = tab.findChild<versus::ui::WindowListWidget *>();
+    QVERIFY(windowList != nullptr);
+    std::vector<versus::video::WindowInfo> windows(1);
+    windows[0].id = "hidden_preview_window";
+    windows[0].name = "Hidden preview window";
+    windowList->setWindowList(windows);
+    auto *list = windowList->findChild<QListWidget *>();
+    QVERIFY(list != nullptr);
+    list->setCurrentRow(0);
+    QCoreApplication::processEvents();
+    auto *preview = tab.findChild<QLabel *>(QStringLiteral("selectedPreview"));
+    QVERIFY(preview != nullptr);
+    preview->setText(QStringLiteral("preview-hidden-sentinel"));
+    versus::ui::MainWindowTestAccess::setSendTabPreviewTimerInterval(&tab, 10);
+    QTest::qWait(60);
+    QCOMPARE(preview->text(), QStringLiteral("preview-hidden-sentinel"));
 }
 
 void TestMainWindow::externalOutputForcesH264Gating()

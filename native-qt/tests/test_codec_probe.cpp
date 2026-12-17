@@ -6,6 +6,7 @@
 
 #include "versus/diagnostics/codec_probe.h"
 #include "versus/ui/settings_tab.h"
+#include "versus/video/encoder_selection.h"
 
 using namespace versus::diag;
 using namespace versus::receiver;
@@ -85,6 +86,34 @@ class TestCodecProbe : public QObject {
         CodecCompatibilityReport errored = report;
         errored.error = "gpu init failed";
         QVERIFY(errored.allowedDecodeCodecs().empty());
+    }
+
+    void probeEncoderConfigFollowsTheExplicitVendorRoute()
+    {
+        // The probe reports each vendor through the sender's explicit-selection route. AMD's
+        // explicit route is the FFmpeg AMF child (FFmpeg exposes AMF where no native AMD MFT is
+        // registered); Intel's explicit route is the QSV child. NVENC H.264 and the AV1/HEVC
+        // NVENC probes stay in the in-process route, with the child only as a fallback.
+        for (const auto codec : {versus::video::VideoCodec::H264,
+                                 versus::video::VideoCodec::H265,
+                                 versus::video::VideoCodec::AV1}) {
+            const auto amf =
+                codecProbeEncoderConfig(codec, versus::video::HardwareEncoder::AMF);
+            QVERIFY(amf.explicitEncoderSelection);
+            QCOMPARE(amf.preferredHardware, versus::video::HardwareEncoder::AMF);
+            QCOMPARE(amf.preferInProcessMf, true);
+            QVERIFY(versus::video::detail::requiresExternalFfmpeg(amf));
+
+            const auto qsv =
+                codecProbeEncoderConfig(codec, versus::video::HardwareEncoder::QuickSync);
+            QVERIFY(versus::video::detail::requiresExternalFfmpeg(qsv));
+        }
+        const auto nvencH264 = codecProbeEncoderConfig(versus::video::VideoCodec::H264,
+                                                       versus::video::HardwareEncoder::NVENC);
+        QVERIFY(!versus::video::detail::requiresExternalFfmpeg(nvencH264));
+        const auto nvencAv1 = codecProbeEncoderConfig(versus::video::VideoCodec::AV1,
+                                                      versus::video::HardwareEncoder::NVENC);
+        QVERIFY(!versus::video::detail::requiresExternalFfmpeg(nvencAv1));
     }
 
     void settingsTabRendersTableAndEmitsCheckSignal()

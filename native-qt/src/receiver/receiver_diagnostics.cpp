@@ -362,10 +362,16 @@ nlohmann::json receiveDiagnosticsJson(const std::vector<ReceiverCardDiagnostics>
         entry["bitrate_kbps"] = card.bitrateKbps;
         entry["buffer_ms"] = card.bufferMs;
         entry["late_drops"] = card.lateDrops;
-        // Unknown until measured: the worker does not time per-frame decode, and no A/V clock
-        // comparison exists yet. 0.0 here means "not measured", never "zero cost".
-        entry["decode_ms"] = card.decodeMs;
-        entry["av_offset_ms"] = card.avOffsetMs;
+        // Keys are always present. A metric is null until measured: neither a decode time before
+        // the first access unit nor an audio offset without a render clock is honestly zero.
+        entry["decode_ms"] = nullptr;
+        if (card.decodeMs.has_value()) {
+            entry["decode_ms"] = *card.decodeMs;
+        }
+        entry["av_offset_ms"] = nullptr;
+        if (card.avOffsetMs.has_value()) {
+            entry["av_offset_ms"] = *card.avOffsetMs;
+        }
         entry["reconnects"] = card.reconnects;
         entry["last_error"] = card.lastError;
         receive.push_back(std::move(entry));

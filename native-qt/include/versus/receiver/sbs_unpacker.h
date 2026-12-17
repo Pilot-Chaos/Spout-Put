@@ -12,16 +12,17 @@
 
 // SBS alpha unpack, GPU half.
 //
-// One compute dispatch reads the decoded packed frame straight out of the decoder's texture - a
-// DXGI_FORMAT_NV12 or DXGI_FORMAT_P010 array slice in place, no staging copy - and writes
-// B8G8R8A8_UNORM at the displayed size. There is no intermediate, no upload and no readback in the
-// shipping path; the readback exists for the parity tests.
+// One compute dispatch reads the decoded packed frame - a DXGI_FORMAT_NV12 or DXGI_FORMAT_P010
+// array slice in place when the texture can be viewed - and writes B8G8R8A8_UNORM at the displayed
+// size. There is no intermediate and no upload in the shipping path; the caller stages a plain
+// copy only when its decoder texture has no D3D11_BIND_SHADER_RESOURCE. The readback exists for
+// the parity tests.
 //
 // A decoder hands back an array texture whose live picture sits on some slice (the H.264 decoder on
 // this host returns slice 19), so unpack() takes the slice index and builds TEXTURE2DARRAY plane
 // views pinned to exactly that slice. The views, and the output UAV, are cached per texture and slice
 // and only rebuilt when a different texture arrives; the constant buffer is only mapped when its
-// 48-byte payload actually changes.
+// 80-byte payload actually changes.
 //
 // The unpacker owns no device. The worker owns exactly one ID3D11Device (the decoder, this pass and
 // SpoutDX all share it), so init() binds that device and everything - the compute shader, the
@@ -57,11 +58,11 @@ bool unpackGeometryFits(const D3D11_TEXTURE2D_DESC &desc, const UnpackGeometry &
 struct UnpackStats {
     std::uint64_t dispatches = 0;
     std::uint64_t viewsCreated = 0;    // luma + chroma SRVs and output UAVs actually built
-    std::uint64_t viewCacheHits = 0;   // calls that reused a cached view set
+    std::uint64_t viewCacheHits = 0;   // cached input/output view entries reused (up to 2 per call)
     std::uint64_t constantUploads = 0; // Map(WRITE_DISCARD) calls that were needed
     // Which shader path each dispatch took, so a test can prove the fast path ran rather than infer
     // it from pixels that both paths would produce.
-    std::uint64_t quadDispatches = 0;         // coalesced 1x4 strip fast path (8-bit SBS, gain 1 / lift 0)
+    std::uint64_t stripDispatches = 0;        // coalesced 1x4 strip fast path (8-bit SBS, gain 1 / lift 0)
     std::uint64_t perPixelDispatches = 0;     // fallback: one pixel per thread (0.4 split, odd width, P010, opaque, gain/lift)
     std::uint64_t simpleAlphaDispatches = 0;  // gain 1 / lift 0, coverage maths skipped
 };

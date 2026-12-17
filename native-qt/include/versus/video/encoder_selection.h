@@ -25,7 +25,8 @@ std::vector<HardwareEncoder> autoEncoderCandidateOrder(const AdapterVendors &ven
 std::vector<HardwareEncoder> autoH264HardwareChildOrder(const AdapterVendors &vendors);
 
 // True when the config must start on the external FFmpeg child instead of
-// trying an in-process Media Foundation transform first.
+// trying an in-process Media Foundation transform first. Explicit AMD is in this
+// set because FFmpeg exposes AMF on a host that registers no native AMD MFT.
 bool requiresExternalFfmpeg(const EncoderConfig &config);
 
 // True when a failed in-process Media Foundation attempt may fall through to

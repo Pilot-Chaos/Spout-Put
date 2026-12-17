@@ -1,4 +1,5 @@
 #include "versus/receiver/receive_media_pipeline.h"
+#include "versus/receiver/av1_depacketizer.h"
 
 #include <rtc/h264rtpdepacketizer.hpp>
 #include <rtc/h265rtpdepacketizer.hpp>
@@ -9,6 +10,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <mutex>
 #include <utility>
@@ -94,6 +96,8 @@ struct ReceiveMediaPipeline::Impl {
 
     void push(const std::uint8_t *data, std::size_t size, std::int64_t arrivalMs);
     void depacketize(RtpFrame &frame);
+    void enqueueAccessUnit(AccessUnit unit);
+    std::int64_t computeFrontDueMs(int targetBufferMs, bool allowAnchorUpdate);
     // Feedback is collected while the state is locked and delivered after the lock is released, so a
     // sink may call back into the pipeline without deadlocking on a non-recursive mutex.
     void flushFeedback(std::vector<rtc::message_ptr> &outbox);
@@ -110,7 +114,17 @@ struct ReceiveMediaPipeline::Impl {
     std::size_t maxQueued;
     RtpReorderBuffer buffer;
     std::shared_ptr<rtc::MediaHandler> depacketizer;
+    Av1Depacketizer av1Depacketizer;
     std::deque<AccessUnit> queue;
+    bool hasLastEnqueuedTs = false;
+    std::uint32_t lastEnqueuedTs = 0;
+    std::int64_t lastEnqueuedArrivalMs = 0;
+    double smoothedFrameIntervalMs = 16.6667;
+    int rateShiftStreak = 0;
+    bool hasPlayoutAnchor = false;
+    double anchorLocalMs = 0.0;
+    std::uint32_t anchorRtpTs = 0;
+    bool frontAnchorApplied = false;
     std::function<void(std::vector<std::uint8_t>)> sink;
     rtc::message_callback feedbackSender;  // valid only inside a track callback
     std::weak_ptr<rtc::Track> track;
@@ -139,8 +153,9 @@ std::shared_ptr<rtc::MediaHandler> ReceiveMediaPipeline::Impl::makeDepacketizer(
         return std::make_shared<rtc::H265RtpDepacketizer>();
     }
     if (codec == ReceiveCodec::AV1) {
-        // AV1 has no libdatachannel depacketizer; Av1Depacketizer assembles it instead. Returning
-        // null keeps depacketize() from pretending, and codecRefusal() names the reason.
+        // AV1 has no libdatachannel depacketizer; Av1Depacketizer assembles it instead and
+        // depacketize()'s AV1 branch never touches this member. Returning null keeps the empty
+        // pointer from being used by the H.264/H.265 branch.
         return nullptr;
     }
     return std::make_shared<rtc::H264RtpDepacketizer>();
@@ -188,9 +203,35 @@ void ReceiveMediaPipeline::Impl::push(const std::uint8_t *data, std::size_t size
 
 void ReceiveMediaPipeline::Impl::depacketize(RtpFrame &frame)
 {
+    if (codec == ReceiveCodec::AV1) {
+        if (!frame.complete || frame.packets.empty()) {
+            return;
+        }
+        for (const RtpPacket &packet : frame.packets) {
+            av1Depacketizer.push(packet);
+        }
+        if (!frame.packets.back().marker) {
+            av1Depacketizer.flush();
+        }
+        if (av1Depacketizer.takeKeyframeRequest()) {
+            buffer.requestKeyframe();
+        }
+        while (auto assembled = av1Depacketizer.pop()) {
+            if (assembled->data.empty()) {
+                continue;
+            }
+            AccessUnit unit;
+            unit.data = std::move(assembled->data);
+            unit.timestamp = assembled->timestamp;
+            unit.payloadType = frame.payloadType;
+            unit.keyframe = assembled->keyframe;
+            unit.arrivalMs = frame.packets.front().arrivalMs;
+            enqueueAccessUnit(std::move(unit));
+        }
+        return;
+    }
+
     if (!depacketizer) {
-        // AV1: Av1Depacketizer owns this stream. Feeding nothing here keeps the reorder buffer's
-        // feedback useful without pretending to depacketize.
         return;
     }
     // An incomplete frame would only teach the depacketizer a broken NAL, and its own buffer emits a
@@ -236,12 +277,86 @@ void ReceiveMediaPipeline::Impl::depacketize(RtpFrame &frame)
         unit.arrivalMs = frame.packets.front().arrivalMs;
         unit.keyframe = codec == ReceiveCodec::H265 ? h265ContainsKeyframe(unit.data)
                                                    : h264ContainsKeyframe(unit.data);
-        queue.push_back(std::move(unit));
-        if (queue.size() > maxQueued) {
-            queue.pop_front();
-            ++droppedAccessUnits;
+        enqueueAccessUnit(std::move(unit));
+    }
+}
+
+void ReceiveMediaPipeline::Impl::enqueueAccessUnit(AccessUnit unit)
+{
+    if (hasLastEnqueuedTs) {
+        const double tsDeltaMs =
+            static_cast<double>(static_cast<std::int32_t>(unit.timestamp - lastEnqueuedTs)) / 90.0;
+        const std::int64_t arrivalGapMs = unit.arrivalMs - lastEnqueuedArrivalMs;
+        if (tsDeltaMs >= 4.0 && tsDeltaMs <= 250.0 && arrivalGapMs >= 0 && arrivalGapMs <= 500) {
+            const double ratio = tsDeltaMs / smoothedFrameIntervalMs;
+            if (ratio > 1.30 || ratio < 0.77) {
+                ++rateShiftStreak;
+                if (rateShiftStreak >= 2) {
+                    smoothedFrameIntervalMs = std::clamp(tsDeltaMs, 4.0, 200.0);
+                    rateShiftStreak = 0;
+                }
+            } else {
+                rateShiftStreak = 0;
+                smoothedFrameIntervalMs =
+                    std::clamp(0.8 * smoothedFrameIntervalMs + 0.2 * tsDeltaMs, 4.0, 200.0);
+            }
+        } else {
+            rateShiftStreak = 0;
         }
     }
+    hasLastEnqueuedTs = true;
+    lastEnqueuedTs = unit.timestamp;
+    lastEnqueuedArrivalMs = unit.arrivalMs;
+
+    queue.push_back(std::move(unit));
+    if (queue.size() > maxQueued) {
+        queue.pop_front();
+        ++droppedAccessUnits;
+        frontAnchorApplied = false;
+    }
+}
+
+std::int64_t ReceiveMediaPipeline::Impl::computeFrontDueMs(int targetBufferMs,
+                                                           bool allowAnchorUpdate)
+{
+    const AccessUnit &front = queue.front();
+    double deltaMs = hasPlayoutAnchor
+                         ? (static_cast<double>(static_cast<std::int32_t>(front.timestamp -
+                                                                          anchorRtpTs)) /
+                            90.0)
+                         : 0.0;
+    const double discontinuityThreshold =
+        std::max<double>(500.0, static_cast<double>(targetBufferMs) * 2.0 + 250.0);
+    const bool discontinuous =
+        !hasPlayoutAnchor || deltaMs < -500.0 || deltaMs > 10000.0 ||
+        std::abs((anchorLocalMs + deltaMs) - static_cast<double>(front.arrivalMs)) >
+            discontinuityThreshold;
+    if (discontinuous) {
+        if (allowAnchorUpdate) {
+            hasPlayoutAnchor = true;
+            anchorLocalMs = static_cast<double>(front.arrivalMs);
+            anchorRtpTs = front.timestamp;
+            frontAnchorApplied = true;
+            deltaMs = 0.0;
+        } else {
+            return front.arrivalMs + targetBufferMs;
+        }
+    } else if (allowAnchorUpdate && !frontAnchorApplied) {
+        const double expectedArrival = anchorLocalMs + deltaMs;
+        const double latenessMs = static_cast<double>(front.arrivalMs) - expectedArrival;
+        if (latenessMs < 0.0) {
+            anchorLocalMs = static_cast<double>(front.arrivalMs) - deltaMs;
+        } else if (latenessMs > 5.0) {
+            anchorLocalMs += std::min(0.5, latenessMs * 0.02);
+        }
+        if (deltaMs > 5000.0) {
+            anchorLocalMs += deltaMs;
+            anchorRtpTs = front.timestamp;
+            deltaMs = 0.0;
+        }
+        frontAnchorApplied = true;
+    }
+    return static_cast<std::int64_t>(std::llround(anchorLocalMs + deltaMs)) + targetBufferMs;
 }
 
 void ReceiveMediaPipeline::Impl::flushFeedback(std::vector<rtc::message_ptr> &outbox)
@@ -456,12 +571,23 @@ void ReceiveMediaPipeline::attach(const std::shared_ptr<rtc::Track> &track)
     // runs the tail first, so the previous handler sees the raw RTP and RTCP before this one
     // consumes the RTP.
     std::shared_ptr<rtc::MediaHandler> previous = track->getMediaHandler();
+    const std::weak_ptr<Impl> weakImpl = impl_;
     impl_->handler = std::make_shared<RtpIngestHandler>(
-        [impl = impl_](const std::uint8_t *data, std::size_t size, std::int64_t arrivalMs) {
-            impl->push(data, size, arrivalMs);
+        [weakImpl](const std::uint8_t *data, std::size_t size, std::int64_t arrivalMs) {
+            if (auto impl = weakImpl.lock()) {
+                impl->push(data, size, arrivalMs);
+            }
         },
-        [impl = impl_](const rtc::message_callback &sender) { impl->beginBurst(sender); },
-        [impl = impl_]() { impl->endBurst(); });
+        [weakImpl](const rtc::message_callback &sender) {
+            if (auto impl = weakImpl.lock()) {
+                impl->beginBurst(sender);
+            }
+        },
+        [weakImpl]() {
+            if (auto impl = weakImpl.lock()) {
+                impl->endBurst();
+            }
+        });
     if (previous) {
         impl_->handler->setNext(previous);
     }
@@ -502,13 +628,79 @@ std::optional<AccessUnit> ReceiveMediaPipeline::popAccessUnit()
     }
     AccessUnit unit = std::move(impl_->queue.front());
     impl_->queue.pop_front();
+    impl_->frontAnchorApplied = false;
     return unit;
+}
+
+std::optional<AccessUnit> ReceiveMediaPipeline::popAccessUnitAt(std::int64_t nowMs)
+{
+    std::vector<rtc::message_ptr> outbox;
+    std::optional<AccessUnit> unit;
+    {
+        std::lock_guard lock(impl_->mutex);
+        impl_->buffer.expire(nowMs);
+        for (RtpFrame &frame : impl_->buffer.takeFrames()) {
+            impl_->depacketize(frame);
+        }
+        // Only consume feedback here when a test sink is installed. The track's send callback is
+        // bound only for the duration of RtpIngestHandler::incoming() on the RTC thread; using it
+        // from this pump-thread pop would deliver through a callback that may already have returned
+        // (review t1 H3). Production leaves expiry-raised PLI/NACK queued for the next RTP burst,
+        // where the burst-scoped sender is still valid.
+        if (impl_->sink) {
+            impl_->flushFeedback(outbox);
+        }
+        if (!impl_->queue.empty()) {
+            const int targetBufferMs = impl_->buffer.bufferMs();
+            if (targetBufferMs <= 0) {
+                unit = std::move(impl_->queue.front());
+                impl_->queue.pop_front();
+                impl_->hasPlayoutAnchor = false;
+                impl_->frontAnchorApplied = false;
+            } else {
+                const std::int64_t dueMs =
+                    impl_->computeFrontDueMs(targetBufferMs, /*allowAnchorUpdate=*/true);
+                if (nowMs >= dueMs) {
+                    unit = std::move(impl_->queue.front());
+                    impl_->queue.pop_front();
+                    impl_->frontAnchorApplied = false;
+                }
+            }
+        }
+    }
+    impl_->deliverAll(outbox);
+    return unit;
+}
+
+std::optional<std::int64_t> ReceiveMediaPipeline::nextReleaseDelayMs(std::int64_t nowMs) const
+{
+    std::lock_guard lock(impl_->mutex);
+    if (impl_->queue.empty()) {
+        return std::nullopt;
+    }
+    const int targetBufferMs = impl_->buffer.bufferMs();
+    if (targetBufferMs <= 0) {
+        return 0;
+    }
+    const std::int64_t dueMs =
+        impl_->computeFrontDueMs(targetBufferMs, /*allowAnchorUpdate=*/false);
+    return std::max<std::int64_t>(0, dueMs - nowMs);
+}
+
+double ReceiveMediaPipeline::estimatedFrameIntervalMs() const
+{
+    std::lock_guard lock(impl_->mutex);
+    return impl_->smoothedFrameIntervalMs;
 }
 
 void ReceiveMediaPipeline::setBufferMs(int ms)
 {
     std::lock_guard lock(impl_->mutex);
     impl_->buffer.setBufferMs(ms);
+    if (impl_->buffer.bufferMs() <= 0) {
+        impl_->hasPlayoutAnchor = false;
+        impl_->frontAnchorApplied = false;
+    }
 }
 
 int ReceiveMediaPipeline::bufferMs() const
@@ -517,15 +709,9 @@ int ReceiveMediaPipeline::bufferMs() const
     return impl_->buffer.bufferMs();
 }
 
-bool ReceiveMediaPipeline::codecSupported() const { return impl_->codec != ReceiveCodec::AV1; }
+bool ReceiveMediaPipeline::codecSupported() const { return true; }
 
-std::string ReceiveMediaPipeline::codecRefusal() const
-{
-    if (impl_->codec != ReceiveCodec::AV1) {
-        return {};
-    }
-    return "AV1 is depacketized by Av1Depacketizer, not by ReceiveMediaPipeline";
-}
+std::string ReceiveMediaPipeline::codecRefusal() const { return {}; }
 
 void ReceiveMediaPipeline::setRtxPayloadType(std::uint8_t rtxPayloadType,
                                              std::uint8_t mediaPayloadType)

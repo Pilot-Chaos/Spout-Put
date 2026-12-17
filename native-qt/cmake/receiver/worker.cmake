@@ -67,6 +67,7 @@ target_include_directories(spout-put-receiver PRIVATE
 target_link_libraries(spout-put-receiver PRIVATE
     d3d11
     dxgi
+    winmm
     versus-receiver-protocol
     ${_worker_component_targets})
 
@@ -93,6 +94,7 @@ target_link_libraries(test_receiver_worker_integration PRIVATE
     versus-lib
     Qt6::Test
     d3d11
-    dxgi)
+    dxgi
+    winmm)
 add_test(NAME ReceiverWorkerIntegrationTest COMMAND test_receiver_worker_integration)
 versus_set_qt_test_environment(ReceiverWorkerIntegrationTest)

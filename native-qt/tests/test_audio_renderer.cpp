@@ -336,6 +336,8 @@ void TestAudioRenderer::prepareForReopenRestoresTheRenderer()
     renderer.prepareForReopen();
     QCOMPARE(sink.currentGain(), 1.0f);
     QCOMPARE(renderer.offsetMs(), 0);
+    QVERIFY2(!renderer.hasOffset(),
+             "a reset renderer has no measured clock offset; offsetMs() 0 is not a measurement");
     QCOMPARE(renderer.clockFrequency(), std::uint32_t{48000});
 
     const auto block = constantBlock(480, 0.5f);
@@ -375,13 +377,16 @@ void TestAudioRenderer::reconnectKeepsTheEndpointClockFrequency()
 void TestAudioRenderer::clockOffsetsFromPositionAndLatency()
 {
     RenderClock clock;
+    QVERIFY2(!clock.hasMeasurement(), "a fresh clock has never compared an endpoint position");
     clock.onWrite(48000, 48000, 0, 0, 1.1);
+    QVERIFY(clock.hasMeasurement());
     QCOMPARE(clock.offsetMs(), 100);
     QVERIFY(!clock.withinBudget());
 
     // 30 ms of stream latency pushes the same media position the other way.
     RenderClock latency;
     latency.onWrite(48000, 48000, 0, 300000, 1.0);  // 300000 * 100 ns = 30 ms
+    QVERIFY(latency.hasMeasurement());
     QCOMPARE(latency.offsetMs(), -30);
     QVERIFY(latency.withinBudget());
 }

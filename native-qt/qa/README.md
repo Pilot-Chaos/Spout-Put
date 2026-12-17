@@ -29,9 +29,11 @@ needed on success too: passing `SpoutCaptureTest` runs have left fresh
 `test_spout_capture.exe` instances behind.
 
 The script only ever considers those five image names, never `spout-put.exe` or
-any other process, and never touches its own PID or any ancestor. It prints each
-PID and path before stopping it, waits up to `-TimeoutSeconds` (default 5) for the
-exit, and exits 0 only when no target process is left.
+any other process, never a process whose executable is outside the invoking
+worktree root (another worktree's CTest may be using the same test image name),
+and never touches its own PID or any ancestor. It prints each PID and path before
+stopping it, waits up to `-TimeoutSeconds` (default 5) for the exit, and exits 0
+only when no target process is left. Pass `-WorktreeRoot` to scope it elsewhere.
 
 If `ctest` still reports `[resource busy or locked]` right after a crash, wait a
 couple of seconds and run the script again: a dying process can hold the image
@@ -56,12 +58,13 @@ plus four receiver sources the glob cannot reach because they live elsewhere:
 - `src/ui/receive_card.cpp` and `src/ui/receive_tab.cpp` — receiver UI sources owned
   by `cmake/receiver/render_ui.cmake`.
 
-Today that is every one of the 23 `.cpp` files under `src/receiver/` (audio_renderer,
+Today that is every one of the 25 `.cpp` files under `src/receiver/` (audio_renderer,
 av1_depacketizer, congestion_monitor, decoder_factory, ffmpeg_decoder, mf_decoder,
 opus_decoder, packed_alpha_protocol, receive_media_pipeline, receive_settings,
 receive_url, receiver_audio_window, receiver_diagnostics, receiver_log, receiver_main,
-receiver_supervisor, receiver_worker, rtp_reorder, sbs_unpacker, spout_receiver_sender,
-unpack_reference, viewer_session, worker_protocol) plus the four sources above — 27 files.
+receiver_supervisor, receiver_worker, rtp_reorder, sbs_unpacker, scene_setup_client,
+scene_setup_settings, spout_receiver_sender, unpack_reference, viewer_session,
+worker_protocol) plus the four sources above — 29 files.
 The list is not maintained here; the glob is the list, so this paragraph only has to say
 what the glob covers.
 

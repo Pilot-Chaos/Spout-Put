@@ -30,14 +30,18 @@ bool requiresExternalFfmpeg(const EncoderConfig &config) {
     if (config.forceFfmpegNvenc) {
         return true;
     }
-    const bool explicitQsv =
+    // Explicit AMD and QuickSync take the FFmpeg child: AMD's AMF is exposed by FFmpeg on a host
+    // that registers no native AMD MFT (the same category, not a fallback), and QSV has its own
+    // child encoder. Auto keeps the in-process route first for AV1/HEVC.
+    const bool explicitVendor =
         config.explicitEncoderSelection &&
-        config.preferredHardware == HardwareEncoder::QuickSync;
+        (config.preferredHardware == HardwareEncoder::QuickSync ||
+         config.preferredHardware == HardwareEncoder::AMF);
     if (config.codec == VideoCodec::H264) {
-        return explicitQsv;
+        return explicitVendor;
     }
     if (config.codec == VideoCodec::AV1 || config.codec == VideoCodec::H265) {
-        return !config.preferInProcessMf || explicitQsv;
+        return !config.preferInProcessMf || explicitVendor;
     }
     return true;  // VP8/VP9 stay on the external FFmpeg child
 }

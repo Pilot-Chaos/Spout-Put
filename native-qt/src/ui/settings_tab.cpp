@@ -18,6 +18,7 @@
 #include <QScrollArea>
 #include <QSignalBlocker>
 #include <QSpinBox>
+#include <QStringList>
 #include <QTableWidget>
 #include <QTableWidgetItem>
 #include <QThread>
@@ -62,7 +63,8 @@ SettingsTab::SettingsTab(QWidget *parent)
         QStringLiteral(
             "Spout Put cannot delete scenes or sources in OBS Studio or Streamlabs Desktop. "
             "It only creates or updates its own Spout sources inside the scene below, never "
-            "switches your active scene, and never moves sources you have already positioned."),
+            "switches your active scene, and never moves sources you have already positioned. "
+            "Connections are loopback-only unless LAN mode is enabled below."),
         sceneGroup);
     safetyNoticeLabel_->setObjectName(QStringLiteral("sceneSetupSafetyNotice"));
     safetyNoticeLabel_->setWordWrap(true);
@@ -83,6 +85,27 @@ SettingsTab::SettingsTab(QWidget *parent)
         QStringLiteral("Sources are numbered stably by receive card slot (e.g. 'Spout Put Receiver 1')."));
     sceneForm->addRow(QStringLiteral("Source name prefix"), sourcePrefixEdit_);
     sceneLayout->addLayout(sceneForm);
+
+    allowLanCheck_ = new QCheckBox(
+        QStringLiteral("Allow non-loopback (LAN) connections to OBS/Streamlabs"), sceneGroup);
+    allowLanCheck_->setObjectName(QStringLiteral("sceneAllowLanCheck"));
+    allowLanCheck_->setAccessibleName(
+        QStringLiteral("Allow non-loopback (LAN) connections to OBS or Streamlabs"));
+    allowLanCheck_->setToolTip(QStringLiteral(
+        "Off by default: OBS and Streamlabs hosts must be loopback (127.0.0.1, ::1 or localhost). "
+        "When enabled, the Streamlabs API token is sent to the chosen host over ws:// without TLS."));
+    sceneLayout->addWidget(allowLanCheck_);
+    allowLanWarningLabel_ = new QLabel(
+        QStringLiteral(
+            "LAN mode: traffic to OBS/Streamlabs is not protected by loopback, and the Streamlabs "
+            "API token is sent without TLS. Use only a host you trust."),
+        sceneGroup);
+    allowLanWarningLabel_->setObjectName(QStringLiteral("sceneAllowLanWarning"));
+    allowLanWarningLabel_->setAccessibleName(QStringLiteral("Non-loopback LAN mode warning"));
+    allowLanWarningLabel_->setWordWrap(true);
+    allowLanWarningLabel_->setStyleSheet(QString::fromLatin1(kWarningNoteStyle));
+    allowLanWarningLabel_->setVisible(false);
+    sceneLayout->addWidget(allowLanWarningLabel_);
     layout->addWidget(sceneGroup);
 
     // ------------------------------------------------------------------ OBS Studio card --
@@ -328,6 +351,13 @@ SettingsTab::SettingsTab(QWidget *parent)
         emitConfigChanged();
     });
 
+    connect(allowLanCheck_, &QCheckBox::toggled, this, [this](bool checked) {
+        if (allowLanWarningLabel_ != nullptr) {
+            allowLanWarningLabel_->setVisible(checked);
+        }
+        emitConfigChanged();
+    });
+
     for (QLineEdit *edit : {sceneNameEdit_, sourcePrefixEdit_, obsHostEdit_, obsPasswordEdit_,
                             streamlabsHostEdit_, streamlabsTokenEdit_}) {
         connect(edit, &QLineEdit::textEdited, this, [this]() { emitConfigChanged(); });
@@ -347,6 +377,32 @@ SettingsTab::SettingsTab(QWidget *parent)
             [this]() { openLuaScriptFolder(); });
     connect(codecCompatRunButton_, &QPushButton::clicked, this,
             [this]() { emit codecProbeRequested(); });
+
+    // Accessible names for controls whose visible label is not programmatically associated
+    // (QFormLayout rows set label buddies; these cover the checkboxes, buttons and status rows).
+    sceneNameEdit_->setAccessibleName(QStringLiteral("Dedicated scene name"));
+    sourcePrefixEdit_->setAccessibleName(QStringLiteral("Source name prefix"));
+    obsEnableCheck_->setAccessibleName(QStringLiteral("Enable OBS Studio scene setup"));
+    obsAutoConfigCheck_->setAccessibleName(
+        QStringLiteral("Auto-read OBS WebSocket port and password"));
+    obsHostEdit_->setAccessibleName(QStringLiteral("OBS WebSocket host"));
+    obsPortSpin_->setAccessibleName(QStringLiteral("OBS WebSocket port"));
+    obsPasswordEdit_->setAccessibleName(QStringLiteral("OBS WebSocket password"));
+    obsTestButton_->setAccessibleName(QStringLiteral("Test OBS connection"));
+    obsTestStatus_->setAccessibleName(QStringLiteral("OBS connection test status"));
+    streamlabsEnableCheck_->setAccessibleName(
+        QStringLiteral("Enable Streamlabs Desktop scene setup"));
+    streamlabsHostEdit_->setAccessibleName(QStringLiteral("Streamlabs API host"));
+    streamlabsPortSpin_->setAccessibleName(QStringLiteral("Streamlabs API port"));
+    streamlabsTokenEdit_->setAccessibleName(QStringLiteral("Streamlabs API token"));
+    streamlabsTestButton_->setAccessibleName(QStringLiteral("Test Streamlabs connection"));
+    streamlabsTestStatus_->setAccessibleName(QStringLiteral("Streamlabs connection test status"));
+    luaCopyNamesButton_->setAccessibleName(QStringLiteral("Copy Spout sender names for Lua"));
+    luaOpenFolderButton_->setAccessibleName(QStringLiteral("Open OBS Lua script folder"));
+    luaFeedbackLabel_->setAccessibleName(QStringLiteral("Lua script feedback"));
+    codecCompatRunButton_->setAccessibleName(QStringLiteral("Run codec compatibility check"));
+    codecCompatSummary_->setAccessibleName(QStringLiteral("Codec compatibility summary"));
+    codecCompatTable_->setAccessibleName(QStringLiteral("Codec compatibility results"));
 
     syncCardEnabledStates();
 }
@@ -370,6 +426,8 @@ receiver::SceneSetupConfig SettingsTab::config() const
     if (cfg.sourcePrefix.empty()) {
         cfg.sourcePrefix = "Spout Put Receiver";
     }
+    cfg.skipConfirm = skipConfirm_;
+    cfg.allowLan = allowLanCheck_ != nullptr && allowLanCheck_->isChecked();
 
     cfg.obs.autoReadConfig = obsAutoConfigCheck_->isChecked();
     cfg.obs.host = obsHostEdit_->text().trimmed().toStdString();
@@ -395,9 +453,17 @@ void SettingsTab::applyConfig(const receiver::SceneSetupConfig &cfg)
     const QSignalBlocker bSlHost(streamlabsHostEdit_);
     const QSignalBlocker bSlPort(streamlabsPortSpin_);
     const QSignalBlocker bSlToken(streamlabsTokenEdit_);
+    const QSignalBlocker bAllowLan(allowLanCheck_);
 
     sceneNameEdit_->setText(QString::fromStdString(cfg.sceneName));
     sourcePrefixEdit_->setText(QString::fromStdString(cfg.sourcePrefix));
+    skipConfirm_ = cfg.skipConfirm;
+    if (allowLanCheck_ != nullptr) {
+        allowLanCheck_->setChecked(cfg.allowLan);
+    }
+    if (allowLanWarningLabel_ != nullptr) {
+        allowLanWarningLabel_->setVisible(cfg.allowLan);
+    }
 
     obsEnableCheck_->setChecked(cfg.backend == receiver::SceneSetupBackend::Obs);
     obsAutoConfigCheck_->setChecked(cfg.obs.autoReadConfig);
@@ -448,9 +514,6 @@ void SettingsTab::syncCardEnabledStates()
     obsFieldsHost_->setEnabled(obsOn && !testInFlight_);
     obsManualHost_->setEnabled(obsOn && !obsAutoConfigCheck_->isChecked() && !testInFlight_);
     streamlabsFieldsHost_->setEnabled(slOn && !testInFlight_);
-
-    obsCard_->setProperty("inactivePeer", slOn);
-    streamlabsCard_->setProperty("inactivePeer", obsOn);
 }
 
 void SettingsTab::emitConfigChanged()
@@ -485,8 +548,18 @@ void SettingsTab::runConnectionTest(receiver::SceneSetupBackend backend)
                                     ? self->obsTestStatus_
                                     : self->streamlabsTestStatus_;
                 if (res.ok) {
-                    label->setStyleSheet(QString::fromLatin1(kStatusOkStyle));
-                    label->setText(QString::fromStdString(res.summary));
+                    QString text = QString::fromStdString(res.summary);
+                    if (!res.warnings.empty()) {
+                        QStringList lines;
+                        for (const auto &warning : res.warnings) {
+                            lines.append(QStringLiteral("• %1").arg(QString::fromStdString(warning)));
+                        }
+                        text += QStringLiteral("\n\nWarnings:\n") + lines.join(QStringLiteral("\n"));
+                        label->setStyleSheet(QString::fromLatin1(kWarningNoteStyle));
+                    } else {
+                        label->setStyleSheet(QString::fromLatin1(kStatusOkStyle));
+                    }
+                    label->setText(text);
                 } else {
                     label->setStyleSheet(QString::fromLatin1(kStatusErrStyle));
                     label->setText(QString::fromStdString(res.error));
@@ -515,7 +588,6 @@ void SettingsTab::openLuaScriptFolder()
 
 void SettingsTab::setCodecProbeRunning(bool running)
 {
-    codecProbeRunning_ = running;
     if (codecCompatRunButton_) {
         codecCompatRunButton_->setEnabled(!running);
         codecCompatRunButton_->setText(running ? QStringLiteral("Checking Codecs...")

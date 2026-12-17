@@ -272,10 +272,7 @@ bool RtpReorderBuffer::isComplete(const FrameState &state) const
         return false;  // a hole inside the frame
     }
     // Strict: a frame that does not start where the previous one ended waits for its head. This runs
-    // on arrival, so deciding a re-anchor here would bypass bufferMs_ — packets still in flight would
-    // be dropped as late. collect() applies the NAL-start re-anchor once the window has expired.
-    // Strict: a frame that does not start where the previous one ended waits for its head. This runs
-    // on arrival, so deciding a re-anchor here would bypass bufferMs_ — packets still in flight would
+    // on arrival, so deciding a re-anchor here would bypass bufferMs_ - packets still in flight would
     // be dropped as late. collect() applies the NAL-start re-anchor once the window has expired.
     return !hasNextExpected_ || *lowest == nextExpectedExtended_;
 }
@@ -371,6 +368,11 @@ std::vector<RtpFrame> RtpReorderBuffer::takeFrames()
         ready_.pop_front();
     }
     return frames;
+}
+
+void RtpReorderBuffer::expire(std::int64_t nowMs)
+{
+    collect(nowMs);
 }
 
 std::vector<std::uint16_t> RtpReorderBuffer::takeNackSequenceNumbers()

@@ -155,26 +155,38 @@ void TestReceiverDiagnostics::liveProbeClassifiesD3d11AwareDecodersAsHardware()
     const HardwareCapabilities capabilities = probeHardwareCapabilities();
     QVERIFY2(capabilities.mfH264 >= 0,
              "the H.264 decoder enumeration did not answer; the probe reports -1 and an error");
-    QVERIFY2(capabilities.mfH264Hardware >= 1,
-             qPrintable(QStringLiteral("H.264 hardware decoder count %1, software %2")
-                            .arg(capabilities.mfH264Hardware)
-                            .arg(capabilities.mfH264Software)));
-    QCOMPARE(capabilities.mfH264Hardware + capabilities.mfH264Software, capabilities.mfH264);
-    qInfo("MF decoders: h264=%d (hw=%d sw=%d) hevc=%d (hw=%d sw=%d) av1=%d (hw=%d sw=%d)",
-          capabilities.mfH264, capabilities.mfH264Hardware, capabilities.mfH264Software,
-          capabilities.mfHevc, capabilities.mfHevcHardware, capabilities.mfHevcSoftware,
-          capabilities.mfAv1, capabilities.mfAv1Hardware, capabilities.mfAv1Software);
 
-    // The same arithmetic must hold for the other two codecs whenever they were enumerated at all.
+    // The arithmetic must hold for every codec whenever it was enumerated at all.
     const auto hardwareSoftwareSumsToTotal = [](int total, int hardware, int software) {
         return total < 0 || hardware + software == total;
     };
+    QVERIFY2(hardwareSoftwareSumsToTotal(capabilities.mfH264, capabilities.mfH264Hardware,
+                                         capabilities.mfH264Software),
+             "h264: hardware + software must equal the total");
     QVERIFY2(hardwareSoftwareSumsToTotal(capabilities.mfHevc, capabilities.mfHevcHardware,
                                          capabilities.mfHevcSoftware),
              "hevc: hardware + software must equal the total");
     QVERIFY2(hardwareSoftwareSumsToTotal(capabilities.mfAv1, capabilities.mfAv1Hardware,
                                          capabilities.mfAv1Software),
              "av1: hardware + software must equal the total");
+    qInfo("MF decoders: h264=%d (hw=%d sw=%d) hevc=%d (hw=%d sw=%d) av1=%d (hw=%d sw=%d)",
+          capabilities.mfH264, capabilities.mfH264Hardware, capabilities.mfH264Software,
+          capabilities.mfHevc, capabilities.mfHevcHardware, capabilities.mfHevcSoftware,
+          capabilities.mfAv1, capabilities.mfAv1Hardware, capabilities.mfAv1Software);
+
+    // A GPU-less VM or CI image may enumerate only a software H.264 MFT, so there is no
+    // D3D11-aware decoder to classify. The arithmetic above still ran; skip the hardware claim
+    // honestly instead of failing the gate on a machine that has nothing to classify.
+    if (capabilities.mfH264Hardware < 1) {
+        const QByteArray message =
+            QStringLiteral("no D3D11-aware H.264 decoder on this host (h264=%1 hw=%2 sw=%3); "
+                           "hardware classification not asserted")
+                .arg(capabilities.mfH264)
+                .arg(capabilities.mfH264Hardware)
+                .arg(capabilities.mfH264Software)
+                .toUtf8();
+        QSKIP(message.constData());
+    }
 #else
     QSKIP("the Media Foundation probe is the Win32 path");
 #endif
@@ -221,8 +233,20 @@ void TestReceiverDiagnostics::receiveArrayCarriesEveryField()
     QCOMPARE(card["card"].get<int>(), 1);
     QCOMPARE(card["state"].get<std::string>(), std::string("live"));
     QCOMPARE(card["buffer_ms"].get<int>(), 60);
+    QCOMPARE(card["decode_ms"].get<double>(), 3.5);
+    QCOMPARE(card["av_offset_ms"].get<double>(), -12.0);
     // The URL in diagnostics is the redacted one the caller stored, never a live password.
     QVERIFY2(card["url"].get<std::string>().find("***") != std::string::npos, card["url"].dump().c_str());
+
+    // Unmeasured metrics are null with the key still present, never an invented zero.
+    ReceiverCardDiagnostics unmeasured = sampleCard();
+    unmeasured.decodeMs.reset();
+    unmeasured.avOffsetMs.reset();
+    const nlohmann::json unknown = receiveDiagnosticsJson({unmeasured});
+    QVERIFY(unknown[0].contains("decode_ms"));
+    QVERIFY(unknown[0]["decode_ms"].is_null());
+    QVERIFY(unknown[0].contains("av_offset_ms"));
+    QVERIFY(unknown[0]["av_offset_ms"].is_null());
 }
 
 void TestReceiverDiagnostics::receiveArrayIsEmptyArray()

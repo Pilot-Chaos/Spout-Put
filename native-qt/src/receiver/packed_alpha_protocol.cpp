@@ -132,13 +132,15 @@ std::string encodePackedAlphaSend(std::string_view mid, const PackedAlphaMeta &m
     return message.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
 }
 
-std::string encodePackedAlphaAck(std::string_view mid, std::string_view token)
+std::string encodePackedAlphaAck(std::string_view mid, std::string_view token, int gen)
 {
     json message;
     // Echo the token of the announcement being acknowledged (see the header): our own peers get the
     // Spout Put namespace, a VDO.Ninja publisher gets its own spelling back.
     message["alpha_receive"] = std::string(token);
     message["alpha_mid"] = std::string(mid);
+    // A positive generation is echoed only when present; legacy peers keep the original two-field ack.
+    if (gen > 0) message["alpha_gen"] = gen;
     // replace, not strict: a non-ASCII label arrives from a Windows ANSI argv, and a strict dump
     // of invalid UTF-8 throws - inside startProcess that is a crash, not a degraded label.
     return message.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
@@ -226,6 +228,9 @@ std::optional<PackedAlphaMessage> parsePackedAlpha(std::string_view text, std::s
             parsed.meta.layout = "sbs-h";
             parsed.meta.carrier = "2w";
         }
+        parsed.gen = parsed.meta.gen;
+    } else if (parsed.kind == PackedAlphaKind::Ack) {
+        parsed.gen = readInt(message, "alpha_gen");
     }
     return parsed;
 }

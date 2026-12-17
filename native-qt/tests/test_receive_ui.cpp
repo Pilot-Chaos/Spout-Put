@@ -14,6 +14,7 @@
 #include <QTabWidget>
 #include <QDir>
 #include <QTemporaryDir>
+#include <QWheelEvent>
 
 #include "versus/receiver/receive_settings.h"
 #include "versus/ui/main_window.h"
@@ -42,7 +43,7 @@ class TestReceiveUi : public QObject {
     void cardObjectNamesFollowThePlan();
     void fiveStatesRenderTheirText();
     void advancedFieldsPersistPerCard();
-    void bufferUsesTheHigherOfGlobalAndCard();
+    void bufferUsesPerCardOverrideOrGlobal();
     void advancedFieldRangesMatchTheSpec();
     void audioComboKeepsAnUnavailableSavedDevice();
     void spoutNameDerivesFromTheStreamId();
@@ -62,11 +63,14 @@ class TestReceiveUi : public QObject {
     void cardHeaderControlsAndDividersFollowTheLayout();
     void alphaSlidersAndSpinBoxesStayInSync();
     void statsLabelCarriesTheWorkerNumbers();
-    void globalBufferIsTheFloorForEveryCard();
+    void globalBufferAppliesUntilPerCardOverride();
+    void liveCardIdentityFieldsAreReadOnly();
+    void receiveControlsHaveAccessibleNames();
     void unpackControlsReachTheSupervisorConfig();
     void senderPacksSbsOptionIsExplicitAndReachesTheSupervisor();
     void aNonZeroCardIndexDrivesItsOwnSupervisorSlot();
     void anEditedLinkIsReparsedOnReactivation();
+    void receiveFieldsIgnoreScrollWheelExceptVolumeAndGlobalBuffer();
 
   private:
     QTemporaryDir settingsDir_;
@@ -245,7 +249,7 @@ void TestReceiveUi::advancedFieldsPersistPerCard()
     QVERIFY2(!reopened.card(0)->isAutoStartEnabled(), "a default card must not auto-start");
 }
 
-void TestReceiveUi::bufferUsesTheHigherOfGlobalAndCard()
+void TestReceiveUi::bufferUsesPerCardOverrideOrGlobal()
 {
     ReceiveTab tab;
     tab.setCardCount(2);
@@ -254,7 +258,7 @@ void TestReceiveUi::bufferUsesTheHigherOfGlobalAndCard()
     tab.card(0)->applySettings(card);
 
     QCOMPARE(tab.effectiveBufferMs(0, 60), 90);
-    QCOMPARE(tab.effectiveBufferMs(0, 120), 120);
+    QCOMPARE(tab.effectiveBufferMs(0, 120), 90);
     QCOMPARE(tab.effectiveBufferMs(1, 60), 60);
 }
 
@@ -279,11 +283,15 @@ void TestReceiveUi::advancedFieldRangesMatchTheSpec()
     // Lift is normalised.
     QCOMPARE(lift->minimum(), -1.0);
     QCOMPARE(lift->maximum(), 1.0);
-    QCOMPARE(lift->value(), 0.0);
-    // Buffer inherits at 0 and clamps at the spec ceiling.
+    QCOMPARE(lift->value(), 0.25);
+    auto *liftSlider = card->findChild<QSlider *>(QStringLiteral("receiveCard0AlphaLiftSlider"));
+    QVERIFY(liftSlider != nullptr);
+    QCOMPARE(liftSlider->value(), 25);
+    // Buffer inherits Global at 0 and clamps at the spec ceiling.
     QCOMPARE(buffer->minimum(), 0);
     QCOMPARE(buffer->maximum(), 250);
     QCOMPARE(buffer->value(), 0);
+    QCOMPARE(buffer->specialValueText(), QStringLiteral("Global"));
     QVERIFY2(limited->isChecked(), "limited-range expansion is on by default");
 }
 
@@ -793,10 +801,11 @@ void TestReceiveUi::statsLabelCarriesTheWorkerNumbers()
     QVERIFY2(stats->text().contains(QStringLiteral("restarts: 2")), qPrintable(stats->text()));
 }
 
-void TestReceiveUi::globalBufferIsTheFloorForEveryCard()
+void TestReceiveUi::globalBufferAppliesUntilPerCardOverride()
 {
-    // Review 04#13: activation passed settings.bufferMs straight through, so a page-level floor had
-    // nowhere to live. max(global, per-card) must reach the worker, and the control must not write
+    // Review 04#13: activation passed settings.bufferMs straight through, so a page-level default had
+    // nowhere to live. A nonzero per-card override, otherwise the global value, must reach the worker,
+    // and the control must not write
     // QSettings on its own - the window decides whether this run persists, which is what keeps
     // --temporary-settings from touching a saved buffer.
     ReceiveTab tab;
@@ -815,28 +824,36 @@ void TestReceiveUi::globalBufferIsTheFloorForEveryCard()
     tab.setSupervisorForTesting(&supervisor);
     tab.setCardCount(1);
     versus::receiver::ReceiveCardSettings settings = playableCard(QStringLiteral("buf-a"));
-    settings.bufferMs = 40;
+    settings.bufferMs = 0;  // Global
     tab.card(0)->applySettings(settings);
 
-    // Global is the higher value: the worker must run at 150, not 40.
-    tab.setGlobalBufferMs(150);
+    // Card set to Global (0) tracks globalBufferMs = 250.
+    tab.setGlobalBufferMs(250);
     QVERIFY(tab.activateCard(0));
     QTRY_VERIFY_WITH_TIMEOUT(supervisor.lastStats(0).has_value(), 15000);
-    QTRY_COMPARE_WITH_TIMEOUT(supervisor.lastStats(0)->bufferMs, 150, 15000);
+    QTRY_COMPARE_WITH_TIMEOUT(supervisor.lastStats(0)->bufferMs, 250, 15000);
 
-    // Per-card is the higher value: the floor does not cap it.
-    tab.deactivateCard(0);
-    QTRY_COMPARE_WITH_TIMEOUT(supervisor.state(0), versus::receiver::ReceiveCardState::Stopped, 15000);
-    settings.bufferMs = 180;
-    tab.card(0)->applySettings(settings);
+    // Editing per-card buffer live overrides Global downward (250 -> 40) immediately.
+    auto *cardBufferSpin = tab.card(0)->findChild<QSpinBox *>(QStringLiteral("receiveCard0BufferMs"));
+    QVERIFY(cardBufferSpin != nullptr);
+    cardBufferSpin->setValue(40);
+    QTRY_COMPARE_WITH_TIMEOUT(supervisor.lastStats(0)->bufferMs, 40, 15000);
+
+    // Returning per-card buffer to Global (0) reverts to Global (250) immediately.
+    cardBufferSpin->setValue(0);
+    QTRY_COMPARE_WITH_TIMEOUT(supervisor.lastStats(0)->bufferMs, 250, 15000);
+
+    // Lowering Global while card is Global (0) pushes 40 to the worker.
     tab.setGlobalBufferMs(40);
-    QVERIFY(tab.activateCard(0));
-    QTRY_VERIFY_WITH_TIMEOUT(supervisor.lastStats(0).has_value(), 15000);
-    QTRY_COMPARE_WITH_TIMEOUT(supervisor.lastStats(0)->bufferMs, 180, 15000);
+    QTRY_COMPARE_WITH_TIMEOUT(supervisor.lastStats(0)->bufferMs, 40, 15000);
 
-    // Changing globalBufferMs while running must propagate immediately to the live worker.
+    // Editing per-card buffer live overrides Global upward (40 -> 180) and stays independent of
+    // subsequent Global changes (180 stays 180 when Global moves to 210).
+    cardBufferSpin->setValue(180);
+    QTRY_COMPARE_WITH_TIMEOUT(supervisor.lastStats(0)->bufferMs, 180, 15000);
     tab.setGlobalBufferMs(210);
-    QTRY_COMPARE_WITH_TIMEOUT(supervisor.lastStats(0)->bufferMs, 210, 15000);
+    QCoreApplication::processEvents();
+    QTRY_COMPARE_WITH_TIMEOUT(supervisor.lastStats(0)->bufferMs, 180, 15000);
     tab.deactivateAll();
 
     // Persistence round-trip: saveToSettings -> loadFromSettings restores globalBufferMs,
@@ -850,6 +867,75 @@ void TestReceiveUi::globalBufferIsTheFloorForEveryCard()
     saved.clear();
     reloaded.loadFromSettings(saved);
     QCOMPARE(reloaded.globalBufferMs(), versus::receiver::ReceiveSettings::kDefaultGlobalBufferMs);
+}
+
+void TestReceiveUi::liveCardIdentityFieldsAreReadOnly()
+{
+    ReceiveTab tab;
+    tab.setCardCount(1);
+    versus::receiver::ReceiverSupervisor supervisor(fakeWorkerPath(),
+                                                    {QStringLiteral("--mode=live")});
+    tab.setSupervisorForTesting(&supervisor);
+    tab.card(0)->applySettings(playableCard(QStringLiteral("identity-a")));
+
+    QVERIFY(tab.activateCard(0));
+    QTRY_COMPARE_WITH_TIMEOUT(tab.card(0)->state(), ReceiveCardUiState::Live, 8000);
+    auto *url = tab.card(0)->findChild<QLineEdit *>(QStringLiteral("receiveCard0Url"));
+    auto *label = tab.card(0)->findChild<QLineEdit *>(QStringLiteral("receiveCard0Label"));
+    auto *spout = tab.card(0)->findChild<QLineEdit *>(QStringLiteral("receiveCard0SpoutName"));
+    QVERIFY(url && label && spout);
+    QVERIFY2(!url->isEnabled(), "a live link cannot be changed without restarting the worker");
+    QVERIFY2(!label->isEnabled(), "a live label cannot silently diverge from the worker");
+    QVERIFY2(!spout->isEnabled(), "a live Spout name cannot silently diverge from the worker");
+
+    tab.deactivateCard(0);
+    QTRY_COMPARE_WITH_TIMEOUT(tab.card(0)->state(), ReceiveCardUiState::Stopped, 10000);
+    QVERIFY(url->isEnabled());
+    QVERIFY(label->isEnabled());
+    QVERIFY(spout->isEnabled());
+}
+
+void TestReceiveUi::receiveControlsHaveAccessibleNames()
+{
+    ReceiveTab tab;
+    tab.setCardCount(1);
+    ReceiveCard *card = tab.card(0);
+    QVERIFY(card != nullptr);
+
+    auto *url = card->findChild<QLineEdit *>(QStringLiteral("receiveCard0Url"));
+    auto *label = card->findChild<QLineEdit *>(QStringLiteral("receiveCard0Label"));
+    auto *activate = card->findChild<QPushButton *>(QStringLiteral("receiveCard0Activate"));
+    QVERIFY(url && label && activate);
+    QCOMPARE(url->accessibleName(), QStringLiteral("Receive card 1 VDO.Ninja link"));
+    QCOMPARE(label->accessibleName(), QStringLiteral("Receive card 1 label"));
+    QCOMPARE(activate->accessibleName(), QStringLiteral("Activate receive card 1"));
+
+    auto *count = tab.findChild<QSpinBox *>(QStringLiteral("receiveCardCount"));
+    auto *globalBuffer = tab.findChild<QSpinBox *>(QStringLiteral("receiveGlobalBuffer"));
+    QVERIFY(count && globalBuffer);
+    QCOMPARE(count->accessibleName(), QStringLiteral("Receive card count"));
+    QCOMPARE(globalBuffer->accessibleName(), QStringLiteral("Global receive buffer"));
+
+    // Every interactive control this card creates must at least expose a non-empty name; otherwise
+    // a screen reader announces a row of indistinguishable edits/sliders/spins.
+    const QList<QWidget *> children = card->findChildren<QWidget *>();
+    for (QWidget *child : children) {
+        if (!child->objectName().startsWith(QStringLiteral("receiveCard0"))) {
+            continue;
+        }
+        const bool interactive =
+            qobject_cast<QLineEdit *>(child) != nullptr ||
+            qobject_cast<QComboBox *>(child) != nullptr ||
+            qobject_cast<QSpinBox *>(child) != nullptr ||
+            qobject_cast<QDoubleSpinBox *>(child) != nullptr ||
+            qobject_cast<QSlider *>(child) != nullptr ||
+            qobject_cast<QPushButton *>(child) != nullptr ||
+            qobject_cast<QCheckBox *>(child) != nullptr;
+        if (interactive) {
+            QVERIFY2(!child->accessibleName().isEmpty(),
+                     qPrintable(QStringLiteral("missing accessibleName on ") + child->objectName()));
+        }
+    }
 }
 
 void TestReceiveUi::unpackControlsReachTheSupervisorConfig()
@@ -967,5 +1053,78 @@ void TestReceiveUi::loadingSettingsDoesNotEmitSettingsEdited()
     QCOMPARE(spy.count(), 0);
     QCOMPARE(card->settings().streamId, std::string("loaded"));
 }
+
+void TestReceiveUi::receiveFieldsIgnoreScrollWheelExceptVolumeAndGlobalBuffer()
+{
+    ReceiveTab tab;
+    tab.setCardCount(1);
+    ReceiveCard *card = tab.card(0);
+    QVERIFY(card != nullptr);
+
+    auto *countSpin = tab.findChild<QSpinBox *>(QStringLiteral("receiveCardCount"));
+    auto *globalBufferSpin = tab.findChild<QSpinBox *>(QStringLiteral("receiveGlobalBuffer"));
+    auto *volumeSlider = card->findChild<QSlider *>(QStringLiteral("receiveCard0Volume"));
+    auto *audioDevice = card->findChild<QComboBox *>(QStringLiteral("receiveCard0AudioDevice"));
+    auto *cardBuffer = card->findChild<QSpinBox *>(QStringLiteral("receiveCard0BufferMs"));
+    auto *gainSlider = card->findChild<QSlider *>(QStringLiteral("receiveCard0AlphaGainSlider"));
+    auto *gainSpin = card->findChild<QDoubleSpinBox *>(QStringLiteral("receiveCard0AlphaGain"));
+    auto *liftSlider = card->findChild<QSlider *>(QStringLiteral("receiveCard0AlphaLiftSlider"));
+    auto *liftSpin = card->findChild<QDoubleSpinBox *>(QStringLiteral("receiveCard0AlphaLift"));
+    auto *splitSlider = card->findChild<QSlider *>(QStringLiteral("receiveCard0SplitPointSlider"));
+    auto *splitSpin = card->findChild<QDoubleSpinBox *>(QStringLiteral("receiveCard0SplitPoint"));
+
+    QVERIFY(countSpin && globalBufferSpin && volumeSlider && audioDevice && cardBuffer &&
+            gainSlider && gainSpin && liftSlider && liftSpin && splitSlider && splitSpin);
+
+    audioDevice->addItem(QStringLiteral("Headphones"), QStringLiteral("dev-1"));
+    volumeSlider->setValue(50);
+
+    auto sendWheelUp = [](QWidget *target) {
+        QWheelEvent wheel(QPointF(5.0, 5.0), QPointF(5.0, 5.0), QPoint(0, 0), QPoint(0, 120),
+                          Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase, false);
+        QCoreApplication::sendEvent(target, &wheel);
+    };
+
+    // Immune fields must stay unchanged even when hovered/focused and scrolled.
+    const int beforeCount = countSpin->value();
+    const int beforeAudioIdx = audioDevice->currentIndex();
+    const int beforeBuffer = cardBuffer->value();
+    const int beforeGainSlider = gainSlider->value();
+    const double beforeGainSpin = gainSpin->value();
+    const int beforeLiftSlider = liftSlider->value();
+    const double beforeLiftSpin = liftSpin->value();
+    const int beforeSplitSlider = splitSlider->value();
+    const double beforeSplitSpin = splitSpin->value();
+
+    sendWheelUp(countSpin);
+    sendWheelUp(audioDevice);
+    sendWheelUp(cardBuffer);
+    sendWheelUp(gainSlider);
+    sendWheelUp(gainSpin);
+    sendWheelUp(liftSlider);
+    sendWheelUp(liftSpin);
+    sendWheelUp(splitSlider);
+    sendWheelUp(splitSpin);
+
+    QCOMPARE(countSpin->value(), beforeCount);
+    QCOMPARE(audioDevice->currentIndex(), beforeAudioIdx);
+    QCOMPARE(cardBuffer->value(), beforeBuffer);
+    QCOMPARE(gainSlider->value(), beforeGainSlider);
+    QCOMPARE(gainSpin->value(), beforeGainSpin);
+    QCOMPARE(liftSlider->value(), beforeLiftSlider);
+    QCOMPARE(liftSpin->value(), beforeLiftSpin);
+    QCOMPARE(splitSlider->value(), beforeSplitSlider);
+    QCOMPARE(splitSpin->value(), beforeSplitSpin);
+
+    // Volume and global buffer keep normal scrollwheel adjustment.
+    const int beforeGlobalBuffer = globalBufferSpin->value();
+    sendWheelUp(globalBufferSpin);
+    QVERIFY(globalBufferSpin->value() > beforeGlobalBuffer);
+
+    const int beforeVolume = volumeSlider->value();
+    sendWheelUp(volumeSlider);
+    QVERIFY(volumeSlider->value() > beforeVolume);
+}
+
 QTEST_MAIN(TestReceiveUi)
 #include "test_receive_ui.moc"

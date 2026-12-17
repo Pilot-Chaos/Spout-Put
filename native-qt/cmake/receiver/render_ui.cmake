@@ -11,8 +11,9 @@ if(NOT TARGET versus-lib AND NOT TARGET game-capture)
     return()
 endif()
 #
-# The tab owns no supervisor and no worker process: it renders the state a caller hands it, edits the
-# per-card settings blob, and emits activate/stop/restart requests for the app to route.
+# The tab owns the receiver supervisor (created on first activation; cards hold neither the supervisor
+# nor a worker process): it renders card state, edits the per-card settings blob, and routes
+# activate/stop/restart requests through the supervisor.
 
 foreach(_receive_ui_source
         include/versus/ui/receive_tab.h

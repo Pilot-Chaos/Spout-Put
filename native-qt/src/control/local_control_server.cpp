@@ -42,6 +42,21 @@ bool isHttpToken(const QByteArray &value) {
     });
 }
 
+// The one description of the /receive card document. /schema and the discovery file both embed it,
+// and they used to carry two copies that drifted: the state list missed "reconnecting", which the
+// supervisor and the headless snapshot both emit. Keep the fields here to what /receive really
+// returns (the headless snapshot adds `card` and `congestion`).
+QJsonObject receiveSchemaJson() {
+    return QJsonObject{
+        {"schema", "spout-put-receive-v1"},
+        {"cards", "array"},
+        {"card_fields", QJsonArray{"card", "index", "label", "state", "detail", "spout_name",
+                                   "audio_device", "buffer_ms", "redacted_url", "auto_start",
+                                   "congestion"}},
+        {"states", QJsonArray{"stopped", "starting", "live", "reconnecting", "failed"}},
+    };
+}
+
 QByteArray reasonPhrase(int status) {
     switch (status) {
         case 200:
@@ -533,7 +548,7 @@ void LocalControlServer::routeRequest(QTcpSocket *socket, const HttpRequest &req
             });
             return;
         }
-        if (command == "receive_start" || command == "receive_stop" || command == "receive_restart") {
+        if (command == "receive_stop" || command == "receive_restart") {
             if (!receiveCommandHandler_) {
                 sendError(socket, 503, "Receive runtime is not available in this mode");
                 return;
@@ -553,13 +568,7 @@ void LocalControlServer::routeRequest(QTcpSocket *socket, const HttpRequest &req
                     return;
                 }
             }
-            const QString url = body.value("url").toString().trimmed();
-            // Start needs a link; stop and restart act on a card that already exists.
-            if (command == "receive_start" && url.isEmpty()) {
-                sendError(socket, 400, "receive_start requires a url");
-                return;
-            }
-            const QString error = receiveCommandHandler_(command, cardIndex, url);
+            const QString error = receiveCommandHandler_(command, cardIndex);
             if (!error.isEmpty()) {
                 sendError(socket, 400, error);
                 return;
@@ -746,11 +755,6 @@ QByteArray LocalControlServer::schemaJson() const {
             {"body", QJsonObject{{"command", "issue_report"}, {"notes", "<optional-notes>"}}},
         },
         QJsonObject{
-            {"command", "receive_start"},
-            {"description", "Start the receive card at `card` with the given VDO.Ninja `url`."},
-            {"body", QJsonObject{{"command", "receive_start"}, {"card", 0}, {"url", "https://vdo.ninja/?view=<id>"}}},
-        },
-        QJsonObject{
             {"command", "receive_stop"},
             {"description", "Stop the receive card at `card` through the supervisor."},
             {"body", QJsonObject{{"command", "receive_stop"}, {"card", 0}}},
@@ -761,13 +765,7 @@ QByteArray LocalControlServer::schemaJson() const {
             {"body", QJsonObject{{"command", "receive_restart"}, {"card", 0}}},
         },
     };
-    root["receive_schema"] = QJsonObject{
-        {"schema", "spout-put-receive-v1"},
-        {"cards", "array"},
-        {"card_fields", QJsonArray{"index", "label", "state", "detail", "spout_name",
-                                   "audio_device", "buffer_ms", "redacted_url", "auto_start"}},
-        {"states", QJsonArray{"stopped", "starting", "live", "failed"}},
-    };
+    root["receive_schema"] = receiveSchemaJson();
     return QJsonDocument(root).toJson(QJsonDocument::Compact);
 }
 
@@ -810,12 +808,18 @@ QByteArray LocalControlServer::issueReportJson(const QByteArray &requestBody) {
             QJsonDocument::fromJson(
                 versus::diagnostics::buildSupportBundle(diagnosticsBytes, config_.logPath, 500))
                 .object();
-        // The per-worker tails are the only part of the bundle this report does not already have:
-        // log_tail carries the parent log, diagnostics carries the document.
+        // The worker tails are the only part of the bundle this report does not already have:
+        // log_tail carries the parent log, diagnostics carries the document. Both sides are kept:
+        // the bundle builds logs.receivers and logs.senders, and keeping only the receivers dropped
+        // the send-side logs exactly when a receive issue is reported.
         report["receiver_logs"] = bundle.value(QStringLiteral("logs"))
                                      .toObject()
                                      .value(QStringLiteral("receivers"))
                                      .toArray();
+        report["sender_logs"] = bundle.value(QStringLiteral("logs"))
+                                   .toObject()
+                                   .value(QStringLiteral("senders"))
+                                   .toArray();
         const QJsonDocument diagnosticsDoc = jsonDocumentFromBytes(diagnosticsBytes);
         report["diagnostics"] =
             diagnosticsDoc.isObject() ? diagnosticsDoc.object() : QJsonObject{};
@@ -873,15 +877,8 @@ bool LocalControlServer::writeDiscoveryFile() {
             "/commands",
         }},
         {"commands", QJsonArray{"stop", "quit", "export_diagnostics", "refresh_peer_transports",
-                                "issue_report", "receive_start", "receive_stop", "receive_restart"}},
-        {"receive_schema", QJsonObject{
-             {"schema", "spout-put-receive-v1"},
-             {"cards", "array"},
-             {"card_fields", QJsonArray{"index", "label", "state", "detail", "spout_name",
-                                                "audio_device", "buffer_ms", "redacted_url",
-                                                "auto_start"}},
-             {"states", QJsonArray{"stopped", "starting", "live", "failed"}},
-         }},
+                                "issue_report", "receive_stop", "receive_restart"}},
+        {"receive_schema", receiveSchemaJson()},
     };
     const QByteArray bytes = QJsonDocument(root).toJson(QJsonDocument::Indented) + '\n';
     if (!saveDocument(config_.discoveryPath, bytes)) {

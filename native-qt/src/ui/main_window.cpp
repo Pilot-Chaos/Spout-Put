@@ -260,11 +260,12 @@ MainWindow::MainWindow(app::VersusApp *testCore,
 
     if (runtimeOptions_.systemIntegrationsEnabled) {
         setupTrayIcon();
-        showFirewallWarningIfNeeded();
+        QTimer::singleShot(0, this, &MainWindow::showFirewallWarningIfNeeded);
     }
 
-    loadPersistedWindowSettings();
+    // Apply the cached decoder allowlist before any saved receive card auto-starts.
     initializeCodecCompatibility();
+    loadPersistedWindowSettings();
     updateSenderTabVisuals();
     updateSenderStatusStrip();
     updateGpuLoadWarningBanner();
@@ -412,6 +413,8 @@ bool MainWindow::eventFilter(QObject *watched, QEvent *event)
 void MainWindow::requestQuit()
 {
     saveWindowGeometry();
+    saveReceiveSettings();
+    saveSceneSetupSettings();
     if (recordDiagnosticsJson_ && !activeDiagnosticsJsonPath_.isEmpty()) {
         writeDiagnosticsJsonSnapshot("quit", /*startNewSession=*/false);
     }
@@ -467,12 +470,6 @@ void MainWindow::loadPersistedWindowSettings()
         }
     }
 
-    for (SendTab *tab : senderTabs_) {
-        if (tab) {
-            tab->loadPersistedSettings();
-        }
-    }
-
     if (receiveTab_ != nullptr) {
         suppressReceiveSave_ = true;
         if (runtimeOptions_.persistedSettingsEnabled) {
@@ -502,10 +499,27 @@ void MainWindow::loadPersistedWindowSettings()
 
 void MainWindow::saveReceiveSettings()
 {
+    if (receiveSaveTimer_) {
+        receiveSaveTimer_->stop();
+    }
     if (!runtimeOptions_.persistedSettingsEnabled || suppressReceiveSave_ || receiveTab_ == nullptr) {
         return;
     }
     receiveTab_->saveToSettings(&receiveSettings_);
+}
+
+void MainWindow::scheduleReceiveSave()
+{
+    if (!runtimeOptions_.persistedSettingsEnabled || suppressReceiveSave_ || receiveTab_ == nullptr) {
+        return;
+    }
+    if (receiveSaveTimer_ == nullptr) {
+        receiveSaveTimer_ = new QTimer(this);
+        receiveSaveTimer_->setSingleShot(true);
+        receiveSaveTimer_->setInterval(250);
+        connect(receiveSaveTimer_, &QTimer::timeout, this, &MainWindow::saveReceiveSettings);
+    }
+    receiveSaveTimer_->start();
 }
 
 void MainWindow::saveSceneSetupSettings()
@@ -525,10 +539,13 @@ void MainWindow::stopReceiveWorkers()
 
 bool MainWindow::resetPersistedSettingsToDefaults()
 {
-    if (anySenderLiveOrTransitioning()) {
+    if (!runtimeOptions_.persistedSettingsEnabled || anySenderLiveOrTransitioning()) {
         return false;
     }
 
+    if (receiveSaveTimer_) {
+        receiveSaveTimer_->stop();
+    }
     if (diagnosticsTimer_) {
         diagnosticsTimer_->stop();
     }
@@ -539,15 +556,18 @@ bool MainWindow::resetPersistedSettingsToDefaults()
         recordDiagnosticsJsonAction_->setChecked(false);
     }
 
-    stopReceiveWorkers();
-
-    if (runtimeOptions_.persistedSettingsEnabled) {
-        receiveSettings_.clear();
-        sceneSetupSettings_.clear();
+    {
         QSettings settings = presets::uiSettings();
         settings.clear();
         settings.sync();
+        if (settings.status() != QSettings::NoError) {
+            // Leave the running app untouched when the store could not be reset.
+            return false;
+        }
     }
+    receiveSettings_.clear();
+    sceneSetupSettings_.clear();
+    stopReceiveWorkers();
 
     minimizeToTrayOnClose_ = false;
     if (minimizeToTrayOnCloseAction_ && minimizeToTrayOnCloseAction_->isEnabled()) {
@@ -562,9 +582,11 @@ bool MainWindow::resetPersistedSettingsToDefaults()
             extraSlots.push_back(tab->slot());
         }
     }
+    resettingSettings_ = true;
     for (int extraSlot : extraSlots) {
         closeSenderTab(extraSlot, /*promptIfLive=*/false);
     }
+    resettingSettings_ = false;
     if (SendTab *primary = primarySendTab()) {
         primary->resetUiAfterSettingsCleared();
     }
@@ -593,6 +615,13 @@ bool MainWindow::resetPersistedSettingsToDefaults()
 
 void MainWindow::onResetToDefaults()
 {
+    if (!runtimeOptions_.persistedSettingsEnabled) {
+        QMessageBox::information(
+            this,
+            QStringLiteral("Reset Unavailable"),
+            QStringLiteral("Persistent settings are disabled for this session."));
+        return;
+    }
     if (anySenderLiveOrTransitioning()) {
         QMessageBox::information(
             this,
@@ -657,30 +686,10 @@ void MainWindow::setupMenuBar()
         }
     });
 
-    auto *exportBundleAction = fileMenu->addAction(QStringLiteral("&Export Support Bundle..."));
-    connect(exportBundleAction, &QAction::triggered, this, [this]() {
-        const QString defaultName = QStringLiteral("spout-put-support-%1.json")
-                                        .arg(QDateTime::currentDateTimeUtc().toString(
-                                            QStringLiteral("yyyyMMdd-HHmmss")));
-        const QString path = QFileDialog::getSaveFileName(
-            this, QStringLiteral("Export Support Bundle"), defaultName,
-            QStringLiteral("JSON (*.json)"));
-        if (path.isEmpty()) {
-            return;
-        }
-        const QString parentLog = QString::fromStdString(versus::diagnostics::parentLogFilePath());
-        const QByteArray bundle =
-            versus::diagnostics::buildSupportBundle(buildCombinedDiagnosticsJson(), parentLog, 500);
-        QSaveFile file(path);
-        if (file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-            file.write(bundle);
-            file.commit();
-        }
-    });
-
     fileMenu->addSeparator();
     resetDefaultsAction_ = fileMenu->addAction(QStringLiteral("&Reset to Defaults..."));
     resetDefaultsAction_->setObjectName(QStringLiteral("resetDefaultsAction"));
+    resetDefaultsAction_->setEnabled(runtimeOptions_.persistedSettingsEnabled);
     connect(resetDefaultsAction_, &QAction::triggered, this, &MainWindow::onResetToDefaults);
 
     fileMenu->addSeparator();
@@ -713,12 +722,12 @@ void MainWindow::setupMenuBar()
     connect(aboutAction, &QAction::triggered, this, [this]() {
         QMessageBox::about(
             this,
-            QStringLiteral("About %1").arg(APP_BRAND),
-            QStringLiteral("%1 %2\n\nGPU-accelerated low-latency window, Spout2, and camera "
-                           "streaming over WebRTC / SRT / RTMP / WHIP.")
+            QStringLiteral("About Spout Put"),
+            QStringLiteral("%1\nVersion %2\nPowered by VDO.Ninja\nBased on Game Capture by Steve Seguin, AGPL-3.0")
                 .arg(APP_BRAND, APP_VERSION_TEXT));
     });
 
+    helpMenu->addSeparator();
     recordDiagnosticsJsonAction_ =
         helpMenu->addAction(QStringLiteral("Record Diagnostics JSON to Log Folder"));
     recordDiagnosticsJsonAction_->setObjectName(QStringLiteral("recordDiagnosticsJsonAction"));
@@ -729,11 +738,38 @@ void MainWindow::setupMenuBar()
     connect(recordDiagnosticsJsonAction_, &QAction::toggled, this,
             &MainWindow::onRecordDiagnosticsJsonToggled);
 
+    auto *exportBundleAction = helpMenu->addAction(QStringLiteral("&Export Support Bundle..."));
+    connect(exportBundleAction, &QAction::triggered, this, [this]() {
+        const QString defaultName = QStringLiteral("spout-put-support-%1.json")
+                                        .arg(QDateTime::currentDateTimeUtc().toString(
+                                            QStringLiteral("yyyyMMdd-HHmmss")));
+        const QString path = QFileDialog::getSaveFileName(
+            this, QStringLiteral("Export Support Bundle"), defaultName,
+            QStringLiteral("JSON (*.json)"));
+        if (path.isEmpty()) {
+            return;
+        }
+        const QString parentLog = QString::fromStdString(versus::diagnostics::parentLogFilePath());
+        const QByteArray bundle =
+            versus::diagnostics::buildSupportBundle(buildCombinedDiagnosticsJson(), parentLog, 500);
+        QSaveFile file(path);
+        if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            QMessageBox::warning(this, QStringLiteral("Export Support Bundle"),
+                                 QStringLiteral("Could not open %1 for writing.").arg(path));
+            return;
+        }
+        if (file.write(bundle) != bundle.size() || !file.commit()) {
+            QMessageBox::warning(this, QStringLiteral("Export Support Bundle"),
+                                 QStringLiteral("Could not write the support bundle to %1.").arg(path));
+        }
+    });
+
     auto *openLogsAction = helpMenu->addAction(QStringLiteral("Open Log Folder"));
     connect(openLogsAction, &QAction::triggered, this, [this]() {
         QDesktopServices::openUrl(QUrl::fromLocalFile(diagnosticsLogFolderPath()));
     });
 
+    helpMenu->addSeparator();
     auto *openVdoAction = helpMenu->addAction(QStringLiteral("Open VDO.Ninja"));
     connect(openVdoAction, &QAction::triggered, this, []() {
         QDesktopServices::openUrl(QUrl(QStringLiteral("https://vdo.ninja/")));
@@ -794,7 +830,7 @@ void MainWindow::setupUI()
         if (sendTabForSlot(slot) != nullptr) {
             continue;
         }
-        SendTab *tab = createSendTabForSlot(slot, /*loadSettings=*/false);
+        SendTab *tab = createSendTabForSlot(slot);
         senderTabs_.push_back(tab);
         mainTabs_->addTab(tab, QStringLiteral("Send"));
     }
@@ -808,8 +844,11 @@ void MainWindow::setupUI()
 
     receiveTab_ = new ReceiveTab(mainTabs_);
     receiveTab_->setWorkerExecutable(
-        QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("spout-put-receiver.exe")));
-    connect(receiveTab_, &ReceiveTab::settingsEdited, this, [this](int) { saveReceiveSettings(); });
+        runtimeOptions_.receiverWorkerExecutable.isEmpty()
+            ? QDir(QCoreApplication::applicationDirPath())
+                  .filePath(QStringLiteral("spout-put-receiver.exe"))
+            : runtimeOptions_.receiverWorkerExecutable);
+    connect(receiveTab_, &ReceiveTab::settingsEdited, this, [this](int) { scheduleReceiveSave(); });
     connect(receiveTab_, &ReceiveTab::sceneSetupConfigChanged, this,
             [this](const receiver::SceneSetupConfig &cfg) {
                 if (settingsTab_) {
@@ -846,7 +885,7 @@ void MainWindow::setupUI()
         }
     });
     connect(settingsTab_, &SettingsTab::codecProbeRequested, this,
-            [this]() { runCodecCompatibilityCheck(/*force=*/true); });
+            [this]() { runCodecCompatibilityCheck(); });
     mainTabs_->addTab(settingsTab_, QStringLiteral("Settings"));
 
     mainTabs_->setCurrentIndex(0);
@@ -1255,7 +1294,7 @@ void MainWindow::applyDarkTheme()
     }
 }
 
-SendTab *MainWindow::createSendTabForSlot(int slot, bool loadSettings)
+SendTab *MainWindow::createSendTabForSlot(int slot)
 {
     SendTab::Dependencies deps;
     deps.slot = slot;
@@ -1297,9 +1336,6 @@ SendTab *MainWindow::createSendTabForSlot(int slot, bool loadSettings)
         updateMinimumWindowWidth();
     });
 
-    if (loadSettings) {
-        tab->loadPersistedSettings();
-    }
     return tab;
 }
 
@@ -1360,7 +1396,7 @@ SendTab *MainWindow::addSenderTab(int explicitSlot, bool switchToNew)
     if (slot < 0) {
         return nullptr;
     }
-    SendTab *tab = createSendTabForSlot(slot, /*loadSettings=*/true);
+    SendTab *tab = createSendTabForSlot(slot);
     insertSendTabSorted(tab, switchToNew);
     return tab;
 }
@@ -1374,8 +1410,7 @@ bool MainWindow::closeSenderTab(int slot, bool promptIfLive)
     if (target == nullptr || senderTabs_.size() <= 1) {
         return false;
     }
-    // Primary slot 0 cannot be closed while other tabs are open? Wait: plan says "close button on Send 2+ only",
-    // so slot == 0 never gets a close button. Guard here too.
+    // Slot 0 is the primary sender and never gets a close button; guard programmatic closes too.
     if (slot == 0) {
         return false;
     }
@@ -1394,7 +1429,9 @@ bool MainWindow::closeSenderTab(int slot, bool promptIfLive)
         }
     }
 
-    target->savePersistedSettings();
+    if (!resettingSettings_) {
+        target->savePersistedSettings();
+    }
     if (senderSupervisor_) {
         senderSupervisor_->stop(slot);
     } else if (target->isLiveOrTransitioning()) {
@@ -1434,7 +1471,9 @@ bool MainWindow::closeSenderTab(int slot, bool promptIfLive)
     updateMinimumWindowWidth();
     updateActionStates();
     updateTrayLiveIndicator();
-    persistOpenSenderSlots();
+    if (!resettingSettings_) {
+        persistOpenSenderSlots();
+    }
     return true;
 }
 
@@ -1523,7 +1562,9 @@ void MainWindow::updateSenderTabVisuals()
         } else {
             text = QStringLiteral("%1Send %2 · %3").arg(prefix).arg(slot + 1).arg(hint);
         }
-        mainTabs_->setTabText(idx, text);
+        if (mainTabs_->tabText(idx) != text) {
+            mainTabs_->setTabText(idx, text);
+        }
 
         // Close button only on Send 2+ tabs (slot > 0).
         if (bar != nullptr) {
@@ -1532,6 +1573,7 @@ void MainWindow::updateSenderTabVisuals()
                 if (existing == nullptr) {
                     auto *closeBtn = new QToolButton(bar);
                     closeBtn->setObjectName(QStringLiteral("closeSenderTab_%1").arg(slot));
+                    closeBtn->setAccessibleName(QStringLiteral("Close Send %1").arg(slot + 1));
                     closeBtn->setText(QStringLiteral("×"));
                     closeBtn->setToolTip(QStringLiteral("Close Send %1").arg(slot + 1));
                     closeBtn->setAutoRaise(true);
@@ -1582,11 +1624,16 @@ void MainWindow::updateSenderStatusStrip()
         }
     }
 
-    for (int idx = senderStatusLayout_->count() - 1; idx >= 0; --idx) {
+    // Keep a single trailing stretch spacer instead of deleting/recreating on every stats tick.
+    const int lastIdx = senderStatusLayout_->count() - 1;
+    for (int idx = lastIdx - 1; idx >= 0; --idx) {
         if (senderStatusLayout_->itemAt(idx)->spacerItem() != nullptr) {
             delete senderStatusLayout_->takeAt(idx);
         }
     }
+    const bool hasTrailingSpacer =
+        senderStatusLayout_->count() > 0 &&
+        senderStatusLayout_->itemAt(senderStatusLayout_->count() - 1)->spacerItem() != nullptr;
 
     int layoutPos = 0;
     for (SendTab *tab : senderTabs_) {
@@ -1621,12 +1668,14 @@ void MainWindow::updateSenderStatusStrip()
         }
 
         const QString cls = tab->currentStatusClass();
-        const QString border = (cls == QStringLiteral("live"))
+        const bool isLive = tab->isLive() || cls == QStringLiteral("live");
+        const bool isError = !tab->isLive() && cls == QStringLiteral("error");
+        const QString border = isLive
                                    ? COLOR_ACCENT
-                                   : (cls == QStringLiteral("error") ? COLOR_RED : QStringLiteral("#263443"));
-        const QString fg = (cls == QStringLiteral("live"))
+                                   : (isError ? COLOR_RED : QStringLiteral("#263443"));
+        const QString fg = isLive
                                ? COLOR_ACCENT
-                               : (cls == QStringLiteral("error") ? COLOR_RED : COLOR_TEXT_DIM);
+                               : (isError ? COLOR_RED : COLOR_TEXT_DIM);
         const QString style = QStringLiteral(
             "QPushButton { background: #101b27; color: %1; border: 1px solid %2; "
             "border-radius: 4px; padding: 3px 8px; font-size: 11px; }"
@@ -1636,7 +1685,9 @@ void MainWindow::updateSenderStatusStrip()
             chip->setStyleSheet(style);
         }
     }
-    senderStatusLayout_->addStretch(1);
+    if (!hasTrailingSpacer) {
+        senderStatusLayout_->addStretch(1);
+    }
 }
 
 void MainWindow::saveWindowGeometry() const
@@ -1719,6 +1770,10 @@ void MainWindow::updateTrayLiveIndicator()
         return;
     }
     const int liveCount = liveOrTransitioningSenderCount();
+    if (liveCount == lastTrayLiveCount_) {
+        return;
+    }
+    lastTrayLiveCount_ = liveCount;
     const bool anyLive = (liveCount > 0);
     trayIcon_->setIcon(makeTrayLiveIcon(trayBaseIcon_, anyLive));
     if (liveCount > 1) {
@@ -1905,9 +1960,6 @@ void MainWindow::refreshPeerTransportsAll()
 
 void MainWindow::initializeCodecCompatibility()
 {
-    if (isTestExecutable()) {
-        return;
-    }
     bool cacheValid = false;
     QString cachedFingerprint;
 
@@ -1931,13 +1983,12 @@ void MainWindow::initializeCodecCompatibility()
 
     const QString currentFingerprint = QString::fromStdString(diag::currentHardwareCodecFingerprint());
     if (!cacheValid || cachedFingerprint != currentFingerprint) {
-        runCodecCompatibilityCheck(/*force=*/false);
+        runCodecCompatibilityCheck();
     }
 }
 
-void MainWindow::runCodecCompatibilityCheck(bool force)
+void MainWindow::runCodecCompatibilityCheck()
 {
-    (void)force;
     if (codecProbeProcess_ != nullptr && codecProbeProcess_->state() != QProcess::NotRunning) {
         return;
     }
@@ -2034,13 +2085,14 @@ void MainWindow::closeEvent(QCloseEvent *event)
     }
 
     if (minimizeToTrayOnClose_ && runtimeOptions_.systemIntegrationsEnabled) {
-        if (!trayIcon_ && QSystemTrayIcon::isSystemTrayAvailable()) {
+        if (!forceTrayUnavailableForTesting_ && !trayIcon_ &&
+            QSystemTrayIcon::isSystemTrayAvailable()) {
             setupTrayIcon();
         }
-        if (trayIcon_ && !trayIcon_->isVisible()) {
+        if (!forceTrayUnavailableForTesting_ && trayIcon_ && !trayIcon_->isVisible()) {
             trayIcon_->show();
         }
-        if (trayIcon_ && trayIcon_->isVisible()) {
+        if (!forceTrayUnavailableForTesting_ && trayIcon_ && trayIcon_->isVisible()) {
             hide();
             if (showHideAction_) {
                 showHideAction_->setText(QStringLiteral("Show"));
@@ -2048,6 +2100,30 @@ void MainWindow::closeEvent(QCloseEvent *event)
             event->ignore();
             return;
         }
+
+        // Refuse to close when the requested minimise cannot be honoured: closing here would stop
+        // live send/receive workers and exit while the user expected the streams to keep running.
+        spdlog::warn("[UI] Close-to-tray requested but the tray icon is unavailable; keeping window open");
+        event->ignore();
+        showNormal();
+        raise();
+        activateWindow();
+        QMessageBox *notice = findChild<QMessageBox *>(QStringLiteral("trayUnavailableNotice"));
+        if (notice == nullptr) {
+            notice = new QMessageBox(
+                QMessageBox::Warning,
+                QStringLiteral("System Tray Unavailable"),
+                QStringLiteral("Minimize to tray is unavailable, so Spout Put will stay open. "
+                               "Use File > Quit to exit."),
+                QMessageBox::Ok,
+                this);
+            notice->setObjectName(QStringLiteral("trayUnavailableNotice"));
+            notice->setAttribute(Qt::WA_DeleteOnClose);
+            notice->setModal(false);
+        }
+        notice->show();
+        notice->raise();
+        return;
     }
 
     stopAllSenders();

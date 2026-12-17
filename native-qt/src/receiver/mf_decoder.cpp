@@ -184,8 +184,6 @@ class MfDecoder final : public VideoDecoder {
             return false;
         }
         codec_ = codec;
-        width_ = width;
-        height_ = height;
 
         activate_ = findD3d11AwareDecoder(codec, &lastError_);
         if (!activate_) {
@@ -225,17 +223,24 @@ class MfDecoder final : public VideoDecoder {
             return false;
         }
 
-        ComPtr<IMFMediaType> output;
-        if (FAILED(MFCreateMediaType(&output))) {
-            lastError_ = "MFCreateMediaType failed for the output type";
-            return false;
+        // An unknown stream size (0,0 from an unannounced publisher) has no valid MF_MT_FRAME_SIZE:
+        // setting 0x0 makes SetOutputType reject the type. With a hint, try that exact NV12 type
+        // first; otherwise (or when the hint is refused) selectBestOutputType() picks from the
+        // types the MFT actually offers.
+        bool outputConfigured = false;
+        if (width > 0 && height > 0) {
+            ComPtr<IMFMediaType> output;
+            if (FAILED(MFCreateMediaType(&output))) {
+                lastError_ = "MFCreateMediaType failed for the output type";
+                return false;
+            }
+            output->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+            output->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
+            MFSetAttributeSize(output.Get(), MF_MT_FRAME_SIZE, UINT32(width), UINT32(height));
+            output->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+            outputConfigured = SUCCEEDED(transform_->SetOutputType(0, output.Get(), 0));
         }
-        output->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-        output->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
-        MFSetAttributeSize(output.Get(), MF_MT_FRAME_SIZE, UINT32(width), UINT32(height));
-        output->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
-        if (FAILED(transform_->SetOutputType(0, output.Get(), 0)) &&
-            !selectBestOutputType()) {
+        if (!outputConfigured && !selectBestOutputType()) {
             // selectBestOutputType() already named what it saw in lastError_.
             return false;
         }
@@ -278,6 +283,11 @@ class MfDecoder final : public VideoDecoder {
         buffer->SetCurrentLength(static_cast<DWORD>(size));
         sample->AddBuffer(buffer.Get());
         sample->SetSampleTime(ptsUs * 10);  // 100 ns units
+        // Bound the retained queue: an MFT that never accepts again must cost frames, not memory
+        // (review t1 M4). The oldest retained unit makes room for the newest.
+        if (pending_.size() >= kMaxRetainedInputs) {
+            pending_.pop_front();
+        }
         pending_.push_back(std::move(sample));
         if (!drainPending()) {
             return false;
@@ -551,8 +561,6 @@ class MfDecoder final : public VideoDecoder {
     ComPtr<IMFDXGIDeviceManager> manager_;
     std::deque<ComPtr<IMFSample>> pending_;
     VideoCodec codec_ = VideoCodec::H264;
-    int width_ = 0;
-    int height_ = 0;
     std::string lastError_;
 };
 
