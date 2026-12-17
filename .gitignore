@@ -1,11 +1,6 @@
 # Local-only workspace: reference checkouts, drafts, captures, art sources.
 # Move anything that must never be committed under /untracked/ (one rule).
 /untracked/
-# Local review scratch: the embedded worktree copy and the receiver probe/spike checkout. Neither
-# is product source; keeping them here also keeps them out of native-qt's release source snapshot
-# (git ls-files --others --exclude-standard) and out of `git add -A`.
-/framework/
-/native-qt/tools/receiver_spikes/
 
 # Build outputs and local packages
 native-qt/build*/
@@ -44,17 +39,6 @@ Thumbs.db
 *.tmp
 *.temp
 nul
-
-# Agent/session directories (fixed paths)
-/.dsh*/
-/.agent-teams/
-/.research/
-/.review*/
-/.superpowers/
-/.worktrees/
-/.playwright-mcp/
-/.claude/
-/.tools/
 
 # QA artifacts
 native-qt/qa/reports/
@@ -95,4 +79,3 @@ id_ed25519
 id_ecdsa
 .netrc
 .npmrc
-/AGENTS.md
