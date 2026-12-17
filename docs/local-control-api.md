@@ -186,10 +186,11 @@ spout-put.exe --receive "https://vdo.ninja/?view=abc123" --receive-label "Guest"
 ```
 
 In that mode the same supervisor that runs the receiver answers the API, so a script can read the
-card and start, stop or restart it without a window. In a normal GUI session the receive providers
-are not installed, so `GET /receive` and the `receive_*` commands return HTTP 503
-(`Receive runtime is not available in this mode`). The diagnostics `receive` array (see below) is
-present in both modes.
+card and stop or restart it without a window. The card itself is created at launch with `--receive`
+(or in the GUI Receive tab); a running session does not add cards, so there is no `receive_start`
+command. In a normal GUI session the receive providers are not installed, so `GET /receive` and the
+`receive_*` commands return HTTP 503 (`Receive runtime is not available in this mode`). The
+diagnostics `receive` array (see below) is present in both modes.
 
 ### `GET /receive`
 
@@ -215,12 +216,16 @@ present in both modes.
 }
 ```
 
-- `state` is one of `starting`, `live`, `stopped`, `failed`; `detail` carries the failure reason a
-  card would show (for example `salt/password mismatch`).
-- `congestion.level` is one of `unknown`, `clear`, `busy`, `decoder-slow`, `congested`. `reason` and
-  `advice` are human-readable and empty when the level is `clear`. In 0.3.0 the judgement uses the
-  decode side only (frame-drop percentage and decode time); whole-GPU engine counters are not
-  sampled, so a `clear` level is not a claim about other applications.
+- `state` is one of `stopped`, `starting`, `live`, `reconnecting`, `failed`; `detail` carries the
+  failure reason a card would show (for example `salt/password mismatch`). The same states and the
+  card field list (`card`, `index`, `label`, `state`, `detail`, `spout_name`, `audio_device`,
+  `buffer_ms`, `redacted_url`, `auto_start`, `congestion`) are published as `receive_schema` in
+  `/schema` and in the discovery file.
+- `congestion.level` is one of `unknown`, `clear`, `decoder-slow`. `reason` and `advice` are
+  human-readable and empty for `unknown` and `clear`. In 0.3.0 the judgement is drops-only: it uses
+  the per-interval frame-drop percentage, reports `decoder-slow` when drops cross the threshold, and
+  does not measure decode time or whole-GPU engine counters. A `clear` level is not a claim about
+  other applications.
 - `redacted_url` masks password-family parameters as `***` and drops any userinfo.
 - The snapshot omits the counters. Per-card `reconnects`, `fps`, `bitrate_kbps`, `frames_decoded`,
   `frames_dropped`, `buffer_ms`, `log_path` and `last_error` live in the diagnostics `receive` array,
@@ -228,14 +233,11 @@ present in both modes.
 
 ### Receive commands
 
-`receive_start` needs a link, because it creates a card. `receive_stop` and `receive_restart` act on
-a card that already exists, so `url` is ignored for them.
+`receive_stop` and `receive_restart` act on the card the headless run already created. The card is
+created when the process starts with `--receive`; there is no `receive_start` command, because a
+running session cannot add a card. Send only `card`; no `url` is read for either command.
 
 ```powershell
-# Start (or restart) the receiver from a fresh link
-Invoke-RestMethod "$($control.base_url)/commands" -Headers $headers -Method Post `
-  -ContentType "application/json" -Body '{"command":"receive_start","url":"https://vdo.ninja/?view=abc123"}'
-
 # Stop the running card
 Invoke-RestMethod "$($control.base_url)/commands" -Headers $headers -Method Post `
   -ContentType "application/json" -Body '{"command":"receive_stop"}'
@@ -262,9 +264,8 @@ number; a non-number is refused rather than read as `0`.
 | 400 | `Expected JSON object command body` | Body is not a JSON object |
 | 400 | `receive card must be a number` | `card` was present but not a JSON number |
 | 400 | `receive card must be zero or greater` | Negative, or not an integer |
-| 400 | `receive_start requires a url` | `receive_start` without a non-empty `url` |
 | 400 | `receive card <n> does not exist` | `receive_stop`/`receive_restart` for a card this run does not have |
-| 400 | `receive card 0 already exists in this run; use receive_restart to restart it` | `receive_start` in a run that already created card 0 |
+| 400 | `Unknown command` | A `POST /commands` action not in the schema (for example the removed `receive_start`) |
 | 503 | `Receive runtime is not available in this mode` | GUI session, or a headless run without `--receive` |
 
 Stopping the card in headless mode ends the process with exit code `0` once the supervisor reports
@@ -304,15 +305,24 @@ The diagnostics document now carries two additive receiver blocks; the schema id
 `receive` is an array with one object per active card: `card`, `state`, `pid`, `log_path`, `url`
 (redacted), `sender_name`, `codec`, `decoder_backend`, `coded_width`, `coded_height`,
 `display_width`, `display_height`, `fps`, `bitrate_kbps`, `buffer_ms`, `late_drops`, `decode_ms`,
-`av_offset_ms`, `reconnects`, `last_error`. Every key is always present; unknown values are zero or
-empty. `url` is the redacted form: password-family parameters are `***` and any userinfo is dropped.
+`av_offset_ms`, `reconnects`, `last_error`, `congestion`. Every key is always present; unknown values
+are zero or empty, except `decode_ms` and `av_offset_ms`, which are JSON `null` until measured.
+`decode_ms` is the measured time spent in the decoder's `decode()`/`take()` calls for the most
+recently processed access unit, in milliseconds; a measured `0.0` is preserved. `av_offset_ms` is the
+audio renderer's measured A/V offset in milliseconds, computed as media position minus the played
+position and stream latency; positive means audio is late. It is `null` when no renderer clock has
+measured an offset, and a measured `0` is preserved. `reconnects` counts worker-process restarts plus
+in-process viewer-session reconnect attempts for the card, accumulated across worker processes since
+the run began, and saturates at `INT_MAX` (2147483647). `url` is the redacted form: password-family
+parameters are `***` and any userinfo is dropped.
 
 `export_diagnostics` writes the support bundle: the diagnostics document itself plus a `logs` object
-with `parent_path`, `parent` (bounded tail of the parent log, default 500 lines) and `receivers` (one
-`{card, path, lines}` entry per card named in `receive[].log_path`). One file is enough for a remote
-tester to send back. A log that cannot be read yields an empty tail and an `error` string on that
-entry; the rest of the bundle is unaffected. Tails are split on `\n` with the Windows carriage return
-removed, so a JSON line never ends in `\r`.
+with `parent_path`, `parent` (bounded tail of the parent log, default 500 lines), `receivers` (one
+`{card, path, lines}` entry per card named in `receive[].log_path`), and `senders` (one
+`{slot, path, lines}` entry per sender log named in the diagnostics `senders` array). One file is
+enough for a remote tester to send back. A log that cannot be read yields an empty tail and an
+`error` string on that entry; the rest of the bundle is unaffected. Tails are split on `\n` with the
+Windows carriage return removed, so a JSON line never ends in `\r`.
 
 `issue_report` writes `spout-put-issue-report-v1` with the same content, split so nothing is
 duplicated:
@@ -322,6 +332,8 @@ duplicated:
   is installed, and its bytes serve both fields).
 - `receiver_logs` — the per-card `{card, path, lines}` entries only; the parent tail is not repeated
   here.
+- `sender_logs` — the per-sender `{slot, path, lines}` entries from the bundle's `logs.senders`, kept
+  so a receive-issue report still carries send-side logs.
 
 There is no `support` key: an earlier build nested the whole bundle under it and repeated both the
 diagnostics document and the parent tail.

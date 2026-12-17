@@ -15,8 +15,8 @@ Rules:
 - Use `versus_set_qt_test_environment(<test>)` for Qt tests so the runtime PATH
   is correct.
 - Keep product integration (linking the component into `spout-put-receiver` or
-  `versus-lib`) in the component fragment when it is known; otherwise Task 10
-  wires it after the component lands.
+  `versus-lib`) in the component fragment when it is known; otherwise a later
+  integration step wires it after the component lands.
 - Do not edit `native-qt/CMakeLists.txt` for a component; add or change your
   fragment instead.
 - Fragments are included in **alphabetical file-name order** (`file(GLOB)` sorts,

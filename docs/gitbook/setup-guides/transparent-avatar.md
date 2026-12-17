@@ -112,9 +112,10 @@ Optional tuning in **Encoding** and **Live Tweaks**:
 
 ---
 
-## Part 2: Receive Partners in OBS Studio (`setup-spout-put.lua`)
+## Part 2: Receive Partners in OBS Studio or Streamlabs Desktop
 
-Run [`setup-spout-put.lua`](https://github.com/Pilot-Chaos/Spout-Put/blob/main/receiver/obs/setup-spout-put.lua) inside OBS to automatically create properly sized Browser Sources, attach [`sbs-alpha-unpack.shader`](https://github.com/Pilot-Chaos/Spout-Put/blob/main/receiver/sbs-alpha-unpack.shader), and crop the right-hand alpha mask away.
+* **Built-in Spout Receiver + One-Click Scene Setup:** Open the **Receive** tab, paste each partner's link, click **Activate**, and click **Setup all in OBS / Streamlabs** (or add `Spout2 Capture` manually with **Composite mode → `Default`**) so you never add per-source OBS Browser Source overhead or attach shader filters by hand. See [Built-in Spout Receiver & Auto Scene Setup](../obs-receiver/built-in-receiver.md).
+* **Fallback (macOS, Linux, or Browser Source only):** Follow the steps below to run [`setup-spout-put.lua`](https://github.com/Pilot-Chaos/Spout-Put/blob/main/receiver/obs/setup-spout-put.lua) inside OBS to create Browser Sources with [`sbs-alpha-unpack.shader`](https://github.com/Pilot-Chaos/Spout-Put/blob/main/receiver/sbs-alpha-unpack.shader) and right-half cropping.
 
 {% stepper %}
 {% step %}

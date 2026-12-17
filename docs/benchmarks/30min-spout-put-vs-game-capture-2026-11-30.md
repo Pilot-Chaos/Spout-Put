@@ -1,5 +1,8 @@
 # 30-Minute Resource & Stability Benchmark: Spout Put `0.2.80` vs. Game Capture `0.2.68`
 
+> [!NOTE]
+> **Historical benchmark (`v0.2.80`):** Kept for provenance. Superseded by the [December 7, 2026 v0.3 Benchmark & 4-Hour Soak Report](v0.3-2026-12-07/README.md). See [Benchmarks Index](README.md).
+
 This report documents a concurrent 30-minute head-to-head run comparing **Spout Put `0.2.80`** (zero-copy GPU Side-by-Side alpha packing) against **Game Capture `0.2.68`** (browser-alpha H.264) streaming the same live 1080p60 transparent avatar source into OBS Studio.
 
 ---

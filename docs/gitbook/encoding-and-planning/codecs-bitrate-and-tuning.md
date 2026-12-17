@@ -6,16 +6,18 @@ description: "Choosing between AV1, H.264, and HEVC, understanding 30 vs 60 fps 
 
 Spout Put hands you full control over your encoder, codec, frame rate, and network smoothing. Picking the right combination keeps your avatar edges razor sharp while protecting your upload bandwidth and your partners' GPUs.
 
-## Video Codecs
+## Video Codecs & Hardware Compatibility Probe
 
-Keep **Encoder** on **`Auto (Hardware, then Software)`** so Spout Put picks your GPU's hardware encoder (`NVENC`, `AMD AMF`, or `Intel Quick Sync`).
+Before guessing which codec works best for your group, open the **Settings** tab in Spout Put and click **Run Compatibility Check**. Spout Put tests your graphics card and reports real **HW Encode** and **HW Decode** support for **H.264**, **HEVC (H.265)**, and **AV1**.
+
+Keep **Encoder** on **`Auto (Hardware, then Software)`** so Spout Put picks your GPU's hardware encoder (`NVENC`, `AMD AMF`, or `Intel Quick Sync`). If a viewer rejects your preferred codec, Spout Put's **automatic codec fallback** (`AV1 → HEVC → H.264`; legacy VP9/VP8 are never in the ladder) picks a compatible codec automatically.
 
 | Codec | UI Label | Best Use Case & Hardware Notes |
 | --- | --- | --- |
-| **AV1** *(Default)* | `AV1 (experimental, auto fallback)` | **Best quality per Mbps** and cleanest alpha masks. Requires hardware AV1 encode (**RTX 40/50** or **RX 7000/9000**) to send smoothly; partners need **OBS 32+** and AV1 hardware decode (**RTX 30/40/50**, **RX 6600–9000**, or **Arc**). Falls back to H.264 if unsupported. |
-| **H.264** | `H.264 (compatibility)` | **Universal compatibility** for older GPUs (GTX 10/16, RTX 20) or OBS 31–32 receivers. Needs more bitrate than AV1 for soft alpha edges.<br>**4096 px NVENC limit:** H.264 NVENC caps width at **4096 px**. Because SBS doubles width, any base wider than `2048 px` (e.g., `2560×1440` → `5120 px`) cannot use H.264 NVENC. Spout Put automatically escalates H.264 SDP levels above Level 4.2 for valid packed frames up to `3840×1080`. |
-| **HEVC (H.265)** | `HEVC (experimental; needs an H.265 viewer)` | High efficiency and wide GPU encode support (GTX 10+ / RX 5000+), **but requires OBS 33+ on every receiving PC**. Older OBS Browser Sources cannot decode H.265 and fall back to H.264 or show black. |
-| **VP9** *(Legacy)* | `VP9 (legacy, keep off)` | **Do not use.** Legacy upstream option with no hardware encode and no OBS Browser Source SBS benefit. Always keep the legacy **Alpha** checkbox unchecked. |
+| **AV1** *(Default)* | `AV1 (experimental, auto fallback)` | **Best quality per Mbps** and cleanest alpha masks. Requires hardware AV1 encode (**RTX 40/50** or **RX 7000/9000**) to send smoothly; partners need **Built-in Spout Receiver** (with AV1 hardware decode on **RTX 30/40/50**, **RX 6600–9000**, or **Arc**) or **OBS 32+**. Automatically falls back along `AV1 → HEVC → H.264` if unsupported. |
+| **H.264** | `H.264 (compatibility)` | **Universal compatibility** for older GPUs (GTX 10/16, RTX 20) or OBS 31–32 Browser Source receivers. Needs more bitrate than AV1 for soft alpha edges.<br>**4096 px NVENC limit:** H.264 NVENC caps width at **4096 px**. Because SBS doubles width, any base wider than `2048 px` (e.g., `2560×1440` → `5120 px`) cannot use H.264 NVENC. Spout Put automatically escalates H.264 SDP levels above Level 4.2 for valid packed frames up to `3840×1080`. |
+| **HEVC (H.265)** | `HEVC (experimental; needs an H.265 viewer)` | High efficiency and wide GPU encode support (GTX 10+ / RX 5000+). Supported natively in Spout Put's **Built-in Spout Receiver** on Windows; Browser Source receivers must be on **OBS 33+** (older OBS builds fall back to H.264 or show black). |
+| **VP9** *(Legacy)* | `VP9 (legacy, keep off)` | **Do not use.** Legacy upstream option with no hardware encode and excluded from the automatic codec fallback ladder. Always keep the legacy **Alpha** checkbox unchecked. |
 
 ---
 
@@ -63,6 +65,7 @@ Under **Live Tweaks** (which stays unlocked while streaming), Spout Put provides
 * **Turn ON** if a partner across the country or overseas sees periodic micro-stuttering even though CPU/GPU load and average bandwidth look fine.
 * **How to tune `Send buffer length`:** Start at **`50 ms`** and step up toward **`150–250 ms`** only if bursts persist. Pacing trades a small, controlled buffer delay for steadier frame delivery.
 * **Live Bitrate (`Current Bitrate` / `Set Bitrate` + `Apply`):** Adjusts video bitrate between `500–50,000 kbps` mid-stream without restarting. Takes effect immediately on the in-process Media Foundation hardware encoder (external FFmpeg child encoders do not support live bitrate changes).
+* **Receive-Side Playback Buffer & Alpha Lift:** On the **Receive** tab, Spout Put uses a **smooth playback buffer** (`Global buffer`, default `30 ms`, `0–250 ms`) with per-card `Buffer override` so jittery connections render cleanly without slowing down low-latency partners, and defaults **Alpha lift** to `0.25` to protect soft Warudo hair/glow edges from compression clipping.
 
 ---
 
@@ -100,7 +103,7 @@ Fresh installs start with **Spout Put** defaults tuned for Side-by-Side (SBS) pa
 
 ### Encoder Backend Policies
 
-**`Auto`** is vendor-neutral (tries available hardware encoders first, including **AMD AMF** when no usable hardware Media Foundation encoder is present, then falls back to software). Explicit **NVENC**, **AMD AMF**, **Intel QSV**, or **Software** selections are strict and report failure visibly rather than silently changing categories.
+**`Auto`** is vendor-neutral: it tries in-process hardware encoders first, then FFmpeg hardware children for the detected vendors (`NVENC` → `Quick Sync` → `AMF` on H.264), then falls back to software. Explicit **NVENC**, **AMD AMF**, **Intel QSV**, or **Software** selections are strict and report failure visibly rather than silently changing categories. Explicit **AMD AMF** runs through the FFmpeg AMF child encoder, so it also works on a host that registers no native AMD Media Foundation encoder; it fails visibly if FFmpeg AMF cannot start.
 
 | Backend | Default Policy |
 | --- | --- |

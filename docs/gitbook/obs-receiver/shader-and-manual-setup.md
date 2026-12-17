@@ -1,10 +1,14 @@
 ---
-description: "Side-by-side (SBS) wire format, manual OBS Browser Source + sbs-alpha-unpack.shader setup, shader controls, Debug views, and ghost-peer prevention."
+description: "Fallback / cross-platform Browser Source + sbs-alpha-unpack.shader setup, SBS wire format, shader controls, Debug views, and ghost-peer prevention."
 ---
 
-# OBS Shader & Manual Setup Reference
+# OBS Browser Source & Shader Setup (Fallback / macOS & Linux)
 
-Spout Put delivers transparent avatars through an **ordinary OBS Browser Source**—no custom VDO.Ninja receiver plugin is required. Transparency works because the publisher packs color and alpha into one double-wide video frame, and [`sbs-alpha-unpack.shader`](https://github.com/Pilot-Chaos/Spout-Put/blob/main/receiver/sbs-alpha-unpack.shader) (via Exeldro's `obs-shaderfilter` plugin) restores the alpha channel inside OBS.
+{% hint style="tip" %}
+**Receiving on Windows?** Use the new [Built-in Spout Receiver & Auto Scene Setup](built-in-receiver.md) instead of Browser Sources. It cuts per-stream ingest cost roughly in half compared with Browser Sources, requires no `obs-shaderfilter` setup, and lets you duplicate sources across OBS scenes for free; the [December 7, 2026 Benchmark & 4-Hour Soak Report](https://github.com/Pilot-Chaos/Spout-Put/blob/main/docs/benchmarks/v0.3-2026-12-07/README.md) has the measured numbers. Keep this page for **macOS/Linux** hosts or anyone who prefers not to run the receiver app.
+{% endhint %}
+
+Spout Put can also deliver transparent avatars through an **ordinary OBS Browser Source**—no custom VDO.Ninja receiver plugin is required. Transparency works because the publisher packs color and alpha into one double-wide video frame, and [`sbs-alpha-unpack.shader`](https://github.com/Pilot-Chaos/Spout-Put/blob/main/receiver/sbs-alpha-unpack.shader) (via Exeldro's `obs-shaderfilter` plugin) restores the alpha channel inside OBS.
 
 ## How the Side-by-Side (SBS) Wire Format Works
 

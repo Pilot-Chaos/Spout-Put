@@ -10,7 +10,7 @@ Use this guide when sending or receiving a regular **16:9 webcam or capture-card
 **Two rules for non-transparent webcams:**
 
 1. **Sender:** You **must** change **Alpha Packing** to **`Off`** (Spout Put defaults to side-by-side mode for VTubers; leaving it on sends your webcam on the left with a solid white box on the right).
-2. **Receiver:** Do **not** run `setup-spout-put.lua` for a webcam link—that script slices the right half off for VTuber avatars and will cut your partner's camera in half. Add a normal OBS Browser Source manually instead.
+2. **Receiver:** If receiving via **Built-in Spout Receiver** (Windows), keep **Sender packs SBS (2W x H)** **unchecked** and add the Spout source normally. If using OBS **Browser Sources** (macOS/Linux/fallback), do **not** run `setup-spout-put.lua` for a webcam link—add a normal OBS Browser Source manually instead.
    {% endhint %}
 
 ---
@@ -87,7 +87,10 @@ Because a standard webcam sends half the pixels of a side-by-side VTuber frame, 
 
 ---
 
-## Part 2: Receive a Webcam Partner in OBS Studio (Manual Browser Source)
+## Part 2: Receive a Webcam Partner in OBS
+
+* **Windows (recommended):** Paste the link into Spout Put's **Receive** tab (with **Sender packs SBS (2W x H)** **off**) and add it to OBS/Streamlabs via **Automatic Scene Setup** or **Spout2 Capture**. See [Built-in Spout Receiver & Auto Scene Setup](../obs-receiver/built-in-receiver.md).
+* **macOS / Linux / Browser Source fallback:** Follow the manual Browser Source steps below.
 
 ![Adding a manual OBS Browser Source at 1920x1080 with matched FPS and Shutdown source when not visible checked](../.gitbook/assets/10-obs-manual-browser-source.png)
 

@@ -6,7 +6,48 @@ description: "Symptom-based troubleshooting for transparency, webcams, screensha
 
 Find your symptom below to fix issues quickly before a collab, or run through the 30-second Pre-Collab Checklist at the bottom.
 
-## Transparency & OBS Shader Issues
+## Built-in Spout Receiver & Scene Setup Issues
+
+<details>
+<summary>Spout2 Capture in OBS or Streamlabs shows a black screen</summary>
+
+1. **Confirm the Receive card is `Live`:** A Spout2 sender only exists while its Receive card is active (`Live`).
+2. **Pick the exact sender name:** Open `Spout2 Capture` properties and pick the partner's exact sender name (e.g. `SpoutPut: CoHost1`) instead of leaving it on **"Use first available sender"**.
+3. **Same GPU rule (laptops & multi-GPU PCs):** Spout2 cannot share textures across different GPUs. Assign **Spout Put**, **spout-put-receiver.exe**, and **OBS / Streamlabs** to the same GPU in **Windows Settings → System → Display → Graphics**.
+4. **Two cards using the same sender name:** Spout appends `_1` to duplicate names. Give every Receive card a unique **Label** / **Spout sender name**.
+
+</details>
+
+<details>
+<summary>Partner avatar in Spout2 Capture has no transparency or has edge halos</summary>
+
+1. **Check Composite mode in OBS / Streamlabs:** Open `Spout2 Capture` properties and set **Composite mode** to **`Default`** (`Opaque` throws transparency away; premultiplied modes create dark or bright halos).
+2. **Partner on older `0.2.82` / `0.2.68` sender:** If the partner's avatar arrives side-by-side in Spout2 Capture, expand their Receive card, check **Sender packs SBS (2W x H)**, and click **Stop** → **Activate**.
+3. **Faint hair/particles or grey background veil:** Confirm **Expand limited-range alpha** is checked and tune **Alpha lift** (defaults to `0.25`) and **Alpha gain** (`1.00`) right on the expanded Receive card.
+
+</details>
+
+<details>
+<summary>Automatic Scene Setup cannot connect to OBS Studio or Streamlabs Desktop</summary>
+
+* **OBS Studio:** Open OBS **Tools → WebSocket Server Settings**, check **Enable WebSocket Server**, and keep **Auto-read port & password from OBS WebSocket config (`%APPDATA%`)** checked in Spout Put's **Settings** tab (then click **Test OBS Connection**).
+* **Streamlabs Desktop:** Open Streamlabs **Settings → Mobile → Third Party Connections**, enable **Allow third party connections**, copy the API token into Spout Put's **Settings** tab, and click **Test Streamlabs Connection**.
+* **Prefer zero network API?** Leave both off and click **Open Script Folder** under **Manual OBS Lua Script** to load `setup-receiver-spout.lua` directly inside OBS.
+
+</details>
+
+<details>
+<summary>Receive card stays in `Reconnecting` or fails to decode a partner's stream</summary>
+
+1. **Check Hardware Codec Compatibility:** Open **Settings → Run Compatibility Check** to see if your GPU supports hardware decode for the incoming codec (`AV1`, `HEVC`, or `H.264`). Older GPUs without AV1 hardware decode need the partner to send `H.264` or `HEVC` (Spout Put `0.3` senders fall back automatically when a viewer rejects their codec).
+2. **Jittery / stuttering remote partner:** Increase **Global buffer** (default `30 ms`) or set a higher per-card **Buffer override** (`50–150 ms`) inside the expanded card.
+3. **Partner restarted their sender:** Wait a few seconds—the card holds briefly, clears the frozen Spout frame, and reconnects automatically once the partner returns.
+
+</details>
+
+---
+
+## Transparency & OBS Shader Issues (Browser Source Fallback)
 
 <details>
 <summary>Avatar shows side-by-side color + a black &amp; white silhouette</summary>
@@ -168,15 +209,15 @@ Spout Put's footer displays `Drops/encode/video/audio send: <Drops> (<rate>/s, <
 
 ---
 
-## Collecting Logs & Crash Reports
+## Collecting Logs, Support Bundles & Crash Reports
 
-Open logs anytime via **`Help → Open Log Folder`** in Spout Put:
+Open logs anytime via **`Help → Open Log Folder`** in Spout Put, or click **`Help → Export Support Bundle...`** to export one sanitized JSON file containing diagnostics and recent logs (passwords and viewer tokens are automatically redacted):
 
-* **Runtime logs:** `%LOCALAPPDATA%\SpoutPut\logs\spout-put-debug.log` (automatically rolls `.1.log`, `.2.log`, `.3.log` on launch).
+* **Runtime logs:** `%LOCALAPPDATA%\SpoutPut\logs\spout-put-debug.log` (automatically rolls `.1.log`, `.2.log`, `.3.log` on launch, plus per-card receiver logs).
 * **Hard crash reports:** `%LOCALAPPDATA%\SpoutPut\crashes` (contains a `.json` summary and `.dmp` minidump).
 
 {% hint style="warning" %}
-**Before sharing logs publicly:** Strip any passwords, stream keys, or full `vdo.ninja/?view=...` URLs from the log text.
+**Before sharing raw logs publicly:** Using **`Help → Export Support Bundle...`** automatically strips passwords and tokens; if pasting raw log text manually, always verify no private stream keys or full `vdo.ninja/?view=...` URLs remain.
 {% endhint %}
 
 ---
@@ -187,21 +228,21 @@ Open logs anytime via **`Help → Open Log Folder`** in Spout Put:
 {% tab title="Transparent Avatar" %}
 1. **Sender (`Spout Put`):** `Spout2 (avatar apps)` selected · unique `Stream / URL` + `Password` · group Codec/FPS/Bitrate set · **`Alpha` OFF** · **`Alpha Packing` on `Side-by-side horizontal`**.
 2. **Share & Go Live:** `Copy Link` sent to partners · `GO LIVE` active (use `File → Copy Share Link` if needed while live).
-3. **OBS Receiver:** `obs-shaderfilter` loaded · all partner `<name>1080` (or `720`) sources transparent in `Spout-Put`.
-4. **Peer Hygiene:** `SELFTEST` hidden or deleted · footer `Peers` count matches actual watching partners.
+3. **Receiver (Windows Built-in Spout Receiver):** Card `Live` · `Spout2 Capture` pinned to exact sender name · **Composite mode** set to **`Default`** · `spout-put-receiver.exe` and OBS on same GPU. *(If using Browser Source fallback: `obs-shaderfilter` loaded · `SELFTEST` hidden/deleted.)*
+4. **Peer Hygiene:** Footer `Peers` count matches actual watching partners.
 {% endtab %}
 
 {% tab title="Webcam" %}
 1. **Sender (`Camera / Webcam`):** Camera selected · Resolution & Frame Rate matched · `No microphone` selected if using Discord.
 2. **Encoding:** `3000–4000 kbps` (`6000 kbps` max for 1080p60) · **`Alpha` OFF** · **`Alpha Packing` set to `Off`**.
 3. **Share & Go Live:** `Copy Link` sent · `GO LIVE` active.
-4. **OBS Receiver:** Added manually via `Sources → + → Browser` (never the Lua script) · `1920×1080` (or `1280×720`) · FPS matched · `Shutdown source when not visible` checked.
+4. **Receiver:** Receive card (`Sender packs SBS` **OFF**) + `Spout2 Capture`, **or** manual OBS Browser Source (`1920×1080` / `1280×720`, FPS matched, `Shutdown source when not visible` checked).
 {% endtab %}
 
 {% tab title="Program Screenshare" %}
-1. **Sender (`Window`):** Program selected and **un-minimized** · unique `Stream / URL` if running a 2nd instance · `Audio Source` on `Selected window/app audio` (or `No audio`).
+1. **Sender (`Window`):** Program selected and **un-minimized** · unique `Stream / URL` (use `+ New sender` for a second Send tab) · `Audio Source` on `Selected window/app audio` (or `No audio`).
 2. **Encoding:** `3000–4000 kbps` at `1080p30` for art/UI (or `6000 kbps` max at `1080p60`) · **`Alpha` OFF** · **`Alpha Packing` set to `Off`**.
 3. **Share & Go Live:** `Copy Link` sent · `GO LIVE` active.
-4. **OBS Receiver:** Added manually via `Sources → + → Browser` (no Lua script/shader) · `1920×1080` (or `1280×720`) · FPS matched · `Shutdown source when not visible` checked.
+4. **Receiver:** Receive card (`Sender packs SBS` **OFF**) + `Spout2 Capture`, **or** manual OBS Browser Source (`1920×1080` / `1280×720`, FPS matched, `Shutdown source when not visible` checked).
 {% endtab %}
 {% endtabs %}

@@ -1,9 +1,9 @@
 # Spout Put 0.3 Receiver — Design Spec
 
-- Status: design approved; revision 2 pending review
+- Status: design approved; reconciled against shipped 0.3.0 (2026-12-15)
 - Date: 2026-12-03
 - Branch: `wt/0.3features`
-- Research: `<repo>/.research/0.3-receiver/` (seven reports + synthesis)
+- Research: private receiver research notes (not shipped)
 - Deferred list: `docs/receiver-deferred-features.md`
 
 ## 1. Goal
@@ -30,9 +30,10 @@ running send, and a send crash must not drop received streams.
 
 ### 3.1 Navigation
 
-The main window gains a `QTabWidget` with **Send** and **Receive**. The existing page becomes the
-Send tab; Receive is a second `QScrollArea`. Widgets keep their object names so the existing UI tests
-continue to locate them.
+The main window has **Send** tabs (up to 8, added with `+ New sender`), the **Receive** tab, and the
+**Settings** tab. Each Send tab is its own worker-backed page; Receive and Settings are
+`QScrollArea` pages. Widgets keep their object names so the existing UI tests continue to locate
+them.
 
 ### 3.2 Receive cards
 
@@ -78,23 +79,33 @@ later:
 - `--receive <url>` (**one link, one card** - not repeatable in 0.3.0; see §16), `--receive-label`, `--receive-spout-name`,
   `--receive-audio-device`, `--receive-buffer-ms`; works with `--headless`.
 - `--receive-worker` stays internal and undocumented.
-- Local control API: `GET /receive` returns per-card state; commands `receive_start`,
-  `receive_stop`, `receive_restart`. The command set stays closed and additive.
+- Local control API: `GET /receive` returns per-card state; commands `receive_stop` and
+  `receive_restart` act on the card launched with `--receive`. `receive_start` is removed because a
+  running session cannot add a card. The command set stays closed and additive.
 - CLI-started cards use the same per-card settings storage; they are not activated on a later
   launch unless their auto-start toggle is on.
 
 ### 3.5 Scene setup
 
-P0 found no supported OBS scripting path and no obs-websocket in Streamlabs 1.22.5, but Streamlabs
-exposes a local JSON-RPC API (`\\.\pipe\slobs`, and TCP 127.0.0.1:28194 by default). The API is
-internal and unversioned.
+In-app **Automatic Scene Setup** is the shipped primary path and is live-tested on OBS WebSocket
+and Streamlabs Desktop (Test Connection, per-card Setup in, and Setup all; new sources are fit to
+the canvas). Connections are loopback-only by default; the **Allow non-loopback (LAN) connections to
+OBS/Streamlabs** opt-in in Settings permits a non-loopback Host, where traffic is not protected by
+loopback and the Streamlabs API token is sent without TLS. The external helper remains loopback-only.
 
-- Baseline is documented manual setup; the spec expected the Receive tab to offer "Copy setup steps" (**not shipped** in 0.3.0 - see §16). The steps must
+- The app connects to OBS Studio over WebSocket (default `127.0.0.1:4455`, optionally auto-reading
+  `%APPDATA%` OBS config) and to Streamlabs Desktop over its Third Party Connections API (default
+  `127.0.0.1:59650`; token stored DPAPI-encrypted).
+- Auto setup only creates or updates Spout Put's own `Spout2 Capture` sources inside a dedicated
+  scene; it never deletes scenes or sources, switches the active scene, or moves sources already
+  positioned. It never edits scene collection files behind a running Streamlabs/OBS.
+- Low-trust fallbacks for users who do not want OBS/Streamlabs externally controlled: the static
+  OBS Lua script `receiver/obs/setup-receiver-spout.lua` (no network access) and the optional
+  external `receiver/streamlabs-scene-helper.ps1` (dry-run default; loopback only) over Streamlabs'
+  local JSON-RPC API (`\\.\pipe\slobs`, TCP 127.0.0.1:28194). The external helper is not required.
+- The spec's earlier "Copy setup steps" action is **not shipped** in 0.3.0; setup steps live in the
+  docs. Manual setup remains documented for any build with `Spout2 Capture`, and the steps must
   select the **exact sender name**, never the default "Use first available sender".
-- An optional external helper script, run by the user with a dry-run default, may create only the
-  missing Spout2 Capture sources in a scene and pin `spoutsenders` plus `compositemode: 3`.
-- No in-app one-click scene mutation in 0.3.0. The app never edits scene collection files behind a
-  running Streamlabs/OBS.
 
 ## 4. Architecture
 
@@ -179,18 +190,29 @@ Optional metadata goes in a sibling object only, never in the token value. The n
 }
 ```
 
-`v` and `gen` are always present; every other member is omitted when unset, so an absent member —
-never a zero or an empty string — is the single spelling of "not stated". The value tokens carry
-the meaning: `mask: "lum"` is the neutral grayscale copy of alpha described in 5.2, `zero: "black"`
-is the `A==0`-means-black convention, and `carrier: "2w"` is the doubled coded width. No nested
-objects are part of the contract.
+Spout Put's `alpha_meta` always includes `v` and `gen`; every other member is omitted when unset,
+so an absent member — never a zero or an empty string — is the single spelling of "not stated".
+Legacy announcements (such as Game Capture 0.2.68's bare `alpha_send`) may omit `alpha_meta` and
+therefore `gen` entirely. The value tokens carry the meaning: `mask: "lum"` is the neutral
+grayscale copy of alpha described in 5.2, `zero: "black"` is the `A==0`-means-black convention, and
+`carrier: "2w"` is the doubled coded width. No nested objects are part of the contract.
 
 Unknown top-level fields are inert. Unknown `alpha_meta` fields are ignored. Fields are hints for
 configuration, not authority: the receiver validates them against the SDP and the decoded frames.
 
-**What a receiver may assume.** `gen` identifies one announcement, not one configuration. It
-increments per announcement, and a new connection produces a new announcement with a higher `gen`,
-which is why an acknowledgement naming an earlier `gen` or an earlier `alpha_mid` grants nothing.
+**What a receiver may assume.** `gen` identifies one announcement, not one configuration. Positive
+generations are enforced per connection: a receiver accepts a positive `gen` only when it is
+strictly greater than the last positive generation accepted on that connection; a duplicate or
+lower positive generation is ignored (no metadata replacement, no acknowledgement). A new
+connection or peer offer resets the expectation. A missing/zero `gen` is the legacy form and is
+accepted without generation filtering so older senders remain compatible; once a positive
+generation has been accepted, a zero-generation message is treated as a stale downgrade and
+ignored. Legacy zero-generation announcements are acknowledged with the original two-field
+`alpha_receive`. Positive-generation announcements are acknowledged with the accepted generation
+echoed as top-level `alpha_gen`; publishers must accept acknowledgements with or without
+`alpha_gen` and still send packed frames without waiting for an acknowledgement, which keeps OBS
+Browser Source and legacy receivers working.
+
 The publisher does **not** re-announce when only the encoder geometry or the effective dimensions
 change inside a live transport: `alpha_meta` describes the configuration at the moment of the
 announcement and may be stale later in the same connection. A receiver therefore takes the
@@ -238,7 +260,7 @@ hint for early configuration only. A receiver that ignores `alpha_meta` entirely
   - Limited-range expansion: default **ON** (native reads raw limited-range luma; the OBS shader
     defaults OFF because the browser already expanded it).
   - Alpha gain: default 1.0, range 0.0–4.0.
-  - Alpha lift: default 0.0, coverage-weighted, range -1.0–1.0.
+  - Alpha lift: default 0.25, coverage-weighted, range -1.0–1.0.
 - No un-premultiply control; output is straight. A compile-time fallback may premultiply if a
   Streamlabs mode requires it, but it is not exposed in 0.3.0.
 
@@ -247,7 +269,8 @@ hint for early configuration only. A receiver that ignores `alpha_meta` entirely
 - A jitter/reorder buffer absorbs network spikes before depacketize/decode. It is the receive-side
   inverse of send pacing: the sender paces outgoing frames, the receiver waits just long enough to
   avoid late drops without adding avoidable latency.
-- Effective value = `max(global buffer setting, per-card setting)`. The default global floor is 30 ms,
+- Effective value = the per-card override when it is greater than 0, otherwise the global buffer
+  setting (`0` in the per-card control means follow Global). The default global floor is 30 ms,
   matching the audio renderer's 30 ms playout cushion by choice; the two settings are independent and
   neither derives from the other.
 - Per-card slider plus a global setting; range 0–250 ms. Changing it sends `SetBuffer` to that card's running worker; the worker is not restarted (see §16).
@@ -268,8 +291,8 @@ hint for early configuration only. A receiver that ignores `alpha_meta` entirely
   SpoutDX probe with transparency and no tuning), so no setup step is needed.
 - Sender name `SpoutPut: <label>`, unique per card, stable across reconnect and restart. Release the
   sender on stop; never leave a stale registration.
-- Registry writes need medium integrity. Workers must run from a path outside `<outside-restricted-tree>` in
-  development; the installed app runs from Program Files.
+- Registry writes need medium integrity. Workers must run from a path outside the restricted source
+  tree in development; the installed app runs from Program Files.
 - Streamlabs sources must pin the explicit sender name; the plugin's "first available sender"
   default is unsafe because enumeration is alphabetical and collisions auto-suffix `_1`. A new
   Spout source starts on "Use first available sender", so manual docs and the helper must always
@@ -300,10 +323,12 @@ hint for early configuration only. A receiver that ignores `alpha_meta` entirely
 - Recommended 30 fps sending for large groups.
 - One NVDEC measured roughly 8–9 packed 3840×1080p60 AV1 streams and 14–16 H.264; 30 fps raises
   these. Guidance is measured, not contractual.
-- Congestion detection **in 0.3.0 uses the decode side only** - frame-drop percentage (and decode time once reported); whole-GPU engine counters are not sampled (see §16). The spec target is Windows GPU engine counters (VideoDecode/VideoEncode) plus per-stream
-  decode time and drop rate. Show a per-card and aggregate warning; do not block activation.
-  Outside encoder sessions (other apps, Streamlabs itself) reduce headroom, so the warning must
-  account for whole-GPU usage, not only our children.
+- Congestion detection **in 0.3.0 is drops-only**: per-interval frame-drop percentage drives the
+  `unknown` / `clear` / `decoder-slow` levels and a per-card warning; decode time is not reported and
+  whole-GPU engine counters are not sampled (see §16). The spec target is Windows GPU engine counters
+  (VideoDecode/VideoEncode) plus per-stream decode time and drop rate. Show a per-card and aggregate
+  warning; do not block activation. Outside encoder sessions (other apps, Streamlabs itself) reduce
+  headroom, so the warning must account for whole-GPU usage, not only our children.
 
 ## 10. Error handling and diagnostics
 
@@ -319,8 +344,10 @@ Named failures, surfaced in the card status and log:
 
 Diagnostics JSON gains a `receive` array with per-card state, URL (password redacted), codec,
 resolution, fps, bitrate, decoder backend (`mf` or `ffmpeg`), buffer ms, late drops, decode ms,
-reconnects, A/V offset, and sender name. The local control API exposes that array plus
-`receive_start`, `receive_stop`, and `receive_restart`.
+reconnects, A/V offset, and sender name. `decode_ms` and `av_offset_ms` are JSON `null` until
+measured; `reconnects` combines worker-process restarts with in-process viewer reconnect attempts.
+The local control API exposes that array plus `receive_stop` and `receive_restart` (`receive_start`
+removed).
 
 ### 10.1 Logging
 
@@ -371,12 +398,11 @@ Follow the existing spdlog conventions, do not invent a second format.
      stops.
   4. Media Foundation hardware decode of one H.264, HEVC and AV1 file into a shared D3D11 texture,
      plus the FFmpeg D3D11VA fallback path.
-  5. Scene/source auto-configuration: determine whether Streamlabs 1.22.5 or OBS exposes a
-     supported API, obs-websocket, or scripting path to create a scene and Spout2 Capture sources
-     with pinned sender names. If not, manual setup is documented and auto-config is deferred.
+  5. Scene/source auto-configuration: OBS WebSocket and Streamlabs 1.22.5's Third Party Connections
+     API are the supported paths; manual setup and the static Lua/external helper remain fallbacks.
 - Unit tests: URL parsing (including `+` in passwords), salt suffix stripping, signal parsing and
-  decryption, packed frame layout, shader parity vectors (≤1 code colour, 0 alpha), buffer
-  `max(global, per-card)` resolution, settings persistence.
+  decryption, packed frame layout, shader parity vectors (≤1 code colour, 0 alpha), per-card
+  override buffer resolution, settings persistence.
 - Logging and remote support: worker log path/rotation, URL and credential redaction, diagnostics
   shape, `issue_report` includes worker log tails, hardware probe failure fallback.
 - Remote hardware: AMD/Intel testers run the packaged app and return one `issue_report`; verify it
@@ -414,8 +440,9 @@ Follow the existing spdlog conventions, do not invent a second format.
 
 1. Media Foundation decode may be unavailable or require Store codec packages; FFmpeg D3D11VA is
    the fallback. No CPU decode is offered.
-2. Scene/source auto-configuration may have no supported API in Streamlabs 1.22.5; users then add
-   sources manually and auto-config is deferred.
+2. Scene/source auto-configuration depends on OBS WebSocket and Streamlabs' Third Party Connections
+   API; a different build may reject a call, in which case manual setup and the static Lua/external
+   helper remain available.
 3. SpoutDX runtime is confirmed by P0-A; build/link integration remains new and may expose issues.
    Fallback is SpoutLibrary readback at a performance cost.
 4. FFmpeg in-process linking may hit DLL-loading problems; fallback is an out-of-process decode
@@ -432,23 +459,25 @@ Follow the existing spdlog conventions, do not invent a second format.
 
 See `docs/receiver-deferred-features.md`: mixdown/monitor bus, preview, premultiplied output, strict
 ack gating and `alpha_meta` version negotiation, dual-track/general VP9 alpha, per-stream
-transforms, software decode fallback, multi-GPU selection, adaptive buffer auto-tuning, and
-scene auto-configuration if no supported API exists.
+transforms, software decode fallback, multi-GPU selection, and adaptive buffer auto-tuning.
 
-## 16. Status against shipped 0.3.0 (reconciled 2026-12-04)
+## 16. Status against shipped 0.3.0 (reconciled 2026-12-15)
 
 The design above is the target. This table records where the shipped code differs, so a reader does
 not act on a capability that is not in the binary. Every row cites the code that decides it.
 
 | Spec claim | Shipped 0.3.0 | Evidence |
 | --- | --- | --- |
+| In-app scene setup: "No in-app one-click scene mutation in 0.3.0" (§3.5) | Shipped in-app **Automatic Scene Setup** for OBS Studio (WebSocket) and Streamlabs Desktop (Third Party Connections); loopback-only by default with an explicit **Allow non-loopback (LAN) connections to OBS/Streamlabs** opt-in (LAN traffic is unencrypted and the Streamlabs token is sent without TLS); live-tested including Test Connection, Setup in, Setup all, and fit-to-screen (Streamlabs fit requires the receiver live). Low-trust fallbacks are `receiver/obs/setup-receiver-spout.lua` and `receiver/streamlabs-scene-helper.ps1` (loopback only, default scene `Spout Put Receiver`). | `native-qt/src/receiver/scene_setup_client.cpp`; `native-qt/src/ui/settings_tab.cpp`; `receiver/obs/setup-receiver-spout.lua` |
+| Alpha lift default 0.0 (§6) | Default is 0.25 (range -1.0–1.0), coverage-weighted, to compensate for Warudo default/encoding alpha loss. | `native-qt/include/versus/receiver/receive_settings.h` (`kDefaultAlphaLift = 0.25`) |
 | `--receive <url>` repeatable (§ "CLI", line 78) | One link, one card. A second `--receive` is rejected with an error and exit code 2. | `native-qt/src/main.cpp`; `--receive-label`, `--receive-spout-name`, `--receive-audio-device`, `--receive-buffer-ms` are single-valued too |
+| Local control `receive_start` (§3.4) | Removed: a running receive session cannot add a card. The card is created by launching with `--receive` or in the GUI Receive tab; `receive_stop` and `receive_restart` act on it. | `docs/local-control-api.md`; `native-qt/src/control/local_control_server.cpp` |
 | Receive tab offers "Copy setup steps" (line 92) | Not shipped. The tab has no such action; setup steps live only in the docs. | no match for a "Copy setup steps" action in `native-qt/src/ui` |
-| Global buffer slider; changing it restarts that card's media handler (lines 250-252) | Slider exists, effective value is `max(global, per-card)` clamped to 0-250 ms and `0` means inherit; a change is sent to the running worker as `SetBuffer`, the worker is not restarted. | `native-qt/include/versus/receiver/receive_settings.h:59-63`; `native-qt/src/receiver/receiver_supervisor.cpp:513-523` |
+| Global buffer slider; changing it restarts that card's media handler (lines 250-252) | Per-card slider and global setting exist; effective value is the per-card override when greater than 0, otherwise the global setting (`0` in the per-card control means follow Global), clamped to 0-250 ms; a change is sent to the running worker as `SetBuffer`, the worker is not restarted. | `native-qt/src/receiver/receive_settings.cpp` (`effectiveBufferMs`); `native-qt/include/versus/receiver/receive_settings.h:21-23,63-70` |
 | FFmpeg link repair: import libs and `VERSUS_HAS_FFMPEG` for the receiver (lines 232-233, 357-358) | The receiver links **no** FFmpeg import libraries: it stages the headers at build time and loads the DLLs at runtime with `LoadLibraryEx` from `<bin>/ffmpeg/bin`. `VERSUS_HAS_FFMPEG` is the *send-side* encoder link, not the receiver's. | `native-qt/cmake/receiver/decoder.cmake:1-28`; `native-qt/src/video/video_encoder.cpp:37` |
 | AV1 descriptor depacketizer inside the worker pipeline (lines 111, 217-218) | `Av1Depacketizer` is wired directly into `receiver_worker.cpp` (`Av1AccessUnitSource`) for 0.3.0; only routing AV1 through `ReceiveMediaPipeline`'s reorder/NACK buffer remains deferred. | `native-qt/cmake/receiver/av1.cmake`; `native-qt/src/receiver/receiver_worker.cpp` (`Av1AccessUnitSource`); `native-qt/src/receiver/receive_media_pipeline.cpp` (`codecSupported`) |
-| CongestionMonitor uses Windows GPU engine counters and drives a per-card plus aggregate UI warning (lines 302-305) | Decode side only: per-interval frame-drop percentage surfaced as `congestion.level/reason/advice`. Whole-GPU engine counters are not sampled and there is no aggregate warning. | `native-qt/src/main.cpp`; `native-qt/src/receiver/congestion_monitor.cpp` |
-| Card stats beyond `decode_ms` (line 49) | Shipped `WorkerStats` carries `fps`, `bitrate_kbps`, `frames_decoded`, `frames_dropped`, `audio_level_rms`, `buffer_ms` (plus supervisor fields `reconnects`, `log_path`, `last_error`). `decode_ms` is not yet reported by the worker (diagnostics emit `0.0` until wired). | `native-qt/include/versus/receiver/worker_protocol.h`; `native-qt/src/receiver/receiver_supervisor.cpp`; `docs/local-control-api.md` |
+| CongestionMonitor uses Windows GPU engine counters and drives a per-card plus aggregate UI warning (lines 302-305) | Drops-only: per-interval frame-drop percentage drives `congestion.level` (`unknown` / `clear` / `decoder-slow`), `reason`, and `advice`; the judgement does not use decode time, whole-GPU engine counters are not sampled, and there is no aggregate warning. | `native-qt/src/main.cpp`; `native-qt/src/receiver/congestion_monitor.cpp` |
+| Card stats beyond `decode_ms` (line 49) | Shipped `WorkerStats` carries `fps`, `bitrate_kbps`, `frames_decoded`, `frames_dropped`, `audio_level_rms`, `buffer_ms`, `decode_ms`, and `av_offset_ms`; the supervisor adds `reconnects`, `log_path`, and `last_error`. `decode_ms` is the measured time inside the decoder's `decode()`/`take()` calls for the most recently processed access unit; `av_offset_ms` is the audio renderer's measured A/V offset (media position minus played position and stream latency; positive means audio is late). Both are JSON `null` until measured and preserve a measured `0`. `reconnects` counts worker-process restarts plus in-process viewer-session reconnect attempts, accumulated across worker processes and saturating at `INT_MAX`. | `native-qt/include/versus/receiver/worker_protocol.h`; `native-qt/include/versus/receiver/receiver_diagnostics.h`; `native-qt/src/receiver/receiver_supervisor.cpp`; `native-qt/src/receiver/receiver_diagnostics.cpp`; `docs/local-control-api.md` |
 
 Unshipped rows are tracked with the other not-in-0.3.0 items in
 `docs/receiver-deferred-features.md`; when one lands, delete its row here.

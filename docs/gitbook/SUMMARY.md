@@ -17,9 +17,10 @@
 * [Large Event & Hub-and-Spoke Collabs](setup-guides/large-event-collabs.md)
 * [External Outputs (WHIP, SRT, RTMP, RTSP, UDP, RIST)](setup-guides/external-outputs.md)
 
-## OBS Receiver & Shader
+## Receiving Streams (OBS & Streamlabs)
 
-* [OBS Shader & Manual Setup Reference](obs-receiver/shader-and-manual-setup.md)
+* [Built-in Spout Receiver & Auto Scene Setup](obs-receiver/built-in-receiver.md)
+* [OBS Browser Source & Shader Setup (Fallback / macOS & Linux)](obs-receiver/shader-and-manual-setup.md)
 
 ## Encoding & Capacity Planning
 

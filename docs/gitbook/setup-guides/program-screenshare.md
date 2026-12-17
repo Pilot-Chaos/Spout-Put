@@ -1,15 +1,15 @@
 ---
-description: "Share drawing apps, creative programs, or game windows with low 3D GPU load (<3% typical)—including running a second Spout Put instance alongside your VTuber avatar."
+description: "Share drawing apps, creative programs, or game windows with low 3D GPU load (<3% typical)—including adding a second Send tab alongside your VTuber avatar in the same Spout Put window."
 ---
 
 # Program & Window Screenshare
 
-Use this workflow to share Clip Studio Paint, Photoshop, Blender, a browser, or a game window. Spout Put's **GPU-accelerated window capture** keeps CPU/RAM overhead low and typical 3D GPU engine load under **3%** on tested hardware—light enough to run a second Spout Put instance alongside your transparent avatar for co-working art collabs.
+Use this workflow to share Clip Studio Paint, Photoshop, Blender, a browser, or a game window. Spout Put's **GPU-accelerated window capture** keeps CPU/RAM overhead low and typical 3D GPU engine load under **3%** on tested hardware—light enough to click **`+ New sender`** in the same Spout Put window and stream a program window right alongside your transparent avatar for co-working art collabs.
 
 {% hint style="danger" %}
 **Two rules for program screenshares:**
 1. **Sender:** Change **Alpha Packing** to **`Off`** and leave **Alpha** unchecked (otherwise receivers see your window on the left and a solid white box on the right).
-2. **Receiver:** Add a normal OBS Browser Source manually. Do **not** run `setup-spout-put.lua` or attach `sbs-alpha-unpack.shader`, which cuts the frame width in half.
+2. **Receiver:** On Windows, paste the link into Spout Put's **Receive** tab (with **Sender packs SBS (2W x H)** **off**) and add via **Automatic Scene Setup** or **Spout2 Capture**. If using OBS **Browser Sources** (macOS/Linux/fallback), add a normal Browser Source manually—do **not** run `setup-spout-put.lua` or attach `sbs-alpha-unpack.shader`.
 {% endhint %}
 
 ---
@@ -34,7 +34,7 @@ Use this workflow to share Clip Studio Paint, Photoshop, Blender, a browser, or 
 ### Set a unique `Stream / URL` (especially for multi-share)
 
 1. Enter a unique **Stream / URL** and **Password**.
-2. **Co-working art collab tip:** If you are already running Spout Put in another window for your VTuber avatar, launch Spout Put a second time, use a distinct stream ID for each (for example `NameAvatar` and `NameArtCanvas`), and save each as its own Connection Preset slot.
+2. **Co-working art collab tip:** If you are already sending your VTuber avatar, click **`+ New sender`** to add another Send tab in the same window, use a distinct stream ID for each (for example `NameAvatar` and `NameArtCanvas`), and save each as its own Connection Preset slot. Launch a second Spout Put window only if you specifically want separate windows.
 
 {% endstep %}
 
@@ -77,7 +77,10 @@ Use this workflow to share Clip Studio Paint, Photoshop, Blender, a browser, or 
 
 ---
 
-## Part 2: Receive a Screenshare in OBS Studio (Manual Browser Source)
+## Part 2: Receive a Screenshare in OBS
+
+* **Windows (recommended):** Paste the link into Spout Put's **Receive** tab (with **Sender packs SBS (2W x H)** **off**) and use **Automatic Scene Setup** or **Spout2 Capture**. See [Built-in Spout Receiver & Auto Scene Setup](../obs-receiver/built-in-receiver.md).
+* **macOS / Linux / Browser Source fallback:** Follow the manual Browser Source steps below.
 
 ![Adding a manual OBS Browser Source at 1920x1080 with matched FPS and Shutdown source when not visible checked](../.gitbook/assets/10-obs-manual-browser-source.png)
 

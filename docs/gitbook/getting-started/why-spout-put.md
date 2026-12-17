@@ -4,7 +4,7 @@ description: "How Spout Put improves on upstream game-capture with zero-copy GPU
 
 # Spout Put vs. Game Capture & VTS Collab
 
-**Spout Put** is forked from Steve Seguin's open-source [steveseguin/game-capture](https://github.com/steveseguin/game-capture). While upstream `game-capture` is a general-purpose, cross-platform VDO.Ninja capture tool, **Spout Put** focuses specifically on **Windows GPU-resident video pipelines**, **hardware-encoded Side-by-Side (SBS) alpha**, and **zero-hassle OBS Browser Source receiving** for VTuber and streamer collabs.
+**Spout Put** is forked from Steve Seguin's open-source [steveseguin/game-capture](https://github.com/steveseguin/game-capture). While upstream `game-capture` is a general-purpose, cross-platform VDO.Ninja capture tool, **Spout Put** specializes in **Windows GPU-resident video pipelines**, **hardware-encoded Side-by-Side (SBS) alpha**, **multistream sender tabs**, and a **Built-in Spout Receiver** that puts transparent partner feeds straight into **OBS Studio** or **Streamlabs Desktop** without per-source Browser Source overhead.
 
 If you are deciding between upstream `game-capture`, **Spout Put**, or **VTube Studio's VNet Multiplayer Collab DLC**, this page breaks down the architectural differences and resource tradeoffs.
 
@@ -14,12 +14,11 @@ If you are deciding between upstream `game-capture`, **Spout Put**, or **VTube S
 
 | Area                                 | `Game-Capture` (`0.2.68`)                                                                                                                           | Spout Put                                                                                                                                    |
 | ------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Avatar transparency**              | Supports Chroma background color-keying, legacy dual-track alpha (for the native OBS receiver plugin), or H.264 browser-alpha packing.              | **GPU-resident Side-by-Side (SBS) Alpha Packing** (`2W × H` color + opacity mask), unpacked inside any ordinary **OBS Browser Source**.      |
-| **Hardware codec support for alpha** | Browser-alpha packing is H.264-only; true dual-track alpha uses CPU software encoding, and chroma mode requires green/magenta key filtering in OBS. | Works over **hardware AV1, H.264, and HEVC** (OBS 33+) with no receiver plugin needed.                                                       |
-| **Spout2, Window & Camera GPU path** | Copies frames through system RAM on several paths (higher CPU/RAM load and page-fault churn).                                                       | **Keeps frames on your graphics card** end-to-end across Spout2 (`RGBA` + `BGRA`), Window, and Camera capture.                               |
-| **AV1 & HEVC encoding path**         | Runs a separate background FFmpeg process (`ffmpeg.exe`) fed over system RAM.                                                                       | **Built-in** hardware AV1, HEVC, and H.264 encoding directly on your GPU.                                                                    |
-| **OBS receiving workflow**           | Manual Browser Source setup + manual chroma/color-key tuning per partner.                                                                           | Automated **`setup-spout-put.lua`** builds a dedicated `Spout-Put` scene with pre-configured sources and settings.                           |
-| **Streamer QoL & tuning**            | Single long form with manual fields.                                                                                                                | Collapsible sections, **Presets**, **Quality Chips**, **Live Tweaks** (`Mask Shoulder`, `Pace outgoing`, live bitrate), and auto URL hiding. |
+| **Avatar transparency** | Supports Chroma background color-keying, legacy dual-track alpha (for the native OBS receiver plugin), or H.264 browser-alpha packing. | **GPU-resident Side-by-Side (SBS) Alpha Packing** (`2W × H` color + opacity mask), unpacked natively by the **Built-in Spout Receiver** (Windows) or an OBS Browser Source (`sbs-alpha-unpack.shader`) on macOS/Linux. |
+| **Hardware codec support for alpha** | Browser-alpha packing is H.264-only; true dual-track alpha uses CPU software encoding, and chroma mode requires green/magenta key filtering in OBS. | Works over **hardware AV1, HEVC (H.265), and H.264** on both send and receive, with an automatic codec fallback ladder (`AV1 → HEVC → H.264`). |
+| **Spout2, Window & Camera GPU path** | Designed as a cross-platform tool; some paths pass frames through system RAM. | **Keeps frames on your graphics card** end-to-end across Spout2, Window, and Camera capture—holding a steady **60 FPS**. |
+| **Multi-stream & receiving workflow** | Multiple separate app windows to send multiple feeds; OBS Browser Sources (heavy CEF overhead per stream) + manual chroma/shader tuning to receive. | Up to **8 isolated Send tabs** in one window, plus the **Built-in Spout Receiver** (about half the per-stream ingest cost of Browser Sources, free OBS scene duplication) and **One-Click OBS / Streamlabs Scene Setup**. |
+| **Streamer QoL & tuning** | Single long form with manual fields. | Collapsible sections, **Presets**, **Quality Chips**, **Live Tweaks** (`Mask Shoulder`, `Pace outgoing`, live bitrate), **Hardware Codec Probe**, and auto URL hiding. |
 
 {% hint style="info" %}
 **Legacy `Alpha` / VP9 note:** Upstream's legacy dual-track VP9 checkbox remains disabled in Spout Put's recommended workflows—it has no hardware encode and no Browser Source compositing support. Always leave **Alpha** unchecked and use **Alpha Packing: Side-by-side horizontal** for avatars.
@@ -31,22 +30,11 @@ If you are deciding between upstream `game-capture`, **Spout Put**, or **VTube S
 
 Copying high-frame-rate video back and forth between your graphics card and system RAM eats CPU time and causes lag spikes—especially at `1080p60`. Spout Put keeps capture, transparency packing, and hardware encoding on your graphics card end-to-end so your game, tracking app, and OBS stay smooth.
 
-### 30-Minute Side-by-Side Resource Benchmark (`Spout Put 0.2.80` vs. `Game Capture 0.2.68`)
+### December 2026 30-Minute & 4-Hour Benchmarks
 
-Measured concurrently across `1,785 s` (`358` samples at `5 s` intervals) with both GUI apps streaming the same live **Warudo** Spout2 `1920×1080` avatar simultaneously into **OBS Studio `33.0.1`** (`1920×1080` → `3840×1080` H.264, `60 fps`, `9,000 kbps` target, **NVIDIA H.264 Encoder MFT**). Upstream Game Capture `0.2.68` (current upstream release) only supports packed alpha with H.264, so H.264 is the only apples-to-apples packed comparison—Spout Put's direct in-process AV1 and HEVC packed paths have no upstream packed equivalent.
+Spout Put's 30-minute send/receive runs and 4-hour multistream soak—including the comparison against `Game Capture 0.2.68` and OBS Browser Sources—are published once, with the test hardware, method, full tables, and every raw CSV and PowerShell collector script, in the [December 7, 2026 Benchmark & 4-Hour Soak Report](https://github.com/Pilot-Chaos/Spout-Put/blob/main/docs/benchmarks/v0.3-2026-12-07/README.md). [All benchmarks](https://github.com/Pilot-Chaos/Spout-Put/blob/main/docs/benchmarks/README.md) lists earlier baselines.
 
-- **Test Host:** Windows 11 Pro N (`10.0.26200`, Build `26200`) · **AMD Ryzen 9 5900XT** (`16C / 32T`) · **NVIDIA GeForce RTX 5070 Ti** (`16 GB VRAM`, driver `617.42`) · **64 GB RAM** · **OBS Studio `33.0.1`**
-
-| Metric | Spout Put `0.2.80` (SBS H.264) | Game Capture `0.2.68` (Browser Alpha H.264) |
-| --- | ---: | ---: |
-| **CPU % (32 threads) — Median / Max** | **0.34% / 0.53%** | 2.51% / 3.30% |
-| **Cumulative CPU time (30 min)** | **3.2 core-min** (`193.9 s`) | 24.6 core-min (`1,474.0 s`) |
-| **Active / Private RAM (Median)** | **210.9 MB / 324.1 MB** | 315.9 MB / 451.9 MB |
-| **Live FPS (`08:48` post-run)** | **60.0 fps** | 37.2 fps |
-| **Dropped frames (`08:48` post-run)** | **7** (`0.0/s`) | 33,060 (`22.4/s`) |
-| **Task Manager page faults (lifetime)** | **231,332** | 557,091,446 |
-
-_Caveats: Both apps shared the same GPU and NVENC hardware simultaneously; `GPU engine sum` (`16.67%` vs. `15.94%` median) adds 3D, VideoEncode, Copy, and other GPU engines (not the Task Manager 3D-only percentage) and reflects concurrent runs rather than isolated solo tests. Page faults are lifetime Task Manager counters: upstream `0.2.68` does not route RGBA Spout2 textures directly on the GPU, so Warudo's RGBA feed falls back to per-frame system-RAM staging (consistent with the `557M` page-fault storm and downstream drops), whereas Spout Put routes RGBA directly on the GPU. Neither app used a separate legacy VP9 alpha track; both sent one packed H.264 stream at `~18.73 KB/frame` (`9,000 kbps @ 60 fps` CBR), so Game Capture's lower wire bitrate (`5,513 kbps` at `37.2 fps`) scales proportionally with frames dropped before transmission rather than lower per-frame quality. See the full [30-Minute Benchmark Report & Methodology](https://github.com/Pilot-Chaos/Spout-Put/blob/main/docs/benchmarks/30min-spout-put-vs-game-capture-2026-11-30.md)._
+The difference comes from two things: keeping capture, packing, and encoding on the graphics card, and receiving partner streams through the Built-in Spout Receiver (shared GPU textures, no embedded Browser Source) instead of OBS Browser Sources.
 
 <details>
 <summary>Technical deep-dive: GPU pipeline internals &amp; pipeline micro-benchmarks</summary>
@@ -70,7 +58,7 @@ Measured on a focused pipeline/harness run (distinct from the full 30-minute GUI
 | **Process CPU / frame (HEVC)**            | `6.85 ms` _(+ `4.1–7.8 ms` FFmpeg child)_  | **`1.64 ms`** _(no child process)_   | **−76% (+ child removed)** |
 | **Peak RAM working set (H.264)**          | `167.2 MB`                                 | **`148.0 MB`** _(steady `138 MB`)_   | **−11%**                   |
 
-_Scope note: Focused pipeline/harness measurement on one loaded Windows 11 RTX 5070 Ti host (`OBS` kept `0` skipped frames and ~`10.4%` NVENC share across runs); full-GUI memory alongside Warudo and OBS is higher (see the 30-minute benchmark above). Absolute timings vary by GPU and driver._
+_Scope note: Focused pipeline/harness measurement on one loaded Windows 11 RTX 5070 Ti host (`OBS` kept `0` skipped frames and ~`10.4%` NVENC share across runs); full-GUI memory alongside Warudo and OBS is higher (see the [December 2026 benchmark report](https://github.com/Pilot-Chaos/Spout-Put/blob/main/docs/benchmarks/v0.3-2026-12-07/README.md)). Absolute timings vary by GPU and driver._
 
 </details>
 

@@ -1,10 +1,10 @@
 ---
-description: "Install Spout Put and obs-shaderfilter, learn the collapsible UI sections, and save reusable Connection and Quality presets."
+description: "Install Spout Put, choose the OBS Studio / Streamlabs Desktop or Browser Source receiver path, learn the collapsible UI sections, and save reusable Connection and Quality presets."
 ---
 
 # Installation, UI & Presets
 
-This page covers installing Spout Put and the required OBS shader plugin, navigating the collapsible interface, and using Connection Presets and Quality Override chips so you never leak a link or overwrite a partner's room settings.
+This page covers installing Spout Put, setting up the OBS Studio or Streamlabs Desktop receiver (or the Browser Source fallback for macOS/Linux), navigating the collapsible interface, and using Connection Presets and Quality Override chips so you never leak a link or overwrite a partner's room settings.
 
 ## Part 1: Download & Install
 
@@ -18,16 +18,8 @@ Right-click the downloaded [latest Spout Put release kit](https://github.com/Pil
 ![Extracting the Spout Put release kit into a permanent folder](../.gitbook/assets/01-extract-and-install.png)
 
 {% hint style="warning" %}
-**Do not extract into your `Downloads` folder.** When you load `setup-spout-put.lua` in OBS, OBS stores the exact folder path to `sbs-alpha-unpack.shader`. If you delete or move that folder later, transparency stops working in OBS.
+**Do not extract into your `Downloads` folder.** If you use the Browser Source fallback, OBS stores the exact folder path to `setup-spout-put.lua` and `sbs-alpha-unpack.shader`. If you delete or move that folder later, transparency stops working in OBS.
 {% endhint %}
-
-{% endstep %}
-
-{% step %}
-
-### Keep `setup-spout-put.lua` and `sbs-alpha-unpack.shader` together
-
-Leave [`setup-spout-put.lua`](https://github.com/Pilot-Chaos/Spout-Put/blob/main/receiver/obs/setup-spout-put.lua) and [`sbs-alpha-unpack.shader`](https://github.com/Pilot-Chaos/Spout-Put/blob/main/receiver/sbs-alpha-unpack.shader) side by side in the same folder without renaming either file. The Lua script reads `sbs-alpha-unpack.shader` from its own directory automatically.
 
 {% endstep %}
 
@@ -37,27 +29,37 @@ Leave [`setup-spout-put.lua`](https://github.com/Pilot-Chaos/Spout-Put/blob/main
 
 Run `spout-put-setup.exe` to install the Spout Put desktop application.
 
-* The Windows installer includes built-in FFmpeg (no separate download needed) and registers an inbound Windows Firewall rule for the installed executable.
+* The Windows installer bundles built-in LGPL FFmpeg and the **Built-in Spout Receiver** (`spout-put-receiver.exe`), registers an inbound Windows Firewall rule for the installed executable, and ships as a signed release binary.
 * If you run a **portable** copy instead of the installer, Windows may prompt you to allow network access on first launch.
 
 {% endstep %}
 
 {% step %}
 
-### Install `obs-shaderfilter` and restart OBS (Receivers)
+### Set up OBS / Streamlabs receiving
 
-If you are receiving transparent VTuber avatars in OBS Studio, install Exeldro's free [obs-shaderfilter plugin](https://obsproject.com/forum/resources/obs-shaderfilter.1736/) and **restart OBS** before loading `setup-spout-put.lua`.
-
-* You do **not** need `obs-shaderfilter` if you are only sending a feed or receiving non-transparent webcams/screenshares.
+* **Windows hosts (recommended):** Use Spout Put's **Receive** tab + **Built-in Spout Receiver** (`Spout2 Capture` in OBS Studio or Streamlabs Desktop). In OBS, install the [Spout2 Plugin for OBS](https://obsproject.com/forum/resources/spout2-plugin-for-obs.1150/) if you don't have it yet; Streamlabs Desktop includes Spout2 Capture by default. You do **not** need `obs-shaderfilter`.
+* **Browser Source fallback (macOS/Linux, or if you prefer Browser Sources):** Install Exeldro's free [obs-shaderfilter plugin](https://obsproject.com/forum/resources/obs-shaderfilter.1736/) and **restart OBS** before loading `setup-spout-put.lua`. Keep [`setup-spout-put.lua`](https://github.com/Pilot-Chaos/Spout-Put/blob/main/receiver/obs/setup-spout-put.lua) and [`sbs-alpha-unpack.shader`](https://github.com/Pilot-Chaos/Spout-Put/blob/main/receiver/sbs-alpha-unpack.shader) side by side in the same permanent folder without renaming either file; the Lua script reads `sbs-alpha-unpack.shader` from its own directory automatically.
+* You do **not** need either OBS plugin if you are only **sending** a feed.
 
 {% endstep %}
 {% endstepper %}
 
 ## Part 2: Navigating the Spout Put UI
 
-Spout Put splits controls between an **always-visible live area** and **five collapsible sections** (`Room settings`, `Audio`, `Encoding`, `Advanced`, `Live Tweaks`) whose open/closed states persist across launches.
+Spout Put has three top-level workspace areas in one window—**Send tabs** (with `+ New sender` for up to **8 isolated senders**), the **Receive** tab, and the **Settings** tab.
 
-### Always-Visible Controls
+<!-- TODO: screenshot [19-multistream-sender-tabs.png] Main window showing multiple Send tabs with live status chips alongside Receive and Settings tabs -->
+
+### Top-Level Tabs
+
+* **Send tabs (`+ New sender`):** Send your avatar, webcam, and a game/art window at the same time from **one window** (up to **8** independent sender tabs, each running independently so a heavy game or shader never stalls your avatar), with live status chips right on each tab.
+* **Receive tab:** Pull partners' VDO.Ninja streams straight into Spout Put, hardware-decode them on your GPU, and send them into OBS Studio or Streamlabs Desktop via **Spout2 Capture**—avoiding per-source OBS Browser Source overhead. See [Built-in Spout Receiver & Auto Scene Setup](../obs-receiver/built-in-receiver.md).
+* **Settings tab:** Run the one-click **Hardware Codec Compatibility** probe (`H.264`, `HEVC`, `AV1` encode/decode) and configure **Automatic Scene Setup** for OBS Studio (WebSocket) or Streamlabs Desktop (Local Control API).
+
+### Always-Visible Controls (Inside Each Send Tab)
+
+Inside each **Send** tab, Spout Put splits controls between an **always-visible live area** and **five collapsible sections** (`Room settings`, `Audio`, `Encoding`, `Advanced`, `Live Tweaks`) whose open/closed states persist across launches.
 
 * **Source & Device Picker:** Set **Type** to `Window`, `Camera / Webcam`, or `Spout2 (avatar apps)`, pick your microphone/input (`Mute` stays usable while live), and preview the selected feed in **Selected Source Preview**.
 * **Presets Bar:** One-click saved preset slots above `Stream / URL`.
@@ -119,9 +121,11 @@ At the top of **Encoding**, Spout Put provides three default quality chips (plus
 
 * **Copy Link before going live:** You do not need to start streaming to send your partners their OBS URL. Click **`Copy Link`** as soon as your `Stream / URL` and `Password` are filled in.
 * **Automatic stream privacy:** Once you click **`GO LIVE`**, the URL display automatically hides so you cannot leak your stream ID or password on stream. If you need the link again while live, use **`File → Copy Share Link`** in the top menu bar or right-click the **system tray icon → `Copy Share Link`**.
-* **Logs & crash reports:** Open logs anytime via **`Help → Open Log Folder`**:
-  * Runtime logs: `%LOCALAPPDATA%\SpoutPut\logs\spout-put-debug.log` (keeps the 4 most recent rolled logs).
+* **Logs, Support Bundle & Crash Reports:** Open logs anytime via **`Help → Open Log Folder`**, or click **`Help → Export Support Bundle...`** to package sanitized diagnostics and recent logs (passwords and viewer tokens automatically redacted) for troubleshooting:
+  * Runtime logs: `%LOCALAPPDATA%\SpoutPut\logs\spout-put-debug.log` (keeps the 4 most recent rolled logs, plus per-card receiver logs).
   * Crash reports: `%LOCALAPPDATA%\SpoutPut\crashes` (`.json` summary + `.dmp` minidump).
+  * Privacy details: See [PRIVACY.md](https://github.com/Pilot-Chaos/Spout-Put/blob/main/PRIVACY.md) for what stays local vs. what touches the network.
+* **Closing & system tray:** Closing the window quits Spout Put unless **View → Minimize To Tray On Close** is enabled; then the window hides to the system tray and your streams keep running. If the system tray is unavailable, that option is disabled, and a close-to-tray request keeps the window open with a notice instead of stopping live streams; use **File → Quit** to exit.
 * **Automatic update checks:** The status footer shows the installed version and quietly checks GitHub Releases about once every 24 hours (ignoring drafts and prereleases), showing **`You’re up to date`**, **`New version available: vX.Y.Z`** with a **Releases** link, or **`Update check unavailable`**. Checks send no settings, credentials, or media, and updates are never downloaded or installed automatically.
 
 {% hint style="warning" %}

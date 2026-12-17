@@ -1,0 +1,16 @@
+Spout Put 2-Hour Resource Soak Summary
+Window: 2026-12-07 22:20:46 -> 2026-12-08 00:20:47 (120.02 min) | LogicalCores: 32
+Interval: 30s | CSV: <user-home>\.gemini\antigravity\brain\8ccfd559-e81c-4be1-96e7-148d4782cd19\scratch\soak_2hr_20261207_222045.csv
+
+
+  PID Role                 Samples Priv_Start_End Priv_Min_Max  Priv_Slope_MBh PWS_Start_End  PWS_Slope_MBh Warmup_Priv
+  --- ----                 ------- -------------- ------------  -------------- -------------  ------------- -----------
+ 9968 receiver-card1-H.264     241 157.45->159.27 157.45-159.29           0.53 75.61->77.66            0.53      157.90
+19024 receiver-card0-AV1       241 148.04->148.8  147.98-148.83           0.20 79.81->80.66            0.21      148.31
+38268 sender-worker            241 267.39->313.24 266.82-313.24           0.98 105.97->138.58          1.03      311.48
+41336 sender-worker            241 266.7->267.55  266.7-267.66            0.24 110.32->111.61          0.36      267.04
+43372 sender-worker            241 274.5->276.26  274.5-276.26            0.64 111.98->114.16          0.67      275.46
+45456 gui                      241 149.24->150.33 149.21-150.55           0.59 68.86->70.05            0.64      149.38
+46856 receiver-card2-HEVC      241 163.64->165.46 163.64-165.46           0.36 74.8->76.69             0.37      164.55
+
+Totals across all tracked processes: CpuBurn=2664.84s (User=1411.88s / Kernel=1252.97s) | CombinedAvgSysCPU=1.16%

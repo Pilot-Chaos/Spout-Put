@@ -1,10 +1,10 @@
 ---
-description: "Run Spout Put unattended from PowerShell or scripts using --headless, configure WebRTC/SBS or external outputs (WHIP, SRT, RTMP, RTSP, UDP, RIST), and automate via the Local Control JSON API."
+description: "Run Spout Put unattended from PowerShell or scripts using --headless (sender) or --receive (receiver), probe codecs with --codec-probe, configure external outputs, and automate via the Local Control JSON API."
 ---
 
 # Headless & CLI Operations
 
-Spout Put (`spout-put.exe`) can run completely unattended from PowerShell, batch scripts, Stream Deck actions, or local automation tools without opening the desktop UI. Use `--headless` to start a stream directly from command-line flags, or `--local-control` to expose an authenticated loopback JSON API alongside either GUI or headless mode.
+Spout Put (`spout-put.exe`) can run completely unattended from PowerShell, batch scripts, Stream Deck actions, or local automation tools without opening the desktop UI. Use `--headless` to start a sender stream, `--receive` to run an out-of-process hardware Spout2 receiver, `--codec-probe` to query GPU encode/decode support as JSON, or `--local-control` to expose an authenticated loopback JSON API alongside GUI, headless, or receive mode.
 
 ---
 
@@ -76,6 +76,21 @@ External output protocols (`whip`, `srt`, `rtmp`, `rtsp`, `rtsp-udp`, `udp`, `ri
   --output=srt --output-url="srt://server.example:8890" `
   --srt-stream-id="publish:my-stream" --srt-latency-ms=200 --aac-bitrate-kbps=192 `
   --duration-ms=3600000
+```
+
+{% endtab %}
+
+{% tab title="Headless Receiver (--receive)" %}
+
+Receives one VDO.Ninja viewer link into a named Spout2 sender (`SpoutPut: CoHost1`) with a 30 ms playout buffer and Local Control API enabled:
+
+```powershell
+& "C:\Program Files\Spout Put\spout-put.exe" `
+  --receive="https://vdo.ninja/?view=MyUniqueAvatarID&password=MyCollabPassword" `
+  --receive-label="CoHost1" `
+  --receive-spout-name="SpoutPut: CoHost1" `
+  --receive-buffer-ms=30 `
+  --local-control
 ```
 
 {% endtab %}
@@ -158,7 +173,7 @@ When `--headless` is passed, Spout Put skips the GUI window, logs to both `%LOCA
 
 | Flag | Values / Default | Notes |
 | --- | --- | --- |
-| `--video-encoder=<enc>` | `auto` \| `nvenc` \| `qsv` \| `amf` \| `software` \| `ffmpeg` | `ffmpeg` forces experimental external FFmpeg NVENC; prefer `nvenc` or `auto`. |
+| `--video-encoder=<enc>` | `auto` \| `nvenc` \| `qsv` \| `amf` \| `software` \| `ffmpeg` | `amf` runs the FFmpeg AMF child encoder (works without a native AMD MFT) and fails visibly if it cannot start; `ffmpeg` forces experimental external FFmpeg NVENC; prefer `nvenc`, `amf`, or `auto`. |
 | `--video-codec=<codec>` | `av1` \| `h264` \| `h265` | `hevc` is accepted as an alias for `h265` (requires OBS 33+ receivers). |
 | `--resolution=<WxH>` | Even `160–3840` × `90–2160` | Or pass `--width=<W>` and `--height=<H>` separately. |
 | `--fps=<n>` | `1–120` | Frame rate and 1-second GOP keyframe interval. |
@@ -180,6 +195,17 @@ When `--headless` is passed, Spout Put skips the GUI window, logs to both `%LOCA
 | `--audio-bitrate-kbps=<kbps>` | `6–510` *(default `128`)* | Total Opus bitrate across channels. |
 | `--audio-channels=<ch>` | `mono` \| `stereo` \| `1` \| `2` \| `6` *(default `2`)* | `6` channels requires Opus and cannot use `--audio-red`. |
 | `--audio-red` / `--no-audio-red` | Flag | Opus RED is enabled automatically on VDO.Ninja stereo/mono Opus; rejected with PCM, 6-channel audio, or external outputs. |
+
+### Headless Receiver & Codec Probe Flags
+
+| Flag | Values / Default | Notes |
+| --- | --- | --- |
+| `--receive=<url>` | VDO.Ninja viewer URL | Runs one headless receiver card per process (via `spout-put-receiver.exe`). Passing `--receive` twice in the same process exits `2`—launch separate processes for multiple headless receivers, or use the GUI **Receive** tab for up to 16 cards. |
+| `--receive-label=<text>` | Non-empty label | Sets the card display label and default `SpoutPut: <label>` sender name. |
+| `--receive-spout-name=<name>` | `1–255` chars | Overrides the exact Spout2 sender name (capped at 255 chars to avoid SpoutDX truncation collisions). |
+| `--receive-audio-device=<id>` | Audio endpoint ID | Selects a specific Windows playback device (omit for system default). |
+| `--receive-buffer-ms=<ms>` | `0–250` ms *(default `30`)* | Playout buffer floor in milliseconds (`0` = minimum latency). |
+| `--codec-probe` | Flag | Probes hardware encode and decode support (`H.264`, `HEVC`, `AV1`) out of process and exits with JSON results. |
 
 ### External Output Flags (Headless Only)
 
@@ -208,16 +234,16 @@ You can enable Spout Put's opt-in loopback (`127.0.0.1`) HTTP JSON API in **eith
 
 | Flag | Environment Variable | Purpose |
 | --- | --- | --- |
-| `--local-control` | `GAME_CAPTURE_LOCAL_CONTROL=1` | Enables the `127.0.0.1` HTTP API. |
-| `--local-control-port=<port>` | `GAME_CAPTURE_LOCAL_CONTROL_PORT` | Pin a loopback port (`0` = OS-assigned). |
-| `--local-control-token=<token>` | `GAME_CAPTURE_LOCAL_CONTROL_TOKEN` | Pin bearer token (auto-generated if omitted). |
-| `--local-control-discovery=<path>` | `GAME_CAPTURE_LOCAL_CONTROL_DISCOVERY` | Discovery JSON path (default `%LOCALAPPDATA%\SpoutPut\control.json`). |
+| `--local-control` | `SPOUT_PUT_LOCAL_CONTROL=1` | Enables the `127.0.0.1` HTTP API. |
+| `--local-control-port=<port>` | `SPOUT_PUT_LOCAL_CONTROL_PORT` | Pin a loopback port (`0` = OS-assigned). |
+| `--local-control-token=<token>` | `SPOUT_PUT_LOCAL_CONTROL_TOKEN` | Pin bearer token (auto-generated if omitted). |
+| `--local-control-discovery=<path>` | `SPOUT_PUT_LOCAL_CONTROL_DISCOVERY` | Discovery JSON path (default `%LOCALAPPDATA%\SpoutPut\control.json`). |
 | `--diagnostics-out=<path>` | — | Writes JSON diagnostics every 5 s in headless mode and on exit/error. |
 | — | `GAME_CAPTURE_RTC_LOG=1` \| `verbose` | Adds detailed libdatachannel WebRTC logs to the log file. |
 
 ### Querying the API from PowerShell
 
-Every endpoint except `GET /health` requires `Authorization: Bearer <token>` (or `X-Game-Capture-Token: <token>`):
+Every endpoint except `GET /health` requires `Authorization: Bearer <token>` (or `X-Spout-Put-Token: <token>`). The pre-rename `X-Game-Capture-Token` header and `GAME_CAPTURE_LOCAL_CONTROL*` environment variables are still accepted for compatibility, but new scripts should use the Spout Put names:
 
 ```powershell
 $ctrl = Get-Content "$env:LOCALAPPDATA\SpoutPut\control.json" | ConvertFrom-Json
@@ -238,6 +264,6 @@ Invoke-RestMethod "$($ctrl.base_url)/commands" -Headers $headers -Method Post `
   -ContentType "application/json" -Body '{"command":"quit"}'
 ```
 
-Supported `POST /commands` actions: `stop`, `quit`, `export_diagnostics`, `issue_report`, and `refresh_peer_transports`.
+Supported `POST /commands` actions: `stop`, `quit`, `export_diagnostics`, `issue_report`, `refresh_peer_transports`, plus `receive_stop` and `receive_restart` (and `GET /receive` for per-card receiver status). A headless receive card is created by launching with `--receive`; there is no `receive_start` command.
 
 * **AI / MCP Bridge & HTTP Reference:** The repository includes a standalone Node.js MCP stdio server (`native-qt/tools/mcp/server.mjs`) that wraps CLI launch and the Local Control API for AI assistants (`docs/local-control-api.md` and `docs/ai-control.md` in the repository).

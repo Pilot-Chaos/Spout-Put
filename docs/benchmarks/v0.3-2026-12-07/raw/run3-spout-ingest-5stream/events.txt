@@ -1,0 +1,194 @@
+spout-put-debug.log: [2026-12-07 12:27:26.099] [spout-put] [info] card=0 code=receiver.start pid=47820 url=https://vdo.ninja/?view=PixiTest&password=***&stereo=1&ab=510&cleanoutput&audiocodec=red sender=SpoutPut: PixiTest note=<user-home>\AppData\Local\SpoutPut\logs\receiver\card-0-a8b1a697-3a5a-489d-b927-309e71e7de09.log
+spout-put-debug.log: [2026-12-07 12:27:26.843] [spout-put] [info] card=1 code=receiver.start pid=27968 url=https://vdo.ninja/?view=VTSTEST&password=***&stereo=1&ab=510&cleanoutput&audiocodec=red sender=SpoutPut: VTSTEST note=<user-home>\AppData\Local\SpoutPut\logs\receiver\card-1-e6eec0f6-f02d-4024-aa81-4c11df3b30eb.log
+spout-put-debug.log: [2026-12-07 12:27:28.104] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Could not find ref with POC 2
+spout-put-debug.log: [2026-12-07 12:27:28.104] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Error constructing the frame RPS.
+spout-put-debug.log: [2026-12-07 12:27:28.104] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Skipping invalid undecodable NALU: 1
+spout-put-debug.log: [2026-12-07 12:27:28.129] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Could not find ref with POC 4
+spout-put-debug.log: [2026-12-07 12:27:28.129] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Error constructing the frame RPS.
+spout-put-debug.log: [2026-12-07 12:27:28.129] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Skipping invalid undecodable NALU: 1
+spout-put-debug.log: [2026-12-07 12:27:28.144] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Could not find ref with POC 5
+spout-put-debug.log: [2026-12-07 12:27:28.144] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Error constructing the frame RPS.
+spout-put-debug.log: [2026-12-07 12:27:28.144] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Skipping invalid undecodable NALU: 1
+spout-put-debug.log: [2026-12-07 12:27:28.156] [spout-put] [info] card=2 code=receiver.start pid=47152 url=https://vdo.ninja/?view=PixiTest2&password=***&stereo=1&ab=510&cleanoutput&audiocodec=red sender=SpoutPut: PixiTest2 note=<user-home>\AppData\Local\SpoutPut\logs\receiver\card-2-15d90cf4-9ada-4be0-994a-a56772eb6683.log
+spout-put-debug.log: [2026-12-07 12:27:28.161] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Could not find ref with POC 6
+spout-put-debug.log: [2026-12-07 12:27:28.161] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Error constructing the frame RPS.
+spout-put-debug.log: [2026-12-07 12:27:28.161] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Skipping invalid undecodable NALU: 1
+spout-put-debug.log: [2026-12-07 12:27:28.177] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Could not find ref with POC 7
+spout-put-debug.log: [2026-12-07 12:27:28.177] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Error constructing the frame RPS.
+spout-put-debug.log: [2026-12-07 12:27:28.177] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Skipping invalid undecodable NALU: 1
+spout-put-debug.log: [2026-12-07 12:27:28.192] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Could not find ref with POC 8
+spout-put-debug.log: [2026-12-07 12:27:28.192] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Error constructing the frame RPS.
+spout-put-debug.log: [2026-12-07 12:27:28.192] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Skipping invalid undecodable NALU: 1
+spout-put-debug.log: [2026-12-07 12:27:28.207] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Could not find ref with POC 9
+spout-put-debug.log: [2026-12-07 12:27:28.207] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Error constructing the frame RPS.
+spout-put-debug.log: [2026-12-07 12:27:28.207] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Skipping invalid undecodable NALU: 1
+spout-put-debug.log: [2026-12-07 12:27:28.222] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Could not find ref with POC 10
+spout-put-debug.log: [2026-12-07 12:27:28.222] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Error constructing the frame RPS.
+spout-put-debug.log: [2026-12-07 12:27:28.222] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Skipping invalid undecodable NALU: 1
+spout-put-debug.log: [2026-12-07 12:27:28.239] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Could not find ref with POC 11
+spout-put-debug.log: [2026-12-07 12:27:28.239] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Error constructing the frame RPS.
+spout-put-debug.log: [2026-12-07 12:27:28.239] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Skipping invalid undecodable NALU: 1
+spout-put-debug.log: [2026-12-07 12:27:28.253] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Could not find ref with POC 12
+spout-put-debug.log: [2026-12-07 12:27:28.253] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Error constructing the frame RPS.
+spout-put-debug.log: [2026-12-07 12:27:28.253] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Skipping invalid undecodable NALU: 1
+spout-put-debug.log: [2026-12-07 12:27:28.268] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Could not find ref with POC 13
+spout-put-debug.log: [2026-12-07 12:27:28.268] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Error constructing the frame RPS.
+spout-put-debug.log: [2026-12-07 12:27:28.268] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Skipping invalid undecodable NALU: 1
+spout-put-debug.log: [2026-12-07 12:27:28.284] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Could not find ref with POC 14
+spout-put-debug.log: [2026-12-07 12:27:28.284] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Error constructing the frame RPS.
+spout-put-debug.log: [2026-12-07 12:27:28.284] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Skipping invalid undecodable NALU: 1
+spout-put-debug.log: [2026-12-07 12:27:28.300] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Could not find ref with POC 15
+spout-put-debug.log: [2026-12-07 12:27:28.300] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Error constructing the frame RPS.
+spout-put-debug.log: [2026-12-07 12:27:28.300] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Skipping invalid undecodable NALU: 1
+spout-put-debug.log: [2026-12-07 12:27:28.315] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Could not find ref with POC 16
+spout-put-debug.log: [2026-12-07 12:27:28.315] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Error constructing the frame RPS.
+spout-put-debug.log: [2026-12-07 12:27:28.315] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Skipping invalid undecodable NALU: 1
+spout-put-debug.log: [2026-12-07 12:27:28.330] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Could not find ref with POC 17
+spout-put-debug.log: [2026-12-07 12:27:28.330] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Error constructing the frame RPS.
+spout-put-debug.log: [2026-12-07 12:27:28.330] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Skipping invalid undecodable NALU: 1
+spout-put-debug.log: [2026-12-07 12:27:28.346] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Could not find ref with POC 18
+spout-put-debug.log: [2026-12-07 12:27:28.346] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Error constructing the frame RPS.
+spout-put-debug.log: [2026-12-07 12:27:28.346] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Skipping invalid undecodable NALU: 1
+spout-put-debug.log: [2026-12-07 12:27:28.360] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Could not find ref with POC 19
+spout-put-debug.log: [2026-12-07 12:27:28.361] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Error constructing the frame RPS.
+spout-put-debug.log: [2026-12-07 12:27:28.361] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Skipping invalid undecodable NALU: 1
+spout-put-debug.log: [2026-12-07 12:27:28.377] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Could not find ref with POC 20
+spout-put-debug.log: [2026-12-07 12:27:28.377] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Error constructing the frame RPS.
+spout-put-debug.log: [2026-12-07 12:27:28.377] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Skipping invalid undecodable NALU: 1
+spout-put-debug.log: [2026-12-07 12:27:28.394] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Could not find ref with POC 21
+spout-put-debug.log: [2026-12-07 12:27:28.394] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Error constructing the frame RPS.
+spout-put-debug.log: [2026-12-07 12:27:28.394] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Skipping invalid undecodable NALU: 1
+spout-put-debug.log: [2026-12-07 12:27:28.408] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Could not find ref with POC 22
+spout-put-debug.log: [2026-12-07 12:27:28.408] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Error constructing the frame RPS.
+spout-put-debug.log: [2026-12-07 12:27:28.408] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Skipping invalid undecodable NALU: 1
+spout-put-debug.log: [2026-12-07 12:27:28.423] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Could not find ref with POC 23
+spout-put-debug.log: [2026-12-07 12:27:28.423] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Error constructing the frame RPS.
+spout-put-debug.log: [2026-12-07 12:27:28.423] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Skipping invalid undecodable NALU: 1
+spout-put-debug.log: [2026-12-07 12:27:28.438] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Could not find ref with POC 24
+spout-put-debug.log: [2026-12-07 12:27:28.438] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Error constructing the frame RPS.
+spout-put-debug.log: [2026-12-07 12:27:28.438] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Skipping invalid undecodable NALU: 1
+spout-put-debug.log: [2026-12-07 12:27:28.455] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Could not find ref with POC 25
+spout-put-debug.log: [2026-12-07 12:27:28.455] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Error constructing the frame RPS.
+spout-put-debug.log: [2026-12-07 12:27:28.455] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Skipping invalid undecodable NALU: 1
+spout-put-debug.log: [2026-12-07 12:27:28.470] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Could not find ref with POC 26
+spout-put-debug.log: [2026-12-07 12:27:28.470] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Error constructing the frame RPS.
+spout-put-debug.log: [2026-12-07 12:27:28.470] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Skipping invalid undecodable NALU: 1
+spout-put-debug.log: [2026-12-07 12:27:28.486] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Could not find ref with POC 27
+spout-put-debug.log: [2026-12-07 12:27:28.486] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Error constructing the frame RPS.
+spout-put-debug.log: [2026-12-07 12:27:28.486] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Skipping invalid undecodable NALU: 1
+spout-put-debug.log: [2026-12-07 12:27:28.501] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Could not find ref with POC 28
+spout-put-debug.log: [2026-12-07 12:27:28.501] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Error constructing the frame RPS.
+spout-put-debug.log: [2026-12-07 12:27:28.502] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Skipping invalid undecodable NALU: 1
+spout-put-debug.log: [2026-12-07 12:27:28.517] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Could not find ref with POC 29
+spout-put-debug.log: [2026-12-07 12:27:28.517] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Error constructing the frame RPS.
+spout-put-debug.log: [2026-12-07 12:27:28.517] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Skipping invalid undecodable NALU: 1
+spout-put-debug.log: [2026-12-07 12:27:28.534] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Could not find ref with POC 30
+spout-put-debug.log: [2026-12-07 12:27:28.534] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Error constructing the frame RPS.
+spout-put-debug.log: [2026-12-07 12:27:28.534] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Skipping invalid undecodable NALU: 1
+spout-put-debug.log: [2026-12-07 12:27:28.550] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Could not find ref with POC 31
+spout-put-debug.log: [2026-12-07 12:27:28.550] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Error constructing the frame RPS.
+spout-put-debug.log: [2026-12-07 12:27:28.550] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Skipping invalid undecodable NALU: 1
+spout-put-debug.log: [2026-12-07 12:27:28.566] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Could not find ref with POC 32
+spout-put-debug.log: [2026-12-07 12:27:28.566] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Error constructing the frame RPS.
+spout-put-debug.log: [2026-12-07 12:27:28.566] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Skipping invalid undecodable NALU: 1
+spout-put-debug.log: [2026-12-07 12:27:28.582] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Could not find ref with POC 33
+spout-put-debug.log: [2026-12-07 12:27:28.582] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Error constructing the frame RPS.
+spout-put-debug.log: [2026-12-07 12:27:28.582] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Skipping invalid undecodable NALU: 1
+spout-put-debug.log: [2026-12-07 12:27:28.596] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Could not find ref with POC 34
+spout-put-debug.log: [2026-12-07 12:27:28.596] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Error constructing the frame RPS.
+spout-put-debug.log: [2026-12-07 12:27:28.596] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Skipping invalid undecodable NALU: 1
+spout-put-debug.log: [2026-12-07 12:27:28.611] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Could not find ref with POC 35
+spout-put-debug.log: [2026-12-07 12:27:28.611] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Error constructing the frame RPS.
+spout-put-debug.log: [2026-12-07 12:27:28.611] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Skipping invalid undecodable NALU: 1
+spout-put-debug.log: [2026-12-07 12:27:28.627] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Could not find ref with POC 36
+spout-put-debug.log: [2026-12-07 12:27:28.627] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Error constructing the frame RPS.
+spout-put-debug.log: [2026-12-07 12:27:28.627] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Skipping invalid undecodable NALU: 1
+spout-put-debug.log: [2026-12-07 12:27:28.642] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Could not find ref with POC 37
+spout-put-debug.log: [2026-12-07 12:27:28.642] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Error constructing the frame RPS.
+spout-put-debug.log: [2026-12-07 12:27:28.642] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Skipping invalid undecodable NALU: 1
+spout-put-debug.log: [2026-12-07 12:27:28.657] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Could not find ref with POC 38
+spout-put-debug.log: [2026-12-07 12:27:28.657] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Error constructing the frame RPS.
+spout-put-debug.log: [2026-12-07 12:27:28.657] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Skipping invalid undecodable NALU: 1
+spout-put-debug.log: [2026-12-07 12:27:28.696] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Could not find ref with POC 39
+spout-put-debug.log: [2026-12-07 12:27:28.696] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Error constructing the frame RPS.
+spout-put-debug.log: [2026-12-07 12:27:28.696] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Skipping invalid undecodable NALU: 1
+spout-put-debug.log: [2026-12-07 12:27:28.696] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Could not find ref with POC 40
+spout-put-debug.log: [2026-12-07 12:27:28.696] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Error constructing the frame RPS.
+spout-put-debug.log: [2026-12-07 12:27:28.696] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Skipping invalid undecodable NALU: 1
+spout-put-debug.log: [2026-12-07 12:27:28.705] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Could not find ref with POC 41
+spout-put-debug.log: [2026-12-07 12:27:28.705] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Error constructing the frame RPS.
+spout-put-debug.log: [2026-12-07 12:27:28.705] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Skipping invalid undecodable NALU: 1
+spout-put-debug.log: [2026-12-07 12:27:28.723] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Could not find ref with POC 42
+spout-put-debug.log: [2026-12-07 12:27:28.723] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Error constructing the frame RPS.
+spout-put-debug.log: [2026-12-07 12:27:28.723] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Skipping invalid undecodable NALU: 1
+spout-put-debug.log: [2026-12-07 12:27:28.735] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Could not find ref with POC 43
+spout-put-debug.log: [2026-12-07 12:27:28.735] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Error constructing the frame RPS.
+spout-put-debug.log: [2026-12-07 12:27:28.735] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Skipping invalid undecodable NALU: 1
+spout-put-debug.log: [2026-12-07 12:27:28.751] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Could not find ref with POC 44
+spout-put-debug.log: [2026-12-07 12:27:28.751] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Error constructing the frame RPS.
+spout-put-debug.log: [2026-12-07 12:27:28.751] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Skipping invalid undecodable NALU: 1
+spout-put-debug.log: [2026-12-07 12:27:28.766] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Could not find ref with POC 45
+spout-put-debug.log: [2026-12-07 12:27:28.766] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Error constructing the frame RPS.
+spout-put-debug.log: [2026-12-07 12:27:28.766] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Skipping invalid undecodable NALU: 1
+spout-put-debug.log: [2026-12-07 12:27:28.782] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Could not find ref with POC 46
+spout-put-debug.log: [2026-12-07 12:27:28.782] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Error constructing the frame RPS.
+spout-put-debug.log: [2026-12-07 12:27:28.782] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Skipping invalid undecodable NALU: 1
+spout-put-debug.log: [2026-12-07 12:27:28.796] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Could not find ref with POC 47
+spout-put-debug.log: [2026-12-07 12:27:28.796] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Error constructing the frame RPS.
+spout-put-debug.log: [2026-12-07 12:27:28.796] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Skipping invalid undecodable NALU: 1
+spout-put-debug.log: [2026-12-07 12:27:28.812] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Could not find ref with POC 48
+spout-put-debug.log: [2026-12-07 12:27:28.812] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Error constructing the frame RPS.
+spout-put-debug.log: [2026-12-07 12:27:28.812] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Skipping invalid undecodable NALU: 1
+spout-put-debug.log: [2026-12-07 12:27:28.827] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Could not find ref with POC 49
+spout-put-debug.log: [2026-12-07 12:27:28.827] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Error constructing the frame RPS.
+spout-put-debug.log: [2026-12-07 12:27:28.827] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Skipping invalid undecodable NALU: 1
+spout-put-debug.log: [2026-12-07 12:27:28.842] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Could not find ref with POC 50
+spout-put-debug.log: [2026-12-07 12:27:28.842] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Error constructing the frame RPS.
+spout-put-debug.log: [2026-12-07 12:27:28.842] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Skipping invalid undecodable NALU: 1
+spout-put-debug.log: [2026-12-07 12:27:28.857] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Could not find ref with POC 51
+spout-put-debug.log: [2026-12-07 12:27:28.857] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Error constructing the frame RPS.
+spout-put-debug.log: [2026-12-07 12:27:28.857] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Skipping invalid undecodable NALU: 1
+spout-put-debug.log: [2026-12-07 12:27:28.872] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Could not find ref with POC 52
+spout-put-debug.log: [2026-12-07 12:27:28.872] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Error constructing the frame RPS.
+spout-put-debug.log: [2026-12-07 12:27:28.872] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Skipping invalid undecodable NALU: 1
+spout-put-debug.log: [2026-12-07 12:27:28.887] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Could not find ref with POC 53
+spout-put-debug.log: [2026-12-07 12:27:28.887] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Error constructing the frame RPS.
+spout-put-debug.log: [2026-12-07 12:27:28.887] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Skipping invalid undecodable NALU: 1
+spout-put-debug.log: [2026-12-07 12:27:28.903] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Could not find ref with POC 54
+spout-put-debug.log: [2026-12-07 12:27:28.903] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Error constructing the frame RPS.
+spout-put-debug.log: [2026-12-07 12:27:28.903] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Skipping invalid undecodable NALU: 1
+spout-put-debug.log: [2026-12-07 12:27:28.919] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Could not find ref with POC 55
+spout-put-debug.log: [2026-12-07 12:27:28.919] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Error constructing the frame RPS.
+spout-put-debug.log: [2026-12-07 12:27:28.919] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Skipping invalid undecodable NALU: 1
+spout-put-debug.log: [2026-12-07 12:27:28.934] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Could not find ref with POC 56
+spout-put-debug.log: [2026-12-07 12:27:28.934] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Error constructing the frame RPS.
+spout-put-debug.log: [2026-12-07 12:27:28.934] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Skipping invalid undecodable NALU: 1
+spout-put-debug.log: [2026-12-07 12:27:28.951] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Could not find ref with POC 57
+spout-put-debug.log: [2026-12-07 12:27:28.951] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Error constructing the frame RPS.
+spout-put-debug.log: [2026-12-07 12:27:28.951] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Skipping invalid undecodable NALU: 1
+spout-put-debug.log: [2026-12-07 12:27:28.965] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Could not find ref with POC 58
+spout-put-debug.log: [2026-12-07 12:27:28.965] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Error constructing the frame RPS.
+spout-put-debug.log: [2026-12-07 12:27:28.965] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Skipping invalid undecodable NALU: 1
+spout-put-debug.log: [2026-12-07 12:27:29.461] [spout-put] [info] card=3 code=receiver.start pid=48652 url=https://vdo.ninja/?view=PilotNocturneCollab&room=NocturneCollab&solo&password=***&stereo=1&ab=510&cleanoutput&audiocodec=red sender=SpoutPut: PilotNocturneCollab note=<user-home>\AppData\Local\SpoutPut\logs\receiver\card-3-ef742fee-dbca-488e-babf-707672415a62.log
+spout-put-debug.log: [2026-12-07 12:27:30.818] [spout-put] [info] card=4 code=receiver.start pid=49072 url=https://vdo.ninja/?view=gamecapturecurrent&password=***&stereo=1&ab=510&audiocodec=red sender=SpoutPut: gamecapturecurrent note=<user-home>\AppData\Local\SpoutPut\logs\receiver\card-4-5e27b191-5093-4a41-835a-c798d93c07dc.log
+spout-put-debug.log: [2026-12-07 12:35:41.573] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Could not find ref with POC 34
+spout-put-debug.log: [2026-12-07 12:35:41.573] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Error constructing the frame RPS.
+spout-put-debug.log: [2026-12-07 12:35:41.573] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Skipping invalid undecodable NALU: 1
+spout-put-debug.log: [2026-12-07 12:38:20.057] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Could not find ref with POC 24
+spout-put-debug.log: [2026-12-07 12:38:20.057] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Error constructing the frame RPS.
+spout-put-debug.log: [2026-12-07 12:38:20.057] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Skipping invalid undecodable NALU: 1
+spout-put-debug.log: [2026-12-07 12:48:12.299] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Could not find ref with POC 3
+spout-put-debug.log: [2026-12-07 12:48:12.299] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Error constructing the frame RPS.
+spout-put-debug.log: [2026-12-07 12:48:12.299] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Skipping invalid undecodable NALU: 1
+spout-put-debug.log: [2026-12-07 12:53:29.318] [spout-put] [warning] [Receiver] card 2 stderr: [hevc @ 000001e92f8f42c0] Could not find ref with POC 48
+spout-put-debug.log: [2026-12-07 12:53:29.318] [spout-put] [warning] [Receiver] card 2 stderr: [hevc @ 000001e92f8f42c0] Error constructing the frame RPS.
+spout-put-debug.log: [2026-12-07 12:53:29.318] [spout-put] [warning] [Receiver] card 2 stderr: [hevc @ 000001e92f8f42c0] Skipping invalid undecodable NALU: 1
+spout-put-debug.log: [2026-12-07 12:56:07.795] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Could not find ref with POC 18
+spout-put-debug.log: [2026-12-07 12:56:07.795] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Error constructing the frame RPS.
+spout-put-debug.log: [2026-12-07 12:56:07.795] [spout-put] [warning] [Receiver] card 1 stderr: [hevc @ 000001e33a297e00] Skipping invalid undecodable NALU: 1
+spout-put-debug.1.log: [2026-12-07 11:45:48.789] [spout-put] [info] card=4 code=receiver.start pid=4216 url=https://vdo.ninja/?view=gamecapturecurrent&password=***&stereo=1&ab=510&audiocodec=red sender=SpoutPut: gamecapturecurrent note=<user-home>\AppData\Local\SpoutPut\logs\receiver\card-4-fc062366-8fb3-4c52-b386-d301926b9017.log
+spout-put-debug.1.log: [2026-12-07 11:45:50.289] [spout-put] [info] card=0 code=receiver.start pid=28296 url=https://vdo.ninja/?view=PixiTest&password=***&stereo=1&ab=510&cleanoutput&audiocodec=red sender=SpoutPut: PixiTest note=<user-home>\AppData\Local\SpoutPut\logs\receiver\card-0-53c0d808-60f7-43db-a64b-babb3e227b5e.log
+spout-put-debug.1.log: [2026-12-07 11:46:16.337] [spout-put] [info] card=4 code=receiver.stop pid=4216 note=log=<user-home>\AppData\Local\SpoutPut\logs\receiver\card-4-fc062366-8fb3-4c52-b386-d301926b9017.log
+spout-put-debug.1.log: [2026-12-07 11:46:24.234] [spout-put] [info] card=4 code=receiver.start pid=46732 url=https://vdo.ninja/?view=gamecapturecurrent&password=***&stereo=1&ab=510&audiocodec=red sender=SpoutPut: gamecapturecurrent note=<user-home>\AppData\Local\SpoutPut\logs\receiver\card-4-fc062366-8fb3-4c52-b386-d301926b9017.log
+spout-put-debug.1.log: [2026-12-07 12:20:31.987] [spout-put] [info] card=0 code=receiver.stop pid=28296 note=log=<user-home>\AppData\Local\SpoutPut\logs\receiver\card-0-53c0d808-60f7-43db-a64b-babb3e227b5e.log
+spout-put-debug.1.log: [2026-12-07 12:20:31.988] [spout-put] [info] card=4 code=receiver.stop pid=46732 note=log=<user-home>\AppData\Local\SpoutPut\logs\receiver\card-4-fc062366-8fb3-4c52-b386-d301926b9017.log

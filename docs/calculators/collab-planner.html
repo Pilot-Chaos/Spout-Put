@@ -1826,8 +1826,8 @@
       <summary>Helpful Tips: How OBS Version, Graphics Cards &amp; Internet Affect Your Collab</summary>
       <div class="ref-grid">
         <div class="ref-card">
-          <strong>Why OBS 33+ Matters</strong>
-          OBS Studio 33 updated its built-in Browser Source so it can play HEVC (H.265) video streams. If anyone in the collab is still on OBS 32 or older, everyone has to switch to AV1 (newer graphics cards only) or H.264.
+          <strong>Why Spout Receiver or OBS 33+ Matters</strong>
+          Using Spout Put's <strong>Built-in Spout Receiver</strong> on Windows supports AV1, HEVC, and H.264 natively regardless of OBS Browser Source version (and works with Streamlabs Desktop too). If receiving via OBS Browser Sources instead (e.g. macOS/Linux), OBS 33+ is required for HEVC—older OBS builds force everyone to AV1 or H.264.
         </div>
         <div class="ref-card">
           <strong>Graphics Card Formats (AV1, HEVC, H.264)</strong>
@@ -1835,7 +1835,7 @@
         </div>
         <div class="ref-card">
           <strong>6&ndash;8 GB GPU Memory (VRAM) in Big Collabs</strong>
-          Each partner Browser Source you add to OBS uses roughly 200&ndash;300 MB of graphics card memory on top of your game or VTuber software. Cards with 6&ndash;8 GB memory comfortably hold about 9 incoming 1080p partner feeds, or about 16 feeds if everyone drops to 720p.
+          Each OBS Browser Source uses roughly 200&ndash;300 MB of memory (~9 feeds at 1080p or ~16 at 720p on 8 GB cards). Switching to Spout Put's <strong>Built-in Spout Receiver</strong> drops per-stream memory roughly in half and removes <code>obs-browser-page</code> processes, and duplicating a Spout source across OBS scenes is virtually free. See the <a href="https://github.com/Pilot-Chaos/Spout-Put/blob/main/docs/benchmarks/v0.3-2026-12-07/README.md">December 2026 benchmark report</a> for the measured numbers.
         </div>
         <div class="ref-card">
           <strong>When to Pick 30 fps vs. 60 fps</strong>
@@ -2075,21 +2075,27 @@
       }
 
       const OBS_VERSIONS = {
+        spout_rx: {
+          id: "spout_rx",
+          label: "Spout Put Built-in Receiver (Windows — All Formats, ~50% Less RAM)",
+          shortLabel: "Spout Put RX",
+          supportedCodecs: ["AV1", "HEVC", "H264"]
+        },
         obs33: {
           id: "obs33",
-          label: "OBS 33 or newer (Supports all formats)",
+          label: "OBS 33 or newer (Browser Source — Supports all formats)",
           shortLabel: "OBS 33+",
           supportedCodecs: ["AV1", "HEVC", "H264"]
         },
         obs31_32: {
           id: "obs31_32",
-          label: "OBS 31 – 32 (No HEVC in Browser Source)",
+          label: "OBS 31 – 32 (Browser Source — No HEVC)",
           shortLabel: "OBS 31–32",
           supportedCodecs: ["AV1", "H264"]
         },
         obs30: {
           id: "obs30",
-          label: "OBS 30 or older (H.264 Only)",
+          label: "OBS 30 or older (Browser Source — H.264 Only)",
           shortLabel: "OBS ≤30",
           supportedCodecs: ["H264"]
         }

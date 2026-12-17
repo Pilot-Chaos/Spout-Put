@@ -1,10 +1,10 @@
 ---
-description: "Interactive bandwidth & hardware calculators plus NVIDIA GeForce NVDEC multi-stream OBS Browser Source capacity benchmarks (GTX 1080 to RTX 5090)."
+description: "Interactive bandwidth & hardware calculators, Built-in Spout Receiver vs. Browser Source ingest costs, and NVIDIA GeForce NVDEC multi-stream capacity benchmarks (GTX 1080 to RTX 5090)."
 ---
 
 # GPU Capacity Matrix & Calculators
 
-Receiving multiple packed `3840×1080` or `2560×720` streams inside OBS Browser Sources places real load on your GPU's hardware video decoder (**NVDEC**) and **VRAM**. Use the companion calculators before a collab, and check the GPU matrix below to make sure the host's PC can decode every partner simultaneously.
+Receiving multiple packed `3840×1080` or `2560×720` streams places real load on your GPU's hardware video decoder (**NVDEC**) and **VRAM**. On Windows, Spout Put's **Built-in Spout Receiver** cuts per-stream ingest cost roughly in half compared to OBS Browser Sources and makes duplicating Spout sources across OBS scenes nearly free; the [December 7, 2026 Benchmark & 4-Hour Soak Report](https://github.com/Pilot-Chaos/Spout-Put/blob/main/docs/benchmarks/v0.3-2026-12-07/README.md) has the measured numbers. Use the companion calculators before a collab, and check the GPU matrix below to make sure the host's PC can decode every partner simultaneously.
 
 ---
 
@@ -39,6 +39,8 @@ NVIDIA benchmarks hardware NVDEC capacity against a standard **`1920×1080` (`2,
 ## Concurrent Stream Capacity Matrix (GeForce GTX 1080 → RTX 5090)
 
 This matrix estimates how many **simultaneous SBS packed OBS Browser Sources** a receiving GPU can decode cleanly while compositing and broadcasting a 1080p/720p OBS canvas. Figures are **throughput-based practical estimates** scaled from NVIDIA's 1080p NVDEC specifications and OBS Browser Source overhead—not individual lab measurements on every card.
+
+**This matrix describes the Browser Source fallback.** The practical column assumes Chromium (`obs-browser-page`) overhead inside OBS. With the **Built-in Spout Receiver** on Windows, decoding runs in Spout Put's worker processes and OBS only reads the shared Spout texture, so the relevant ceiling is the raw NVDEC column (plus VRAM for the receiver workers), not the Chromium-constrained practical column.
 
 Values are shown as **`Estimated Practical OBS Limit / (Raw NVDEC Silicon Ceiling)`**:
 
@@ -80,8 +82,8 @@ Values are shown as **`Estimated Practical OBS Limit / (Raw NVDEC Silicon Ceilin
 
 ## Key Hardware Constraints to Watch
 
-1. **8 GB VRAM Ceiling:** Cards with **8 GB VRAM** (GTX 1070/1080, RTX 2070/2080, RTX 3070, RTX 4060, RTX 5060) hit a practical ceiling around **~8–10 streams at `3840×1080`** or **~15–18 streams at `2560×720`** because each `obs-browser-page.exe` renderer process and D3D11 swap chain uses roughly **200–300 MB of VRAM**—especially while a game is also running on the same GPU.
+1. **8 GB VRAM Ceiling & Built-in Receiver Savings:** Cards with **8 GB VRAM** (GTX 1070/1080, RTX 2070/2080, RTX 3070, RTX 4060, RTX 5060) hit a practical ceiling around **~8–10 Browser Source streams at `3840×1080`** or **~15–18 at `2560×720`** because each OBS Browser Source uses roughly **200–300 MB of VRAM**—especially while a game is also running on the same GPU. Using Spout Put's **Built-in Spout Receiver** drops per-stream memory and removes Browser Sources from OBS; the [benchmark report](https://github.com/Pilot-Chaos/Spout-Put/blob/main/docs/benchmarks/v0.3-2026-12-07/README.md) has the measured figures.
 2. **H.264 vs. HEVC Decoder Asymmetry:** On Pascal, Turing, Ampere, and Ada Lovelace GPUs, the H.264 hardware decode block has roughly **35–45% lower stream capacity** than HEVC. On Blackwell (RTX 50-series), NVIDIA doubled H.264 decode throughput.
-3. **NVENC Session Limit:** On the tested RTX 5070 Ti (matching NVIDIA's NVENC support matrix), GeForce drivers permit up to **12 concurrent sessions** per GPU; however, NVIDIA's Application Note lists **8 sessions** for non-qualified GeForce GPUs, and limits vary by GPU model and driver branch. **Spout Put encodes once per running Spout Put window—not once per watching partner** (whether 1 or 10 partners watch your link, that Spout Put window still uses just **1 NVENC session**; only upload bandwidth scales per viewer). You only use additional NVENC sessions for your main OBS broadcast/recording or if you open a second Spout Put window (for example, streaming a screenshare alongside your avatar).
-4. **Match OBS Browser Source FPS to Sender FPS:** Always set each Browser Source's **FPS** property to match the incoming stream (`30` vs `60`) so OBS does not perform redundant D3D11 shared-texture copies—and always keep **`Shutdown source when not visible`** checked.
-5. **AMD Radeon Quick Note:** **RX 7000 / 9000** cards support hardware AV1 encode and decode; **RX 6600–6950 XT** support AV1 decode (great for receiving) but not AV1 encode (send with H.264 or HEVC instead).
+3. **NVENC Session Limit:** On the tested RTX 5070 Ti (matching NVIDIA's NVENC support matrix), GeForce drivers permit up to **12 concurrent sessions** per GPU; however, NVIDIA's Application Note lists **8 sessions** for non-qualified GeForce GPUs, and limits vary by GPU model and driver branch. **Each active Send tab encodes once—not once per watching partner** (whether 1 or 10 partners watch your link, that Send tab still uses just **1 NVENC session**; only upload bandwidth scales per viewer). You only use additional NVENC sessions for your main OBS broadcast/recording or if you open extra **Send tabs** via **`+ New sender`** (e.g., streaming a screenshare alongside your avatar).
+4. **Match OBS Browser Source FPS to Sender FPS:** If using the Browser Source fallback, always set each Browser Source's **FPS** property to match the incoming stream (`30` vs `60`) so OBS does not perform extra unnecessary frame copies—and always keep **`Shutdown source when not visible`** checked.
+5. **AMD Radeon Quick Note:** **RX 7000 / 9000** cards support hardware AV1 encode and decode; **RX 6600–6950 XT** support AV1 decode (great for receiving) but not AV1 encode (send with H.264 or HEVC instead). Run **Settings → Run Compatibility Check** to verify your exact GPU before a collab.

@@ -38,11 +38,13 @@ flowchart LR
 {% stepper %}
 {% step %}
 
-### Receive your 1–2 guests with `setup-spout-put.lua`
+### Receive your 1–2 guests (Built-in Spout Receiver recommended on Windows)
 
-1. Load **`setup-spout-put.lua`** in OBS via **`Tools → Scripts`**.
-2. Paste each guest's Spout Put viewer URL (`GuestOne`, `GuestTwo`) to generate their transparent `<name>1080` sources inside the **`Spout-Put`** scene.
-3. Double-click each guest Browser Source and match **FPS** (`30` or `60`) to the guest's sender FPS.
+* **Windows (recommended):** Open Spout Put's **Receive** tab, paste each guest's viewer link into a Receive card, click **Activate**, and use **Setup all in OBS / Streamlabs** (or add `Spout2 Capture` manually with **Composite mode → `Default`**). Duplicating a guest's Spout source across *Wide Desk*, *Guest Spotlight*, and *2-Box* scenes reuses the same GPU texture for virtually zero extra CPU or RAM. See [Built-in Spout Receiver](../obs-receiver/built-in-receiver.md).
+* **macOS / Linux / Browser Source fallback:**
+  1. Load **`setup-spout-put.lua`** in OBS via **`Tools → Scripts`**.
+  2. Paste each guest's Spout Put viewer URL (`GuestOne`, `GuestTwo`) to generate their transparent `<name>1080` sources inside the **`Spout-Put`** scene.
+  3. Double-click each guest Browser Source and match **FPS** (`30` or `60`) to the guest's sender FPS.
 
 {% endstep %}
 
@@ -73,7 +75,7 @@ Choose whichever workflow fits your group best:
 
 ### Rebroadcast the clean show back to your 1–2 guests
 
-1. Open a second Spout Put window (or configure your outgoing Spout Put instance) and capture **`TalkShow Clean`**:
+1. Click **`+ New sender`** in Spout Put to open a new isolated Send tab (or use a second window) and capture **`TalkShow Clean`**:
    * **Via OBS Windowed Projector:** Right-click **`TalkShow Clean`** in OBS Scenes → **Windowed Projector (Scene)** (keep it open, not minimized) and pick it under **`Type: Window`** in Spout Put.
    * **Or via OBS Spout2 Output:** If using an OBS Spout2 output plugin, pick it under **`Type: Spout2 (avatar apps)`**.
 2. Set **`Alpha Packing`** to **`Off`** and leave **`Alpha`** unchecked (the assembled show is a normal `16:9` frame).
@@ -126,15 +128,15 @@ Choose whichever workflow fits your group best:
 
 ---
 
-## Sending Guest Games or Art Apps (Multi-Instance Spout Put)
+## Sending Guest Games or Art Apps (Multistream Sender Tabs)
 
-A co-host in a 2–3 person talk show, art interview, or duo speedrun showcase can also share a live application window (such as Clip Studio Paint, Photoshop, or a game) alongside their transparent avatar by running a **second Spout Put window** on their PC:
+A co-host in a 2–3 person talk show, art interview, or duo speedrun showcase can also share a live application window (such as Clip Studio Paint, Photoshop, or a game) alongside their transparent avatar right inside **one Spout Put window** using **`+ New sender`** (each tab runs independently):
 
-1. **Instance 1 (Avatar):** Keep your first Spout Put window on **`Spout2 (avatar apps)`** with **`Alpha Packing: Side-by-side horizontal`** (`Stream / URL` e.g. `GuestAvatar`).
-2. **Instance 2 (Program / Game):** Launch Spout Put a second time, set **`Type`** to **`Window`**, pick the un-minimized drawing app or game, set **`Alpha Packing`** to **`Off`** (legacy **`Alpha`** unchecked), and give it a separate **`Stream / URL`** (e.g. `GuestCanvas` or `GuestGame`).
+1. **Tab 1 (Avatar):** Keep your first Send tab on **`Spout2 (avatar apps)`** with **`Alpha Packing: Side-by-side horizontal`** (`Stream / URL` e.g. `GuestAvatar`).
+2. **Tab 2 (Program / Game):** Click **`+ New sender`**, set **`Type`** to **`Window`**, pick the un-minimized drawing app or game, set **`Alpha Packing`** to **`Off`** (legacy **`Alpha`** unchecked), and give it a separate **`Stream / URL`** (e.g. `GuestCanvas` or `GuestGame`).
    * Use **`1920×1080` @ `30 fps` (`3,000–4,000 kbps`)** + **`Audio Source: No audio`** for sharp art/UI shares, or **`1080p` @ `60 fps` (`6,000 kbps`)** + **`Selected window/app audio`** for gameplay.
-3. **Host OBS integration:** Add the guest's second link as a **manual OBS Browser Source** (`Sources → + → Browser`, `1920×1080`, matched FPS, **`Shutdown source when not visible`** checked—never run `setup-spout-put.lua` on a Window share). Crop out art toolbars with **`Alt`-drag**, control game audio cleanly in OBS's Audio Mixer, and include the canvas/game inside your **`TalkShow Clean`** scene.
-4. **Lightweight footprint:** An extra normal (non-transparent) `16:9` Window share keeps CPU/RAM overhead low and typically adds under **3% 3D GPU engine** on the guest (`3–6 Mbps` upload) and just **1 extra Browser Source** (`~200–300 MB` VRAM) on the Host—still well within everyday `8 GB` consumer hardware.
+3. **Host OBS integration:** On Windows, receive the second link in a Receive card (with **Sender packs SBS** **off**) and add its Spout2 source, or add it as a **manual OBS Browser Source** (`Sources → + → Browser`, `1920×1080`, matched FPS, **`Shutdown source when not visible`** checked). Crop out art toolbars with **`Alt`-drag**, control game audio cleanly in OBS's Audio Mixer, and include the canvas/game inside your **`TalkShow Clean`** scene.
+4. **Lightweight footprint:** An extra normal (non-transparent) `16:9` Window share keeps CPU/RAM overhead low and adds just one worker stream on the guest (`3–6 Mbps` upload) and one lightweight feed on the Host—still well within everyday `8 GB` consumer hardware.
 
 See [Program & Window Screenshare](program-screenshare.md) for Window-capture details, or [Large Event & Hub-and-Spoke Collabs](large-event-collabs.md) for multi-runner speedrun races and large art battles.
 

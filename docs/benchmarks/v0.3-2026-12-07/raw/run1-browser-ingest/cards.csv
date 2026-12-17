@@ -1,0 +1,1 @@
+﻿timestamp,elapsed_s,card,state,pid,fps,bitrate_kbps,late_drops,reconnects,decoder_backend,codec,coded_w,coded_h,display_w,display_h,buffer_ms,decode_ms,av_offset_ms,sender_name,last_error

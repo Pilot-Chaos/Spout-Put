@@ -44,7 +44,7 @@ Do not wire it into CTest yet; stop leaks before invoking the build and the suit
 ## lint-receiver.ps1
 
 Advisory clang-tidy gate for the native receiver. It runs the LLVM bundled with
-Visual Studio 18 (nothing is installed) through `native-qt/tools/vs18-env.cmd`,
+Visual Studio 18 (no separate LLVM install is needed) through `native-qt/tools/vs18-env.cmd`,
 because the compile database's entries invoke `cl.exe` and the MSVC/vcpkg Qt
 include trees only resolve inside that environment.
 
@@ -54,7 +54,7 @@ plus four receiver sources the glob cannot reach because they live elsewhere:
 
 - `src/diagnostics/support_bundle.cpp` — receiver code under `src/diagnostics/`.
 - `src/signaling/vdo_signaling.cpp` — the signalling source the worker drives for
-  the viewer role. It sat outside the gate until t52 noticed nothing linted it.
+  the viewer role. It sat outside the gate until a review noticed nothing linted it.
 - `src/ui/receive_card.cpp` and `src/ui/receive_tab.cpp` — receiver UI sources owned
   by `cmake/receiver/render_ui.cmake`.
 
@@ -76,12 +76,10 @@ that entry, the stub raises a `clang-diagnostic-error`, and the whole run fails 
 compile database (temp directory, build tree untouched) with the stub entries
 removed, so the real headers win.
 
-Warning baseline: **`Total: 2 warning(s)`**, both pre-existing and both in
-`include/versus/audio/window_audio_capture_core.h:103` — reached through the audio
-renderer's include of that header, not through the file being linted. The run is
-`Total: N warning(s)` on stdout; findings are advisory, and the gate's exit code is
-about whether clang-tidy ran, not about the count. A change that raises the number
-beyond 2 is new, because nothing else reports today.
+Warning baseline: **`Total: 0 warning(s)`** across 29 sources (exit 0; findings are
+advisory, not a pass/fail gate). The run prints `Total: N warning(s)` on stdout; the gate's exit
+code is about whether clang-tidy ran, not about the count. Any reported warning is new, because
+the baseline is clean.
 
 The rules live in `native-qt/.clang-tidy`: `bugprone-*` and `performance-*` with
 the noisy checks removed, a readability subset, `WarningsAsErrors` empty, and
@@ -90,7 +88,7 @@ the receiver. Nothing here reformats a file.
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File native-qt/qa/lint-receiver.ps1
-powershell -NoProfile -ExecutionPolicy Bypass -File native-qt/qa/lint-receiver.ps1 -OutFile .research/0.3-receiver/lint-baseline.log
+powershell -NoProfile -ExecutionPolicy Bypass -File native-qt/qa/lint-receiver.ps1 -OutFile lint-baseline.log
 powershell -NoProfile -ExecutionPolicy Bypass -File native-qt/qa/lint-receiver.ps1 -Sources src/receiver/rtp_reorder.cpp
 ```
 
@@ -103,9 +101,12 @@ and re-run. The report goes to stdout, plus `-OutFile` when given.
 ## lock-run.ps1
 
 Use this around `cmake --build` and `ctest` when more than one agent task is
-working in the same worktree. It takes a per-machine named mutex (`build`, `ctest`,
-and `ffmpeg` share `Global\SpoutPutReceiver-buildtest`; `lint` uses
-`Global\SpoutPutReceiver-lint`) so two Ninja or CTest processes do not race over
+working in the same worktree. It takes a per-worktree named mutex derived from the
+resolved worktree root's SHA-256: `build`, `ctest`, and `ffmpeg` share
+`Global\SpoutPutReceiver-<root-hash>-buildtest`; `lint` uses
+`Global\SpoutPutReceiver-<root-hash>-lint`, where `<root-hash>` is the first 16 hex
+characters of the hash. Independent worktrees can therefore build and test in
+parallel, while two Ninja or CTest processes in the same worktree do not race over
 `native-qt/build`; the waiter times out after 45 minutes.
 
 ```powershell
@@ -124,8 +125,9 @@ command line: no nested quotes, and prefer a script file or a path without space
 quoted argument is unavoidable. `-Name` accepts `build`, `ctest`, `lint` and `ffmpeg`
 (the last shares the `buildtest` lock, because an FFmpeg probe writes the same tree).
 
-The wrapper also points `TMP`/`TEMP` at `untracked/tmp` before spawning, because this
-environment denies child processes writes under the process `%TEMP%`.
+The wrapper also points `TMP`/`TEMP` at a workspace-local temp directory (`untracked/tmp`,
+gitignored) before spawning, because some sandboxed environments deny child processes writes
+under the process `%TEMP%`.
 
 ## Expected log noise under the sandbox
 
@@ -139,6 +141,6 @@ worker: cannot open log C:\Users\<user>\AppData\Local\SpoutPut\logs\receiver\car
 
 This is expected, not a failure. `makeReceiverLogger` cannot return a null logger any
 more: a failed open yields a logger with no sinks, so every subsequent log line is
-discarded and the worker keeps running (t197). The line exists so a real permission
+discarded and the worker keeps running. The line exists so a real permission
 problem is visible instead of silent. Inside a normal desktop session the same path is
 writable and the file is created.

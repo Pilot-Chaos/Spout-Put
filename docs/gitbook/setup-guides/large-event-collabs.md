@@ -97,11 +97,13 @@ The Central Broadcaster ingests every guest's transparent avatar, composes and m
 {% stepper %}
 {% step %}
 
-### Ingest every participant with `setup-spout-put.lua`
+### Ingest every participant (Built-in Spout Receiver or Browser Sources)
 
-1. Load **[`setup-spout-put.lua`](https://github.com/Pilot-Chaos/Spout-Put/blob/main/receiver/obs/setup-spout-put.lua)** in OBS via **`Tools → Scripts`**.
-2. Paste each guest's Spout Put link and give each a clear **Input name** (`GuestOne`, `GuestTwo`, etc.) inside the dedicated **`Spout-Put`** scene.
-3. Double-click each Browser Source in OBS to **match its FPS (`30` or `60`) to the guest's sender FPS** and check **`Control audio via OBS`** if guests are sending audio through Spout Put.
+* **Windows Producers (recommended for 2–16 guests):** Paste guests' links into Spout Put's **Receive** tab (expandable up to **16 cards**; each active card runs a dedicated hardware decoder and publishes a Spout2 sender), then click **Setup all in OBS / Streamlabs**. The [December 2026 benchmark report](https://github.com/Pilot-Chaos/Spout-Put/blob/main/docs/benchmarks/v0.3-2026-12-07/README.md) compares 5 live Spout Receiver feeds with 4 OBS Browser Sources, and duplicating guest Spout sources across stage scenes is nearly free.
+* **OBS Browser Source fallback (or macOS/Linux & 16+ guest grids):**
+  1. Load **[`setup-spout-put.lua`](https://github.com/Pilot-Chaos/Spout-Put/blob/main/receiver/obs/setup-spout-put.lua)** in OBS via **`Tools → Scripts`**.
+  2. Paste each guest's Spout Put link and give each a clear **Input name** (`GuestOne`, `GuestTwo`, etc.) inside the dedicated **`Spout-Put`** scene.
+  3. Double-click each Browser Source in OBS to **match its FPS (`30` or `60`) to the guest's sender FPS** and check **`Control audio via OBS`** if guests are sending audio through Spout Put.
 
 {% endstep %}
 
@@ -155,14 +157,14 @@ Send the finished OBS **Program** output back out using Spout Put:
 
 ---
 
-## Multi-Instance Guest Feeds (Speedruns, Art Battles & Multi-POV)
+## Multi-Tab Guest Feeds (Speedruns, Art Battles & Multi-POV)
 
-Because Spout Put's zero-copy Window capture pipeline keeps CPU/RAM overhead low and typically uses under **3% 3D GPU engine** on tested hardware, competitors and panelists can launch **two Spout Put instances side by side** on the same PC—sending both their transparent avatar **and** a live game or creative program straight into the Central Broadcaster's OBS for live scene integration.
+Because Spout Put's zero-copy Window capture pipeline keeps CPU/RAM overhead low and **Multistream Sender Tabs** isolate each stream in its own worker process, competitors and panelists can click **`+ New sender`** inside **one Spout Put window**—sending both their transparent avatar **and** a live game or creative program straight into the Central Broadcaster's OBS for live scene integration.
 
-| Instance | Source Type | Alpha Packing | Stream ID Example | How the Central Broadcaster Receives It |
+| Send Tab | Source Type | Alpha Packing | Stream ID Example | How the Central Broadcaster Receives It |
 | --- | --- | --- | --- | --- |
-| **Instance 1 (Avatar)** | `Spout2 (avatar apps)` | `Side-by-side horizontal` *(legacy `Alpha` OFF)* | `Runner1Avatar` | Automated via `setup-spout-put.lua` (`<name>1080` / `<name>720` with unpack shader) |
-| **Instance 2 (Program / Game)** | `Window` | **`Off`** *(legacy `Alpha` OFF)* | `Runner1Game` or `Artist1Canvas` | **Manual OBS Browser Source** (`1920×1080` or `1280×720`, no Lua script or shader) |
+| **Tab 1 (Avatar)** | `Spout2 (avatar apps)` | `Side-by-side horizontal` *(legacy `Alpha` OFF)* | `Runner1Avatar` | Receive card (auto-unpacked Spout2) or `setup-spout-put.lua` (`<name>1080`) |
+| **Tab 2 (Program / Game)** | `Window` | **`Off`** *(legacy `Alpha` OFF)* | `Runner1Game` or `Artist1Canvas` | Receive card (SBS **off**) or **Manual OBS Browser Source** (`1920×1080` or `1280×720`) |
 
 ### Event Recipes: Speedruns vs. Art Battles
 
@@ -195,7 +197,7 @@ When the **Central Broadcaster** runs flagship production hardware (such as an *
 | **`2560×720` (720p SBS) @ `30 fps`** | **AV1** / **HEVC** / **H.264** | **~40+** | Massive ensemble panels and tournament brackets where avatars stay in grid cells. |
 | **`2560×720` (720p SBS) @ `60 fps`** | **AV1** / **HEVC** / **H.264** | **~24–28** | High-guest-count shows that still want `60 fps` motion. |
 
-* **Where the real limit sits on flagship hardware:** With `16–32 GB` of VRAM (`~200–300 MB` per Browser Source) and dual video decoders, neither VRAM nor video decode silicon is the first wall—**OBS's main render thread and Browser Source overhead** become the primary bottleneck once you pass ~20–30 simultaneous Browser Sources.
+* **Where the real limit sits on flagship hardware:** With `16–32 GB` of VRAM and dual video decoders, neither VRAM nor video decode silicon is the first wall—**OBS Browser Source overhead (`obs-browser-page`)** is the primary bottleneck once you pass ~20–30 simultaneous Browser Sources. Using Spout Put's **Built-in Spout Receiver** for up to 16 incoming streams eliminates `obs-browser-page` overhead inside OBS completely.
 * **Keep a 20+ guest show silky smooth:**
   * Match every Browser Source's **FPS** property strictly to the guest's sender FPS (`30` vs `60`) to avoid extra unnecessary frame copies.
   * Keep **`Shutdown source when not visible`** checked so backstage or eliminated contestants drop off the render thread and video decoder until brought onto stage.

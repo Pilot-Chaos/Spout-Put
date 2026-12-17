@@ -6,21 +6,21 @@ These commands cover Windows development, unit tests, and packaged application v
 
 Prerequisites:
 
-- Visual Studio 2022 (C++20)
+- Visual Studio 2022 or newer (C++20; `native-qt/tools/vs18-env.cmd` targets Visual Studio 18)
 - CMake 3.24+
 - Qt 6 (`Widgets`, `Network`; plus `Test` when `-DVERSUS_BUILD_TESTS=ON`)
 - vcpkg (or Qt 6 on `CMAKE_PREFIX_PATH`)
 - Ninja or Visual Studio CMake generator
 
-CMake builds the `game-capture` target with `OUTPUT_NAME "spout-put"` (producing `bin/spout-put.exe` with Ninja or `bin/Release/spout-put.exe` with multi-config Visual Studio generators) and fetches `mbedtls`, `libdatachannel`, `spdlog`, `cxxopts`, `opus`, and `Spout2` via `FetchContent`.
+CMake builds both `game-capture` (`OUTPUT_NAME "spout-put"`, producing `bin/spout-put.exe` with Ninja or `bin/Release/spout-put.exe` with multi-config Visual Studio generators) and `spout-put-receiver` (`spout-put-receiver.exe`, the out-of-process hardware receiver worker), fetching `mbedtls`, `libdatachannel`, `spdlog`, `cxxopts`, `opus`, and `Spout2` via `FetchContent`.
 
-Stage the pinned LGPL FFmpeg bundle before building so post-build copies it into `<bin>/ffmpeg`:
+If building from a shell without Visual Studio on `PATH`, run via `.\native-qt\tools\vs18-env.cmd` (or a VS Developer Prompt). Stage the pinned LGPL FFmpeg bundle before building so post-build copies it into `<bin>/ffmpeg`:
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\native-qt\tools\fetch-ffmpeg-lgpl.ps1
 ```
 
-Configure, build, and run the 36 CTest targets (covering SBS alpha packing, NV12 kernel math, D3D11 GPU alpha packer, pipeline diagnostics, send pacing, signaling lifecycle, presets, collapsible sections, share links, local control server, crash reporter, and Spout capture):
+Configure, build, and run all 67 CTest targets (covering sender capture/encoding, sender worker startup, SBS alpha packing/unpacking, GPU compute passes, receiver worker lifecycle, RTP reorder/NACK, AV1 depacketizer, viewer signaling, headless `--receive` CLI, multistream UI, codec probe/fallback, scene setup, local control server, and Spout capture):
 
 ```powershell
 cmake -S native-qt -B native-qt/build -G Ninja `
@@ -120,4 +120,4 @@ The main window keeps per-collaborator state in two preset kinds, both stored in
 
 Both bars follow the normal live lock (`configControlsEnabled_`), so a preset cannot be applied while streaming. *Reset to Defaults* clears the presets with the rest of the settings.
 
-Share links work before streaming: *Copy Link* derives the viewer URL from the fields (core link wins while live) and warns when the copied link would no longer match. *Open Link* reads a collaborator link from the clipboard and opens a new `gc-<8 hex>` push URL reusing its room and password; invalid clipboard text is discarded with a short notice. None of this touches the capture pipeline.
+Share links work before streaming: *Copy Link* derives the viewer URL from the fields (core link wins while live) and warns when the copied link would no longer match. *Open Link* reads a collaborator link from the clipboard and opens a new `gc_<8 hex>` push URL reusing its room and password; invalid clipboard text is discarded with a short notice. None of this touches the capture pipeline.
