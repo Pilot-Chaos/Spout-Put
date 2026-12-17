@@ -155,6 +155,7 @@ class SendTab : public QScrollArea {
     void refreshWindowList();
     void refreshMicrophoneDevices(const QString &preferredDeviceId = QString());
     void refreshSelectedWindowPreview();
+    QString effectiveCodecValue() const;
     bool alphaWorkflowEffectiveForSelectedCodec() const;
     void syncRoomModeLqUiState();
     void updateAlphaBackgroundColorButton();
@@ -344,6 +345,7 @@ class SendTab : public QScrollArea {
     QString previousSourceMode_ = QStringLiteral("window");
     QString preferredWindowAudioSource_ = QStringLiteral("selected-window");
     QString selectedWindowId_;
+    std::vector<versus::video::WindowInfo> spoutSenders_;
     QColor alphaBackgroundColor_ = QColor(0, 255, 0);
     QString currentStatusClass_ = QStringLiteral("idle");
     QString liveShareLink_;

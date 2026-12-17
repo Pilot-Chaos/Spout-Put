@@ -11,9 +11,11 @@ namespace versus::ui {
 
 struct StreamStats {
     double videoBitrate = 0.0;   // kbps
+    bool videoBitrateIsTarget = false;
     bool audioBitrateIsTarget = false;
     double audioBitrate = 0.0;   // kbps
     double frameRate = 0.0;      // fps
+    bool frameRateIsTarget = false;
     int width = 0;
     int height = 0;
     std::string codec;

@@ -2029,10 +2029,10 @@ void SendTab::refreshWindowList() {
         windowListWidget_->setHeaderText("Select Spout2 Sender:");
         windowListWidget_->setEmptyText(
             "No Spout2 senders detected. Enable Spout output in the avatar app, keep it running, then Refresh.");
-        auto senders = listSpoutFn();
-        windowListWidget_->setWindowList(senders);
+        spoutSenders_ = listSpoutFn();
+        windowListWidget_->setWindowList(spoutSenders_);
         if (selectedWindowId_.isEmpty()) {
-            updateStatus(senders.empty() ? "Waiting for Spout2 sender" : "Select a Spout2 sender", "idle");
+            updateStatus(spoutSenders_.empty() ? "Waiting for Spout2 sender" : "Select a Spout2 sender", "idle");
         }
     } else if (sourceMode == "camera") {
         windowListWidget_->setSpoutModeEnabled(false);
@@ -2177,8 +2177,29 @@ void SendTab::refreshSelectedWindowPreview() {
         previewLabel_->setPixmap(QPixmap());
         QStringList lines;
         lines << "Spout2 sender selected" << selectedWindowId_;
-        if (deps_.sources) {
-            const auto senders = deps_.sources->listSpoutSenders();
+        const bool hasFrame = hasLastWorkerStats_ &&
+            lastWorkerStats_.sourceHealth.mode == versus::app::VideoSourceMode::Spout &&
+            QString::fromStdString(lastWorkerStats_.sourceHealth.sourceId) == selectedWindowId_ &&
+            lastWorkerStats_.sourceHealth.hasFrame;
+        // Source discovery pauses while live. Keep the selected row and preview in sync.
+        if (isLive_ && hasFrame) {
+            const auto &sourceHealth = lastWorkerStats_.sourceHealth;
+            if (sourceHealth.width > 0 && sourceHealth.height > 0) {
+                lines << QString("%1x%2").arg(sourceHealth.width).arg(sourceHealth.height);
+                for (auto &sender : spoutSenders_) {
+                    if (sender.id != sourceHealth.sourceId) continue;
+                    if (sender.width != sourceHealth.width || sender.height != sourceHealth.height) {
+                        sender.width = sourceHealth.width;
+                        sender.height = sourceHealth.height;
+                        windowListWidget_->setWindowList(spoutSenders_);
+                    }
+                    break;
+                }
+            }
+        } else if (!isLive_) {
+            const auto senders = deps_.sources
+                ? deps_.sources->listSpoutSenders()
+                : (deps_.testCore ? deps_.testCore->listSpoutSenders() : std::vector<versus::video::WindowInfo>{});
             const auto match = std::find_if(senders.begin(), senders.end(), [this](const auto &sender) {
                 return QString::fromStdString(sender.id) == selectedWindowId_;
             });
@@ -2186,34 +2207,36 @@ void SendTab::refreshSelectedWindowPreview() {
                 lines << QString("%1x%2").arg(match->width).arg(match->height);
             }
         }
-        if (hasLastWorkerStats_) {
+        if (hasFrame) {
             const auto &sourceHealth = lastWorkerStats_.sourceHealth;
-            if (sourceHealth.mode == versus::app::VideoSourceMode::Spout &&
-                QString::fromStdString(sourceHealth.sourceId) == selectedWindowId_ &&
-                sourceHealth.hasFrame) {
-                if (sourceHealth.alphaDetected) lines << "Transparency detected";
-                else if (sourceHealth.greenBackgroundLikely) lines << "Green background detected";
-                else if (sourceHealth.sampledFrames > 0 && sourceHealth.bgra) lines << "No transparency detected";
-                else if (sourceHealth.sampledFrames > 0) lines << "Source format does not expose alpha";
-                if (sourceHealth.largeSource) lines << "Large source may lower FPS";
-                if (sourceHealth.resizeCount > 0) {
-                    lines << QString("Sender resized %1 time%2")
-                        .arg(static_cast<qulonglong>(sourceHealth.resizeCount))
-                        .arg(sourceHealth.resizeCount == 1 ? "" : "s");
-                }
-            } else if (isLive_) {
-                lines << "Checking source alpha...";
+            if (sourceHealth.alphaDetected) lines << "Transparency detected";
+            else if (sourceHealth.greenBackgroundLikely) lines << "Green background detected";
+            else if (sourceHealth.sampledFrames > 0 && sourceHealth.bgra) lines << "No transparency detected";
+            else if (sourceHealth.sampledFrames > 0) lines << "Source format does not expose alpha";
+            if (sourceHealth.largeSource) lines << "Large source may lower FPS";
+            if (sourceHealth.resizeCount > 0) {
+                lines << QString("Sender resized %1 time%2")
+                    .arg(static_cast<qulonglong>(sourceHealth.resizeCount))
+                    .arg(sourceHealth.resizeCount == 1 ? "" : "s");
             }
+        } else if (isLive_) {
+            lines << "Checking source alpha...";
         }
-        const bool vp9Selected = codecSelect_ && codecSelect_->currentData().toString() == "vp9";
+        const bool vp9Selected = effectiveCodecValue() == "vp9";
         const bool alphaEnabled = alphaWorkflowEffectiveForSelectedCodec() && !alphaPackingSelected();
-        const bool chromaBackground = alphaBackgroundModeSelect_ &&
-            alphaBackgroundModeSelect_->currentData().toString() == "chroma" && !alphaEnabled;
+        const QString bgMode = alphaBackgroundModeSelect_
+            ? alphaBackgroundModeSelect_->currentData().toString()
+            : QString("none");
+        const bool chromaBackground = bgMode == "chroma" && !alphaEnabled;
         lines << (vp9Selected && alphaEnabled
             ? "True alpha requires VDO.Ninja OBS plugin"
             : (chromaBackground
                 ? QString("Chroma output over %1").arg(colorToHex(alphaBackgroundColor_))
-                : "For transparency: VP9 alpha or chroma background"));
+                : (isExternalOutput()
+                    ? (bgMode == "opaque"
+                        ? QString("Opaque background %1").arg(colorToHex(alphaBackgroundColor_))
+                        : "For transparency: use a chroma background")
+                    : "For transparency: VP9 alpha or chroma background")));
         lines << "Video only; choose audio separately";
         lines << "Output uses selected stream resolution";
         previewLabel_->setText(lines.join('\n'));
@@ -2234,16 +2257,22 @@ void SendTab::refreshSelectedWindowPreview() {
     previewLabel_->setPixmap(preview.scaled(targetSize, Qt::KeepAspectRatio, Qt::SmoothTransformation));
 }
 
+QString SendTab::effectiveCodecValue() const {
+    // External destinations always use H.264. Keep the VDO.Ninja selection for switching back.
+    if (!codecSelect_ || isExternalOutput()) return QStringLiteral("h264");
+    return codecSelect_->currentData().toString();
+}
+
 bool SendTab::alphaWorkflowEffectiveForSelectedCodec() const {
+    if (isExternalOutput()) return false;
     if (!alphaWorkflowCheck_ || !alphaWorkflowCheck_->isChecked()) return false;
-    const auto selectedCodec = codecFromUiValue(codecSelect_ ? codecSelect_->currentData().toString() : QString("h264"));
-    return codecSupportsAlphaWorkflow(selectedCodec);
+    return codecSupportsAlphaWorkflow(codecFromUiValue(effectiveCodecValue()));
 }
 
 versus::video::EncoderConfig SendTab::buildEncoderConfigFromUi(
     int width, int height, int fps, int bitrate) const {
     versus::video::EncoderConfig config;
-    config.codec = codecFromUiValue(codecSelect_ ? codecSelect_->currentData().toString() : QString("h264"));
+    config.codec = codecFromUiValue(effectiveCodecValue());
     config.enableAlpha = alphaWorkflowEffectiveForSelectedCodec();
     config.width = width;
     config.height = height;
@@ -2667,7 +2696,8 @@ void SendTab::applySupervisorStats(const sender::SenderWorkerStats &workerStats)
     StreamStats stats;
     const auto &metrics = workerStats.metrics;
     const auto &health = workerStats.health;
-    stats.videoBitrate = metrics.videoBitrateKbps > 0.0 ? metrics.videoBitrateKbps : selectedBitrateKbps();
+    stats.videoBitrateIsTarget = metrics.videoBitrateKbps <= 0.0;
+    stats.videoBitrate = stats.videoBitrateIsTarget ? selectedBitrateKbps() : metrics.videoBitrateKbps;
     stats.audioBitrate = metrics.audioBitrateKbps > 0.0 ? metrics.audioBitrateKbps : 0.0;
     if (workerStats.isExternalOutput) {
         const auto &st = workerStats.outputStatus;
@@ -2684,7 +2714,8 @@ void SendTab::applySupervisorStats(const sender::SenderWorkerStats &workerStats)
             stats.audioBitrate = stats.audioBitrateIsTarget ? aacBitrateSpin_->value() : 0;
         }
     }
-    stats.frameRate = metrics.frameRate > 0.0 ? metrics.frameRate : fpsSelect_->currentData().toInt();
+    stats.frameRateIsTarget = metrics.frameRate <= 0.0;
+    stats.frameRate = stats.frameRateIsTarget ? fpsSelect_->currentData().toInt() : metrics.frameRate;
     stats.width = metrics.width;
     stats.height = metrics.height;
     stats.codec = metrics.codec.empty() ? std::string("H.264") : metrics.codec;
@@ -2729,7 +2760,8 @@ void SendTab::applySupervisorStats(const sender::SenderWorkerStats &workerStats)
         micPeak = workerStats.additionalAudioPeak;
     }
     updateAudioMeter(microphoneAudioMeter_, microphoneAudioLevelLabel_, micRms, micPeak);
-    if (sourceModeSelect_ && sourceModeSelect_->currentData().toString() == "camera") {
+    if (sourceModeSelect_ && (sourceModeSelect_->currentData().toString() == "camera" ||
+                              sourceModeSelect_->currentData().toString() == "spout")) {
         refreshSelectedWindowPreview();
     }
     emit stateChanged(deps_.slot);
@@ -3021,11 +3053,9 @@ void SendTab::syncCodecUiState() {
     syncRoomModeLqUiState();
     if (!encoderSelect_ || !codecSelect_) return;
 
-    const bool externalOutput = outputSelect_ && outputSelect_->currentData().toString() != "vdo";
+    const bool externalOutput = isExternalOutput();
     const bool muxedOutput = outputSelect_ && ((outputSelect_->currentData().toString() == "srt" || outputSelect_->currentData().toString() == "udp" || outputSelect_->currentData().toString() == "rist") || (outputSelect_->currentData().toString() == "rtmp" || outputSelect_->currentData().toString().startsWith("rtsp")));
-    const versus::video::VideoCodec selectedCodec = externalOutput
-        ? versus::video::VideoCodec::H264
-        : codecFromUiValue(codecSelect_->currentData().toString());
+    const versus::video::VideoCodec selectedCodec = codecFromUiValue(effectiveCodecValue());
     const bool usesExternalFfmpeg = codecUsesExternalFfmpeg(selectedCodec);
     const QString mode = encoderSelect_->currentData().toString();
     const bool alphaWorkflowRequested = alphaWorkflowEffectiveForSelectedCodec();
@@ -3096,10 +3126,7 @@ void SendTab::syncCodecUiState() {
 void SendTab::updateResolutionGating() {
     if (resolutionSelect_ == nullptr) return;
     const bool packed = alphaPackingSelected();
-    const bool externalOutput = outputSelect_ != nullptr && outputSelect_->currentData().toString() != QStringLiteral("vdo");
-    const versus::video::VideoCodec codec = externalOutput
-        ? versus::video::VideoCodec::H264
-        : codecFromUiValue(codecSelect_ != nullptr ? codecSelect_->currentData().toString() : QStringLiteral("h264"));
+    const versus::video::VideoCodec codec = codecFromUiValue(effectiveCodecValue());
     auto *model = qobject_cast<QStandardItemModel *>(resolutionSelect_->model());
     if (model == nullptr) return;
 
@@ -3167,12 +3194,9 @@ void SendTab::refreshFfmpegStatus() {
     ++ffmpegProbeRevision_;
     ffmpegProbeRequested_ = false;
     if (ffmpegProbeTimer_) ffmpegProbeTimer_->stop();
-    const bool externalOutput = outputSelect_ && outputSelect_->currentData().toString() != "vdo";
     const bool muxedOutput = outputSelect_ && ((outputSelect_->currentData().toString() == "srt" || outputSelect_->currentData().toString() == "udp" || outputSelect_->currentData().toString() == "rist") || (outputSelect_->currentData().toString() == "rtmp" || outputSelect_->currentData().toString().startsWith("rtsp")));
     const bool alphaWorkflowSelected = alphaWorkflowEffectiveForSelectedCodec() && !alphaPackingSelected();
-    const auto selectedCodec = codecSelect_ && !externalOutput
-        ? codecFromUiValue(codecSelect_->currentData().toString())
-        : versus::video::VideoCodec::H264;
+    const auto selectedCodec = codecFromUiValue(effectiveCodecValue());
     const bool needsFfmpeg = codecSelect_ &&
         (muxedOutput || codecUsesExternalFfmpeg(selectedCodec) ||
          (encoderSelect_ && (encoderSelect_->currentData().toString() == "ffmpeg_nvenc" ||
@@ -3228,9 +3252,7 @@ void SendTab::startFfmpegStatusProbe() {
 
 void SendTab::showFfmpegStatus(const versus::video::FfmpegProbeInfo &info) {
     const bool alphaWorkflowSelected = alphaWorkflowEffectiveForSelectedCodec() && !alphaPackingSelected();
-    const auto selectedCodec = codecSelect_
-        ? codecFromUiValue(codecSelect_->currentData().toString())
-        : versus::video::VideoCodec::H264;
+    const auto selectedCodec = codecFromUiValue(effectiveCodecValue());
     if (!info.error.empty()) {
         ffmpegStatusLabel_->setText(QString("FFmpeg unavailable: %1. Choose a working FFmpeg path or repair the bundled installation.")
             .arg(QString::fromStdString(info.error)));

@@ -80,10 +80,12 @@ void StatsPanel::setupUI() {
 }
 
 void StatsPanel::updateStats(const StreamStats &stats) {
-    videoBitrateValue_->setText(QString::number(static_cast<int>(stats.videoBitrate)) + " kbps");
+    videoBitrateValue_->setText(QString::number(stats.videoBitrate, 'f', 0) +
+        (stats.videoBitrateIsTarget ? " kbps target" : " kbps"));
     audioBitrateValue_->setText(QString::number(static_cast<int>(stats.audioBitrate)) +
         (stats.audioBitrateIsTarget ? " kbps target" : " kbps"));
-    frameRateValue_->setText(QString::number(stats.frameRate, 'f', 1) + " fps");
+    frameRateValue_->setText(QString::number(stats.frameRate, 'f', 1) +
+        (stats.frameRateIsTarget ? " fps target" : " fps"));
     resolutionValue_->setText(QString::number(stats.width) + "x" + QString::number(stats.height));
     codecValue_->setText(QString::fromStdString(stats.codec));
     encoderValue_->setText(QString::fromStdString(stats.encoder));

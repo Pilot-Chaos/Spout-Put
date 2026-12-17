@@ -23,6 +23,7 @@ private slots:
     void testRttColorRed();
     void testUnmeasuredRttIsNotRenderedAsLatency();
     void testZeroRttIsNotRenderedAsLatency();
+    void testTargetRatesRenderTargetSuffix();
 
 private:
     versus::ui::StatsPanel *panel_ = nullptr;
@@ -253,6 +254,21 @@ void TestStatsPanel::testZeroRttIsNotRenderedAsLatency() {
              "An ambiguous zero must not be colour-coded as healthy");
     QVERIFY2(!rtt->accessibleDescription().contains("Good"),
              "An ambiguous zero must not be announced as good");
+}
+
+void TestStatsPanel::testTargetRatesRenderTargetSuffix() {
+    versus::ui::StreamStats stats;
+    stats.videoBitrate = 6000;
+    stats.videoBitrateIsTarget = true;
+    stats.audioBitrate = 128;
+    stats.audioBitrateIsTarget = true;
+    stats.frameRate = 60.0;
+    stats.frameRateIsTarget = true;
+    panel_->updateStats(stats);
+
+    QVERIFY(findLabelByText("6000 kbps target") != nullptr);
+    QVERIFY(findLabelByText("128 kbps target") != nullptr);
+    QVERIFY(findLabelByText("60.0 fps target") != nullptr);
 }
 
 QTEST_MAIN(TestStatsPanel)

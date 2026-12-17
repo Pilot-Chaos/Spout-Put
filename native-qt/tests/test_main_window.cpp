@@ -578,6 +578,7 @@ private slots:
     void testLiveDisablesQualityChips();
     void testHelpMenuRecordDiagnosticsJsonWritesToLogFolderSessionOnly();
     void testStreamIdFieldSanitizesPlainInputAndPreservesUrls();
+    void testExternalOutputsPreserveVdoAlphaSettings();
 
 private:
     QTemporaryDir settingsDir_;
@@ -2882,6 +2883,14 @@ void TestMainWindow::testFfmpegAlphaStatusMessaging() {
     QVERIFY(statusLabel->text().contains("FFmpeg/libvpx", Qt::CaseInsensitive) ||
             statusLabel->text().contains("using", Qt::CaseInsensitive));
 
+    auto *output = window_->findChild<QComboBox *>("outputSelect");
+    QVERIFY(output != nullptr);
+    output->setCurrentIndex(output->findData("udp"));
+    QTRY_VERIFY_WITH_TIMEOUT(!statusLabel->text().startsWith("Checking"), 8000);
+    QVERIFY(!statusLabel->text().contains("libvpx-vp9", Qt::CaseInsensitive));
+    QVERIFY(!statusLabel->text().contains("alpha mask", Qt::CaseInsensitive));
+    output->setCurrentIndex(output->findData("vdo"));
+
     const int h264Index = codecCombo->findData("h264");
     QVERIFY(h264Index >= 0);
     codecCombo->setCurrentIndex(h264Index);
@@ -4973,6 +4982,49 @@ void TestMainWindow::testStreamIdFieldSanitizesPlainInputAndPreservesUrls() {
     auto *reloadedStream = reloaded.findChild<QLineEdit *>(QStringLiteral("streamIdInput"));
     QVERIFY(reloadedStream != nullptr);
     QCOMPARE(reloadedStream->text(), QStringLiteral("rasta_face"));
+}
+
+void TestMainWindow::testExternalOutputsPreserveVdoAlphaSettings() {
+    selectOffPacking(window_);
+    auto *output = window_->findChild<QComboBox *>("outputSelect");
+    auto *codec = window_->findChild<QComboBox *>("codecSelect");
+    auto *alpha = window_->findChild<QCheckBox *>("alphaWorkflowCheck");
+    auto *background = window_->findChild<QComboBox *>("alphaBackgroundModeSelect");
+    QVERIFY(output && codec && alpha && background);
+
+    output->setCurrentIndex(output->findData("vdo"));
+    codec->setCurrentIndex(codec->findData("vp9"));
+    alpha->setChecked(false);
+    background->setCurrentIndex(background->findData("chroma"));
+    auto config = versus::ui::MainWindowTestAccess::buildEncoderConfigFromUi(*window_, 1280, 720, 60, 4000);
+    QCOMPARE(config.alphaBackgroundMode, versus::video::AlphaBackgroundMode::Chroma);
+
+    alpha->setChecked(true);
+    using Mode = versus::video::AlphaBackgroundMode;
+    const std::pair<const char *, Mode> modes[] = {
+        {"chroma", Mode::Chroma}, {"opaque", Mode::Opaque}, {"none", Mode::None}
+    };
+    for (const auto *destination : {"whip", "srt", "rtmp", "rtsp", "rtsp-udp", "udp", "rist"}) {
+        output->setCurrentIndex(output->findData(destination));
+        QCOMPARE(output->currentData().toString(), QString::fromLatin1(destination));
+        QVERIFY(background->isEnabled());
+        for (const auto &[mode, expected] : modes) {
+            background->setCurrentIndex(background->findData(mode));
+            config = versus::ui::MainWindowTestAccess::buildEncoderConfigFromUi(*window_, 1280, 720, 60, 4000);
+            QCOMPARE(config.codec, versus::video::VideoCodec::H264);
+            QVERIFY(!config.enableAlpha);
+            QCOMPARE(config.alphaBackgroundMode, expected);
+        }
+    }
+
+    background->setCurrentIndex(background->findData("chroma"));
+    output->setCurrentIndex(output->findData("vdo"));
+    config = versus::ui::MainWindowTestAccess::buildEncoderConfigFromUi(*window_, 1280, 720, 60, 4000);
+    QCOMPARE(config.codec, versus::video::VideoCodec::VP9);
+    QVERIFY(config.enableAlpha);
+    QCOMPARE(config.alphaBackgroundMode, versus::video::AlphaBackgroundMode::None);
+    QVERIFY(!background->isEnabled());
+    QCOMPARE(background->currentData().toString(), QStringLiteral("chroma"));
 }
 
 QTEST_MAIN(TestMainWindow)
