@@ -65,6 +65,9 @@ class TestEncoderOutputConfig : public QObject {
     void testPackedFrameHeightIsNeverPacked();
     void testPackedFrameAxesAreAsymmetricUnderPacking();
     void testH264NvencPackedWidthCeiling();
+    void testPackedGeometryMatrixOnBothAxes();
+    void testPackedGeometryAccepts1080pSbsForEveryCodec();
+    void testPackedGeometryWarningNamesGeometryCodecAndOptions();
     void testPackingSetsTheNv12FramePreference();
     void testInProcessMfPreferenceFollowsTheMeasuredCodecs();
     void testRoutePredicateFollowsTheMeasuredCodecs();
@@ -247,6 +250,71 @@ void TestEncoderOutputConfig::testH264NvencPackedWidthCeiling() {
              true);
 }
 
+void TestEncoderOutputConfig::testPackedGeometryMatrixOnBothAxes()
+{
+    using versus::video::packedGeometryFitsEncoder;
+    // The measured matrix (technology/encoders/NVENC encoding constraints.md). H.264 is capped on
+    // BOTH axes at 4096: 3840x1080 and the two 4096 cases were encoded, while 4160x1080, 5120x1440
+    // and 4096x4352 all failed - the height case is what the width-only check used to miss.
+    QCOMPARE(packedGeometryFitsEncoder(3840, 1080, VideoCodec::H264), true);   // 1080p SBS
+    QCOMPARE(packedGeometryFitsEncoder(4096, 1080, VideoCodec::H264), true);
+    QCOMPARE(packedGeometryFitsEncoder(4096, 4096, VideoCodec::H264), true);
+    QCOMPARE(packedGeometryFitsEncoder(4160, 1080, VideoCodec::H264), false);
+    QCOMPARE(packedGeometryFitsEncoder(5120, 1440, VideoCodec::H264), false);
+    QCOMPARE(packedGeometryFitsEncoder(4096, 4352, VideoCodec::H264), false);
+
+    // HEVC and AV1 accepted 5120x1440 and 8192x8192 on the same machine.
+    QCOMPARE(packedGeometryFitsEncoder(5120, 1440, VideoCodec::H265), true);
+    QCOMPARE(packedGeometryFitsEncoder(8192, 8192, VideoCodec::H265), true);
+    QCOMPARE(packedGeometryFitsEncoder(5120, 1440, VideoCodec::AV1), true);
+    QCOMPARE(packedGeometryFitsEncoder(8192, 8192, VideoCodec::AV1), true);
+    QCOMPARE(packedGeometryFitsEncoder(8193, 1440, VideoCodec::AV1), false);
+
+    // The limits themselves are the single source of the numbers.
+    QCOMPARE(versus::video::packedGeometryLimits(VideoCodec::H264).maxWidth, 4096);
+    QCOMPARE(versus::video::packedGeometryLimits(VideoCodec::H264).maxHeight, 4096);
+    QCOMPARE(versus::video::packedGeometryLimits(VideoCodec::H265).maxWidth, 8192);
+    QCOMPARE(versus::video::packedGeometryLimits(VideoCodec::AV1).maxHeight, 8192);
+}
+
+void TestEncoderOutputConfig::testPackedGeometryAccepts1080pSbsForEveryCodec()
+{
+    using versus::video::packedGeometryFitsEncoder;
+    // A 1920x1080 source packs to 3840x1080, which must stay valid on every codec: the packing
+    // feature is not supposed to require HEVC for the ordinary case.
+    for (const VideoCodec codec : {VideoCodec::H264, VideoCodec::H265, VideoCodec::AV1}) {
+        QVERIFY2(packedGeometryFitsEncoder(3840, 1080, codec), "1080p SBS must be accepted");
+    }
+}
+
+void TestEncoderOutputConfig::testPackedGeometryWarningNamesGeometryCodecAndOptions()
+{
+    const std::string h264 =
+        versus::video::packedGeometryWarning(5120, 1440, VideoCodec::H264, HardwareEncoder::NVENC);
+    // The geometry, on both axes, and the codec/backend that refused it.
+    QVERIFY2(h264.find("5120x1440") != std::string::npos, h264.c_str());
+    QVERIFY2(h264.find("4096x4096") != std::string::npos, h264.c_str());
+    QVERIFY2(h264.find("H.264") != std::string::npos, h264.c_str());
+    QVERIFY2(h264.find("NVENC") != std::string::npos, h264.c_str());
+    // The three ways out, because the encoder's own refusal names none of them.
+    QVERIFY2(h264.find("Lower the resolution") != std::string::npos, h264.c_str());
+    QVERIFY2(h264.find("turn alpha packing off") != std::string::npos, h264.c_str());
+    QVERIFY2(h264.find("HEVC or AV1") != std::string::npos, h264.c_str());
+
+    // A software H.264 encoder shares the ceiling, so the text must not promise a fallback.
+    const std::string software =
+        versus::video::packedGeometryWarning(4160, 1080, VideoCodec::H264, HardwareEncoder::None);
+    QVERIFY2(software.find("4160x1080") != std::string::npos, software.c_str());
+    QVERIFY2(software.find("software") != std::string::npos, software.c_str());
+    QVERIFY2(software.find("HEVC or AV1") != std::string::npos, software.c_str());
+
+    // HEVC/AV1 refusals say the codec is already at its maximum instead of offering a bigger codec.
+    const std::string hevc =
+        versus::video::packedGeometryWarning(9000, 1440, VideoCodec::H265, HardwareEncoder::NVENC);
+    QVERIFY2(hevc.find("9000x1440") != std::string::npos, hevc.c_str());
+    QVERIFY2(hevc.find("8192x8192") != std::string::npos, hevc.c_str());
+    QVERIFY2(hevc.find("already at its maximum") != std::string::npos, hevc.c_str());
+}
 // `prefersNv12Frames` is the statement that lets the Media Foundation input-type
 // choice know the frame format before any frame exists. It is set by the one
 // function that knows packing was requested and is about to clear the evidence.

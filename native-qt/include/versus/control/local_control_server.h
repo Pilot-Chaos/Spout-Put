@@ -30,6 +30,15 @@ class LocalControlServer : public QObject {
     using StopCallback = std::function<void()>;
     using QuitCallback = std::function<void()>;
     using RefreshPeerTransportsCallback = std::function<int()>;
+    // Receive runtime seam. The server owns no supervisor: the app supplies the /receive body and
+    // performs start/stop/restart, which keeps the single supervisor instance in main.cpp. A handler
+    // returns an empty string on success, or the named error to send back as a 400.
+    using ReceiveSnapshotProvider = std::function<QJsonObject()>;
+    using ReceiveCommandHandler =
+        std::function<QString(const QString &action, int card, const QString &url)>;
+    // The receive[] array for /diagnostics, built by the app from the supervisor. A separate provider
+    // from the snapshot one because diagnostics carries stats the card view does not.
+    using ReceiveDiagnosticsProvider = std::function<QJsonArray()>;
 
     explicit LocalControlServer(QObject *parent = nullptr);
     ~LocalControlServer() override;
@@ -50,6 +59,9 @@ class LocalControlServer : public QObject {
     void setStopCallback(StopCallback callback);
     void setQuitCallback(QuitCallback callback);
     void setRefreshPeerTransportsCallback(RefreshPeerTransportsCallback callback);
+    void setReceiveSnapshotProvider(ReceiveSnapshotProvider provider);
+    void setReceiveCommandHandler(ReceiveCommandHandler handler);
+    void setReceiveDiagnosticsProvider(ReceiveDiagnosticsProvider provider);
 
     static QString defaultDiscoveryPath();
     static QString defaultReportDir();
@@ -87,6 +99,9 @@ class LocalControlServer : public QObject {
     StopCallback stopCallback_;
     QuitCallback quitCallback_;
     RefreshPeerTransportsCallback refreshPeerTransportsCallback_;
+    ReceiveSnapshotProvider receiveSnapshotProvider_;
+    ReceiveCommandHandler receiveCommandHandler_;
+    ReceiveDiagnosticsProvider receiveDiagnosticsProvider_;
     QHash<QTcpSocket*, QByteArray> buffers_;
     bool discoveryFileWritten_ = false;
     QByteArray discoveryFileContents_;

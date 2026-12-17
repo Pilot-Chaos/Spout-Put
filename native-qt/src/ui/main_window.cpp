@@ -1,7 +1,12 @@
 #include "versus/ui/main_window.h"
 
+#include "versus/video/encoder_output_config.h"
+
 #include "versus/ui/collapsible_section.h"
 #include "versus/ui/preset_store.h"
+#include "versus/ui/receive_tab.h"
+
+#include "versus/receiver/receive_settings.h"
 #include "versus/ui/share_link.h"
 #include "versus/ui/update_checker.h"
 #include "versus/webrtc/pacing_policy.h"
@@ -106,6 +111,21 @@ static QString canonicalResolution(const QString &text) {
 
 // Output URLs can contain credentials too. protectBytes() lives in preset_store so the
 // presets use exactly the same Windows-user protection as the output profiles.
+
+// The seven fixed send resolutions, in the order the combo adds them. A saved size that is not one of
+// them (an older profile could hold 3440x1440) has no item to restore, so it falls back rather than
+// being forced into the text field: the combo is preset-only.
+static const QStringList &sendResolutionPresets() {
+    static const QStringList presets = {
+        QStringLiteral("3840x2160"), QStringLiteral("2560x1440"), QStringLiteral("1920x1080"),
+        QStringLiteral("1280x720"),  QStringLiteral("960x540"),  QStringLiteral("1080x1920"),
+        QStringLiteral("720x1280")};
+    return presets;
+}
+
+static QString resolutionPresetFor(const QString &text) {
+    return sendResolutionPresets().contains(text) ? text : QString();
+}
 
 static void setFormRowVisible(QFormLayout *form, QWidget *field, bool visible) {
     if (!form || !field) return;
@@ -1072,10 +1092,20 @@ void MainWindow::loadPersistedSettings() {
     if (audioEncodingToggle_) audioEncodingToggle_->setChecked(false);
     updateAudioEncodingControls();
 
-    const auto savedResolution = canonicalResolution(settings.value("video/resolution", "1920x1080").toString());
-    restoreComboByData(resolutionSelect_, savedResolution.isEmpty() ? QString("1920x1080") : savedResolution);
-    if (resolutionSelect_)
-        resolutionSelect_->setEditText(savedResolution.isEmpty() ? QString("1920x1080") : savedResolution);
+    // Presets only. A profile written by an older build may hold a custom size (3440x1440, say);
+    // it is not restored as text because the combo cannot represent it any more - it falls back to
+    // 1920x1080 and that fallback is persisted, so the next load starts from something real.
+    const auto savedResolution = canonicalResolution(
+        settings.value("video/resolution", "1920x1080").toString());
+    const QString restoredPreset = resolutionPresetFor(savedResolution);
+    const bool resolutionFellBack = restoredPreset.isEmpty();
+    if (resolutionSelect_) {
+        restoreComboByData(resolutionSelect_, resolutionFellBack ? QStringLiteral("1920x1080")
+                                                       : restoredPreset);
+        if (resolutionFellBack) {
+            settings.setValue("video/resolution", QStringLiteral("1920x1080"));
+        }
+    }
     restoreComboByData(fpsSelect_, settings.value("video/fps", versus::defaults::VideoFps));
     restoreComboByData(
         cameraResolutionSelect_,
@@ -1173,6 +1203,7 @@ void MainWindow::loadPersistedSettings() {
         alphaBackgroundColor_ = QColor(0, 255, 0);
     }
     updateAlphaBackgroundColorButton();
+    updateResolutionGating();
 
     minimizeToTrayOnClose_ = settings.value("ui/minimizeToTrayOnClose", true).toBool();
     if (minimizeToTrayOnCloseAction_) {
@@ -1344,6 +1375,10 @@ void MainWindow::onResetToDefaults() {
         return;
     }
 
+    receiveSettings_.clear();
+    if (receiveTab_ != nullptr) {
+        receiveTab_->loadFromSettings(receiveSettings_);
+    }
     if (!resetPersistedSettingsToDefaults()) {
         QMessageBox::warning(
             this,
@@ -1464,6 +1499,8 @@ void MainWindow::connectPersistedSettingSignals() {
     }
     if (codecSelect_) {
         connect(codecSelect_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, saveNow);
+    connect(codecSelect_, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
+            [this](int) { updateResolutionGating(); });
     }
     if (alphaWorkflowCheck_) {
         connect(alphaWorkflowCheck_, &QCheckBox::toggled, this, saveNow);
@@ -1473,6 +1510,8 @@ void MainWindow::connectPersistedSettingSignals() {
     }
     if (alphaPackingSelect_) {
         connect(alphaPackingSelect_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, saveNow);
+        connect(alphaPackingSelect_, QOverload<int>::of(&QComboBox::currentIndexChanged),
+                this, [this](int) { updateResolutionGating(); });
     }
     if (packedBitrateAutoScaleCheck_) {
         connect(packedBitrateAutoScaleCheck_, &QCheckBox::toggled, this, saveNow);
@@ -1960,14 +1999,26 @@ void MainWindow::setupUI() {
     labelInput_->setPlaceholderText("Stream label (optional)");
     roomForm_->addRow("Label", labelInput_);
 
+    // The warning sits above the combo and only appears while the packed geometry rules a preset
+    // out, so the reason a resolution is greyed out is visible without opening a tooltip.
+    resolutionGatingLabel_ = new QLabel(this);
+    resolutionGatingLabel_->setObjectName("resolutionGatingLabel");
+    resolutionGatingLabel_->setText(
+        QStringLiteral("H.264 cannot pack 1440p/4K — switch to HEVC or AV1 for higher resolutions."));
+    resolutionGatingLabel_->setWordWrap(true);
+    resolutionGatingLabel_->setStyleSheet(
+        QStringLiteral("QLabel { color: #ffcc33; font-weight: 600; }"));
+    resolutionGatingLabel_->setVisible(false);
+    encodingForm_->addRow(resolutionGatingLabel_);
+
     resolutionSelect_ = new QComboBox(this);
     resolutionSelect_->setObjectName("resolutionSelect");
     resolutionSelect_->setAccessibleName("Stream resolution");
-    resolutionSelect_->setEditable(true);
+    // Presets only: a typed resolution cannot be checked against the packed-geometry limit before it
+    // reaches the encoder, and the encoder's own refusal names neither the size nor the cause.
+    resolutionSelect_->setEditable(false);
     resolutionSelect_->setInsertPolicy(QComboBox::NoInsert);
-    resolutionSelect_->lineEdit()->setMaxLength(24);
-    resolutionSelect_->lineEdit()->setAccessibleName("Custom stream resolution");
-    resolutionSelect_->setToolTip("Choose a preset or type width x height, such as 2560x1440 or 3440x1440. Use even dimensions: width 160–3840, height 90–2160. Higher resolutions need more encoder capacity.");
+    resolutionSelect_->setToolTip("Fixed stream resolutions. Higher resolutions need more encoder capacity, and H.264 cannot encode a packed frame wider or taller than 4096 pixels.");
     resolutionSelect_->addItem("3840x2160", QVariant("3840x2160"));
     resolutionSelect_->addItem("2560x1440", QVariant("2560x1440"));
     resolutionSelect_->addItem("1920x1080", QVariant("1920x1080"));
@@ -2318,6 +2369,7 @@ void MainWindow::setupUI() {
     alphaBackgroundColorButton_->setToolTip(alphaBackgroundColorTooltip());
     alphaBackgroundColorButton_->setMinimumHeight(34);
     updateAlphaBackgroundColorButton();
+    updateResolutionGating();
     connect(alphaBackgroundColorButton_, &QPushButton::clicked, this, &MainWindow::chooseAlphaBackgroundColor);
     encodingForm_->addRow("Background Color", alphaBackgroundColorButton_);
 
@@ -2738,7 +2790,22 @@ void MainWindow::setupUI() {
     scrollArea->setWidgetResizable(true);
     scrollArea->setFrameShape(QFrame::NoFrame);
     scrollArea->setWidget(content);
-    setCentralWidget(scrollArea);
+    // Send and Receive live in one window. The Send page keeps every object name it had (the tests
+    // find widgets by name), so the tab widget is the only structural change here.
+    auto *tabs = new QTabWidget(this);
+    tabs->setObjectName(QStringLiteral("mainTabs"));
+    tabs->addTab(scrollArea, QStringLiteral("Send"));
+    receiveTab_ = new ReceiveTab(tabs);
+    // receivePage is the object name ReceiveTab sets on itself; overwriting it here would break the
+    // name the UI tests look for.
+    receiveTab_->loadFromSettings(receiveSettings_);
+    connect(receiveTab_, &ReceiveTab::settingsEdited, this,
+            [this](int) { saveReceiveSettings(); });
+    // Auto-start runs once, after the saved cards are in the tab: a card whose preference says
+    // start must start without a click.
+    receiveTab_->applyAutoStart();
+    tabs->addTab(receiveTab_, QStringLiteral("Receive"));
+    setCentralWidget(tabs);
     resize(980, 720);
     setMinimumSize(760, 520);
 
@@ -4245,6 +4312,69 @@ void MainWindow::syncCodecUiState() {
     refreshFfmpegStatus();
 }
 
+void MainWindow::updateResolutionGating()
+{
+    if (resolutionSelect_ == nullptr) {
+        return;
+    }
+
+    // The packed frame is what the encoder is handed: doubling belongs to the geometry helper, and
+    // the limit itself comes from versus::video::packedGeometryLimits so 4096 is written once.
+    const bool packed = alphaPackingSelected();
+    const versus::video::VideoCodec codec = codecFromUiValue(
+        codecSelect_ != nullptr ? codecSelect_->currentData().toString() : QStringLiteral("h264"));
+    auto *model = qobject_cast<QStandardItemModel *>(resolutionSelect_->model());
+    if (model == nullptr) {
+        return;
+    }
+
+    bool anyBlocked = false;
+    for (int index = 0; index < resolutionSelect_->count(); ++index) {
+        const QString preset = resolutionSelect_->itemData(index).toString();
+        const int separator = preset.indexOf(QLatin1Char('x'));
+        const int width = separator > 0 ? preset.left(separator).toInt() : 0;
+        const int height = separator > 0 ? preset.mid(separator + 1).toInt() : 0;
+        const int packedWidth = packed ? width * 2 : width;
+        const bool fits = width > 0 && height > 0 &&
+                          versus::video::packedGeometryFitsEncoder(packedWidth, height, codec);
+        if (QStandardItem *item = model->item(index)) {
+            item->setEnabled(fits);
+            item->setToolTip(
+                fits ? QString()
+                     : QStringLiteral("A packed %1x%2 frame exceeds the %3 limit for this codec. "
+                                      "Lower the resolution, turn alpha packing off, or switch to "
+                                      "HEVC/AV1.")
+                           .arg(packedWidth)
+                           .arg(height)
+                           .arg(QStringLiteral("%1x%2")
+                                    .arg(versus::video::packedGeometryLimits(codec).maxWidth)
+                                    .arg(versus::video::packedGeometryLimits(codec).maxHeight)));
+        }
+        anyBlocked = anyBlocked || !fits;
+    }
+
+    // A selection that became invalid is forced to the highest preset that still fits: leaving it
+    // selected would let the encoder refuse the frame at Go Live with no explanation in the UI.
+    const int current = resolutionSelect_->currentIndex();
+    if (current < 0 || !model->item(current)->isEnabled()) {
+        const QString fallback = QStringLiteral("1920x1080");
+        const int fallbackIndex = resolutionSelect_->findData(fallback);
+        if (fallbackIndex >= 0 && model->item(fallbackIndex)->isEnabled()) {
+            resolutionSelect_->setCurrentIndex(fallbackIndex);
+        } else {
+            for (int index = 0; index < resolutionSelect_->count(); ++index) {
+                if (model->item(index)->isEnabled()) {
+                    resolutionSelect_->setCurrentIndex(index);
+                    break;
+                }
+            }
+        }
+    }
+
+    if (resolutionGatingLabel_ != nullptr) {
+        resolutionGatingLabel_->setVisible(anyBlocked);
+    }
+}
 void MainWindow::updateAlphaBackgroundColorButton() {
     if (!alphaBackgroundColorButton_) {
         return;
@@ -4266,6 +4396,7 @@ void MainWindow::chooseAlphaBackgroundColor() {
     }
     alphaBackgroundColor_ = chosen;
     updateAlphaBackgroundColorButton();
+    updateResolutionGating();
     savePersistedSettings();
 }
 
@@ -5282,7 +5413,16 @@ void MainWindow::applyIdentityToUi(const presets::IdentitySettings &identity)
 
 void MainWindow::applyQualityToUi(const presets::QualitySettings &quality)
 {
-    if (resolutionSelect_) resolutionSelect_->setEditText(quality.resolution);
+    if (resolutionSelect_ != nullptr) {
+        // Preset-only combo: apply the preset through its data, and fall back to a compatible one
+        // when a quality preset names a size the current codec/packing cannot pack.
+        const QString preset = resolutionPresetFor(quality.resolution);
+        const int index = preset.isEmpty() ? -1 : resolutionSelect_->findData(preset);
+        if (index >= 0) {
+            resolutionSelect_->setCurrentIndex(index);
+        }
+        updateResolutionGating();
+    }
     if (fpsSelect_) {
         const int index = fpsSelect_->findData(quality.fps);
         if (index >= 0) fpsSelect_->setCurrentIndex(index);
@@ -5836,8 +5976,22 @@ void MainWindow::openClipboardCollabLink()
     }
 }
 
+void MainWindow::saveReceiveSettings()
+{
+    if (receiveTab_ == nullptr) {
+        return;
+    }
+    receiveTab_->saveToSettings(&receiveSettings_);
+}
+
 void MainWindow::closeEvent(QCloseEvent *event) {
     savePersistedSettings();
+    saveReceiveSettings();
+    // A user close is a user stop: workers are torn down through the supervisor, which owns the
+    // job object and the clear-frame path.
+    if (receiveTab_ != nullptr) {
+        receiveTab_->deactivateAll();
+    }
 
     if (!runtimeOptions_.systemIntegrationsEnabled) {
         QMainWindow::closeEvent(event);

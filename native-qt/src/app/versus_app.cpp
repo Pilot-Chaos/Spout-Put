@@ -1,9 +1,14 @@
 #include "versus/app/versus_app.h"
+
+#include "versus/receiver/receiver_diagnostics.h"
+
+#include <nlohmann/json.hpp>
 #include "versus/app/video_control_snapshot.h"
 #include "versus/app/encoder_recovery_policy.h"
 #include "versus/app/frame_trace.h"
 #include "versus/video/frame_waiter.h"
 #include "versus/app/keyframe_request_policy.h"
+#include "versus/receiver/packed_alpha_protocol.h"
 #include "versus/app/remote_control_policy.h"
 
 #include "versus/audio/audio_format_converter.h"
@@ -50,6 +55,24 @@ std::string sha256Hex(const std::string &value) {
 
 namespace {
 
+// packed-sbs-v1 announcement state.
+//
+// The token is sent once per connection, and its gen counts announcements for this process, so a
+// receiver can tell a fresh announcement from a replayed one. Both live here rather than on
+// PeerSession because the announcement is a wire detail of this translation unit: a peer that
+// closes forgets its entry, and the next connection announces again with a higher gen.
+std::mutex g_packedAlphaAnnounceMutex;
+versus::receiver::PackedAlphaAnnouncer g_packedAlphaAnnouncer;
+// Which connection announced which transport generation. The policy itself is
+// PackedAlphaAnnounceTracker, unit-tested next to the codec; this translation unit owns only the
+// lock around it, because the callbacks that reach it arrive on WebRTC threads.
+versus::receiver::PackedAlphaAnnounceTracker g_packedAlphaAnnounceTracker;
+
+std::string packedAlphaAnnounceKey(const std::string &uuid, const std::string &session)
+{
+    return uuid + ":" + session;
+}
+
 // The encoder-config derivation rules used to live here. They moved to
 // versus/video/encoder_output_config.h when the packed alpha mode made them
 // worth gating directly; these declarations keep every existing call site in
@@ -57,9 +80,10 @@ namespace {
 using versus::video::alphaTrackDimensions;
 using versus::video::alphaVideoEncoderConfig;
 using versus::video::lqVideoEncoderConfig;
-using versus::video::packedFrameHeight;
 using versus::video::packedFrameWidth;
-using versus::video::packedWidthFitsEncoder;
+using versus::video::packedFrameHeight;
+using versus::video::packedGeometryFitsEncoder;
+using versus::video::packedGeometryWarning;
 using versus::video::primaryVideoEncoderConfig;
 using versus::video::supportsVp9AlphaTrack;
 using versus::video::usesVp9AlphaTrack;
@@ -696,6 +720,25 @@ const char *videoCodecName(video::VideoCodec codec) {
     }
 }
 
+// The lowercase codec token the packed-sbs-v1 alpha_meta carries (spec §5.1: "h264"). The display
+// name above is for logs and UI; the wire value is never a display string.
+const char *videoCodecWireName(video::VideoCodec codec) {
+    switch (codec) {
+        case video::VideoCodec::H264:
+            return "h264";
+        case video::VideoCodec::H265:
+            return "hevc";
+        case video::VideoCodec::VP8:
+            return "vp8";
+        case video::VideoCodec::VP9:
+            return "vp9";
+        case video::VideoCodec::AV1:
+            return "av1";
+        default:
+            return "unknown";
+    }
+}
+
 const char *alphaBackgroundModeName(video::AlphaBackgroundMode mode) {
     switch (mode) {
         case video::AlphaBackgroundMode::Chroma:
@@ -725,13 +768,12 @@ const char *alphaPackingName(video::AlphaPacking packing) {
 // it. Without both, the operator is left with the encoder's own generic
 // "No capable devices found".
 std::string packedGeometryErrorText(const video::EncoderConfig &config) {
-    return "Packed frame width " +
-        std::to_string(packedFrameWidth(config, config.width)) +
-        " exceeds the 4096-pixel limit of the selected " +
-        videoCodecName(config.codec) + " " +
-        hardwareEncoderLabel(config.preferredHardware) +
-        " encoder. Lower the resolution, turn alpha packing off, or select a codec whose "
-        "hardware encoder accepts the packed width.";
+    // Both axes and every backend, because a software H.264 encoder shares the same level ceiling:
+    // falling back to it for an oversized packed frame only hides the failure. The packed WIDTH is
+    // the doubled one the primary encoder is handed; the height is the display height.
+    return video::packedGeometryWarning(packedFrameWidth(config, config.width),
+                                        packedFrameHeight(config, config.height),
+                                        config.codec, config.preferredHardware);
 }
 
 const char *connectionStateName(webrtc::ConnectionState state) {
@@ -1135,9 +1177,9 @@ bool VersusApp::startCapture(VideoSourceMode mode, const std::string &sourceId) 
         // the geometry here is the only way to say which width and which
         // encoder, because the encoder's own refusal ("No capable devices
         // found") says neither.
-        if (!packedWidthFitsEncoder(packedFrameWidth(config, config.width),
-                                    config.codec,
-                                    config.preferredHardware)) {
+        if (!packedGeometryFitsEncoder(packedFrameWidth(config, config.width),
+                                       packedFrameHeight(config, config.height),
+                                       config.codec)) {
             const std::string geometryError = packedGeometryErrorText(config);
             if (config.explicitEncoderSelection) {
                 {
@@ -2500,9 +2542,14 @@ bool VersusApp::packedAlphaShoulderClampEnabled() const {
     return packedAlphaShoulderClampEnabled_.load(std::memory_order_relaxed);
 }
 
+void VersusApp::setReceiverDiagnosticsProvider(ReceiverDiagnosticsProvider provider)
+{
+    receiverDiagnosticsProvider_ = std::move(provider);
+}
+
 std::string VersusApp::buildDiagnosticsJson() const {
     nlohmann::json root;
-    root["schema"] = "game-capture-diagnostics-v1";
+    root["schema"] = "spout-put-diagnostics-v1";
     root["version"] = publisherVersionTag();
     root["generated_steady_ms"] = steadyNowMs();
 
@@ -2585,6 +2632,11 @@ std::string VersusApp::buildDiagnosticsJson() const {
             break;
     }
 
+    // Additive receiver blocks: hardware is always present, receive is an empty array until the
+    // receive UI installs a supervisor provider.
+    root["hardware"] = versus::receiver::hardwareReport();
+    root["receive"] =
+        receiverDiagnosticsProvider_ ? receiverDiagnosticsProvider_() : nlohmann::json::array();
     root["app"] = {
         {"live", live_.load(std::memory_order_relaxed)},
         {"capturing", capturing_.load(std::memory_order_relaxed)},
@@ -3883,12 +3935,13 @@ void VersusApp::handlePeerConnectionState(
 void VersusApp::handlePeerDataChannelState(
     const std::shared_ptr<PeerSession> &peer,
     bool open,
-    uint64_t) {
+    uint64_t generation) {
     if (!peer) {
         return;
     }
     peer->dataChannelOpen.store(open, std::memory_order_relaxed);
     recordPeerEvent(peer, open ? "datachannel-open" : "datachannel-closed");
+    const std::string announceKey = packedAlphaAnnounceKey(peer->uuid, peer->session);
     if (open) {
         peer->disconnectedSinceMs.store(0, std::memory_order_relaxed);
         if (!peer->initReceived.load(std::memory_order_relaxed)) {
@@ -3901,7 +3954,87 @@ void VersusApp::handlePeerDataChannelState(
         }
         sendPeerDataInfo(peer, true);
         applyPeerMediaPlan(peer, "datachannel-open");
+
+        // packed-sbs-v1 announcement. Sent once per connection, unconditionally. Upstream gates its
+        // transmission on a receiver ack; 0.3 transmits without one, because an OBS Browser Source
+        // never acks and would otherwise see no alpha at all. The MID is the negotiated video MID,
+        // never a track id.
+        //
+        // Every peer->client call happens with clientOperationMutex held, like everywhere else in
+        // this file: the client can be replaced by a negotiation on another thread, and a getter or
+        // a send racing that swap is a use-after-free. The generation is the one the caller already
+        // validated for this transport, not one read back from the client.
+        const VideoStateSnapshot announceState = videoStateSnapshot();
+        std::lock_guard<std::recursive_mutex> clientLock(peer->clientOperationMutex);
+        if (announceState.config.alphaPacking == video::AlphaPacking::SideBySideHorizontal &&
+            peer->client) {
+            bool alreadyAnnounced = false;
+            {
+                std::lock_guard<std::mutex> lock(g_packedAlphaAnnounceMutex);
+                alreadyAnnounced =
+                    !g_packedAlphaAnnounceTracker.shouldAnnounce(announceKey, generation);
+            }
+            if (!alreadyAnnounced) {
+                const auto mid = versus::receiver::findVideoMid(peer->client->localDescriptionWithCandidates());
+                if (!mid.has_value() || mid->empty()) {
+                    spdlog::warn("[App] packed-sbs-v1 announcement skipped for {}:{}: no video MID in the local description",
+                                 peer->uuid, peer->session);
+                } else {
+                    versus::receiver::PackedAlphaMeta meta;
+                    meta.layout = "sbs-h";
+                    meta.mask = "lum";
+                    meta.alpha = "straight";
+                    meta.zero = "black";
+                    meta.carrier = "2w";
+                    meta.displayW = announceState.hqWidth;
+                    meta.displayH = announceState.hqHeight;
+                    meta.packedW = packedFrameWidth(announceState.config, announceState.hqWidth);
+                    meta.packedH = packedFrameHeight(announceState.config, announceState.hqHeight);
+                    meta.fps = announceState.config.frameRate;
+                    // The wire token is the lowercase codec name the spec documents; the display
+                    // name stays in the log line below, where a human reads it.
+                    meta.codec = videoCodecWireName(announceState.config.codec);
+                    meta.srcApp = "Spout Put";
+                    meta.srcVersion = APP_VERSION;
+                    std::string token;
+                    int announcedGeneration = 0;
+                    {
+                        std::lock_guard<std::mutex> lock(g_packedAlphaAnnounceMutex);
+                        // The lock that guards the tracker is the authority, not the earlier check:
+                        // another peer thread can reach this point with the same key between the two
+                        // locks. Re-checking here means only one of them announces and the other
+                        // leaves token empty instead of overwriting the generation.
+                        if (g_packedAlphaAnnounceTracker.shouldAnnounce(announceKey, generation)) {
+                            g_packedAlphaAnnouncer.setMeta(meta);
+                            token = g_packedAlphaAnnouncer.announce(*mid);
+                            // Read under the same lock the announce took it under: reading it later
+                            // would race another peer's announce and log the wrong number.
+                            announcedGeneration = g_packedAlphaAnnouncer.generation();
+                            g_packedAlphaAnnounceTracker.markAnnounced(announceKey, generation);
+                        }
+                    }
+                    if (token.empty()) {
+                        spdlog::debug("[App] packed-sbs-v1 already announced for {}:{} by another thread",
+                                      peer->uuid, peer->session);
+                    } else if (!peer->client->sendDataMessage(token)) {
+                        spdlog::warn("[App] packed-sbs-v1 announcement failed for {}:{} mid={}",
+                                     peer->uuid, peer->session, *mid);
+                        std::lock_guard<std::mutex> lock(g_packedAlphaAnnounceMutex);
+                        g_packedAlphaAnnounceTracker.forget(announceKey);
+                    } else {
+                        spdlog::info("[App] Announced packed-sbs-v1 to {}:{} mid={} gen={} codec={}",
+                                     peer->uuid, peer->session, *mid, announcedGeneration,
+                                     announceState.codecName);
+                        recordPeerEvent(peer, "packed-alpha-announced");
+                    }
+                }
+            }
+        }
         return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_packedAlphaAnnounceMutex);
+        g_packedAlphaAnnounceTracker.forget(announceKey);
     }
     peer->initDeadlineMs.store(0, std::memory_order_relaxed);
     int64_t expected = 0;
@@ -4020,7 +4153,7 @@ void VersusApp::setupSignalingCallbacks() {
         }
 
         // Echo the viewer-supplied session when the play request carries one
-        // (VDO.Ninja receivers reply with the session our offer names, and
+        // (VDO.Ninja receivers reply with the session the offer names, and
         // older receivers expect their own value back). Mint only when absent.
         const std::string resolvedSession =
             session.empty() ? generatePeerSessionId() : session;
@@ -4547,8 +4680,8 @@ bool VersusApp::applyRuntimeVideoControl(int bitrateKbps,
         // learn to ignore.
         {
             const int packedOutputWidth = packedFrameWidth(nextConfig, nextConfig.width);
-            const bool outputFits =
-                packedWidthFitsEncoder(packedOutputWidth, nextConfig.codec, nextConfig.preferredHardware);
+            const bool outputFits = packedGeometryFitsEncoder(
+                packedOutputWidth, packedFrameHeight(nextConfig, nextConfig.height), nextConfig.codec);
             const bool reducedFromRequest =
                 nextConfig.width < resolvedResolution.width || nextConfig.height < resolvedResolution.height;
             if (!outputFits) {
@@ -4636,9 +4769,9 @@ bool VersusApp::applyRuntimeVideoControl(int bitrateKbps,
     // encoder, so the stream that is already working keeps working instead of
     // being shut down for a reconfigure that cannot succeed.
     if (requiresReinit &&
-        !packedWidthFitsEncoder(packedFrameWidth(nextConfig, nextConfig.width),
-                                nextConfig.codec,
-                                nextConfig.preferredHardware)) {
+        !packedGeometryFitsEncoder(packedFrameWidth(nextConfig, nextConfig.width),
+                                   packedFrameHeight(nextConfig, nextConfig.height),
+                                   nextConfig.codec)) {
         const std::string geometryError = packedGeometryErrorText(nextConfig);
         if (nextConfig.explicitEncoderSelection) {
             spdlog::error("[App] {}", geometryError);
@@ -6447,8 +6580,8 @@ void VersusApp::handlePeerDataMessage(const std::shared_ptr<PeerSession> &peer, 
         const bool metadataOnlyRefresh =
             !hasExplicitRoleSignal && !hasExplicitMediaSignal && initAlreadyReceived;
         if (metadataOnlyRefresh) {
-            // Direct viewers often send a later info heartbeat after we have
-            // already promoted them through the grace-window fallback. Treat
+            // Direct viewers often send a later info heartbeat after they have
+            // already been promoted through the grace-window fallback. Treat
             // that as metadata/capability refresh only, not a second init. Do
             // not return here; VDO data-channel messages can carry additional
             // top-level requests such as keyframe or requestStats.
@@ -11889,6 +12022,13 @@ void VersusApp::removePeerSession(const std::shared_ptr<PeerSession> &peer, cons
     }
     cancelDuplicateOfferRecheck(peer, reason ? reason : "peer-removed");
 
+    // The peer is gone, so its announcement bookkeeping is too: a later connection that reuses the
+    // uuid or session must announce again instead of being suppressed by a stale entry.
+    {
+        std::lock_guard<std::mutex> lock(g_packedAlphaAnnounceMutex);
+        g_packedAlphaAnnounceTracker.forget(packedAlphaAnnounceKey(peer->uuid, peer->session));
+    }
+
     std::shared_ptr<PeerSession> removedPeer;
     bool hasRemainingPeers = true;
     {
@@ -12026,6 +12166,13 @@ void VersusApp::clearPeerSessions() {
             peer->queuedOfferTransition = false;
             peer->queuedOfferRebuild = false;
             peer->queuedMediaPlan = false;
+        }
+        // The peer is going away, so its announcement bookkeeping must go with it: a later session
+        // that reuses the uuid would otherwise be treated as already announced and skip its
+        // announcement entirely.
+        {
+            std::lock_guard<std::mutex> announceLock(g_packedAlphaAnnounceMutex);
+            g_packedAlphaAnnounceTracker.forget(packedAlphaAnnounceKey(peer->uuid, peer->session));
         }
         shutdownPeerClientAsync(peer);
     }

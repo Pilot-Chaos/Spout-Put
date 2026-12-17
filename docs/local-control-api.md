@@ -1,10 +1,16 @@
-# Local Control API
+# Local Control API (Spout Put)
+
+> **Compatibility note.** This API was introduced under the upstream Game Capture name. Every
+> credential, environment variable and schema id is now documented with its Spout Put spelling;
+> the pre-rename names (X-Game-Capture-Token, GAME_CAPTURE_LOCAL_CONTROL*, and responses from a
+> build older than the rename) are still accepted and still work, so existing scripts keep running.
+> New scripts should use the Spout Put names.
 
 Spout Put can expose an opt-in loopback HTTP JSON API for same-user automation, local LLM agents, and issue collection tools.
 
 The server is disabled by default. When enabled, it binds only to `127.0.0.1`, writes a discovery file, and requires a bearer token for every endpoint except `/health`.
 
-Each connection handles one HTTP/1.0 or HTTP/1.1 request and closes afterward. Connections have a 10-second absolute deadline, including incomplete requests and slow readers; at most 32 are active. Requests are limited to 1 MiB including headers, with a separate 16 KiB header limit. `Transfer-Encoding` and duplicate framing/authentication headers (`Content-Length`, `Authorization`, `X-Game-Capture-Token`, `Host`) are rejected. Use a fixed `Content-Length` for JSON bodies, measured in UTF-8 bytes. Normal fragmented requests are supported.
+Each connection handles one HTTP/1.0 or HTTP/1.1 request and closes afterward. Connections have a 10-second absolute deadline, including incomplete requests and slow readers; at most 32 are active. Requests are limited to 1 MiB including headers, with a separate 16 KiB header limit. `Transfer-Encoding` and duplicate framing/authentication headers (`Content-Length`, `Authorization`, `X-Spout-Put-Token` (legacy `X-Game-Capture-Token` is still accepted), `Host`) are rejected. Use a fixed `Content-Length` for JSON bodies, measured in UTF-8 bytes. Normal fragmented requests are supported.
 
 ## Enable
 
@@ -16,18 +22,18 @@ spout-put.exe --local-control-port=47631 --local-control-token=my-token
 spout-put.exe --local-control-discovery=C:\Temp\spout-put-control.json
 ```
 
-Environment variables (upstream `GAME_CAPTURE_*` names are retained for compatibility):
+Environment variables. `SPOUT_PUT_LOCAL_CONTROL*` are the names to use; the upstream `GAME_CAPTURE_LOCAL_CONTROL*` names are still read as compatibility aliases (the Spout Put name wins when both are set):
 
 ```powershell
-$env:GAME_CAPTURE_LOCAL_CONTROL = "1"
-$env:GAME_CAPTURE_LOCAL_CONTROL_PORT = "47631"
-$env:GAME_CAPTURE_LOCAL_CONTROL_TOKEN = "my-token"
-$env:GAME_CAPTURE_LOCAL_CONTROL_DISCOVERY = "C:\Temp\spout-put-control.json"
+$env:SPOUT_PUT_LOCAL_CONTROL = "1"
+$env:SPOUT_PUT_LOCAL_CONTROL_PORT = "47631"
+$env:SPOUT_PUT_LOCAL_CONTROL_TOKEN = "my-token"
+$env:SPOUT_PUT_LOCAL_CONTROL_DISCOVERY = "C:\Temp\spout-put-control.json"
 ```
 
 If no token is supplied, the app generates one. If no port is supplied, the OS chooses a free loopback port.
 
-A valid `--local-control-port` overrides `GAME_CAPTURE_LOCAL_CONTROL_PORT`, including `--local-control-port=0`, which explicitly requests an OS-assigned port.
+A valid `--local-control-port` overrides `SPOUT_PUT_LOCAL_CONTROL_PORT`, including `--local-control-port=0`, which explicitly requests an OS-assigned port.
 
 Default discovery path:
 
@@ -59,7 +65,7 @@ Read the discovery file to find the current port, base URL, token, and supported
 
 ```powershell
 $control = Get-Content "$env:LOCALAPPDATA\SpoutPut\control.json" | ConvertFrom-Json
-$headers = @{ Authorization = "Bearer $($control.token)" }
+$headers = @{ "X-Spout-Put-Token" = $control.token }
 Invoke-RestMethod "$($control.base_url)/health"
 Invoke-RestMethod "$($control.base_url)/schema" -Headers $headers
 ```
@@ -88,10 +94,11 @@ Audio-input source objects include `sampleRate`, `channels`, `bitsPerSample`, `v
 Authentication header:
 
 ```text
-Authorization: Bearer <token>
+X-Spout-Put-Token: <token>
 ```
 
-`X-Game-Capture-Token: <token>` is also accepted for simple local clients (retained for compatibility alongside the `game-capture-local-control-v1`, `game-capture-diagnostics-v1`, `game-capture-issue-report-v1`, and `game-capture-crash-report-v1` JSON schema identifiers).
+`Authorization: Bearer <token>` is accepted as well for simple local clients. The pre-rename
+`X-Game-Capture-Token` header and the old `game-capture-*-v1` schema identifiers still work.
 
 Requests must use fixed-length bodies (`Content-Length`); transfer encoding is not supported. Invalid or duplicate lengths and requests exceeding 1 MiB including headers receive HTTP 400. Diagnostics exports return success only after the file has been committed; failed replacements preserve the previous report.
 
@@ -181,3 +188,51 @@ A local agent should:
 6. Use `stop` or `quit` only when the user explicitly asks or the workflow clearly owns the app process.
 
 This HTTP API intentionally does not start or reconfigure a live stream. The optional [MCP bridge](ai-control.md) supplies structured launch settings through the existing command-line startup workflow, plus status, monitoring, source discovery, reports, and lifecycle controls. To change launch settings, quit the bridge-owned instance and launch again.
+
+## Receiver diagnostics
+
+The diagnostics document now carries two additive receiver blocks; the schema identifier stays
+`spout-put-diagnostics-v1`.
+
+`hardware` is always present:
+
+- `gpu.vendor`, `gpu.device`, `gpu.driver` — the first DXGI adapter and the driver version its
+  user-mode driver reports.
+- `os.version`, `os.build` — the runtime OS version, not the compatibility-shimmed one.
+- `mf_decoders.h264|hevc|av1` — how many Media Foundation decoder MFTs this machine can instantiate
+  for that codec. `0` means the codec package is not installed; `-1` means the probe did not answer.
+- `ffmpeg.present` and `ffmpeg.h264|hevc|av1` — whether the bundled FFmpeg DLLs are next to the
+  executable. This is a file check, not a decode test, hence `ffmpeg.source: "dll-presence"`.
+- `error` — empty when the probe completed, otherwise the named failure. A probe failure never
+  removes the block or fails the request.
+
+`receive` is an array with one object per active card: `card`, `state`, `pid`, `log_path`, `url`
+(redacted), `sender_name`, `codec`, `decoder_backend`, `coded_width`, `coded_height`,
+`display_width`, `display_height`, `fps`, `bitrate_kbps`, `buffer_ms`, `late_drops`, `decode_ms`,
+`av_offset_ms`, `reconnects`, `last_error`. Every key is always present; unknown values are zero or
+empty. `url` is the redacted form: password-family parameters are `***` and any userinfo is dropped.
+
+`export_diagnostics` writes the support bundle: the diagnostics document itself plus a `logs` object
+with `parent_path`, `parent` (bounded tail of the parent log, default 500 lines) and `receivers` (one
+`{card, path, lines}` entry per card named in `receive[].log_path`). One file is enough for a remote
+tester to send back. A log that cannot be read yields an empty tail and an `error` string on that
+entry; the rest of the bundle is unaffected. Tails are split on `\n` with the Windows carriage return
+removed, so a JSON line never ends in `\r`.
+
+`issue_report` writes `spout-put-issue-report-v1` with the same content, split so nothing is
+duplicated:
+
+- `log_path`, `log_tail` — the parent log and its bounded tail.
+- `diagnostics` — the diagnostics document, called at most once (the provider is invoked only when one
+  is installed, and its bytes serve both fields).
+- `receiver_logs` — the per-card `{card, path, lines}` entries only; the parent tail is not repeated
+  here.
+
+There is no `support` key: an earlier build nested the whole bundle under it and repeated both the
+diagnostics document and the parent tail.
+
+Per-worker logs live under `%LOCALAPPDATA%\SpoutPut\logs\receiver\card-<i>-<uuid>.log`, rotating
+4 x 16 MB, with the same event codes the parent records: `receiver.start`, `receiver.signalling.join`,
+`receiver.offer`, `receiver.track`, `receiver.decode.init`, `receiver.first_frame`,
+`receiver.keyframe_request`, `receiver.reconnect`, `receiver.buffer`, `receiver.audio`,
+`receiver.stop`, `receiver.crash`.

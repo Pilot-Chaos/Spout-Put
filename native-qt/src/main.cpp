@@ -1,4 +1,9 @@
 #include <QApplication>
+
+#include <QFileInfo>
+
+#include "versus/receiver/receive_url.h"
+#include "versus/receiver/receiver_supervisor.h"
 #include <QDir>
 #include <QFileInfo>
 #include <QIcon>
@@ -25,6 +30,11 @@
 #include <vector>
 
 #include <spdlog/spdlog.h>
+#include <atomic>
+#include <csignal>
+#include <iostream>
+#include <thread>
+
 #include <spdlog/sinks/rotating_file_sink.h>
 #include <spdlog/sinks/stdout_sinks.h>
 #include <rtc/rtc.hpp>
@@ -32,6 +42,8 @@
 #include "versus/app/versus_app.h"
 #include "versus/control/local_control_server.h"
 #include "versus/diagnostics/crash_reporter.h"
+#include "versus/diagnostics/parent_log_path.h"
+#include "versus/diagnostics/utf8_paths.h"
 #include "versus/ui/main_window.h"
 #include "versus/video/sbs_alpha_pack.h"
 #include "versus/video/window_capture.h"
@@ -48,20 +60,11 @@ const char *passwordLogValue(const std::string &password) {
     return "(set)";
 }
 
-std::string resolveLogFilePath() {
-#ifdef _WIN32
-    const char *localAppData = std::getenv("LOCALAPPDATA");
-    std::filesystem::path logDir = localAppData && *localAppData
-        ? std::filesystem::path(localAppData)
-        : std::filesystem::current_path();
-    logDir /= "SpoutPut";
-    logDir /= "logs";
-    std::error_code ec;
-    std::filesystem::create_directories(logDir, ec);
-    return (logDir / "spout-put-debug.log").string();
-#else
-    return "spout-put-debug.log";
-#endif
+// CLI refusals go to stderr as well as to the log file: the operator typed these arguments on a
+// console, and a message that only reaches a rotating file names nothing to the person who ran it.
+void cliError(const std::string &message) {
+    spdlog::error("{}", message);
+    std::cerr << message << std::endl;
 }
 
 [[noreturn]] void forceExitProcess(int exitCode) {
@@ -186,6 +189,256 @@ QJsonArray audioInputListToJson(const std::vector<versus::audio::AudioDeviceInfo
 
 }  // namespace
 
+// Headless receive (Task 12b): the supervisor and one worker, no window, no card UI.
+//
+// The event loop lives here because QProcess needs it; what does NOT exist in this mode is a
+// MainWindow or a ReceiveTab, so a headless run cannot show anything or depend on a desktop session
+// being interactive. Stop and restart arrive on stdin ("stop" / "restart"), which is the seam the
+// binary-driven test drives, and Ctrl+C does the same through a handler.
+//
+// Exit codes: 0 after a clean stop, 4 when the worker reported Failed (a script watching this process
+// needs a distinct code, and Failed must never look like a clean run), 2 for a bad link or a missing
+// worker.
+namespace {
+
+QString receiveStateName(versus::receiver::ReceiveCardState state)
+{
+    switch (state) {
+        case versus::receiver::ReceiveCardState::Stopped:
+            return QStringLiteral("stopped");
+        case versus::receiver::ReceiveCardState::Starting:
+            return QStringLiteral("starting");
+        case versus::receiver::ReceiveCardState::Live:
+            return QStringLiteral("live");
+        case versus::receiver::ReceiveCardState::Failed:
+            return QStringLiteral("failed");
+    }
+    return QStringLiteral("unknown");
+}
+
+std::atomic<bool> g_receiveStopRequested{false};
+
+void onReceiveSignal(int)
+{
+    g_receiveStopRequested.store(true, std::memory_order_relaxed);
+}
+
+int runHeadlessReceive(int argc, char **argv, const std::string &urlText, const std::string &label,
+                       const std::string &senderName, const std::string &audioDevice, int bufferMs,
+                       bool localControlWanted, int localControlPort,
+                       const std::string &localControlToken, const std::string &localControlDiscovery)
+{
+    const auto parsed = versus::receiver::parseReceiveUrl(urlText);
+    if (!parsed) {
+        cliError("--receive: \"" + urlText +
+                 "\" is not a VDO.Ninja link this app can play (it needs a view= stream or a room=)");
+        return 2;
+    }
+
+    // QCoreApplication, not QApplication: this mode has no widgets, so it needs no platform plugin
+    // and must not fail on a session without an interactive window station.
+    QCoreApplication app(argc, argv);
+
+    // After QApplication exists: applicationDirPath() needs the app object, and a headless run is the
+    // only mode where this path is resolved before any window would have been created.
+    const QString worker =
+        QCoreApplication::applicationDirPath() + QStringLiteral("/spout-put-receiver.exe");
+    if (!QFileInfo::exists(worker)) {
+        cliError("--receive: the receiver worker is missing at " + worker.toStdString());
+        return 2;
+    }
+
+    versus::receiver::ReceiveCardConfig config;
+    config.streamId = parsed->streamId;
+    config.room = parsed->room;
+    config.password = parsed->password;
+    config.passwordDisabled = parsed->passwordDisabled;
+    config.salt = parsed->salt;
+    config.wss = parsed->wss;
+    config.senderName = senderName.empty()
+                            ? ("SpoutPut: " + (label.empty() ? parsed->streamId : label))
+                            : senderName;
+    config.audioDeviceId = audioDevice;
+    config.bufferMs = bufferMs;
+
+    versus::receiver::ReceiverSupervisor supervisor(worker);
+    const int card = supervisor.addCard(config);
+    if (card < 0) {
+        cliError("--receive: the supervisor refused the card");
+        return 2;
+    }
+
+    bool stopRequested = false;
+    bool sawStarting = false;
+    auto requestStop = [&supervisor, &stopRequested, card]() {
+        if (stopRequested) {
+            return;
+        }
+        stopRequested = true;
+        supervisor.deactivate(card);
+        // A card that never started has nothing to tear down, so the deactivate above is a no-op and
+        // the loop would wait forever. Exit here; the supervisor's destructor still stops the worker.
+        QCoreApplication::exit(0);
+    };
+
+    QObject::connect(&supervisor, &versus::receiver::ReceiverSupervisor::cardStateChanged, &app,
+                     [&](int index, versus::receiver::ReceiveCardState state, QString detail) {
+                         if (index != card) {
+                             return;
+                         }
+                         if (state == versus::receiver::ReceiveCardState::Starting) {
+                             sawStarting = true;
+                         }
+                         std::cout << "receive: state=" << receiveStateName(state).toStdString();
+                         if (!detail.isEmpty()) {
+                             std::cout << " detail=\"" << detail.toStdString() << "\"";
+                         }
+                         std::cout << std::endl;
+                         if (state == versus::receiver::ReceiveCardState::Failed) {
+                             // A named failure, not a silent exit and not a fake live.
+                             QCoreApplication::exit(4);
+                         } else if (state == versus::receiver::ReceiveCardState::Stopped &&
+                                    stopRequested) {
+                             QCoreApplication::exit(0);
+                         }
+                     });
+
+    // Local control for the headless run: the same supervisor answers, so a script can read the card
+    // and start/stop/restart it without a window. Nothing here touches a worker directly.
+    std::unique_ptr<versus::control::LocalControlServer> localControl;
+    versus::receiver::WorkerStats lastStats;
+    QObject::connect(&supervisor, &versus::receiver::ReceiverSupervisor::cardStats, &app,
+                     [&lastStats](int index, versus::receiver::WorkerStats stats) {
+                         if (index == 0) {
+                             lastStats = stats;
+                         }
+                     });
+    auto cardObject = [&](bool includeStats) {
+        QJsonObject entry;
+        entry["card"] = 0;
+        entry["index"] = 0;
+        entry["label"] = QString::fromStdString(label);
+        entry["state"] = receiveStateName(supervisor.state(0));
+        entry["detail"] = supervisor.stateDetail(0);
+        entry["spout_name"] = QString::fromStdString(config.senderName);
+        entry["audio_device"] = QString::fromStdString(config.audioDeviceId);
+        entry["buffer_ms"] = config.bufferMs;
+        entry["auto_start"] = false;
+        if (includeStats) {
+            entry["restarts"] = supervisor.restartCount(0);
+            entry["fps"] = lastStats.fps;
+            entry["bitrate_kbps"] = lastStats.bitrateKbps;
+            entry["frames_decoded"] = static_cast<double>(lastStats.framesDecoded);
+            entry["frames_dropped"] = static_cast<double>(lastStats.framesDropped);
+            entry["buffer_ms"] = lastStats.bufferMs > 0 ? lastStats.bufferMs : config.bufferMs;
+            entry["log_path"] = QString::fromStdString(config.logPath);
+            entry["last_error"] = supervisor.state(0) == versus::receiver::ReceiveCardState::Failed
+                                      ? supervisor.stateDetail(0)
+                                      : QString();
+        }
+        return entry;
+    };
+
+    if (localControlWanted) {
+        localControl = std::make_unique<versus::control::LocalControlServer>();
+        localControl->setDiagnosticsProvider([]() {
+            // No VersusApp in this mode, so no send-side counters; the documented shape with empty
+            // sections beats a 500.
+            QJsonObject document{{"ok", true}, {"schema", "spout-put-local-control-v1"}};
+            return QJsonDocument(document).toJson(QJsonDocument::Compact);
+        });
+        localControl->setReceiveSnapshotProvider(
+            [&cardObject]() { return QJsonObject{{"cards", QJsonArray{cardObject(false)}}}; });
+        localControl->setReceiveDiagnosticsProvider(
+            [&cardObject]() { return QJsonArray{cardObject(true)}; });
+        localControl->setReceiveCommandHandler(
+            [&app, &supervisor, &requestStop](const QString &action, int card, const QString &) {
+                if (card != 0) {
+                    return QStringLiteral("receive card %1 does not exist").arg(card);
+                }
+                if (action == QStringLiteral("receive_stop")) {
+                    QMetaObject::invokeMethod(&app, [&requestStop]() { requestStop(); },
+                                              Qt::QueuedConnection);
+                    return QString();
+                }
+                if (action == QStringLiteral("receive_restart")) {
+                    QMetaObject::invokeMethod(
+                        &app, [&supervisor]() { supervisor.deactivate(0); supervisor.activate(0); },
+                        Qt::QueuedConnection);
+                    return QString();
+                }
+                return QStringLiteral(
+                    "receive card 0 already exists in this run; use receive_restart to restart it");
+            });
+        versus::control::LocalControlServerConfig serverConfig;
+        serverConfig.port = static_cast<quint16>(localControlPort);
+        serverConfig.token = QString::fromStdString(localControlToken);
+        serverConfig.discoveryPath = QString::fromStdString(localControlDiscovery);
+        if (!localControl->start(serverConfig)) {
+            cliError("[Main] receive: local control could not start on port " +
+                     std::to_string(localControlPort));
+        } else {
+            cliError("[Main] receive: local control listening on http://127.0.0.1:" +
+                     std::to_string(localControl->port()));
+        }
+    }
+
+    cliError("[Main] receive: headless start, link=\"" + urlText + "\" label=\"" + label +
+             "\" sender=\"" + config.senderName + "\" audio-device=\"" + audioDevice +
+             "\" buffer=" + std::to_string(bufferMs) + " ms");
+
+    // The command seam. A reader thread, because a blocking read on stdin would freeze the loop that
+    // is driving the worker.
+    std::thread commandReader([&app, &supervisor, &requestStop, card]() {
+        std::string line;
+        while (std::getline(std::cin, line)) {
+            QMetaObject::invokeMethod(
+                &app,
+                [&supervisor, &requestStop, card, line]() {
+                    if (line == "restart") {
+                        supervisor.deactivate(card);
+                        supervisor.activate(card);
+                    } else if (line == "stop" || line == "quit") {
+                        requestStop();
+                    }
+                },
+                Qt::QueuedConnection);
+        }
+        // stdin closed. That is NOT a stop: a headless receiver started by a service or a shortcut
+        // has no stdin at all, and exiting on the first EOF would make it useless in exactly the mode
+        // it exists for. Ctrl+C and a signal are the documented ways to stop it.
+        QMetaObject::invokeMethod(
+            &app,
+            []() { cliError("[Main] receive: stdin closed; stop with Ctrl+C (the command seam is gone)"); },
+            Qt::QueuedConnection);
+    });
+
+    std::signal(SIGINT, onReceiveSignal);
+    std::signal(SIGTERM, onReceiveSignal);
+    QTimer signalPoller;
+    QObject::connect(&signalPoller, &QTimer::timeout, &app, [&requestStop]() {
+        if (g_receiveStopRequested.load(std::memory_order_relaxed)) {
+            requestStop();
+        }
+    });
+    signalPoller.start(100);
+
+    supervisor.activate(card);
+    const int code = QApplication::exec();
+
+    signalPoller.stop();
+    supervisor.deactivate(card);
+    if (commandReader.joinable()) {
+        // The reader may still be blocked on stdin; detaching is safe because the process is leaving
+        // and the supervisor (the only object it touches) is joined by the exit below.
+        commandReader.detach();
+    }
+    cliError("[Main] receive: headless run finished with exit code " + std::to_string(code) +
+             (sawStarting ? "" : " (the card never reached starting)"));
+    return code;
+}
+
+}  // namespace
 int main(int argc, char *argv[]) {
     // Check for --headless mode
     bool headless = false;
@@ -240,6 +493,17 @@ int main(int argc, char *argv[]) {
     std::string localControlTokenArg;
     std::string localControlDiscoveryArg;
 
+    // Headless receive (Task 12a): these flags are parsed and validated here, and the process stops
+    // before QApplication exists. The supervisor, the worker and the window arrive in the next
+    // slice, so nothing is started and nothing is claimed to be running.
+    bool receiveMode = false;
+    std::string receiveUrl;
+    std::string receiveLabel;
+    std::string receiveSpoutName;
+    std::string receiveAudioDevice;
+    int receiveBufferMs = -1;  // -1: not given; otherwise 0-250
+    bool receiveBufferGiven = false;
+
     for (int i = 1; i < argc; i++) {
         std::string arg = argv[i];
         if (arg == "--temporary-settings") {
@@ -276,6 +540,34 @@ int main(int argc, char *argv[]) {
             outputConfig.aacBitrateKbps = *value;
         } else if (arg.find("--stream=") == 0) {
             streamId = arg.substr(9);
+        } else if (arg == "--receive") {
+            // --receive takes the link as its value: one card, one link. A bare --receive names no
+            // stream, and guessing one would start a receiver for something nobody asked for.
+            if (i + 1 >= argc || std::string(argv[i + 1]).rfind("--", 0) == 0) {
+                cliError("--receive requires a VDO.Ninja link, for example --receive ""https://vdo.ninja/?view=abc123""");
+                return 2;
+            }
+            receiveMode = true;
+            receiveUrl = argv[++i];
+            receiveMode = true;
+        } else if (arg.rfind("--receive-label=", 0) == 0) {
+            receiveLabel = arg.substr(16);
+            if (receiveLabel.empty()) { cliError("--receive-label requires a nonempty text"); return 2; }
+        } else if (arg.rfind("--receive-spout-name=", 0) == 0) {
+            receiveSpoutName = arg.substr(21);
+            if (receiveSpoutName.empty()) { cliError("--receive-spout-name requires a nonempty name"); return 2; }
+            // SpoutDX registers the sender in a fixed-size character array; a longer name is truncated by the
+            // SDK rather than refused, so two senders could collide on the truncated prefix.
+            if (receiveSpoutName.size() > 255) { cliError("--receive-spout-name must be 1 to 255 characters, got " + std::to_string(receiveSpoutName.size())); return 2; }
+        } else if (arg.rfind("--receive-audio-device=", 0) == 0) {
+            receiveAudioDevice = arg.substr(23);
+            if (receiveAudioDevice.empty()) { cliError("--receive-audio-device requires a nonempty endpoint id, or omit it for the system default"); return 2; }
+        } else if (arg.rfind("--receive-buffer-ms=", 0) == 0) {
+            const auto value = parseNonNegativeInteger(arg.substr(20));
+            if (!value) { cliError("--receive-buffer-ms requires a whole number of milliseconds, got \"" + arg.substr(20) + "\""); return 2; }
+            if (*value > 250) { cliError("--receive-buffer-ms must be 0 to 250 ms, got " + std::to_string(*value)); return 2; }
+            receiveBufferMs = *value;
+            receiveBufferGiven = true;
         } else if (arg.find("--password=") == 0) {
             password = arg.substr(11);
         } else if (arg.find("--room=") == 0) {
@@ -509,12 +801,18 @@ int main(int argc, char *argv[]) {
             localControlEnabled = true;
         }
     }
-
-    if (!localControlEnabled && boolEnvEnabled(std::getenv("GAME_CAPTURE_LOCAL_CONTROL"))) {
+    // SPOUT_PUT_* is the primary name; GAME_CAPTURE_* is the pre-rename alias, still honoured so an
+    // existing script keeps working.
+    if (!localControlEnabled && (boolEnvEnabled(std::getenv("SPOUT_PUT_LOCAL_CONTROL")) ||
+                                 boolEnvEnabled(std::getenv("GAME_CAPTURE_LOCAL_CONTROL")))) {
         localControlEnabled = true;
     }
     if (!localControlPortSpecified) {
-        if (const char *envPort = std::getenv("GAME_CAPTURE_LOCAL_CONTROL_PORT")) {
+        const char *envPort = std::getenv("SPOUT_PUT_LOCAL_CONTROL_PORT");
+        if (envPort == nullptr) {
+            envPort = std::getenv("GAME_CAPTURE_LOCAL_CONTROL_PORT");
+        }
+        if (envPort != nullptr) {
             const auto parsed = parseNonNegativeInteger(envPort);
             if (parsed) {
                 localControlPort = std::clamp(*parsed, 0, 65535);
@@ -522,28 +820,33 @@ int main(int argc, char *argv[]) {
         }
     }
     if (localControlTokenArg.empty()) {
-        if (const char *envToken = std::getenv("GAME_CAPTURE_LOCAL_CONTROL_TOKEN")) {
+        const char *envToken = std::getenv("SPOUT_PUT_LOCAL_CONTROL_TOKEN");
+        if (envToken == nullptr) {
+            envToken = std::getenv("GAME_CAPTURE_LOCAL_CONTROL_TOKEN");
+        }
+        if (envToken != nullptr) {
             localControlTokenArg = envToken;
         }
     }
     if (localControlDiscoveryArg.empty()) {
-        if (const char *envDiscovery = std::getenv("GAME_CAPTURE_LOCAL_CONTROL_DISCOVERY")) {
+        const char *envDiscovery = std::getenv("SPOUT_PUT_LOCAL_CONTROL_DISCOVERY");
+        if (envDiscovery == nullptr) {
+            envDiscovery = std::getenv("GAME_CAPTURE_LOCAL_CONTROL_DISCOVERY");
+        }
+        if (envDiscovery != nullptr) {
             localControlDiscoveryArg = envDiscovery;
         }
     }
 
     // Set up logging - console for headless, file otherwise
-    std::string logPath = resolveLogFilePath();
+    std::string logPath = versus::diagnostics::parentLogFilePath();
     // Preserve the conventional log name for the first publisher. Other
     // publishers must not truncate or mix records into its active log.
     QLockFile logLock(QString::fromStdString(logPath) + ".lock");
     logLock.setStaleLockTime(0); // Held for the process lifetime, not a short write.
     if (!logLock.tryLock(0)) {
-        const std::filesystem::path defaultPath(logPath);
-        const std::string uniqueName = defaultPath.stem().string() + '-' +
-            QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString() +
-            defaultPath.extension().string();
-        logPath = (defaultPath.parent_path() / uniqueName).string();
+        logPath = versus::diagnostics::uniqueParentLogFilePath(
+            logPath, QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString());
     }
     try {
         std::vector<spdlog::sink_ptr> sinks;
@@ -555,7 +858,7 @@ int main(int argc, char *argv[]) {
         constexpr std::size_t kLogFileBytes = 512 * 1024 * 1024;
         constexpr std::size_t kLogFileCount = 4;
         sinks.push_back(std::make_shared<spdlog::sinks::rotating_file_sink_mt>(
-            logPath, kLogFileBytes, kLogFileCount, true));
+            versus::diagnostics::spdlogFilename(logPath), kLogFileBytes, kLogFileCount, true));
         if (headless) {
             sinks.push_back(std::make_shared<spdlog::sinks::stdout_sink_mt>());
         }
@@ -568,6 +871,36 @@ int main(int argc, char *argv[]) {
     } catch (...) {
         // Fall back to default logger
     }
+
+    // One place for Qt's diagnostics: qWarning/qCritical (the receiver supervisor's card messages
+    // and Qt's own warnings, such as a QProcess destroyed while still running) go into the same log
+    // as everything else. The text is passed through unchanged; there is no second format.
+    qInstallMessageHandler([](QtMsgType type, const QMessageLogContext &, const QString &message) {
+        const QByteArray text = message.toUtf8();
+        switch (type) {
+            case QtDebugMsg:
+                spdlog::debug("{}", text.constData());
+                break;
+            case QtInfoMsg:
+                spdlog::info("{}", text.constData());
+                break;
+            case QtWarningMsg:
+                spdlog::warn("{}", text.constData());
+                break;
+            case QtCriticalMsg:
+                spdlog::error("{}", text.constData());
+                break;
+            case QtFatalMsg:
+                spdlog::critical("{}", text.constData());
+                // qFatal's own contract is to abort. Installing this handler replaced that, so
+                // without the flush and the abort a fatal Qt message would only be logged and the
+                // process would keep running in whatever state produced it.
+                if (spdlog::default_logger()) {
+                    spdlog::default_logger()->flush();
+                }
+                std::abort();
+        }
+    });
     if (const char *rtcLog = std::getenv("GAME_CAPTURE_RTC_LOG"); boolEnvEnabled(rtcLog)) {
         std::string normalized = rtcLog;
         std::transform(normalized.begin(), normalized.end(), normalized.begin(), [](unsigned char ch) {
@@ -635,6 +968,12 @@ int main(int argc, char *argv[]) {
         spdlog::info("[Main] Camera audio is off unless explicitly selected");
     }
 
+    if (receiveMode) {
+        return runHeadlessReceive(argc, argv, receiveUrl, receiveLabel, receiveSpoutName,
+                                  receiveAudioDevice, receiveBufferGiven ? receiveBufferMs : 0,
+                                  localControlEnabled, localControlPort, localControlTokenArg,
+                                  localControlDiscoveryArg);
+    }
     QApplication app(argc, argv);
     app.setWindowIcon(QIcon(":/icons/spout-put.ico"));
     app.setProperty("force_exit_without_shutdown", false);

@@ -21,6 +21,7 @@
 #include <QVector>
 
 #include "versus/app/versus_app.h"
+#include "versus/receiver/receive_settings.h"
 #include "versus/ui/preset_store.h"
 #include "versus/ui/window_list_widget.h"
 #include "versus/ui/stats_panel.h"
@@ -31,6 +32,7 @@ namespace versus::ui {
 
 class MainWindowTestAccess;
 class CollapsibleSection;
+class ReceiveTab;
 
 class MainWindow : public QMainWindow {
     Q_OBJECT
@@ -90,6 +92,10 @@ class MainWindow : public QMainWindow {
     void syncCodecUiState();
     void syncRoomModeLqUiState();
     void updateAlphaBackgroundColorButton();
+    // Greys out the presets the selected codec cannot encode once the packed geometry is applied,
+    // force-selects a compatible preset when the current one became invalid, and shows the warning
+    // label only while something is blocked.
+    void updateResolutionGating();
     void chooseAlphaBackgroundColor();
     void refreshFfmpegStatus();
     void startFfmpegStatusProbe();
@@ -183,6 +189,8 @@ class MainWindow : public QMainWindow {
     QPushButton *qualityPresetAddSlots_ = nullptr;
     QLabel *goingLiveAsLabel_ = nullptr;
     QComboBox *resolutionSelect_ = nullptr;
+    // The one-line warning above the resolution combo while H.264 packing rules a preset out.
+    QLabel *resolutionGatingLabel_ = nullptr;
     QComboBox *fpsSelect_ = nullptr;
     QComboBox *bitrateSelect_ = nullptr;
     QSpinBox *customBitrateSpin_ = nullptr;
@@ -288,6 +296,11 @@ class MainWindow : public QMainWindow {
     StatsPanel *statsPanel_ = nullptr;
 
     // System tray
+    // The Receive page, so shutdown and the window's own actions can reach it later.
+    ReceiveTab *receiveTab_ = nullptr;
+    versus::receiver::ReceiveSettings receiveSettings_;
+    void saveReceiveSettings();
+
     QSystemTrayIcon *trayIcon_ = nullptr;
     QIcon trayBaseIcon_;
     QMenu *trayMenu_ = nullptr;

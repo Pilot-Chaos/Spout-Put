@@ -300,6 +300,11 @@ class VersusApp {
     ConnectionHealth getConnectionHealth() const;
     SourceHealth getSourceHealth() const;
     std::shared_ptr<const versus::video::CapturedFrame> getPublisherPreviewFrame();
+    // The receiver supervisor hands its receive[] array in here. Without a provider the report
+    // carries an empty array rather than omitting the key, so a consumer can test one shape.
+    using ReceiverDiagnosticsProvider = std::function<nlohmann::json()>;
+    void setReceiverDiagnosticsProvider(ReceiverDiagnosticsProvider provider);
+
     std::string buildDiagnosticsJson() const;
     bool writeDiagnosticsJson(const std::string &path) const;
     int refreshPeerTransportsForLocalControl();
@@ -313,6 +318,10 @@ class VersusApp {
 
   private:
     friend class VersusAppTestAccess;
+
+    // Set once during startup; read from the diagnostics path without a lock, which is why it is
+    // only ever written before the app begins serving requests.
+    ReceiverDiagnosticsProvider receiverDiagnosticsProvider_;
     // The pacing fields of a newly built PeerConfig: the stored request and the
     // rate derived from the encoder configuration the transport will run. Kept as
     // one function so the one place that decides a fresh transport's pacing is

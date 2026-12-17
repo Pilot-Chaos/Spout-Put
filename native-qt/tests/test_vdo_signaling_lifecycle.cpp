@@ -1,19 +1,26 @@
 #include <QCoreApplication>
 #include <QProcess>
+#include <QTemporaryDir>
 #include <QStringList>
 
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
+#include <fstream>
 #include <functional>
 #include <iostream>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <sstream>
 #include <thread>
 
+#include <spdlog/sinks/basic_file_sink.h>
+#include <spdlog/spdlog.h>
+
 #include "signaling_lifecycle/fake_websocket_control.h"
+#include "versus/diagnostics/utf8_paths.h"
 #include "versus/signaling/vdo_signaling.h"
 
 namespace {
@@ -330,6 +337,186 @@ int runOldSocketIsolation() {
     return passScenario(scenario);
 }
 
+// A pending viewer play belongs to the socket it was sent on. After a reconnect, asking for the
+// same stream again must reach the new socket instead of being suppressed as a duplicate of a play
+// the old socket carried.
+int runViewerPendingReset() {
+    const std::string scenario = "viewer-pending-reset";
+    rtc::signaling_lifecycle_test::reset();
+
+    VdoSignaling signaling;
+    signaling.disableEncryption();
+    if (!signaling.connect("ws://lifecycle.test/viewer-one")) {
+        return failScenario(scenario, "first-connect-failed");
+    }
+    if (!signaling.requestStream("guest7")) {
+        return failScenario(scenario, "first-play-not-sent");
+    }
+    const std::size_t firstSocketPlays = rtc::signaling_lifecycle_test::sentMessageCount();
+    const std::string firstPending = signaling.pendingViewerStreamId();
+    if (firstPending.empty()) {
+        return failScenario(scenario, "first-play-not-recorded");
+    }
+
+    signaling.disconnect();
+    if (!signaling.pendingViewerStreamId().empty()) {
+        return failScenario(scenario, "pending-survived-disconnect");
+    }
+
+    if (!signaling.connect("ws://lifecycle.test/viewer-two")) {
+        return failScenario(scenario, "second-connect-failed");
+    }
+    if (!signaling.requestStream("guest7")) {
+        return failScenario(scenario, "second-play-not-sent");
+    }
+    if (signaling.pendingViewerStreamId() != firstPending) {
+        return failScenario(scenario, "second-play-not-recorded");
+    }
+    // One play per socket. sentMessageCount() reports the latest socket only, so the check is one
+    // play on this socket and one on the previous one - two plays total, never one suppressed.
+    const std::size_t playsOnSecondSocket = rtc::signaling_lifecycle_test::sentMessageCount();
+    if (playsOnSecondSocket != 1) {
+        return failScenario(scenario, "second-socket-did-not-carry-one-play");
+    }
+    const std::size_t playsTotal = firstSocketPlays + playsOnSecondSocket;
+    if (playsTotal != 2) {
+        return failScenario(scenario, "expected-two-plays-one-per-socket");
+    }
+    // A repeat on the same socket is the duplicate case and must not send a third.
+    if (!signaling.requestStream("guest7")) {
+        return failScenario(scenario, "repeat-play-reported-failure");
+    }
+    if (rtc::signaling_lifecycle_test::sentMessageCount() != playsOnSecondSocket) {
+        return failScenario(scenario, "duplicate-play-was-sent");
+    }
+    std::cout << "LIFECYCLE_BRANCH:viewer-pending:resent-on-new-socket" << std::endl;
+
+    // joinRoom is the other way a play goes stale: the room change lands on a new socket, so the
+    // pending play from the old one must not suppress the next requestStream.
+    versus::signaling::RoomConfig room;
+    room.room = "lifecycle-room";
+    room.encryptionDisabled = true;
+    signaling.joinRoom(room);
+    if (!signaling.pendingViewerStreamId().empty()) {
+        return failScenario(scenario, "pending-survived-joinroom");
+    }
+    std::cout << "LIFECYCLE_BRANCH:viewer-pending:cleared-by-joinroom" << std::endl;
+    signaling.disconnect();
+    rtc::signaling_lifecycle_test::reset();
+    return passScenario(scenario);
+}
+
+// A socket closing must forget the pending play: the play belonged to that socket, and a reused
+// target would otherwise suppress the next request for the same stream.
+int runViewerSocketCloseClears() {
+    const std::string scenario = "viewer-socket-close-clears";
+    rtc::signaling_lifecycle_test::reset();
+
+    VdoSignaling signaling;
+    signaling.disableEncryption();
+    if (!signaling.connect("ws://lifecycle.test/viewer-close")) {
+        return failScenario(scenario, "connect-failed");
+    }
+    if (!signaling.requestStream("guest7")) {
+        return failScenario(scenario, "play-not-sent");
+    }
+    if (signaling.pendingViewerStreamId().empty()) {
+        return failScenario(scenario, "play-not-recorded");
+    }
+    if (!rtc::signaling_lifecycle_test::emitClosed(0)) {
+        return failScenario(scenario, "close-not-delivered");
+    }
+    if (!waitUntil([&]() { return signaling.pendingViewerStreamId().empty(); }, 2s)) {
+        return failScenario(scenario, "pending-survived-socket-close");
+    }
+    std::cout << "LIFECYCLE_BRANCH:viewer-close:cleared-on-close" << std::endl;
+    signaling.disconnect();
+    rtc::signaling_lifecycle_test::reset();
+    return passScenario(scenario);
+}
+
+// The play id is derived from the password and salt, so the full id is a stream secret. The log
+// must name the stream without printing the salted id, and the check has to run against the real
+// log line, not a mock.
+int runViewerLogMask() {
+    const std::string scenario = "viewer-log-mask";
+    rtc::signaling_lifecycle_test::reset();
+
+    QTemporaryDir logDir;
+    if (!logDir.isValid()) {
+        return failScenario(scenario, "temp-log-dir-unavailable");
+    }
+    const std::string logPath = (logDir.path() + QStringLiteral("/signaling.log")).toStdString();
+    // spdlog opens its sinks with spdlog::filename_t, which is a wide string in this project
+    // (SPDLOG_WCHAR_FILENAMES), so the path goes through the same UTF-8 boundary the product uses.
+    auto sink = std::make_shared<spdlog::sinks::basic_file_sink_mt>(
+        versus::diagnostics::spdlogFilename(logPath), true);
+    auto capture = std::make_shared<spdlog::logger>("lifecycle-capture", sink);
+    auto previous = spdlog::default_logger();
+    spdlog::set_default_logger(capture);
+
+    VdoSignaling signaling;
+    signaling.setPassword("hunter2");
+    if (!signaling.connect("ws://lifecycle.test/viewer-log")) {
+        spdlog::set_default_logger(previous);
+        return failScenario(scenario, "connect-failed");
+    }
+    const std::string saltedId = signaling.plannedPlayStreamId("guest7");
+    if (saltedId.size() <= std::string("guest7").size()) {
+        spdlog::set_default_logger(previous);
+        return failScenario(scenario, "play-id-not-salted");
+    }
+    if (!signaling.requestStream("guest7")) {
+        spdlog::set_default_logger(previous);
+        return failScenario(scenario, "play-not-sent");
+    }
+    spdlog::default_logger()->flush();
+    spdlog::set_default_logger(previous);
+
+    std::ifstream logFile(logPath);
+    const std::string logged((std::istreambuf_iterator<char>(logFile)), std::istreambuf_iterator<char>());
+    if (logged.find("guest7") == std::string::npos) {
+        return failScenario(scenario, "stream-not-named-in-log");
+    }
+    if (logged.find(saltedId) != std::string::npos) {
+        return failScenario(scenario, "salted-play-id-leaked");
+    }
+    std::cout << "LIFECYCLE_BRANCH:viewer-log:masked (salted id absent)" << std::endl;
+    signaling.disconnect();
+    rtc::signaling_lifecycle_test::reset();
+    return passScenario(scenario);
+}
+
+// requestStream and disconnect touch the pending target from two threads; the credentials mutex has
+// to make that safe, and the target must not survive the close.
+int runViewerConcurrentClose() {
+    const std::string scenario = "viewer-concurrent-close";
+    rtc::signaling_lifecycle_test::reset();
+
+    VdoSignaling signaling;
+    signaling.disableEncryption();
+    if (!signaling.connect("ws://lifecycle.test/viewer-race")) {
+        return failScenario(scenario, "connect-failed");
+    }
+    std::atomic<bool> stop{false};
+    std::thread churn([&]() {
+        while (!stop.load(std::memory_order_relaxed)) {
+            signaling.requestStream("guest7");
+            signaling.pendingViewerStreamId();
+        }
+    });
+    std::this_thread::sleep_for(20ms);
+    signaling.disconnect();
+    stop.store(true, std::memory_order_relaxed);
+    churn.join();
+
+    if (!signaling.pendingViewerStreamId().empty()) {
+        return failScenario(scenario, "pending-survived-concurrent-close");
+    }
+    std::cout << "LIFECYCLE_BRANCH:viewer-concurrent:cleared" << std::endl;
+    rtc::signaling_lifecycle_test::reset();
+    return passScenario(scenario);
+}
 int runSendSuccessControl() {
     const std::string scenario = "send-success-control";
     rtc::signaling_lifecycle_test::reset();
@@ -466,6 +653,18 @@ int runChild(const QString &scenario) {
     if (scenario == QStringLiteral("old-socket-isolation")) {
         return runOldSocketIsolation();
     }
+    if (scenario == QStringLiteral("viewer-pending-reset")) {
+        return runViewerPendingReset();
+    }
+    if (scenario == QStringLiteral("viewer-socket-close-clears")) {
+        return runViewerSocketCloseClears();
+    }
+    if (scenario == QStringLiteral("viewer-log-mask")) {
+        return runViewerLogMask();
+    }
+    if (scenario == QStringLiteral("viewer-concurrent-close")) {
+        return runViewerConcurrentClose();
+    }
     if (scenario == QStringLiteral("send-success-control")) {
         return runSendSuccessControl();
     }
@@ -562,6 +761,10 @@ int runSupervisor() {
              QStringLiteral("send-success-control"),
              QStringLiteral("send-false-reports-failure"),
              QStringLiteral("send-throw-is-contained"),
+             QStringLiteral("viewer-pending-reset"),
+             QStringLiteral("viewer-socket-close-clears"),
+             QStringLiteral("viewer-log-mask"),
+             QStringLiteral("viewer-concurrent-close"),
          }) {
         const ChildResult result = supervise(scenario, 4000);
         record(

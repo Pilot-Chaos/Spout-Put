@@ -1,5 +1,7 @@
 #include "versus/diagnostics/crash_reporter.h"
 
+#include "versus/diagnostics/utf8_paths.h"
+
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
@@ -113,14 +115,14 @@ void writeTextFile(const std::filesystem::path &path,
         const DWORD processId = GetCurrentProcessId();
         const DWORD threadId = GetCurrentThreadId();
         out << "{\n";
-        out << "  \"schema\": \"game-capture-crash-report-v1\",\n";
+        out << "  \"schema\": \"spout-put-crash-report-v1\",\n";
         out << "  \"reason\": \"" << jsonEscape(reason ? reason : "unknown") << "\",\n";
         out << "  \"timestamp\": \"" << jsonEscape(timestampForFile()) << "\",\n";
         out << "  \"process_id\": " << processId << ",\n";
         out << "  \"thread_id\": " << threadId << ",\n";
         out << "  \"app_version\": \"" << jsonEscape(crashState().appVersion) << "\",\n";
         out << "  \"log_path\": \"" << jsonEscape(crashState().logPath) << "\",\n";
-        out << "  \"dump_path\": \"" << jsonEscape(dumpPath.string()) << "\",\n";
+        out << "  \"dump_path\": \"" << jsonEscape(utf8Text(dumpPath)) << "\",\n";
         out << "  \"dump_written\": " << (dumpWritten ? "true" : "false");
         if (!message.empty()) {
             out << ",\n  \"message\": \"" << jsonEscape(message) << "\"";
@@ -198,8 +200,8 @@ void writeCrashReport(const char *reason, EXCEPTION_POINTERS *exceptionPointers,
             "[CrashReporter] Captured crash reason={} dumpWritten={} report={} dump={}",
             reason ? reason : "unknown",
             dumpWritten,
-            reportPath.string(),
-            dumpPath.string());
+            versus::diagnostics::utf8Text(reportPath),
+            versus::diagnostics::utf8Text(dumpPath));
         if (auto logger = spdlog::default_logger()) {
             logger->flush();
         }
@@ -242,13 +244,19 @@ void terminateHandler() {
 
 std::string defaultCrashDirectory() {
 #ifdef _WIN32
-    const char *localAppData = std::getenv("LOCALAPPDATA");
-    std::filesystem::path crashDir = localAppData && *localAppData
-        ? std::filesystem::path(localAppData)
-        : std::filesystem::current_path();
+    // Read the variable wide: getenv() decodes through the ANSI codepage, so a profile folder
+    // outside it would be mangled before the crash handler ever needs it.
+    std::filesystem::path crashDir;
+    wchar_t buffer[32768] = {};
+    const DWORD length = GetEnvironmentVariableW(L"LOCALAPPDATA", buffer, 32768);
+    if (length > 0 && length < 32768) {
+        crashDir = std::filesystem::path(std::wstring(buffer, length));
+    } else {
+        crashDir = std::filesystem::current_path();
+    }
     crashDir /= "SpoutPut";
     crashDir /= "crashes";
-    return crashDir.string();
+    return utf8Text(crashDir);
 #else
     return {};
 #endif
@@ -258,8 +266,8 @@ void installCrashReporter(const CrashReporterConfig &config) {
 #ifdef _WIN32
     auto &state = crashState();
     state.crashDirectory = config.crashDirectory.empty()
-        ? std::filesystem::path(defaultCrashDirectory())
-        : std::filesystem::path(config.crashDirectory);
+        ? utf8Path(defaultCrashDirectory())
+        : utf8Path(config.crashDirectory);
     state.logPath = config.logPath;
     state.appVersion = config.appVersion;
     state.handling.store(false);
@@ -267,7 +275,7 @@ void installCrashReporter(const CrashReporterConfig &config) {
     SetUnhandledExceptionFilter(unhandledExceptionFilter);
     try {
         std::filesystem::create_directories(state.crashDirectory);
-        spdlog::info("[CrashReporter] Crash reports directory: {}", state.crashDirectory.string());
+        spdlog::info("[CrashReporter] Crash reports directory: {}", utf8Text(state.crashDirectory));
     } catch (const std::exception &e) {
         spdlog::warn("[CrashReporter] Could not prepare crash reports directory: {}", e.what());
     } catch (...) {

@@ -39,20 +39,98 @@ inline int packedFrameHeight(const EncoderConfig &config, int effectiveHeight) {
     return effectiveHeight;
 }
 
-// The widest frame H.264 NVENC was measured to accept. h264_nvenc encoded
-// 3840x1080 and rejected 5120x1440 with "No capable devices found", while
-// hevc_nvenc and av1_nvenc both accepted 5120x1440 on the same machine.
+// The packed geometry each codec's encoder accepts, on BOTH axes.
 //
-// This matters because packing doubles the width: a 2560x1418 Warudo sender
-// packs to 5120x1418, so packing at that source's native size rules H.264 NVENC
-// out entirely. Callers refuse that combination before initialising, because
-// the encoder's own refusal names neither the width nor the cause.
-inline bool packedWidthFitsEncoder(int packedW, VideoCodec codec, HardwareEncoder hw) {
-    constexpr int kMaxH264NvencWidth = 4096;
-    if (codec == VideoCodec::H264 && hw == HardwareEncoder::NVENC) {
-        return packedW <= kMaxH264NvencWidth;
+// Measured (technology/encoders/NVENC encoding constraints.md): h264_nvenc encoded 3840x1080,
+// 4096x1080 and 4096x4096, and rejected 4160x1080, 5120x1440 and 4096x4352 with "No capable
+// devices found"; hevc_nvenc and av1_nvenc accepted 5120x1440 and 8192x8192 on the same machine.
+// H.264 is the constrained one because every H.264 level tops out at 4096 per axis - which is also
+// why the limit applies to every backend, not only NVENC: a software H.264 encoder hits the same
+// level ceiling, and silently falling back to it for an oversized packed frame only moves the
+// failure somewhere the operator cannot see it.
+struct PackedGeometryLimits {
+    int maxWidth = 4096;
+    int maxHeight = 4096;
+};
+
+inline PackedGeometryLimits packedGeometryLimits(VideoCodec codec) {
+    switch (codec) {
+        case VideoCodec::H264:
+            return {4096, 4096};
+        case VideoCodec::H265:
+        case VideoCodec::AV1:
+            return {8192, 8192};
+        case VideoCodec::VP8:
+        case VideoCodec::VP9:
+        default:
+            // VP8/VP9 have no packed path (the alpha workflow is rejected for them elsewhere), so
+            // they inherit the widest limit rather than a made-up one.
+            return {8192, 8192};
     }
-    return true;
+}
+
+// Whether an encoder for `codec` can take this packed frame. Both axes: the old check looked only at
+// the width, so a 3840x4352 packed frame passed here and then failed inside the encoder with a
+// message that names neither axis.
+inline bool packedGeometryFitsEncoder(int packedW, int packedH, VideoCodec codec) {
+    const PackedGeometryLimits limits = packedGeometryLimits(codec);
+    return packedW <= limits.maxWidth && packedH <= limits.maxHeight;
+}
+
+// Width-only probe, kept for callers with no height at hand. It says nothing about the height; new
+// call sites should ask packedGeometryFitsEncoder().
+inline bool packedWidthFitsEncoder(int packedW, VideoCodec codec, HardwareEncoder hw) {
+    (void)hw;
+    return packedW <= packedGeometryLimits(codec).maxWidth;
+}
+
+inline const char *packedCodecLabel(VideoCodec codec) {
+    switch (codec) {
+        case VideoCodec::H264:
+            return "H.264";
+        case VideoCodec::H265:
+            return "HEVC";
+        case VideoCodec::VP8:
+            return "VP8";
+        case VideoCodec::VP9:
+            return "VP9";
+        case VideoCodec::AV1:
+            return "AV1";
+    }
+    return "unknown";
+}
+
+inline const char *packedBackendLabel(HardwareEncoder hw) {
+    switch (hw) {
+        case HardwareEncoder::NVENC:
+            return "NVENC";
+        case HardwareEncoder::QuickSync:
+            return "Quick Sync";
+        case HardwareEncoder::AMF:
+            return "AMF";
+        case HardwareEncoder::None:
+        default:
+            return "software";
+    }
+}
+
+// The refusal an operator can act on: which packed geometry, which codec, which backend, and the
+// ways out. Naming all of them matters because the encoder's own "No capable devices found" names
+// none of them.
+inline std::string packedGeometryWarning(int packedW, int packedH, VideoCodec codec,
+                                         HardwareEncoder hw) {
+    const PackedGeometryLimits limits = packedGeometryLimits(codec);
+    std::string text = "Packed frame " + std::to_string(packedW) + "x" + std::to_string(packedH) +
+                       " exceeds the " + std::to_string(limits.maxWidth) + "x" +
+                       std::to_string(limits.maxHeight) + "-pixel limit of the selected " +
+                       packedCodecLabel(codec) + " " + packedBackendLabel(hw) +
+                       " encoder. Lower the resolution, turn alpha packing off, or switch to ";
+    if (codec == VideoCodec::H264) {
+        text += "HEVC or AV1, whose hardware encoders accept the packed size.";
+    } else {
+        text += "a lower resolution - this codec is already at its maximum.";
+    }
+    return text;
 }
 
 // Reports whether this config asks for the dual-track alpha workflow at all:

@@ -82,10 +82,20 @@ class TestLocalControlServer : public QObject {
     void testSourcesAndIssueReport();
     void testRecentLogTailReadsFromEnd();
     void testIssueReportFailureReturnsServerError();
+    void testIssueReportWithoutDiagnosticsProvider();
+    void testIssueReportInvokesProviderOnceWithoutDuplicateDiagnostics();
     void testStopCommand();
     void testRefreshPeerTransportsCommand();
     void testFailedStartDoesNotRemoveDiscovery();
     void testExportDiagnosticsIsConfinedToReportDir();
+    void testReceiveSchemaAndDiscovery();
+    void testReceiveCommandsReachTheRuntime();
+    void testReceiveWithoutARuntimeIsNamed();
+    void testReceiveCommandErrorsAreNamed();
+    void testDiagnosticsCarriesReceiveCards();
+    void testDiagnosticsWithoutAReceiverListsAnEmptyArray();
+    void testIssueReportKeepsItsShape();
+    void testLegacyAuthAliasesStillWork();
 };
 
 void TestLocalControlServer::testHealthAndDiscovery() {
@@ -101,7 +111,7 @@ void TestLocalControlServer::testHealthAndDiscovery() {
     const QByteArray response = httpRequest(server.port(), "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
     QCOMPARE(statusCode(response), 200);
     const QJsonObject health = responseObject(response);
-    QCOMPARE(health.value("schema").toString(), QString("game-capture-local-control-v1"));
+    QCOMPARE(health.value("schema").toString(), QString("spout-put-local-control-v1"));
     QCOMPARE(health.value("port").toInt(), static_cast<int>(server.port()));
 
     QFile discovery(config.discoveryPath);
@@ -272,6 +282,84 @@ void TestLocalControlServer::testRecentLogTailReadsFromEnd() {
     }
 }
 
+void TestLocalControlServer::testIssueReportWithoutDiagnosticsProvider() {
+    // A server without a diagnostics provider must still write the report: invoking an empty
+    // std::function throws std::bad_function_call and takes the process down with it.
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString logPath = dir.filePath("spout-put-debug.log");
+    {
+        QFile log(logPath);
+        QVERIFY(log.open(QIODevice::WriteOnly | QIODevice::Text));
+        log.write("only-line\n");
+    }
+
+    versus::control::LocalControlServer server;
+    versus::control::LocalControlServerConfig config;
+    config.token = "test-token";
+    config.discoveryPath = dir.filePath("control.json");
+    config.reportDir = dir.filePath("reports");
+    config.logPath = logPath;
+    QVERIFY(server.start(config));
+
+    const QByteArray response =
+        httpRequest(server.port(), authPost("/commands", R"({"command":"issue_report"})"));
+    QCOMPARE(statusCode(response), 201);
+    const QJsonObject object = responseObject(response);
+    QVERIFY(object.value("ok").toBool());
+    const QString path = object.value("path").toString();
+    QVERIFY2(QFile::exists(path), qPrintable(path));
+
+    QFile report(path);
+    QVERIFY(report.open(QIODevice::ReadOnly));
+    const QJsonObject reportObject = QJsonDocument::fromJson(report.readAll()).object();
+    QCOMPARE(reportObject.value("schema").toString(), QString("spout-put-issue-report-v1"));
+    QVERIFY(reportObject.contains("log_tail"));
+    QVERIFY2(!reportObject.contains("diagnostics"), "no provider means no diagnostics block");
+}
+
+void TestLocalControlServer::testIssueReportInvokesProviderOnceWithoutDuplicateDiagnostics() {
+    // One provider call, one diagnostics document, one parent tail: the report used to call the
+    // provider twice (once for "support", once for "diagnostics") and repeat the parent log in both.
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString logPath = dir.filePath("spout-put-debug.log");
+    {
+        QFile log(logPath);
+        QVERIFY(log.open(QIODevice::WriteOnly | QIODevice::Text));
+        log.write("alpha\nbeta\n");
+    }
+
+    int providerCalls = 0;
+    versus::control::LocalControlServer server;
+    server.setDiagnosticsProvider([&providerCalls]() {
+        ++providerCalls;
+        return QByteArray(R"({"schema":"spout-put-diagnostics-v1","receive":[]})");
+    });
+    versus::control::LocalControlServerConfig config;
+    config.token = "test-token";
+    config.discoveryPath = dir.filePath("control.json");
+    config.reportDir = dir.filePath("reports");
+    config.logPath = logPath;
+    QVERIFY(server.start(config));
+
+    const QByteArray response =
+        httpRequest(server.port(), authPost("/commands", R"({"command":"issue_report"})"));
+    QCOMPARE(statusCode(response), 201);
+    QCOMPARE(providerCalls, 1);
+
+    QFile report(responseObject(response).value("path").toString());
+    QVERIFY(report.open(QIODevice::ReadOnly));
+    const QJsonObject reportObject = QJsonDocument::fromJson(report.readAll()).object();
+    QCOMPARE(reportObject.value("schema").toString(), QString("spout-put-issue-report-v1"));
+    QCOMPARE(reportObject.value("diagnostics").toObject().value("schema").toString(),
+             QString("spout-put-diagnostics-v1"));
+    // The parent tail appears exactly once, and the diagnostics document is not embedded a second
+    // time under another key.
+    QCOMPARE(reportObject.value("log_tail").toArray().size(), 2);
+    QVERIFY2(!reportObject.contains("support"), "the bundle duplicated the diagnostics document");
+}
+
 void TestLocalControlServer::testIssueReportFailureReturnsServerError() {
     QTemporaryDir dir;
     QVERIFY(dir.isValid());
@@ -431,5 +519,334 @@ void TestLocalControlServer::testExportDiagnosticsIsConfinedToReportDir() {
     QVERIFY2(!QFileInfo(victim).dir().exists(), "export_diagnostics must not create directories outside reportDir");
 }
 
+void TestLocalControlServer::testReceiveSchemaAndDiscovery() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+
+    versus::control::LocalControlServer server;
+    // Two cards, so the schema check cannot pass on a hard-coded single card.
+    server.setReceiveSnapshotProvider([]() {
+        return QJsonObject{
+            {"cards", QJsonArray{
+                 QJsonObject{{"index", 0},
+                             {"label", "Studio A"},
+                             {"state", "live"},
+                             {"detail", ""},
+                             {"spout_name", "SpoutPut: Studio A"},
+                             {"audio_device", "{0.0.0.00000000}.{device}"},
+                             {"buffer_ms", 120},
+                             {"redacted_url", "https://vdo.ninja/?view=abc123"},
+                             {"auto_start", true}},
+                 QJsonObject{{"index", 1},
+                             {"label", "Guest"},
+                             {"state", "stopped"},
+                             {"detail", "waiting"},
+                             {"spout_name", "SpoutPut: Guest"},
+                             {"audio_device", ""},
+                             {"buffer_ms", 0},
+                             {"redacted_url", ""},
+                             {"auto_start", false}},
+             }}};
+    });
+
+    versus::control::LocalControlServerConfig config;
+    config.token = "test-token";
+    config.discoveryPath = dir.filePath("control.json");
+    QVERIFY(server.start(config));
+
+    const QByteArray response = httpRequest(server.port(), authGet("/receive"));
+    QCOMPARE(statusCode(response), 200);
+    const QJsonObject root = responseObject(response);
+    QVERIFY(root.value("ok").toBool());
+    QCOMPARE(root.value("schema").toString(), QString("spout-put-receive-v1"));
+    const QJsonArray cards = root.value("cards").toArray();
+    QCOMPARE(cards.size(), 2);
+
+    // Every documented card field, on the first card.
+    const QJsonObject first = cards.at(0).toObject();
+    for (const auto &field : {"index", "label", "state", "detail", "spout_name", "audio_device",
+                              "buffer_ms", "redacted_url", "auto_start"}) {
+        QVERIFY2(first.contains(field), field);
+    }
+    QCOMPARE(first.value("label").toString(), QString("Studio A"));
+    QCOMPARE(first.value("state").toString(), QString("live"));
+    QCOMPARE(first.value("spout_name").toString(), QString("SpoutPut: Studio A"));
+    QCOMPARE(first.value("buffer_ms").toInt(), 120);
+    QVERIFY(first.value("auto_start").toBool());
+    QCOMPARE(cards.at(1).toObject().value("state").toString(), QString("stopped"));
+
+    // Discovery names the endpoint and the three commands.
+    QFile discovery(config.discoveryPath);
+    QVERIFY(discovery.open(QIODevice::ReadOnly));
+    const QJsonObject disco = QJsonDocument::fromJson(discovery.readAll()).object();
+    QVERIFY(disco.value("endpoints").toArray().contains(QString("/receive")));
+    const QJsonArray commands = disco.value("commands").toArray();
+    for (const auto &command : {"receive_start", "receive_stop", "receive_restart"}) {
+        QVERIFY2(commands.contains(QString::fromLatin1(command)), command);
+    }
+    QVERIFY(!disco.value("receive_schema").toObject().isEmpty());
+
+    // And the schema endpoint documents it, including the field list.
+    const QJsonObject schema = responseObject(httpRequest(server.port(), authGet("/schema")));
+    const QJsonArray endpoints = schema.value("endpoints").toArray();
+    bool documentsGetReceive = false;
+    for (const auto &entry : endpoints) {
+        if (entry.toObject().value("path").toString() == QString("/receive") &&
+            entry.toObject().value("method").toString() == QString("GET")) {
+            documentsGetReceive = true;
+        }
+    }
+    QVERIFY2(documentsGetReceive, "GET /receive must be documented in /schema");
+    const QJsonObject receiveSchema = schema.value("receive_schema").toObject();
+    QCOMPARE(receiveSchema.value("schema").toString(), QString("spout-put-receive-v1"));
+    QVERIFY(receiveSchema.value("card_fields").toArray().contains(QString("redacted_url")));
+}
+
+void TestLocalControlServer::testReceiveCommandsReachTheRuntime() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+
+    struct Call {
+        QString action;
+        int card = -1;
+        QString url;
+    };
+    QVector<Call> calls;
+    versus::control::LocalControlServer server;
+    server.setReceiveCommandHandler([&calls](const QString &action, int card, const QString &url) {
+        calls.append({action, card, url});
+        return QString();
+    });
+
+    versus::control::LocalControlServerConfig config;
+    config.token = "test-token";
+    config.discoveryPath = dir.filePath("control.json");
+    QVERIFY(server.start(config));
+
+    // The bodies live in variables: moc cannot parse a raw string inside a macro argument.
+    const QByteArray startBody = R"({"command":"receive_start","url":"https://vdo.ninja/?view=abc"})";
+    QCOMPARE(statusCode(httpRequest(server.port(), authPost("/commands", startBody))), 200);
+    QCOMPARE(calls.size(), 1);
+    QCOMPARE(calls.at(0).action, QString("receive_start"));
+    QCOMPARE(calls.at(0).card, 0);
+    QCOMPARE(calls.at(0).url, QString("https://vdo.ninja/?view=abc"));
+
+    // An explicit card is passed through, not ignored.
+    const QByteArray stopBody = R"({"command":"receive_stop","card":2})";
+    QCOMPARE(statusCode(httpRequest(server.port(), authPost("/commands", stopBody))), 200);
+    QCOMPARE(calls.at(1).action, QString("receive_stop"));
+    QCOMPARE(calls.at(1).card, 2);
+
+    const QByteArray restartBody = R"({"command":"receive_restart","card":1})";
+    QCOMPARE(statusCode(httpRequest(server.port(), authPost("/commands", restartBody))), 200);
+    QCOMPARE(calls.at(2).action, QString("receive_restart"));
+    QCOMPARE(calls.at(2).card, 1);
+}
+
+void TestLocalControlServer::testReceiveWithoutARuntimeIsNamed() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+
+    versus::control::LocalControlServer server;
+    versus::control::LocalControlServerConfig config;
+    config.token = "test-token";
+    config.discoveryPath = dir.filePath("control.json");
+    QVERIFY(server.start(config));
+
+    // A GUI run without the headless path has no receive runtime; that is a named 503, not an empty
+    // 200 that a script would read as "no cards".
+    const QByteArray snapshot = httpRequest(server.port(), authGet("/receive"));
+    QCOMPARE(statusCode(snapshot), 503);
+    QVERIFY(responseObject(snapshot).value("error").toString().contains(QString("Receive runtime")));
+
+    const QByteArray commandBody = R"({"command":"receive_start","url":"https://vdo.ninja/?view=abc"})";
+    const QByteArray command = httpRequest(server.port(), authPost("/commands", commandBody));
+    QCOMPARE(statusCode(command), 503);
+    QVERIFY(responseObject(command).value("error").toString().contains(QString("Receive runtime")));
+}
+
+void TestLocalControlServer::testReceiveCommandErrorsAreNamed() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+
+    versus::control::LocalControlServer server;
+    server.setReceiveCommandHandler([](const QString &, int card, const QString &) {
+        return card == 7 ? QStringLiteral("receive card 7 does not exist") : QString();
+    });
+    versus::control::LocalControlServerConfig config;
+    config.token = "test-token";
+    config.discoveryPath = dir.filePath("control.json");
+    QVERIFY(server.start(config));
+
+    // A url is required for start; without one the runtime is never asked.
+    const QByteArray noUrlBody = R"({"command":"receive_start"})";
+    const QByteArray noUrl = httpRequest(server.port(), authPost("/commands", noUrlBody));
+    QCOMPARE(statusCode(noUrl), 400);
+    QVERIFY(responseObject(noUrl).value("error").toString().contains(QString("requires a url")));
+
+    // A card that is not a number is refused rather than treated as 0.
+    const QByteArray badCardBody = R"({"command":"receive_stop","card":"two"})";
+    const QByteArray badCard = httpRequest(server.port(), authPost("/commands", badCardBody));
+    QCOMPARE(statusCode(badCard), 400);
+    QVERIFY(responseObject(badCard).value("error").toString().contains(QString("must be a number")));
+
+    // A runtime refusal is passed through with its own words.
+    const QByteArray missingCardBody = R"({"command":"receive_stop","card":7})";
+    const QByteArray missingCard = httpRequest(server.port(), authPost("/commands", missingCardBody));
+    QCOMPARE(statusCode(missingCard), 400);
+    QCOMPARE(responseObject(missingCard).value("error").toString(),
+             QString("receive card 7 does not exist"));
+}
+void TestLocalControlServer::testDiagnosticsCarriesReceiveCards() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+
+    versus::control::LocalControlServer server;
+    server.setDiagnosticsProvider([]() {
+        return QByteArray(R"({"ok":true,"schema":"spout-put-diagnostics-v1","stream":{"fps":60}})");
+    });
+    // Three cards, one per state the acceptance names.
+    server.setReceiveDiagnosticsProvider([]() {
+        return QJsonArray{
+            QJsonObject{{"card", 0}, {"label", "Studio A"}, {"state", "live"}, {"detail", ""},
+                        {"restarts", 1}, {"spout_name", "SpoutPut: Studio A"},
+                        {"buffer_ms", 120}, {"fps", 59.9}, {"bitrate_kbps", 12000},
+                        {"decode_ms", 3.5}, {"log_path", "receiver-0.log"}, {"last_error", ""}},
+            QJsonObject{{"card", 1}, {"label", "Guest"}, {"state", "failed"},
+                        {"detail", "no first frame within 8000 ms"}, {"restarts", 2},
+                        {"last_error", "no first frame within 8000 ms"}},
+            QJsonObject{{"card", 2}, {"label", "Idle"}, {"state", "stopped"}, {"detail", ""}},
+        };
+    });
+
+    versus::control::LocalControlServerConfig config;
+    config.token = "test-token";
+    config.discoveryPath = dir.filePath("control.json");
+    QVERIFY(server.start(config));
+
+    const QByteArray response = httpRequest(server.port(), authGet("/diagnostics"));
+    QCOMPARE(statusCode(response), 200);
+    const QJsonObject root = responseObject(response);
+    // The send-side document is untouched; only receive[] is added.
+    QCOMPARE(root.value("schema").toString(), QString("spout-put-diagnostics-v1"));
+    QCOMPARE(root.value("stream").toObject().value("fps").toInt(), 60);
+
+    const QJsonArray cards = root.value("receive").toArray();
+    QCOMPARE(cards.size(), 3);
+    const QJsonObject live = cards.at(0).toObject();
+    QCOMPARE(live.value("label").toString(), QString("Studio A"));
+    QCOMPARE(live.value("state").toString(), QString("live"));
+    QCOMPARE(live.value("restarts").toInt(), 1);
+    QCOMPARE(live.value("spout_name").toString(), QString("SpoutPut: Studio A"));
+    QCOMPARE(live.value("buffer_ms").toInt(), 120);
+    QCOMPARE(live.value("bitrate_kbps").toInt(), 12000);
+    QCOMPARE(live.value("log_path").toString(), QString("receiver-0.log"));
+
+    const QJsonObject failed = cards.at(1).toObject();
+    QCOMPARE(failed.value("state").toString(), QString("failed"));
+    QCOMPARE(failed.value("detail").toString(), QString("no first frame within 8000 ms"));
+    QCOMPARE(failed.value("last_error").toString(), QString("no first frame within 8000 ms"));
+
+    QCOMPARE(cards.at(2).toObject().value("state").toString(), QString("stopped"));
+}
+
+void TestLocalControlServer::testDiagnosticsWithoutAReceiverListsAnEmptyArray() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+
+    versus::control::LocalControlServer server;
+    server.setDiagnosticsProvider([]() {
+        return QByteArray(R"({"ok":true,"schema":"spout-put-diagnostics-v1"})");
+    });
+    versus::control::LocalControlServerConfig config;
+    config.token = "test-token";
+    config.discoveryPath = dir.filePath("control.json");
+    QVERIFY(server.start(config));
+
+    // A send-only run still answers, and a consumer can tell "no receiver" from "no answer".
+    const QJsonObject root = responseObject(httpRequest(server.port(), authGet("/diagnostics")));
+    QVERIFY(root.contains("receive"));
+    QCOMPARE(root.value("receive").toArray().size(), 0);
+    QCOMPARE(root.value("schema").toString(), QString("spout-put-diagnostics-v1"));
+}
+
+void TestLocalControlServer::testIssueReportKeepsItsShape() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+
+    const QString logPath = dir.filePath("parent.log");
+    QFile log(logPath);
+    QVERIFY(log.open(QIODevice::WriteOnly));
+    log.write("[info] hello\n[error] boom\n");
+    log.close();
+
+    versus::control::LocalControlServer server;
+    server.setDiagnosticsProvider([]() {
+        return QByteArray(R"({"ok":true,"schema":"spout-put-diagnostics-v1"})");
+    });
+    server.setReceiveDiagnosticsProvider([]() {
+        return QJsonArray{QJsonObject{{"card", 0}, {"state", "live"}}};
+    });
+    versus::control::LocalControlServerConfig config;
+    config.token = "test-token";
+    config.discoveryPath = dir.filePath("control.json");
+    config.reportDir = dir.filePath("reports");
+    config.logPath = logPath;
+    QVERIFY(server.start(config));
+
+    const QByteArray body = R"({"command":"issue_report","notes":"probe"})";
+    const QByteArray response = httpRequest(server.port(), authPost("/commands", body));
+    // 201 Created: the command writes a new report file.
+    QCOMPARE(statusCode(response), 201);
+    const QJsonObject root = responseObject(response);
+    QCOMPARE(root.value("command").toString(), QString("issue_report"));
+
+    // The report carries the diagnostics document (now with receive[] inside it) plus its own keys,
+    // and it does not grow a second copy of the array at the top level.
+    QVERIFY(root.contains("path"));
+    // The response names the file; the body is in it.
+    QFile written(root.value("path").toString());
+    QVERIFY2(written.open(QIODevice::ReadOnly), qPrintable(written.fileName()));
+    const QJsonObject report = QJsonDocument::fromJson(written.readAll()).object();
+    for (const auto &key : {"schema", "log_tail", "diagnostics", "receiver_logs"}) {
+        QVERIFY2(report.contains(key), key);
+    }
+    QVERIFY2(!report.contains("receive"), "the receive list lives inside diagnostics, not beside it");
+    // issue_report embeds the send-side document exactly as before: receive[] is added by the
+    // /diagnostics route, not by rewriting what the report already wrote.
+    QCOMPARE(report.value("diagnostics").toObject().value("schema").toString(),
+             QString("spout-put-diagnostics-v1"));
+    QVERIFY(!report.value("diagnostics").toObject().contains("receive"));
+    // log_tail is the JSON array of lines the report always wrote, not a string.
+    const QJsonArray tail = report.value("log_tail").toArray();
+    QVERIFY(!tail.isEmpty());
+    QVERIFY(tail.last().toString().contains(QString("boom")));
+}
+void TestLocalControlServer::testLegacyAuthAliasesStillWork() {
+    // The pre-rename credentials stay accepted: a script written before the Spout Put rename must not
+    // break. X-Spout-Put-Token and the bearer form are the documented ways in.
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    versus::control::LocalControlServer server;
+    versus::control::LocalControlServerConfig config;
+    config.token = "test-token";
+    config.discoveryPath = dir.filePath("control.json");
+    QVERIFY(server.start(config));
+
+    const QByteArray legacyHeader = QByteArray("GET /schema HTTP/1.1\r\n"
+                                               "Host: 127.0.0.1\r\n"
+                                               "X-Game-Capture-Token: test-token\r\n\r\n");
+    QCOMPARE(statusCode(httpRequest(server.port(), legacyHeader)), 200);
+
+    const QByteArray bearer = QByteArray("GET /schema HTTP/1.1\r\n"
+                                         "Host: 127.0.0.1\r\n"
+                                         "Authorization: Bearer test-token\r\n\r\n");
+    QCOMPARE(statusCode(httpRequest(server.port(), bearer)), 200);
+
+    const QByteArray neither = QByteArray("GET /schema HTTP/1.1\r\n"
+                                          "Host: 127.0.0.1\r\n"
+                                          "X-Game-Capture-Token: wrong\r\n\r\n");
+    QCOMPARE(statusCode(httpRequest(server.port(), neither)), 401);
+}
 QTEST_MAIN(TestLocalControlServer)
 #include "test_local_control_server.moc"

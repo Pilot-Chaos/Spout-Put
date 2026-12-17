@@ -1,5 +1,7 @@
 #include "versus/signaling/vdo_signaling.h"
 
+#include "versus/receiver/receive_url.h"
+
 #include <nlohmann/json.hpp>
 #include <rtc/rtc.hpp>
 #include <spdlog/spdlog.h>
@@ -67,28 +69,11 @@ std::vector<uint8_t> fromHex(const std::string &hex) {
     return out;
 }
 
+// One sanitizer rule for ids and room names, shared with the receive-URL parser: trim, keep
+// [A-Za-z0-9_], everything else '_', truncate. The parser sanitizes what a pasted link names and
+// this sanitizes what the socket carries, so they must not be two implementations.
 std::string sanitizeId(const std::string &value, size_t maxLen) {
-    const auto first = value.find_first_not_of(" \t\r\n");
-    if (first == std::string::npos) {
-        return "";
-    }
-    const auto last = value.find_last_not_of(" \t\r\n");
-    std::string trimmed = value.substr(first, last - first + 1);
-
-    std::string out;
-    out.reserve(trimmed.size());
-    for (char c : trimmed) {
-        if (std::isalnum(static_cast<unsigned char>(c)) || c == '_') {
-            out.push_back(c);
-        } else {
-            out.push_back('_');
-        }
-    }
-
-    if (out.size() > maxLen) {
-        out.resize(maxLen);
-    }
-    return out;
+    return versus::receiver::sanitizeStreamId(value, maxLen);
 }
 
 bool jsonBoolLike(const json &value, bool defaultValue) {
@@ -454,12 +439,16 @@ bool aesDecryptCbc(const std::string &cipherHex, const std::string &vectorHex, c
     return true;
 }
 
+// "&password=false|0|off" means the link is not password protected. An empty password is a
+// different thing: it resolves to the service default password.
+using versus::receiver::detail::passwordIsDisabled;
+
 std::string effectivePassword(const std::string &password, bool encryptionDisabled) {
     if (encryptionDisabled) {
         return "";
     }
     if (password.empty()) {
-        return "someEncryptionKey123";
+        return versus::receiver::detail::kDefaultPassword;
     }
     // VDO.Ninja's JS sanitizePassword() runs encodeURIComponent() on the
     // password before hashing, so we must match that behavior exactly.
@@ -507,6 +496,31 @@ bool parseSignalPayloadJson(const json &msg,
 
     if (msg.contains("iceRestartRequest")) {
         parsed.hasIceRestartRequest = true;
+        return true;
+    }
+
+    // Room events. A "someonejoined" carries only a UUID (P0-C probe) and is deliberately not a
+    // stream event; only the video add/remove pair names a stream the viewer can play.
+    if (requestLower == "videoaddedtoroom") {
+        if (streamId.empty()) {
+            // A video add with no streamID names nothing to play. Dispatching it would send the
+            // viewer after an empty id, so it is treated as presence and the listing refetch is the
+            // caller's answer.
+            spdlog::debug("[Signaling] videoaddedtoroom without streamID; treating as presence");
+            parsed.hasPresence = true;
+            return true;
+        }
+        parsed.hasVideoAdded = true;
+        return true;
+    }
+    if (requestLower == "videoremovedfromroom") {
+        parsed.hasVideoRemoved = true;
+        return true;
+    }
+    if (requestLower == "someonejoined") {
+        // Presence only: the live service sends {"request":"someonejoined","UUID":"..."} with no
+        // streamID (P0-C probe). The room's own listing is what names streams.
+        parsed.hasPresence = true;
         return true;
     }
 
@@ -705,7 +719,7 @@ struct VdoSignaling::Impl {
     std::string streamId;
     std::string label;
     std::string password;
-    std::string salt = "vdo.ninja";
+    std::string salt = versus::receiver::detail::kDefaultSalt;
     std::string candidateType = "local";
     bool encryptionDisabled = false;
     std::atomic<bool> connected{false};
@@ -722,9 +736,40 @@ struct VdoSignaling::Impl {
     IceRestartRequestCallback onIceRestartRequest;
     PeerCleanupCallback onPeerCleanup;
     ListingCallback onListing;
+    RoomVideoCallback onRoomVideoAdded;
+    RoomVideoCallback onRoomVideoRemoved;
+    RoomPresenceCallback onRoomPresence;
+    // Viewer role: the play id of the pending "play", empty when nothing is requested.
+    //
+    // Written by the thread calling requestStream and read or cleared by the WSS callback thread
+    // (onClosed) as well as by disconnect/joinRoom/stopStream/setPassword, so it is guarded by
+    // credentialMutex. The mutex is never held across a send, so it cannot deadlock against
+    // socketLifecycle->mutex, which sendMessage takes.
+    mutable std::mutex credentialMutex;
+    std::string viewerStreamId;
+
+    std::string pendingViewerStreamIdSnapshot() const {
+        std::lock_guard<std::mutex> lock(credentialMutex);
+        return viewerStreamId;
+    }
+    bool pendingViewerIsDuplicate(const std::string &playId) const {
+        std::lock_guard<std::mutex> lock(credentialMutex);
+        return viewerStreamId == playId;
+    }
+    void rememberPendingViewerStreamId(const std::string &playId) {
+        std::lock_guard<std::mutex> lock(credentialMutex);
+        viewerStreamId = playId;
+    }
+    void clearPendingViewerStreamId() {
+        std::lock_guard<std::mutex> lock(credentialMutex);
+        viewerStreamId.clear();
+    }
     std::map<std::string, PeerInfo> peers;
 
     void shutdownSockets() {
+        // A pending play belongs to the socket it was sent on: this is an internal teardown path,
+        // so the target is forgotten here too, not only in disconnect().
+        clearPendingViewerStreamId();
         std::vector<std::shared_ptr<rtc::WebSocket>> sockets;
         {
             std::lock_guard<std::mutex> lock(socketLifecycle->mutex);
@@ -816,6 +861,24 @@ struct VdoSignaling::Impl {
                 }
                 return;
             }
+            if (parsed.hasVideoAdded) {
+                if (!parsed.streamId.empty() && onRoomVideoAdded) {
+                    onRoomVideoAdded(parsed.streamId);
+                }
+                return;
+            }
+            if (parsed.hasVideoRemoved) {
+                if (!parsed.streamId.empty() && onRoomVideoRemoved) {
+                    onRoomVideoRemoved(parsed.streamId);
+                }
+                return;
+            }
+            if (parsed.hasPresence) {
+                if (onRoomPresence) {
+                    onRoomPresence(parsed.uuid);
+                }
+                return;
+            }
             if (parsed.hasOffer && onOffer) {
                 onOffer(parsed.offer);
             }
@@ -888,6 +951,22 @@ struct VdoSignaling::Impl {
 
 VdoSignaling::VdoSignaling() : impl_(std::make_unique<Impl>()) {
     impl_->uuid = generateUuid();
+}
+
+std::string viewerPlayStreamId(std::string_view plainStreamId, std::string_view password,
+                               std::string_view salt, bool encryptionDisabled)
+{
+    // One derivation for both directions: desaltStreamId strips exactly this suffix, so the viewer
+    // cannot ask for one id and read the listing back under another.
+    return versus::receiver::playStreamId(plainStreamId, password, salt, encryptionDisabled);
+}
+
+std::string buildPlayMessage(std::string_view playStreamId)
+{
+    json msg;
+    msg["request"] = "play";
+    msg["streamID"] = std::string(playStreamId);
+    return msg.dump();
 }
 
 VdoSignaling::~VdoSignaling() {
@@ -975,6 +1054,9 @@ bool VdoSignaling::connect(const std::string &server, const std::function<bool()
         }
         spdlog::info("[Signaling] WebSocket onClosed callback triggered");
         impl_->connected.store(false);
+        // The play belonged to this socket. A later connection must ask again for the same stream
+        // instead of treating it as a duplicate of a play nobody carries.
+        impl_->clearPendingViewerStreamId();
         // A socket that closes before the connect waiter observes onOpen
         // cannot subsequently connect. Do not wait for the full timeout.
         impl_->connectionFailed.store(true);
@@ -1046,6 +1128,9 @@ bool VdoSignaling::connect(const std::string &server, const std::function<bool()
 }
 
 void VdoSignaling::disconnect() {
+    // "pending" means "sent on the current socket". After this call the next requestStream must
+    // send again, even for the same stream, because the play the old socket carried is gone.
+    impl_->clearPendingViewerStreamId();
     const auto socketLifecycle = impl_->socketLifecycle;
     std::shared_ptr<rtc::WebSocket> socketRef;
     std::vector<std::shared_ptr<rtc::WebSocket>> socketsToDestroy;
@@ -1083,10 +1168,15 @@ bool VdoSignaling::joinRoom(const RoomConfig &config) {
     if (impl_->roomId.empty()) {
         return false;
     }
-    impl_->salt = config.salt.empty() ? "vdo.ninja" : config.salt;
+    impl_->salt = config.salt.empty() ? std::string(versus::receiver::detail::kDefaultSalt) : config.salt;
     impl_->label = config.label;
     impl_->password = config.password;
-    impl_->encryptionDisabled = (config.password == "false" || config.password == "0" || config.password == "off");
+    // One predicate for the disabled-password tokens, shared with the receive-URL parser: "no" is
+    // accepted here exactly as it is accepted there. A caller that already disabled encryption (a
+    // parsed password=false link) keeps that decision, even with an empty password.
+    impl_->encryptionDisabled = config.encryptionDisabled || passwordIsDisabled(config.password);
+    // The play was sent on the previous socket, so it cannot suppress the next request.
+    impl_->clearPendingViewerStreamId();
 
     json msg;
     msg["request"] = "joinroom";
@@ -1138,6 +1228,55 @@ void VdoSignaling::unpublish() {
     msg["unpublish"] = true;
     impl_->sendMessage(msg);
     impl_->published.store(false);
+}
+
+bool VdoSignaling::requestStream(const std::string &plainStreamId) {
+    const std::string plain = sanitizeId(plainStreamId, 64);
+    if (plain.empty()) {
+        return false;
+    }
+    const std::string playId = plannedPlayStreamId(plain);
+    // A duplicate play makes the service hand the publisher a second offer for this viewer, which
+    // then has to be torn down again. The comparison is on the play id, not the plain id: a password
+    // or salt change produces a different id for the same stream and must not be suppressed.
+    if (impl_->pendingViewerIsDuplicate(playId)) {
+        return impl_->connected.load();
+    }
+    if (!impl_->connected.load()) {
+        return false;
+    }
+    // The builder is the only source of the wire string, so the shape the tests assert is the shape
+    // the socket sends.
+    const json msg = json::parse(buildPlayMessage(playId));
+    if (!impl_->sendMessage(msg, "play")) {
+        return false;
+    }
+    impl_->rememberPendingViewerStreamId(playId);
+    // The play id is the plain id plus the six-hex salt suffix derived from the password, so it is a
+    // stream secret: name the stream, mask the suffix, never print the key.
+    const std::string maskedPlayId =
+        plain + std::string(playId.size() > plain.size() ? playId.size() - plain.size() : 0, '*');
+    spdlog::info("[Signaling] Requesting stream {} (play id {})", plain, maskedPlayId);
+    return true;
+}
+
+std::string VdoSignaling::plannedRoomId() const {
+    return impl_->hashedRoom(impl_->roomId);
+}
+
+std::string VdoSignaling::plannedPlayStreamId(std::string_view plainStreamId) const {
+    return viewerPlayStreamId(plainStreamId, impl_->password, impl_->salt,
+                              impl_->encryptionDisabled);
+}
+
+void VdoSignaling::stopStream() {
+    // The service has no "stop watching" message: a viewer stops by closing the peer. Forgetting
+    // the target here only stops requestStream from treating a later call as a duplicate.
+    impl_->clearPendingViewerStreamId();
+}
+
+std::string VdoSignaling::pendingViewerStreamId() const {
+    return impl_->pendingViewerStreamIdSnapshot();
 }
 
 bool VdoSignaling::sendOffer(const SignalOffer &offer) {
@@ -1238,11 +1377,22 @@ void VdoSignaling::setCandidateType(const std::string &type) {
 
 void VdoSignaling::setPassword(const std::string &password) {
     impl_->password = password;
-    impl_->encryptionDisabled = false;
+    // One rule with the parser and joinRoom: the tokens that mean "this link has no password" are
+    // the same everywhere, so setPassword("no") must not hash the literal string.
+    impl_->encryptionDisabled = passwordIsDisabled(password);
+    // The pending play id was derived from the old credentials; keeping it would suppress the next
+    // request for the same stream even though its play id has changed.
+    impl_->clearPendingViewerStreamId();
+}
+
+void VdoSignaling::setSalt(const std::string &salt) {
+    impl_->salt = salt.empty() ? std::string(versus::receiver::detail::kDefaultSalt) : salt;
+    impl_->clearPendingViewerStreamId();
 }
 
 void VdoSignaling::disableEncryption() {
     impl_->encryptionDisabled = true;
+    impl_->clearPendingViewerStreamId();
 }
 
 std::string VdoSignaling::getViewUrl() const {
@@ -1280,5 +1430,8 @@ void VdoSignaling::onOfferRequest(OfferRequestCallback cb) { impl_->onOfferReque
 void VdoSignaling::onIceRestartRequest(IceRestartRequestCallback cb) { impl_->onIceRestartRequest = std::move(cb); }
 void VdoSignaling::onPeerCleanup(PeerCleanupCallback cb) { impl_->onPeerCleanup = std::move(cb); }
 void VdoSignaling::onListing(ListingCallback cb) { impl_->onListing = std::move(cb); }
+void VdoSignaling::onRoomVideoAdded(RoomVideoCallback cb) { impl_->onRoomVideoAdded = std::move(cb); }
+void VdoSignaling::onRoomVideoRemoved(RoomVideoCallback cb) { impl_->onRoomVideoRemoved = std::move(cb); }
+void VdoSignaling::onRoomPresence(RoomPresenceCallback cb) { impl_->onRoomPresence = std::move(cb); }
 
 }  // namespace versus::signaling

@@ -20,6 +20,7 @@ compile_commands.json
 *.cmake
 !CMakeLists.txt
 !native-qt/cmake/*.cmake
+!native-qt/cmake/receiver/*.cmake
 
 # Visual Studio / IDE / OS
 *.vcxproj*

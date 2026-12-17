@@ -1,0 +1,155 @@
+<#
+.SYNOPSIS
+Stops leaked test-helper processes that make SpoutCaptureTest flake, make the
+next link fail with LNK1104 on test_spout_capture.exe, and block the app build's
+FFmpeg staging into build/bin/ffmpeg.
+
+.DESCRIPTION
+Only these image names are ever considered:
+  * test_spout_capture.exe
+  * spout_test_sender.exe
+  * ffmpeg_encoder_stall_helper.exe
+  * ffmpeg_probe_hang_helper.exe
+
+Anything else - in particular the installed spout-put.exe - is never enumerated
+and never stopped. The caller's own PID and all of its ancestors are skipped, so
+running this from a wrapper (ctest, a build script, an agent shell) cannot kill
+the thing that launched it.
+
+The two FFmpeg helpers are test doubles: a leaked one keeps its image open, which
+blocks the post-build staging of build/bin/ffmpeg ("Error removing directory
+.../build/bin/ffmpeg") exactly as a leaked test_spout_capture.exe blocks the next
+link.
+
+Each candidate's PID, image name and path are printed before it is stopped, then
+a summary is printed. Exit code 0 means no target process is left running; 1
+means something survived the wait or could not be inspected.
+
+.PARAMETER DryRun
+Print what would be stopped without stopping anything.
+
+.PARAMETER TimeoutSeconds
+How long to wait for a stopped process to actually exit. Default 5.
+
+.PARAMETER ExcludeProcessId
+Extra PIDs to protect (besides the caller and its ancestors).
+
+.EXAMPLE
+./cleanup-spout-tests.ps1
+
+.EXAMPLE
+./cleanup-spout-tests.ps1 -DryRun
+#>
+[CmdletBinding()]
+param(
+    [switch]$DryRun,
+    [int]$TimeoutSeconds = 5,
+    [int[]]$ExcludeProcessId = @()
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+$TargetNames = @(
+    'test_spout_capture.exe',
+    'spout_test_sender.exe',
+    'ffmpeg_encoder_stall_helper.exe',
+    'ffmpeg_probe_hang_helper.exe'
+)
+
+function Get-ParentProcessId {
+    param([int]$ProcessId)
+    try {
+        $parent = Get-CimInstance Win32_Process -Filter "ProcessId=$ProcessId" -ErrorAction Stop
+        if ($parent -and $parent.ParentProcessId) { return [int]$parent.ParentProcessId }
+    } catch {
+        # Process already gone or inaccessible: no further ancestors are known.
+    }
+    return 0
+}
+
+# The caller and every ancestor up to the root must survive this script.
+$protected = New-Object 'System.Collections.Generic.HashSet[int]'
+$cursor = $PID
+$guard = 0
+while ($cursor -gt 0 -and $guard -lt 64) {
+    [void]$protected.Add($cursor)
+    $cursor = Get-ParentProcessId -ProcessId $cursor
+    $guard++
+}
+foreach ($extra in $ExcludeProcessId) {
+    if ($extra -gt 0) { [void]$protected.Add([int]$extra) }
+}
+
+Write-Host ("cleanup-spout-tests: caller PID {0}, protecting PIDs: {1}" -f
+    $PID, (($protected | Sort-Object) -join ', '))
+
+$filter = ($TargetNames | ForEach-Object { "Name='$_'" }) -join ' OR '
+$candidates = @(Get-CimInstance Win32_Process -Filter $filter -ErrorAction Stop)
+
+$candidates = @($candidates | Where-Object {
+        # Defensive: the filter is an exact-name match, but never act on a name
+        # outside the allow list, and never on a protected PID.
+        $TargetNames -contains $_.Name -and -not $protected.Contains([int]$_.ProcessId)
+    })
+
+if ($candidates.Count -eq 0) {
+    Write-Host 'nothing to stop: no leaked Spout test process is running.'
+    exit 0
+}
+
+Write-Host ("found {0} candidate process(es):" -f $candidates.Count)
+foreach ($proc in $candidates) {
+    $path = 'path unavailable'
+    try {
+        $path = (Get-Process -Id $proc.ProcessId -ErrorAction Stop).Path
+        if (-not $path) { $path = 'path unavailable' }
+    } catch {
+        $path = 'path unavailable'
+    }
+    Write-Host ("  PID {0,6}  {1}  {2}" -f $proc.ProcessId, $proc.Name, $path)
+}
+
+if ($DryRun) {
+    Write-Host 'dry run: no process was stopped.'
+    exit 0
+}
+
+$stopFailed = @()
+foreach ($proc in $candidates) {
+    try {
+        Stop-Process -Id $proc.ProcessId -Force -ErrorAction Stop
+        Write-Host ("  stopped PID {0} ({1})" -f $proc.ProcessId, $proc.Name)
+    } catch {
+        if (Get-Process -Id $proc.ProcessId -ErrorAction SilentlyContinue) {
+            Write-Host ("  FAILED to stop PID {0}: {1}" -f $proc.ProcessId, $_.Exception.Message)
+            $stopFailed += $proc.ProcessId
+        } else {
+            # Vanished between enumeration and Stop-Process: already gone, not a failure.
+            Write-Host ("  PID {0} ({1}) had already exited" -f $proc.ProcessId, $proc.Name)
+        }
+    }
+}
+
+# Wait for the stops to take effect.
+$deadline = (Get-Date).AddSeconds([Math]::Max(1, $TimeoutSeconds))
+$remaining = @($candidates | Where-Object { Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue })
+while ($remaining.Count -gt 0 -and (Get-Date) -lt $deadline) {
+    Start-Sleep -Milliseconds 250
+    $remaining = @($remaining | Where-Object { Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue })
+}
+
+if ($remaining.Count -gt 0) {
+    Write-Host ("summary: {0} candidate(s), stopped {1}, STILL RUNNING {2}: {3}" -f
+        $candidates.Count,
+        ($candidates.Count - $remaining.Count),
+        $remaining.Count,
+        (($remaining | ForEach-Object { $_.ProcessId }) -join ', '))
+    Write-Host ("hint: a surviving test process may need the same integrity level; re-run elevated or close it by hand. failures: {0}" -f
+        (($stopFailed) -join ', '))
+    exit 1
+}
+
+Write-Host ("summary: {0} candidate(s), {1} stopped, 0 left running." -f
+    $candidates.Count, $candidates.Count)
+exit 0

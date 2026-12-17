@@ -1,4 +1,5 @@
 #include "versus/diagnostics/crash_reporter.h"
+#include "versus/diagnostics/utf8_paths.h"
 
 #include <windows.h>
 
@@ -173,6 +174,31 @@ bool verifyCrashMode(const std::filesystem::path &root, const std::string &mode,
 int main(int argc, char **argv) {
     if (argc == 4 && std::string(argv[1]) == "--child") {
         return runChild(std::filesystem::path(argv[3]), argv[2]);
+    }
+
+    // The default directory is the one path the reporter derives itself, so a profile folder outside
+    // the ANSI codepage is checked here rather than through the child (whose argv cannot carry it).
+    {
+        wchar_t previous[32768] = {};
+        const DWORD previousLength = GetEnvironmentVariableW(L"LOCALAPPDATA", previous, 32768);
+        // Escaped text, so the check does not depend on how this source file is decoded.
+        const std::filesystem::path wideProfile(
+            L"C:\\wide-r\u00e9sum\u00e9-\u30c6\u30b9\u30c8-profile");
+        ::SetEnvironmentVariableW(L"LOCALAPPDATA", wideProfile.c_str());
+        const std::string resolved = versus::diagnostics::defaultCrashDirectory();
+        const std::string expected =
+            versus::diagnostics::utf8Text(wideProfile / "SpoutPut" / "crashes");
+        std::cerr << "default crash directory under a non-ASCII profile: resolved=[" << resolved
+                  << "] expected=[" << expected << "]\n";
+        const bool restored =
+            ::SetEnvironmentVariableW(L"LOCALAPPDATA",
+                                      previousLength > 0
+                                          ? std::wstring(previous, previousLength).c_str()
+                                          : nullptr) != 0;
+        if (resolved != expected || !restored) {
+            std::cerr << "FAIL: defaultCrashDirectory mangled the non-ASCII profile\n";
+            return 1;
+        }
     }
 
     const auto root =

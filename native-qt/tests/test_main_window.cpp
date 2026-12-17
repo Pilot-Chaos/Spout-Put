@@ -322,7 +322,10 @@ private slots:
     void cleanup();
 
     void testInitialState();
-    void testCustomResolutionPersistence();
+    void testNonPresetResolutionFallsBackToPreset();
+    void testResolutionGatingUnderH264Packing();
+    void testResolutionGatingClearsForHevcAndUnpacked();
+    void testPortraitPresetsStayEnabledUnderH264Packing();
     void testDarkThemeApplied();
     void testGoLiveButtonDisabledInitially();
     void testGoLiveButtonEnabledAfterSelection();
@@ -484,23 +487,126 @@ void TestMainWindow::testInitialState() {
     QVERIFY(window_->height() <= 760);
 }
 
-void TestMainWindow::testCustomResolutionPersistence() {
+void TestMainWindow::testNonPresetResolutionFallsBackToPreset() {
     auto *resolution = window_->findChild<QComboBox *>("resolutionSelect");
-    QVERIFY(resolution && resolution->isEditable());
-    QVERIFY(resolution->findData("3840x2160") >= 0);
-    QCOMPARE(resolution->currentText(), QString("1920x1080"));
-    resolution->setEditText(" 3440 X 1440 ");
-    QSettings settings(QSettings::IniFormat, QSettings::UserScope, "Spout Put", "Spout Put");
-    QCOMPARE(settings.value("video/resolution").toString(), QString("3440x1440"));
-    for (const auto &invalid : {"", "1921x1080", "8192x8192", "0x0", "-1920x1080", "1920x", "160x89"}) {
-        resolution->setEditText(QString::fromLatin1(invalid));
-        QCOMPARE(settings.value("video/resolution").toString(), QString("3440x1440"));
+    QVERIFY(resolution != nullptr);
+    // Preset-only combo: no text entry, no insert policy, exactly the seven fixed resolutions.
+    QVERIFY2(!resolution->isEditable(), "a typed resolution cannot be checked against the packed limit");
+    QCOMPARE(resolution->insertPolicy(), QComboBox::NoInsert);
+    QCOMPARE(resolution->count(), 7);
+    for (const auto &preset : {"3840x2160", "2560x1440", "1920x1080", "1280x720", "960x540",
+                               "1080x1920", "720x1280"}) {
+        QVERIFY2(resolution->findData(QString::fromLatin1(preset)) >= 0, preset);
     }
+    QCOMPARE(resolution->currentText(), QString("1920x1080"));
+
+    // A profile from an older build held a custom size. It is not restored as text - the combo falls
+    // back to 1920x1080 and that fallback is written back, so the next load starts from a preset.
+    QSettings settings(QSettings::IniFormat, QSettings::UserScope, "Spout Put", "Spout Put");
+    settings.setValue("video/resolution", QStringLiteral("3440x1440"));
+    settings.sync();
     delete window_; window_ = new versus::ui::MainWindow(nullptr);
     resolution = window_->findChild<QComboBox *>("resolutionSelect");
-    QCOMPARE(resolution->currentText(), QString("3440x1440"));
+    QCOMPARE(resolution->currentText(), QString("1920x1080"));
+    QCOMPARE(settings.value("video/resolution").toString(), QString("1920x1080"));
     QVERIFY(versus::ui::MainWindowTestAccess::resetPersistedSettingsToDefaults(*window_));
     QCOMPARE(resolution->currentText(), QString("1920x1080"));
+}
+
+void TestMainWindow::testResolutionGatingUnderH264Packing() {
+    auto *resolution = window_->findChild<QComboBox *>("resolutionSelect");
+    auto *codec = window_->findChild<QComboBox *>("codecSelect");
+    auto *packing = window_->findChild<QComboBox *>("alphaPackingSelect");
+    auto *label = window_->findChild<QLabel *>("resolutionGatingLabel");
+    QVERIFY(resolution && codec && packing && label);
+
+    codec->setCurrentIndex(codec->findData(QStringLiteral("h264")));
+    packing->setCurrentIndex(packing->findData(QStringLiteral("side-by-side-horizontal")));
+    QCoreApplication::processEvents();
+
+    auto *model = qobject_cast<QStandardItemModel *>(resolution->model());
+    QVERIFY(model != nullptr);
+    const auto itemEnabled = [resolution, model](const char *preset) {
+        const int index = resolution->findData(QString::fromLatin1(preset));
+        return index >= 0 && model->item(index) != nullptr && model->item(index)->isEnabled();
+    };
+    // 2560x1440 packs to 5120x1440 and 3840x2160 to 7680x2160: both past H.264's 4096 per axis.
+    QVERIFY2(!itemEnabled("2560x1440"), "1440p packs past the H.264 limit");
+    QVERIFY2(!itemEnabled("3840x2160"), "4K packs past the H.264 limit");
+    // 1920x1080 packs to 3840x1080, which fits; the rest are smaller.
+    QVERIFY2(itemEnabled("1920x1080"), "1080p SBS must stay selectable");
+    QVERIFY2(itemEnabled("1280x720"), "720p fits");
+    QVERIFY2(itemEnabled("960x540"), "540p fits");
+
+    // A disabled item explains itself instead of silently refusing the click.
+    const QString tooltip = model->item(resolution->findData(QStringLiteral("2560x1440")))->toolTip();
+    QVERIFY2(tooltip.contains(QStringLiteral("5120x1440")), qPrintable(tooltip));
+    QVERIFY2(tooltip.contains(QStringLiteral("4096x4096")), qPrintable(tooltip));
+
+    QVERIFY2(!label->isHidden(), "the warning must show while a preset is greyed out");
+    QCOMPARE(label->text(),
+             QString::fromUtf8("H.264 cannot pack 1440p/4K \xE2\x80\x94 switch to HEVC or AV1 for "
+                               "higher resolutions."));
+
+    // A selection that becomes invalid is forced to the compatible preset.
+    codec->setCurrentIndex(codec->findData(QStringLiteral("h265")));
+    resolution->setCurrentIndex(resolution->findData(QStringLiteral("3840x2160")));
+    codec->setCurrentIndex(codec->findData(QStringLiteral("h264")));
+    QCoreApplication::processEvents();
+    QCOMPARE(resolution->currentText(), QString("1920x1080"));
+}
+
+void TestMainWindow::testResolutionGatingClearsForHevcAndUnpacked() {
+    auto *resolution = window_->findChild<QComboBox *>("resolutionSelect");
+    auto *codec = window_->findChild<QComboBox *>("codecSelect");
+    auto *packing = window_->findChild<QComboBox *>("alphaPackingSelect");
+    auto *label = window_->findChild<QLabel *>("resolutionGatingLabel");
+    QVERIFY(resolution && codec && packing && label);
+
+    codec->setCurrentIndex(codec->findData(QStringLiteral("h264")));
+    packing->setCurrentIndex(packing->findData(QStringLiteral("side-by-side-horizontal")));
+    QCoreApplication::processEvents();
+    QVERIFY(!label->isHidden());
+
+    auto *model = qobject_cast<QStandardItemModel *>(resolution->model());
+    QVERIFY(model != nullptr);
+
+    // HEVC keeps every preset: 8192 covers even 7680x2160.
+    codec->setCurrentIndex(codec->findData(QStringLiteral("h265")));
+    QCoreApplication::processEvents();
+    for (int index = 0; index < resolution->count(); ++index) {
+        QVERIFY2(model->item(index)->isEnabled(), qPrintable(resolution->itemText(index)));
+    }
+    QVERIFY2(label->isHidden(), "no restriction, no warning");
+
+    // H.264 without packing can encode 4K directly, both axes within 4096.
+    codec->setCurrentIndex(codec->findData(QStringLiteral("h264")));
+    packing->setCurrentIndex(packing->findData(QStringLiteral("none")));
+    QCoreApplication::processEvents();
+    for (int index = 0; index < resolution->count(); ++index) {
+        QVERIFY2(model->item(index)->isEnabled(), qPrintable(resolution->itemText(index)));
+    }
+    QVERIFY2(label->isHidden(), "unpacked H.264 is not restricted");
+}
+
+void TestMainWindow::testPortraitPresetsStayEnabledUnderH264Packing() {
+    auto *resolution = window_->findChild<QComboBox *>("resolutionSelect");
+    auto *codec = window_->findChild<QComboBox *>("codecSelect");
+    auto *packing = window_->findChild<QComboBox *>("alphaPackingSelect");
+    QVERIFY(resolution && codec && packing);
+
+    codec->setCurrentIndex(codec->findData(QStringLiteral("h264")));
+    packing->setCurrentIndex(packing->findData(QStringLiteral("side-by-side-horizontal")));
+    QCoreApplication::processEvents();
+
+    // Portrait presets are tall, not wide: 1080x1920 packs to 2160x1920 and 720x1280 to 1440x1280.
+    auto *model = qobject_cast<QStandardItemModel *>(resolution->model());
+    QVERIFY(model != nullptr);
+    for (const auto &preset : {"1080x1920", "720x1280"}) {
+        const int index = resolution->findData(QString::fromLatin1(preset));
+        QVERIFY2(index >= 0, preset);
+        QVERIFY2(model->item(index)->isEnabled(), preset);
+    }
 }
 
 void TestMainWindow::testDarkThemeApplied() {
@@ -3583,7 +3689,7 @@ void TestMainWindow::testQualityApplyIsSticky()
     auto *stream = window_->findChild<QLineEdit *>(QStringLiteral("streamIdInput"));
     QVERIFY(resolution && fps && bitrate && stream);
 
-    resolution->setEditText(QStringLiteral("1920x1080"));
+    resolution->setCurrentIndex(resolution->findData(QStringLiteral("1920x1080")));
     fps->setCurrentIndex(fps->findData(60));
     bitrate->setCurrentIndex(bitrate->findData(12000));
     stream->setText(QStringLiteral("abc"));
@@ -3611,7 +3717,7 @@ void TestMainWindow::testQualityResetReturnsToPreset()
     auto *stream = window_->findChild<QLineEdit *>(QStringLiteral("streamIdInput"));
     QVERIFY(resolution && fps && bitrate && stream);
 
-    resolution->setEditText(QStringLiteral("1920x1080"));
+    resolution->setCurrentIndex(resolution->findData(QStringLiteral("1920x1080")));
     fps->setCurrentIndex(fps->findData(60));
     bitrate->setCurrentIndex(bitrate->findData(12000));
     stream->setText(QStringLiteral("abc"));

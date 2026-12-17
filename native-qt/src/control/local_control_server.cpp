@@ -1,5 +1,7 @@
 #include "versus/control/local_control_server.h"
 
+#include "versus/receiver/support_bundle.h"
+
 #include <QCoreApplication>
 #include <QDateTime>
 #include <QDir>
@@ -248,6 +250,19 @@ void LocalControlServer::stop() {
     removeDiscoveryFile();
 }
 
+void LocalControlServer::setReceiveSnapshotProvider(ReceiveSnapshotProvider provider) {
+    receiveSnapshotProvider_ = std::move(provider);
+}
+
+void LocalControlServer::setReceiveCommandHandler(ReceiveCommandHandler handler) {
+    receiveCommandHandler_ = std::move(handler);
+}
+
+void LocalControlServer::setReceiveDiagnosticsProvider(ReceiveDiagnosticsProvider provider) {
+    receiveDiagnosticsProvider_ = std::move(provider);
+}
+
+
 bool LocalControlServer::isRunning() const {
     return server_ && server_->isListening();
 }
@@ -384,7 +399,7 @@ bool LocalControlServer::tryParseRequest(QTcpSocket *socket, HttpRequest &reques
             return false;
         }
         const QByteArray name = line.left(colon).toLower();
-        if ((name == "content-length" || name == "authorization" || name == "x-game-capture-token" || name == "host") &&
+        if ((name == "content-length" || name == "authorization" || name == "x-spout-put-token" || name == "x-game-capture-token" || name == "host") &&
             request.headers.contains(name)) {
             sendError(socket, 400, "Duplicate HTTP framing or authentication header");
             return false;
@@ -441,7 +456,26 @@ void LocalControlServer::routeRequest(QTcpSocket *socket, const HttpRequest &req
             sendError(socket, 500, "Diagnostics provider unavailable");
             return;
         }
-        sendJson(socket, 200, diagnosticsProvider_());
+        // receive[] is added to the document the app already produces; nothing else in it is touched,
+        // so a consumer of the send-side diagnostics sees exactly what it saw before plus one key.
+        QJsonObject document = QJsonDocument::fromJson(diagnosticsProvider_()).object();
+        document["receive"] =
+            receiveDiagnosticsProvider_ ? receiveDiagnosticsProvider_() : QJsonArray{};
+        sendJson(socket, 200, QJsonDocument(document).toJson(QJsonDocument::Compact));
+        return;
+    }
+
+    if (request.method == "GET" && path == "/receive") {
+        if (!receiveSnapshotProvider_) {
+            sendError(socket, 503, "Receive runtime is not available in this mode");
+            return;
+        }
+        // The provider owns the schema; the server owns only the envelope, so the card fields stay in
+        // one place instead of being re-derived here.
+        QJsonObject payload = receiveSnapshotProvider_();
+        payload["ok"] = true;
+        payload["schema"] = "spout-put-receive-v1";
+        sendJson(socket, 200, QJsonDocument(payload).toJson(QJsonDocument::Compact));
         return;
     }
 
@@ -502,6 +536,41 @@ void LocalControlServer::routeRequest(QTcpSocket *socket, const HttpRequest &req
             });
             return;
         }
+        if (command == "receive_start" || command == "receive_stop" || command == "receive_restart") {
+            if (!receiveCommandHandler_) {
+                sendError(socket, 503, "Receive runtime is not available in this mode");
+                return;
+            }
+            // `card` names which receive card; absent means the first one, which is the only one a
+            // headless run creates. A non-number is refused rather than silently treated as 0.
+            int cardIndex = 0;
+            if (body.contains("card")) {
+                const QJsonValue cardValue = body.value("card");
+                if (!cardValue.isDouble()) {
+                    sendError(socket, 400, "receive card must be a number");
+                    return;
+                }
+                cardIndex = cardValue.toInt(-1);
+                if (cardIndex < 0) {
+                    sendError(socket, 400, "receive card must be zero or greater");
+                    return;
+                }
+            }
+            const QString url = body.value("url").toString().trimmed();
+            // Start needs a link; stop and restart act on a card that already exists.
+            if (command == "receive_start" && url.isEmpty()) {
+                sendError(socket, 400, "receive_start requires a url");
+                return;
+            }
+            const QString error = receiveCommandHandler_(command, cardIndex, url);
+            if (!error.isEmpty()) {
+                sendError(socket, 400, error);
+                return;
+            }
+            QJsonObject response{{"ok", true}, {"command", command}, {"card", cardIndex}};
+            sendJson(socket, 200, QJsonDocument(response).toJson(QJsonDocument::Compact));
+            return;
+        }
         if (command == "export_diagnostics") {
             if (!diagnosticsProvider_) {
                 sendError(socket, 500, "Diagnostics provider unavailable");
@@ -527,7 +596,11 @@ void LocalControlServer::routeRequest(QTcpSocket *socket, const HttpRequest &req
                 sendError(socket, 500, "Could not create diagnostics output directory");
                 return;
             }
-            if (!saveDocument(pathOut, diagnosticsProvider_() + '\n')) {
+            // The export is a support bundle: receive state plus bounded tails of the parent log
+            // and of every worker log the diagnostics name, so one file is enough to send back.
+            const QByteArray bundle = versus::diagnostics::buildSupportBundle(
+                diagnosticsProvider_(), config_.logPath, 500);
+            if (!saveDocument(pathOut, bundle + '\n')) {
                 sendError(socket, 500, "Could not write diagnostics file");
                 return;
             }
@@ -573,7 +646,12 @@ bool LocalControlServer::isAuthorized(const HttpRequest &request) const {
     if (QString::fromUtf8(authToken) == config_.token) {
         return true;
     }
-    return QString::fromUtf8(request.headers.value("x-game-capture-token")) == config_.token;
+    // Primary credential header. X-Game-Capture-Token is the pre-Spout-Put name and stays accepted so
+    // an existing script keeps working; it is documented as a compatibility alias, not the way in.
+    const QByteArray tokenHeader = request.headers.value("x-spout-put-token");
+    const QByteArray legacyTokenHeader = request.headers.value("x-game-capture-token");
+    return QString::fromUtf8(tokenHeader.isEmpty() ? legacyTokenHeader : tokenHeader) ==
+           config_.token;
 }
 
 void LocalControlServer::sendJson(QTcpSocket *socket, int status, const QByteArray &body) {
@@ -599,7 +677,7 @@ void LocalControlServer::sendError(QTcpSocket *socket, int status, const QString
 QByteArray LocalControlServer::healthJson() const {
     QJsonObject health{
         {"ok", true},
-        {"schema", "game-capture-local-control-v1"},
+        {"schema", "spout-put-local-control-v1"},
         {"pid", QCoreApplication::applicationPid()},
         {"version", QString(APP_VERSION)},
         {"port", static_cast<int>(port())},
@@ -611,9 +689,9 @@ QByteArray LocalControlServer::healthJson() const {
 QByteArray LocalControlServer::schemaJson() const {
     QJsonObject root;
     root["ok"] = true;
-    root["schema"] = "game-capture-local-control-v1";
+    root["schema"] = "spout-put-local-control-v1";
     root["transport"] = "http-json-loopback";
-    root["auth"] = "Authorization: Bearer <token>";
+    root["auth"] = "X-Spout-Put-Token: <token> (or Authorization: Bearer <token>)";
     root["notes"] = "Local control is opt-in, bound to 127.0.0.1, and intended for same-user automation.";
     root["endpoints"] = QJsonArray{
         QJsonObject{{"method", "GET"}, {"path", "/health"}, {"auth_required", false}},
@@ -625,6 +703,7 @@ QByteArray LocalControlServer::schemaJson() const {
         QJsonObject{{"method", "GET"}, {"path", "/sources/audio-inputs"}, {"auth_required", true}},
         QJsonObject{{"method", "GET"}, {"path", "/logs/recent?lines=250"}, {"auth_required", true}},
         QJsonObject{{"method", "POST"}, {"path", "/commands"}, {"auth_required", true}},
+        QJsonObject{{"method", "GET"}, {"path", "/receive"}, {"auth_required", true}},
     };
     root["commands"] = QJsonArray{
         QJsonObject{
@@ -652,6 +731,28 @@ QByteArray LocalControlServer::schemaJson() const {
             {"description", "Write diagnostics, recent logs, and optional notes to a report JSON file."},
             {"body", QJsonObject{{"command", "issue_report"}, {"notes", "<optional-notes>"}}},
         },
+        QJsonObject{
+            {"command", "receive_start"},
+            {"description", "Start the receive card at `card` with the given VDO.Ninja `url`."},
+            {"body", QJsonObject{{"command", "receive_start"}, {"card", 0}, {"url", "https://vdo.ninja/?view=<id>"}}},
+        },
+        QJsonObject{
+            {"command", "receive_stop"},
+            {"description", "Stop the receive card at `card` through the supervisor."},
+            {"body", QJsonObject{{"command", "receive_stop"}, {"card", 0}}},
+        },
+        QJsonObject{
+            {"command", "receive_restart"},
+            {"description", "Restart the receive card at `card` through the supervisor."},
+            {"body", QJsonObject{{"command", "receive_restart"}, {"card", 0}}},
+        },
+    };
+    root["receive_schema"] = QJsonObject{
+        {"schema", "spout-put-receive-v1"},
+        {"cards", "array"},
+        {"card_fields", QJsonArray{"index", "label", "state", "detail", "spout_name",
+                                   "audio_device", "buffer_ms", "redacted_url", "auto_start"}},
+        {"states", QJsonArray{"stopped", "starting", "live", "failed"}},
     };
     return QJsonDocument(root).toJson(QJsonDocument::Compact);
 }
@@ -680,15 +781,30 @@ QByteArray LocalControlServer::issueReportJson(const QByteArray &requestBody) {
     const QString reportPath = QDir(config_.reportDir).filePath(QString("issue-report-%1.json").arg(uniqueReportFileSuffix()));
 
     QJsonObject report;
-    report["schema"] = "game-capture-issue-report-v1";
+    report["schema"] = "spout-put-issue-report-v1";
     report["generated_utc"] = QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs);
     report["notes"] = command.value("notes").toString();
     report["log_path"] = config_.logPath;
     report["log_tail"] = readLogTail(config_.logPath, kDefaultLogLines);
 
+    // One provider call, one diagnostics document, one copy of every log tail. Calling the empty
+    // provider threw std::bad_function_call, and calling it twice embedded the whole document (and
+    // the parent tail inside it) again under "support".
     if (diagnosticsProvider_) {
-        const QJsonDocument diagnosticsDoc = jsonDocumentFromBytes(diagnosticsProvider_());
-        report["diagnostics"] = diagnosticsDoc.isObject() ? diagnosticsDoc.object() : QJsonObject{};
+        const QByteArray diagnosticsBytes = diagnosticsProvider_();
+        const QJsonObject bundle =
+            QJsonDocument::fromJson(
+                versus::diagnostics::buildSupportBundle(diagnosticsBytes, config_.logPath, 500))
+                .object();
+        // The per-worker tails are the only part of the bundle this report does not already have:
+        // log_tail carries the parent log, diagnostics carries the document.
+        report["receiver_logs"] = bundle.value(QStringLiteral("logs"))
+                                     .toObject()
+                                     .value(QStringLiteral("receivers"))
+                                     .toArray();
+        const QJsonDocument diagnosticsDoc = jsonDocumentFromBytes(diagnosticsBytes);
+        report["diagnostics"] =
+            diagnosticsDoc.isObject() ? diagnosticsDoc.object() : QJsonObject{};
     }
 
     QFile file(reportPath);
@@ -720,14 +836,15 @@ bool LocalControlServer::writeDiscoveryFile() {
         return false;
     }
     QJsonObject root{
-        {"schema", "game-capture-local-control-v1"},
+        {"schema", "spout-put-local-control-v1"},
         {"pid", QCoreApplication::applicationPid()},
         {"version", QString(APP_VERSION)},
         {"host", "127.0.0.1"},
         {"port", static_cast<int>(port())},
         {"base_url", QString("http://127.0.0.1:%1").arg(port())},
         {"token", config_.token},
-        {"auth_header", "Authorization: Bearer <token>"},
+        {"auth_header", "X-Spout-Put-Token: <token> (or Authorization: Bearer <token>)"},
+        {"legacy_auth_header", "X-Game-Capture-Token: <token>"},
         {"created_utc", QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs)},
         {"endpoints", QJsonArray{
             "/health",
@@ -737,10 +854,20 @@ bool LocalControlServer::writeDiscoveryFile() {
             "/sources/cameras",
             "/sources/spout",
             "/sources/audio-inputs",
+            "/receive",
             "/logs/recent",
             "/commands",
         }},
-        {"commands", QJsonArray{"stop", "quit", "export_diagnostics", "refresh_peer_transports", "issue_report"}},
+        {"commands", QJsonArray{"stop", "quit", "export_diagnostics", "refresh_peer_transports",
+                                "issue_report", "receive_start", "receive_stop", "receive_restart"}},
+        {"receive_schema", QJsonObject{
+             {"schema", "spout-put-receive-v1"},
+             {"cards", "array"},
+             {"card_fields", QJsonArray{"index", "label", "state", "detail", "spout_name",
+                                                "audio_device", "buffer_ms", "redacted_url",
+                                                "auto_start"}},
+             {"states", QJsonArray{"stopped", "starting", "live", "failed"}},
+         }},
     };
     const QByteArray bytes = QJsonDocument(root).toJson(QJsonDocument::Indented) + '\n';
     if (!saveDocument(config_.discoveryPath, bytes)) {

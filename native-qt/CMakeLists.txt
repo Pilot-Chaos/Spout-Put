@@ -87,6 +87,13 @@ include(cmake/patch-libjuice.cmake)
 game_capture_patch_libjuice("${libdatachannel_SOURCE_DIR}")
 include(cmake/patch-relay-policy.cmake)
 game_capture_patch_relay_policy("${libdatachannel_SOURCE_DIR}")
+# A resolved local candidate with port 0 made every answer m-line `m=<media> 0`, i.e. rejected.
+include(cmake/patch-datachannel-answer-port.cmake)
+game_capture_patch_datachannel_answer_port("${libdatachannel_SOURCE_DIR}")
+# The connection held its emplaced tracks only weakly and addTrack returns a facade, so the entry
+# expired and every locally added track's answer section was marked removed (also port 0).
+include(cmake/patch-datachannel-track-holder.cmake)
+game_capture_patch_datachannel_track_holder("${libdatachannel_SOURCE_DIR}")
 
 # Exclude shared library target from default build
 if(TARGET datachannel)
@@ -108,6 +115,18 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(spdlog)
 
+# spdlog opens a sink by spdlog::filename_t. Our log paths are UTF-8 std::string (the wide
+# environment read produces them), and a narrow open converts through the ANSI codepage, so a profile
+# folder outside it loses its log. Define wide filenames for every consumer at the one place the
+# dependency is available, instead of repeating the definition on each target.
+if(WIN32)
+    # spdlog::spdlog is an ALIAS and cannot carry a definition, so the real target gets it PUBLIC:
+    # spdlog's own objects and every consumer then agree on filename_t, and nothing has to repeat it.
+    if(TARGET spdlog)
+        target_compile_definitions(spdlog PUBLIC SPDLOG_WCHAR_FILENAMES)
+    endif()
+endif()
+
 FetchContent_Declare(
     cxxopts
     GIT_REPOSITORY https://github.com/jarro2783/cxxopts.git
@@ -126,7 +145,7 @@ FetchContent_MakeAvailable(opus)
 
 if(WIN32 AND VERSUS_USE_SPOUT)
     set(SPOUT_BUILD_LIBRARY ON CACHE BOOL "" FORCE)
-    set(SPOUT_BUILD_SPOUTDX OFF CACHE BOOL "" FORCE)
+    set(SPOUT_BUILD_SPOUTDX ON CACHE BOOL "" FORCE)
     set(SPOUT_BUILD_CMT OFF CACHE BOOL "" FORCE)
     set(SPOUT_NO_GLOBAL_WARNING ON CACHE BOOL "" FORCE)
     set(SKIP_INSTALL_ALL ON CACHE BOOL "" FORCE)
@@ -137,7 +156,8 @@ if(WIN32 AND VERSUS_USE_SPOUT)
     )
     FetchContent_MakeAvailable(spout2)
     if(MSVC)
-        foreach(SPOUT_TARGET Spout_static SpoutLibrary_static Spout SpoutLibrary)
+        foreach(SPOUT_TARGET Spout_static SpoutLibrary_static Spout SpoutLibrary
+                SpoutDX_static SpoutDX SpoutDX9_static SpoutDX9)
             if(TARGET ${SPOUT_TARGET})
                 target_compile_options(${SPOUT_TARGET} PRIVATE /UWIN32_LEAN_AND_MEAN)
             endif()
@@ -149,6 +169,13 @@ if(WIN32 AND VERSUS_USE_SPOUT)
     if(TARGET SpoutLibrary)
         set_target_properties(SpoutLibrary PROPERTIES EXCLUDE_FROM_ALL TRUE)
     endif()
+    # SpoutDX9 is unused and its object paths exceed the MSVC path limit in this
+    # worktree; keep it out of the default build.
+    foreach(SPOUT_DX9_TARGET SpoutDX9 SpoutDX9_static)
+        if(TARGET ${SPOUT_DX9_TARGET})
+            set_target_properties(${SPOUT_DX9_TARGET} PROPERTIES EXCLUDE_FROM_ALL TRUE)
+        endif()
+    endforeach()
 endif()
 
 set(VERSUS_SOURCES
@@ -224,7 +251,10 @@ if(WIN32)
     set(APP_ICON_RC ${CMAKE_CURRENT_SOURCE_DIR}/resources/app.rc)
 endif()
 
-add_executable(game-capture WIN32 ${VERSUS_SOURCES} ${VERSUS_HEADERS} ${VERSUS_RESOURCES} ${APP_ICON_RC})
+add_executable(game-capture WIN32 ${VERSUS_SOURCES} ${VERSUS_HEADERS} ${VERSUS_RESOURCES} ${APP_ICON_RC}
+    # The support bundle is Qt; the app compiles its own sources rather than linking versus-lib,
+    # so it needs this file directly.
+    src/diagnostics/support_bundle.cpp)
 
 set_target_properties(game-capture PROPERTIES AUTOMOC ON OUTPUT_NAME "spout-put")
 
@@ -247,6 +277,9 @@ target_link_libraries(game-capture PRIVATE
     mbedx509
     mbedcrypto
     opus
+    # The publisher announces packed-sbs-v1 from versus_app.cpp, so the application target needs
+    # the same Qt-free token codec the tests link.
+    versus-receiver-protocol
 )
 
 target_include_directories(game-capture PRIVATE
@@ -288,10 +321,10 @@ if(WIN32)
     if(EXISTS "${VERSUS_FFMPEG_ROOT}/bin/ffmpeg.exe")
         message(STATUS "Staging FFmpeg bundle from ${VERSUS_FFMPEG_ROOT}")
         add_custom_command(TARGET game-capture POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E rm -rf "$<TARGET_FILE_DIR:game-capture>/ffmpeg"
-            COMMAND ${CMAKE_COMMAND} -E copy_directory
-                "${VERSUS_FFMPEG_ROOT}"
-                "$<TARGET_FILE_DIR:game-capture>/ffmpeg")
+            COMMAND ${CMAKE_COMMAND}
+                -DVERSUS_FFMPEG_SOURCE="${VERSUS_FFMPEG_ROOT}"
+                -DVERSUS_FFMPEG_DEST="$<TARGET_FILE_DIR:game-capture>/ffmpeg"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/stage-ffmpeg.cmake")
     elseif(VERSUS_BUNDLE_FFMPEG AND EXISTS "${VERSUS_BUNDLE_FFMPEG}")
         message(STATUS "Staging legacy ffmpeg.exe from ${VERSUS_BUNDLE_FFMPEG}")
         add_custom_command(TARGET game-capture POST_BUILD
@@ -340,6 +373,57 @@ target_include_directories(test-stream PRIVATE
 if(WIN32)
     target_link_libraries(test-stream PRIVATE ws2_32 bcrypt)
 endif()
+
+# Receiver worker protocol and supervisor.
+#
+# versus-receiver-protocol is Qt-free on purpose: spout-put-receiver.exe is a Qt-free process, so
+# the codec compiles into both the parent and the child and neither can drift from the other.
+add_library(versus-receiver-protocol STATIC
+    src/receiver/worker_protocol.cpp
+    src/receiver/receive_url.cpp
+    src/receiver/packed_alpha_protocol.cpp
+    src/receiver/rtp_reorder.cpp
+    src/receiver/receive_media_pipeline.cpp
+    src/receiver/receiver_log.cpp
+    src/receiver/receiver_diagnostics.cpp
+    src/receiver/congestion_monitor.cpp
+    include/versus/receiver/worker_protocol.h
+    include/versus/receiver/receive_url.h
+    include/versus/receiver/receiver_log.h
+    include/versus/receiver/receiver_diagnostics.h
+    include/versus/receiver/packed_alpha_protocol.h
+    include/versus/receiver/rtp_reorder.h
+    include/versus/receiver/receive_media_pipeline.h)
+target_include_directories(versus-receiver-protocol PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${libdatachannel_SOURCE_DIR}/deps/json/include)
+# receive_url derives the six-hex salt suffix (sha256), so the Qt-free codec and URL module need
+# the same mbedtls the parent already links. The media pipeline additionally drives libdatachannel's
+# own RTP depacketizers, which exist because datachannel-static publishes RTC_ENABLE_MEDIA=1 as its
+# own PUBLIC definition; this target does not set that macro itself, it only links the target that
+# does.
+target_link_libraries(versus-receiver-protocol PUBLIC mbedtls mbedx509 mbedcrypto datachannel-static spdlog::spdlog)
+# The hardware report asks DXGI for the adapter and Media Foundation for its decoder MFTs; both are
+# Windows system libraries, so every consumer gets them from here.
+if(WIN32)
+    target_link_libraries(versus-receiver-protocol PUBLIC dxgi mfplat mfuuid ole32)
+endif()
+
+add_library(versus-receiver STATIC
+    src/receiver/receiver_supervisor.cpp
+    include/versus/receiver/receiver_supervisor.h)
+set_target_properties(versus-receiver PROPERTIES AUTOMOC ON)
+target_link_libraries(versus-receiver PUBLIC versus-receiver-protocol Qt6::Core)
+
+# The headless --receive path in main.cpp drives ReceiverSupervisor, so the app links the
+# receiver library instead of owning a second process manager.
+if(TARGET game-capture)
+    target_link_libraries(game-capture PRIVATE versus-receiver)
+endif()
+
+# Placeholder worker executable: the process boundary later receiver tasks fill in.
+add_executable(spout-put-receiver src/receiver/receiver_main.cpp)
+target_link_libraries(spout-put-receiver PRIVATE versus-receiver-protocol)
 
 # Testing
 option(VERSUS_BUILD_TESTS "Build tests" OFF)
@@ -391,6 +475,7 @@ if(VERSUS_BUILD_TESTS)
         src/app/dual_stream_policy.cpp
         src/control/local_control_server.cpp
         src/diagnostics/crash_reporter.cpp
+        src/diagnostics/support_bundle.cpp
         src/ui/main_window.cpp
         src/ui/update_checker.cpp
         src/ui/window_list_widget.cpp
@@ -420,6 +505,11 @@ if(VERSUS_BUILD_TESTS)
         APP_VERSION="${PROJECT_VERSION}"
     )
     target_include_directories(versus-lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    # The receive UI owns a ReceiverSupervisor (ReceiveTab), so the UI library links the same runtime
+    # the app links: one supervisor implementation, no second process manager.
+    if(TARGET versus-receiver)
+        target_link_libraries(versus-lib PUBLIC versus-receiver)
+    endif()
     target_link_libraries(versus-lib PUBLIC
         Threads::Threads
         Qt6::Widgets
@@ -430,6 +520,9 @@ if(VERSUS_BUILD_TESTS)
         mbedx509
         mbedcrypto
         opus
+        # packed-sbs-v1 handshake tokens: the publisher announces through this codec, so the parent
+        # and the Qt-free worker encode the same bytes.
+        versus-receiver-protocol
     )
     target_include_directories(versus-lib PUBLIC
         ${opus_SOURCE_DIR}/include
@@ -749,6 +842,84 @@ if(VERSUS_BUILD_TESTS)
         add_test(NAME CrashReporterTest COMMAND test_crash_reporter)
     endif()
 
+    # Receiver: worker JSON-lines protocol and the QProcess supervisor.
+    # The fake worker is the same Qt-free binary shape as spout-put-receiver, so the supervisor
+    # tests drive a real child process rather than a stub object.
+    add_executable(fake_receiver_worker tests/fake_receiver_worker.cpp)
+    target_link_libraries(fake_receiver_worker PRIVATE versus-receiver-protocol)
+
+    add_executable(test_worker_protocol tests/test_worker_protocol.cpp)
+    set_target_properties(test_worker_protocol PROPERTIES AUTOMOC ON)
+    target_link_libraries(test_worker_protocol PRIVATE versus-receiver-protocol Qt6::Test)
+    add_test(NAME WorkerProtocolTest COMMAND test_worker_protocol)
+    versus_set_qt_test_environment(WorkerProtocolTest)
+
+    add_executable(test_receiver_supervisor tests/test_receiver_supervisor.cpp)
+    set_target_properties(test_receiver_supervisor PROPERTIES AUTOMOC ON)
+    target_compile_definitions(test_receiver_supervisor PRIVATE
+        "FAKE_RECEIVER_WORKER_PATH=\"$<TARGET_FILE:fake_receiver_worker>\"")
+    target_link_libraries(test_receiver_supervisor PRIVATE versus-receiver Qt6::Test)
+    add_dependencies(test_receiver_supervisor fake_receiver_worker)
+    add_test(NAME ReceiverSupervisorTest COMMAND test_receiver_supervisor)
+    versus_set_qt_test_environment(ReceiverSupervisorTest)
+
+add_executable(test_congestion_monitor tests/test_congestion_monitor.cpp)
+set_target_properties(test_congestion_monitor PROPERTIES AUTOMOC ON)
+target_link_libraries(test_congestion_monitor PRIVATE versus-receiver Qt6::Test)
+add_test(NAME CongestionMonitorTest COMMAND test_congestion_monitor)
+
+# The receive CLI is tested by running the built app: the flags exist to be typed, and only
+# the process exit code and stderr prove what they do.
+add_executable(test_receive_cli tests/test_receive_cli.cpp)
+set_target_properties(test_receive_cli PROPERTIES AUTOMOC ON)
+target_link_libraries(test_receive_cli PRIVATE Qt6::Test Qt6::Core)
+add_dependencies(test_receive_cli game-capture)
+add_test(NAME ReceiveCliTest COMMAND test_receive_cli)
+versus_set_qt_test_environment(ReceiveCliTest)
+versus_set_qt_test_environment(CongestionMonitorTest)
+
+    # Receiver: strict receive-URL parsing and de-salting (Qt-free module, Qt test harness), then
+    # the viewer-role signalling additions on the existing VdoSignaling.
+    add_executable(test_receive_url tests/test_receive_url.cpp)
+    set_target_properties(test_receive_url PROPERTIES AUTOMOC ON)
+    target_link_libraries(test_receive_url PRIVATE versus-receiver-protocol Qt6::Test)
+    add_test(NAME ReceiveUrlTest COMMAND test_receive_url)
+    versus_set_qt_test_environment(ReceiveUrlTest)
+
+    add_executable(test_receive_signaling tests/test_receive_signaling.cpp)
+    set_target_properties(test_receive_signaling PROPERTIES AUTOMOC ON)
+    target_link_libraries(test_receive_signaling PRIVATE versus-lib Qt6::Test)
+    add_test(NAME ReceiveSignalingTest COMMAND test_receive_signaling)
+    versus_set_qt_test_environment(ReceiveSignalingTest)
+
+    # Receiver: per-card rotating logs, hardware report and support bundle.
+    add_executable(test_receiver_log tests/test_receiver_log.cpp)
+    set_target_properties(test_receiver_log PROPERTIES AUTOMOC ON)
+    target_link_libraries(test_receiver_log PRIVATE versus-receiver-protocol Qt6::Test)
+    add_test(NAME ReceiverLogTest COMMAND test_receiver_log)
+    versus_set_qt_test_environment(ReceiverLogTest)
+
+    add_executable(test_receiver_diagnostics tests/test_receiver_diagnostics.cpp)
+    set_target_properties(test_receiver_diagnostics PROPERTIES AUTOMOC ON)
+    target_link_libraries(test_receiver_diagnostics PRIVATE versus-receiver versus-lib Qt6::Test)
+    add_test(NAME ReceiverDiagnosticsTest COMMAND test_receiver_diagnostics)
+    versus_set_qt_test_environment(ReceiverDiagnosticsTest)
+
+    # Receiver: the packed-sbs-v1 handshake token (send/ack/withdraw plus the optional alpha_meta).
+    add_executable(test_packed_alpha_protocol tests/test_packed_alpha_protocol.cpp)
+    set_target_properties(test_packed_alpha_protocol PROPERTIES AUTOMOC ON)
+    target_link_libraries(test_packed_alpha_protocol PRIVATE versus-receiver-protocol Qt6::Test)
+    add_test(NAME PackedAlphaProtocolTest COMMAND test_packed_alpha_protocol)
+    versus_set_qt_test_environment(PackedAlphaProtocolTest)
+
+    # Receiver: RTP reordering, NACK/RTX and H.264/H.265 access-unit emission. The pipeline links
+    # datachannel-static because it drives libdatachannel's own depacketizers.
+    add_executable(test_rtp_reorder tests/test_rtp_reorder.cpp)
+    set_target_properties(test_rtp_reorder PROPERTIES AUTOMOC ON)
+    target_link_libraries(test_rtp_reorder PRIVATE versus-receiver-protocol Qt6::Test)
+    add_test(NAME RtpReorderTest COMMAND test_rtp_reorder)
+    versus_set_qt_test_environment(RtpReorderTest)
+
     # Benchmark helper: Video encoder real-time throughput/stability probe
     add_executable(bench_video_encoder tests/bench_video_encoder.cpp)
     target_link_libraries(bench_video_encoder PRIVATE versus-lib)
@@ -782,3 +953,12 @@ if(VERSUS_BUILD_TESTS)
     endif()
 
 endif()
+
+# Receiver component build fragments. Each component owns one file here so
+# parallel work does not edit this shared list. CONFIGURE_DEPENDS re-runs CMake
+# when a component adds its fragment.
+file(GLOB _versus_component_fragments CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_LIST_DIR}/cmake/receiver/*.cmake")
+foreach(_versus_component_fragment IN LISTS _versus_component_fragments)
+    include("${_versus_component_fragment}")
+endforeach()

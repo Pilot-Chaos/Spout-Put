@@ -1,0 +1,55 @@
+# clang-tidy configuration for the Spout Put native Qt sources.
+#
+# Deliberately conservative. The purpose is to surface real defects in the 0.3
+# receiver, not to relitigate the house style: nothing is enabled here that
+# reports the same problem twice, or that fights the existing naming, brace and
+# numeric-literal conventions. WarningsAsErrors stays empty so a finding starts
+# a repair task instead of breaking someone's build.
+#
+# Run it through native-qt/qa/lint-receiver.ps1, which calls
+# native-qt/tools/vs18-env.cmd first: the compile database's entries invoke
+# cl.exe, and the MSVC and vcpkg Qt include trees only resolve inside the
+# Visual Studio build environment.
+---
+Checks: >
+  bugprone-*,
+  -bugprone-easily-swappable-parameters,
+  -bugprone-exception-escape,
+  -bugprone-implicit-bool-conversion,
+  -bugprone-macro-parentheses,
+  -bugprone-narrowing-conversions,
+  -bugprone-reserved-identifier,
+  -bugprone-switch-missing-default-case,
+  performance-*,
+  -performance-enum-size,
+  readability-container-size-empty,
+  readability-delete-null-pointer,
+  readability-duplicate-include,
+  readability-inconsistent-declaration-parameter-name,
+  readability-misplaced-array-index,
+  readability-redundant-control-flow,
+  readability-redundant-declaration,
+  readability-redundant-function-ptr-dereference,
+  readability-redundant-member-init,
+  readability-redundant-preprocessor,
+  readability-redundant-smartptr-get,
+  readability-redundant-string-cstr,
+  readability-redundant-string-init,
+  readability-simplify-boolean-expr,
+  readability-static-accessed-through-instance,
+  readability-static-definition-in-anonymous-namespace,
+  readability-uniqueptr-delete-release
+
+# Empty on purpose: advisory until the receiver baseline is clean.
+WarningsAsErrors: ''
+
+# Project headers only. The vendored dependencies (mbedtls, libdatachannel,
+# vcpkg Qt) reach the database through plain -I rather than -isystem, so without
+# this filter their own warnings would drown the receiver's.
+HeaderFilterRegex: '^.*[\\/]versus[\\/].*\.h$'
+
+SystemHeaders: false
+
+# There is no .clang-format in this repository and formatting is not this gate's
+# job, so no check may rewrite a file via the YAML style keys.
+FormatStyle: none

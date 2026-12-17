@@ -123,7 +123,10 @@ if (Test-Path $OutputRoot) {
 New-Item -ItemType Directory -Path $OutputRoot -Force | Out-Null
 Copy-Item -Path (Join-Path $expandedRoot.FullName "*") -Destination $OutputRoot -Recurse -Force
 
-foreach ($unusedDir in @("include", "lib")) {
+# Keep include/: the receiver's FFmpeg D3D11VA backend compiles against these headers and loads the
+# DLLs from bin/ at run time (never by import library, so no PATH entry is involved). lib/ stays out:
+# the import libraries are what made a delay-load build fail at process start, and nothing links them.
+foreach ($unusedDir in @("lib")) {
     $path = Join-Path $OutputRoot $unusedDir
     if (Test-Path $path) {
         Remove-Item -Recurse -Force $path
