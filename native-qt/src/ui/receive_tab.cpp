@@ -246,6 +246,9 @@ void ReceiveTab::ensureCards(int count)
         connect(card, &ReceiveCard::sceneSetupRequested, this, [this](int index) {
             triggerSceneSetup({index});
         });
+        connect(card, &ReceiveCard::statusChanged, this, [this](int) {
+            emit statusSummaryChanged();
+        });
         card->setAudioDevices(renderDevices_);
         card->setSceneSetupBackend(sceneSetupConfig_.backend);
         cards_.append(card);
@@ -283,6 +286,7 @@ void ReceiveTab::setCardCount(int count)
     ensureCards(clamped);
     updateCountWarning();
     updateSceneSetupUi();
+    emit statusSummaryChanged();
 }
 
 ReceiveCard *ReceiveTab::card(int index) const
@@ -365,7 +369,13 @@ void ReceiveTab::connectSupervisor() {
                 }
                 if (ReceiveCard *target = card(uiIndex)) {
                     target->setSupervisorDetails(supervisor_->restartCount(slot), stats.fps,
-                                                 stats.bitrateKbps);
+                                                 stats.bitrateKbps, stats.rttMs);
+                    if (stats.rttMs.has_value()) {
+                        lastMeasuredRttMs_.insert(uiIndex, *stats.rttMs);
+                    } else {
+                        lastMeasuredRttMs_.remove(uiIndex);
+                    }
+                    updateBufferRttWarning(uiIndex);
                 }
             });
 }
@@ -393,6 +403,9 @@ void ReceiveTab::applySupervisorState(int index, versus::receiver::ReceiveCardSt
         if (text.isEmpty() && config != runningConfigs_.end() && !config->senderName.empty()) {
             text = QString::fromStdString(config->senderName);
         }
+    }
+    if (state != versus::receiver::ReceiveCardState::Live) {
+        lastMeasuredRttMs_.remove(uiIndex);
     }
     switch (state) {
         case versus::receiver::ReceiveCardState::Stopped:
@@ -450,6 +463,7 @@ void ReceiveTab::applyRunningSettings(int index) {
     // The live worker keeps its layout, but the supervisor's stored config must carry the declaration
     // so a restart of the worker rebuilds Start from it instead of falling back to opaque.
     supervisor_->applySenderPacksSbs(slot, settings.senderPacksSbs);
+    updateBufferRttWarning(index);
 }
 void ReceiveTab::ensureSupervisorCards() {
     if (supervisor_ == nullptr) {
@@ -599,6 +613,7 @@ void ReceiveTab::deactivateCard(int index) {
         return cards_.at(index);
     };
     if (supervisor_ == nullptr) {
+        lastMeasuredRttMs_.remove(index);
         if (ReceiveCard *target = cardAt()) {
             target->setState(ReceiveCardUiState::Stopped, QString());
             target->setSupervisorDetails(0, 0.0, 0);
@@ -615,10 +630,123 @@ void ReceiveTab::deactivateCard(int index) {
     if (slot >= 0) {
         supervisor_->deactivate(slot);
     }
+    lastMeasuredRttMs_.remove(index);
     if (ReceiveCard *target = cardAt()) {
         target->setState(ReceiveCardUiState::Stopped, QString());
         target->setSupervisorDetails(0, 0.0, 0);
     }
+}
+
+void ReceiveTab::updateBufferRttWarning(int uiIndex) {
+    ReceiveCard *target = card(uiIndex);
+    if (target == nullptr) {
+        return;
+    }
+    if (target->state() != ReceiveCardUiState::Live) {
+        target->setBufferRttWarning(0, 0);
+        return;
+    }
+    const int rttMs = lastMeasuredRttMs_.value(uiIndex, 0);
+    const int effectiveMs = effectiveBufferMs(uiIndex, globalBufferMs());
+    const int recommended = ReceiveCard::recommendedBufferMsForRtt(rttMs, effectiveMs);
+    target->setBufferRttWarning(recommended > 0 ? rttMs : 0, recommended);
+}
+
+ReceiveStatusSummary ReceiveTab::statusSummary() const {
+    ReceiveStatusSummary summary;
+    int firstFailed = -1;
+    int firstWarned = -1;
+    int firstConnecting = -1;
+    QStringList tooltipLines;
+
+    for (int i = 0; i < configuredCount_; ++i) {
+        const ReceiveCard *c = card(i);
+        if (c == nullptr) {
+            continue;
+        }
+        const ReceiveCardUiState state = c->state();
+        switch (state) {
+            case ReceiveCardUiState::Live:
+                ++summary.liveCount;
+                if (c->hasBufferRttWarning()) {
+                    ++summary.warningCount;
+                    if (firstWarned < 0) {
+                        firstWarned = i;
+                    }
+                }
+                break;
+            case ReceiveCardUiState::Starting:
+            case ReceiveCardUiState::Reconnecting:
+                ++summary.connectingCount;
+                if (firstConnecting < 0) {
+                    firstConnecting = i;
+                }
+                break;
+            case ReceiveCardUiState::Failed:
+                ++summary.failedCount;
+                if (firstFailed < 0) {
+                    firstFailed = i;
+                }
+                break;
+            case ReceiveCardUiState::Stopped:
+                break;
+        }
+        if (state != ReceiveCardUiState::Stopped) {
+            tooltipLines << QStringLiteral("Card %1 (%2): %3")
+                                .arg(i + 1)
+                                .arg(c->derivedLabel(), c->statusText());
+        }
+    }
+
+    summary.firstAttentionCard =
+        firstFailed >= 0 ? firstFailed : (firstWarned >= 0 ? firstWarned : firstConnecting);
+
+    if (summary.liveCount == 0 && summary.connectingCount == 0 && summary.failedCount == 0) {
+        summary.text = QStringLiteral("Receive: Idle");
+        summary.tooltip = QStringLiteral("No active receive cards. Click to open Receive.");
+        return summary;
+    }
+
+    QStringList parts;
+    if (summary.liveCount > 0) {
+        parts << QStringLiteral("%1 LIVE").arg(summary.liveCount);
+    }
+    if (summary.warningCount > 0) {
+        parts << QStringLiteral("%1 WARN").arg(summary.warningCount);
+    }
+    if (summary.connectingCount > 0) {
+        parts << QStringLiteral("%1 CONNECTING").arg(summary.connectingCount);
+    }
+    if (summary.failedCount > 0) {
+        parts << QStringLiteral("%1 FAILED").arg(summary.failedCount);
+    }
+    summary.text = QStringLiteral("Receive: %1").arg(parts.join(QStringLiteral(" \u00b7 ")));
+    if (summary.firstAttentionCard >= 0) {
+        tooltipLines << QStringLiteral("Click to jump to Card %1")
+                            .arg(summary.firstAttentionCard + 1);
+    }
+    summary.tooltip = tooltipLines.join(QLatin1Char('\n'));
+    return summary;
+}
+
+int ReceiveTab::focusAttentionCard() {
+    const ReceiveStatusSummary summary = statusSummary();
+    if (summary.firstAttentionCard < 0) {
+        return -1;
+    }
+    ReceiveCard *target = card(summary.firstAttentionCard);
+    if (target == nullptr) {
+        return -1;
+    }
+    if (scrollArea_ != nullptr) {
+        scrollArea_->ensureWidgetVisible(target, 0, 24);
+        QTimer::singleShot(0, this, [this, targetPtr = QPointer<ReceiveCard>(target)]() {
+            if (scrollArea_ != nullptr && targetPtr != nullptr && targetPtr->isVisible()) {
+                scrollArea_->ensureWidgetVisible(targetPtr, 0, 24);
+            }
+        });
+    }
+    return summary.firstAttentionCard;
 }
 
 void ReceiveTab::deactivateAll() {

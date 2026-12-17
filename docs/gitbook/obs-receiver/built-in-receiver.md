@@ -97,7 +97,7 @@ Each active Receive card runs in its own worker process (`spout-put-receiver.exe
 
 ## 2. Per-Card Settings & GPU Transparency Tuning
 
-Expanding a Receive card reveals its live controls and stats (`FPS`, `bitrate`, `restarts`). The active decoder and late drops are reported in diagnostics and Support Bundles:
+Expanding a Receive card reveals its live controls and stats (`FPS`, `bitrate`, `restarts`, `RTT`). The active decoder and late drops are reported in diagnostics and Support Bundles:
 
 ![Expanded Receive card showing Buffer override, Sender packs SBS checkbox, Alpha gain, Alpha lift (0.25), Split point, and live stats](../.gitbook/assets/18-receive-card-expanded.png)
 
@@ -107,12 +107,16 @@ Expanding a Receive card reveals its live controls and stats (`FPS`, `bitrate`, 
 | **Spout sender name** | `SpoutPut: <label>` | The exact name shown in OBS / Streamlabs **Spout2 Capture**. |
 | **Output audio device** | `System default` | Where this partner's decoded audio is played. |
 | **Global buffer** *(page top)* | `30 ms` (`0–250 ms`) | Adds a short, smooth playback cushion so jittery internet connections still render steady 60 FPS video. |
-| **Buffer override** *(per card)* | `Global` (`0` = follow Global; `1–250 ms` = override) | Set a higher buffer only for one partner on Wi-Fi or high-jitter internet without delaying everyone else. |
+| **Buffer override** *(per card)* | `Global` (`0` = follow Global; `1–250 ms` = override) | Set a higher buffer live (up to `250 ms`) only for one partner on Wi-Fi, high-jitter, or overseas/high-RTT links without delaying everyone else. |
 | **Sender packs SBS (2W x H)** | Off | Force Side-by-Side transparency unpack for older `0.2.82` / `0.2.68` senders that do not send the `0.3` SBS metadata token. |
 | **Expand limited-range alpha** | On | Expands standard TV/video range (`16–235`) back to full `0–255` opacity so black/transparent regions stay truly invisible. |
 | **Alpha gain** | `1.00` (`0.00–4.00`) | Multiplies alpha opacity strength. Raise slightly if semi-transparent effects look too faint. |
 | **Alpha lift** | `0.25` (`-1.00–1.00`) | Gentle edge/alpha boost tuned to preserve soft hair wisps, particle glows, and Warudo semi-transparent layers after video compression. |
 | **Split point** | `0.500` (`0.400–0.600`) | Exact center line dividing color (left) and alpha (right). Leave at `0.500` unless diagnosing an offset external encoder. |
+
+{% hint style="tip" %}
+**Tuning buffers for overseas or high-RTT partners:** Keep **Global buffer** low (`30 ms` default, or `0–60 ms`) for local/regional partners. On high-RTT or VPN links (`≥ 100 ms` RTT), Spout Put automatically widens internal NACK packet recovery and shows an amber warning (`High RTT (<X> ms) — set buffer override to <Y> ms`) on that card. Setting that card's **Buffer override** (up to `250 ms`) applies **live without restarting** and clears the warning immediately. From any tab, the top bar's **`Receive:`** status chip tracks aggregate `LIVE` / `WARN` / `FAILED` counts—clicking it switches to **Receive** and scrolls straight to the first failed or warned card.
+{% endhint %}
 
 ---
 

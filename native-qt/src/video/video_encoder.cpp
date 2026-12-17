@@ -4,7 +4,9 @@
 #include "versus/video/external_ffmpeg_args.h"
 #include "versus/video/h264_color_metadata.h"
 #include "versus/video/aspect_fit.h"
+#include "versus/video/async_mft.h"
 #include "versus/video/bounded_event_wait.h"
+#include "versus/video/frame_waiter.h"
 #include "versus/video/nv12_kernel.h"
 #include "versus/video/pipeline_diag.h"
 #include "versus/video/window_capture.h"
@@ -2665,76 +2667,72 @@ class VideoEncoder::Impl {
     };
 
     if (asyncMft_) {
-        pumpAsyncEvents();
-
         bool produced = false;
         bool havePrefetchedOutput = false;
         EncodedPacket prefetchedOutput;
-        if (pendingHaveOutputEvents_ > 0) {
+        HRESULT inputHr = MF_E_NOTACCEPTING;
+
+        const auto deadline = std::chrono::steady_clock::now() +
+            std::chrono::microseconds(std::clamp(250000 / std::max(1, config_.frameRate), 250, 4000));
+        auto collectPrefetch = [&]() -> bool {
             EncodedPacket preInputPacket;
-            hr = pullOutput(preInputPacket, produced);
-            if (SUCCEEDED(hr) && produced) {
+            const HRESULT outHr = pullOutput(preInputPacket, produced);
+            if (SUCCEEDED(outHr) && produced) {
                 pendingHaveOutputEvents_ = std::max(0, pendingHaveOutputEvents_ - 1);
                 prefetchedOutput = std::move(preInputPacket);
                 havePrefetchedOutput = true;
+                return true;
+            }
+            if (outHr == MF_E_TRANSFORM_NEED_MORE_INPUT) {
+                pendingHaveOutputEvents_ = 0;
             } else {
-                if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT) {
-                    pendingHaveOutputEvents_ = 0;
-                } else {
-                    pendingHaveOutputEvents_ = std::max(0, pendingHaveOutputEvents_ - 1);
-                }
-                if (FAILED(hr) && hr != MF_E_TRANSFORM_STREAM_CHANGE) {
-                    static int asyncOutputFailCount = 0;
-                    if (++asyncOutputFailCount % 100 == 1) {
-                        spdlog::warn("[MFEncoder] Async ProcessOutput failed hr=0x{:08x} (count={})",
-                                     static_cast<unsigned>(hr), asyncOutputFailCount);
-                    }
+                pendingHaveOutputEvents_ = std::max(0, pendingHaveOutputEvents_ - 1);
+            }
+            if (FAILED(outHr) && outHr != MF_E_TRANSFORM_STREAM_CHANGE) {
+                static int asyncOutputFailCount = 0;
+                if (++asyncOutputFailCount % 100 == 1) {
+                    spdlog::warn("[MFEncoder] Async ProcessOutput failed hr=0x{:08x} (count={})",
+                                 static_cast<unsigned>(outHr), asyncOutputFailCount);
                 }
             }
-        }
-
-        if (pendingNeedInputEvents_ <= 0) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-            pumpAsyncEvents();
-            if (pendingNeedInputEvents_ <= 0) {
-                if (havePrefetchedOutput) {
-                    output = std::move(prefetchedOutput);
-                    return true;
+            return false;
+        };
+        const bool accepted = detail::submitAsyncInput(
+            pendingNeedInputEvents_,
+            pendingHaveOutputEvents_,
+            [&]() { pumpAsyncEvents(); },
+            collectPrefetch,
+            [&]() {
+                inputHr = transform_->ProcessInput(0, inputSample, 0);
+                return SUCCEEDED(inputHr);
+            },
+            [&]() {
+                const auto now = std::chrono::steady_clock::now();
+                if (inputHr != MF_E_NOTACCEPTING || now >= deadline) {
+                    return false;
                 }
-                return false;
-            }
-        }
-
-        hr = transform_->ProcessInput(0, inputSample, 0);
-        if (hr == MF_E_NOTACCEPTING) {
-            pendingNeedInputEvents_ = 0;
-            pumpAsyncEvents();
-            if (!havePrefetchedOutput && pendingHaveOutputEvents_ > 0) {
-                hr = pullOutput(output, produced);
-                if (SUCCEEDED(hr) && produced) {
-                    pendingHaveOutputEvents_ = std::max(0, pendingHaveOutputEvents_ - 1);
-                    return true;
-                }
+                inputWaiter_.waitUntil(std::min(deadline, now + std::chrono::microseconds(250)));
+                return true;
+            });
+        if (!accepted) {
+            const bool busy = inputHr == MF_E_NOTACCEPTING;
+            if (++asyncInputFailures_ % 100 == 1) {
+                spdlog::warn("[MFEncoder] Async ProcessInput {} hr=0x{:08x} (count={}, needInput={}, haveOutput={})",
+                             busy ? "busy" : "failed",
+                             static_cast<unsigned>(inputHr),
+                             asyncInputFailures_,
+                             pendingNeedInputEvents_,
+                             pendingHaveOutputEvents_);
             }
             if (havePrefetchedOutput) {
                 output = std::move(prefetchedOutput);
                 return true;
             }
+            lastEncodeFailureKind_.store(
+                busy ? EncodeFailureKind::Backpressure : EncodeFailureKind::IoFailure,
+                std::memory_order_relaxed);
             return false;
         }
-        if (FAILED(hr)) {
-            static int asyncInputFailCount = 0;
-            if (++asyncInputFailCount % 100 == 1) {
-                spdlog::warn("[MFEncoder] Async ProcessInput failed hr=0x{:08x} (count={})",
-                             static_cast<unsigned>(hr), asyncInputFailCount);
-            }
-            if (havePrefetchedOutput) {
-                output = std::move(prefetchedOutput);
-                return true;
-            }
-            return false;
-        }
-        pendingNeedInputEvents_ = std::max(0, pendingNeedInputEvents_ - 1);
         recordSubmittedSource();
         frameCount_++;
 
@@ -5812,16 +5810,26 @@ class VideoEncoder::Impl {
     bool drainNvidiaOutput() {
         MFT_OUTPUT_STREAM_INFO info{};
         if (FAILED(transform_->GetOutputStreamInfo(0, &info)) ||
-            !(info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES) ||
             FAILED(transform_->ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0))) return false;
+        const bool providesSamples = (info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES) != 0;
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
         while (std::chrono::steady_clock::now() < deadline) {
             if (pendingHaveOutputEvents_ > 0) {
                 --pendingHaveOutputEvents_;
                 MFT_OUTPUT_DATA_BUFFER data{};
+                ComPtr<IMFSample> supplied;
+                if (!providesSamples) {
+                    ComPtr<IMFMediaBuffer> buffer;
+                    if (FAILED(MFCreateSample(&supplied)) ||
+                        FAILED(MFCreateMemoryBuffer(info.cbSize ? info.cbSize : 4 * 1024 * 1024, &buffer)) ||
+                        FAILED(supplied->AddBuffer(buffer.Get()))) {
+                        return false;
+                    }
+                    data.pSample = supplied.Get();
+                }
                 DWORD status = 0;
                 const auto hr = transform_->ProcessOutput(0, 1, &data, &status);
-                if (data.pSample) data.pSample->Release();
+                if (data.pSample && data.pSample != supplied.Get()) data.pSample->Release();
                 if (data.pEvents) data.pEvents->Release();
                 if (FAILED(hr) && hr != MF_E_TRANSFORM_NEED_MORE_INPUT) return false;
                 continue;
@@ -5829,11 +5837,15 @@ class VideoEncoder::Impl {
             ComPtr<IMFMediaEvent> event;
             const auto hr = eventGenerator_->GetEvent(MF_EVENT_FLAG_NO_WAIT, event.GetAddressOf());
             if (hr == MF_E_NO_EVENTS_AVAILABLE) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                inputWaiter_.waitUntil(std::chrono::steady_clock::now() + std::chrono::milliseconds(1));
                 continue;
             }
             MediaEventType type = MEUnknown;
-            if (FAILED(hr) || !event || FAILED(event->GetType(&type)) || type == MEError) return false;
+            HRESULT eventStatus = S_OK;
+            if (FAILED(hr) || !event || FAILED(event->GetType(&type)) ||
+                FAILED(event->GetStatus(&eventStatus)) || FAILED(eventStatus) || type == MEError) {
+                return false;
+            }
             if (type == METransformDrainComplete) return true;
             if (type == METransformHaveOutput) ++pendingHaveOutputEvents_;
         }
@@ -5846,6 +5858,7 @@ class VideoEncoder::Impl {
         packedHandoffAwaitingConfirmation_ = false;
         packedTextureRefused_ = false;
         d3d11Aware_ = false;
+        asyncInputFailures_ = 0;
         if (codecApi_) {
             codecApi_->Release();
             codecApi_ = nullptr;
@@ -5855,8 +5868,8 @@ class VideoEncoder::Impl {
         if (transform_) {
             if (streamStarted_) {
                 transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
-                if (wasAsyncMft && eventGenerator_ && !mfPendingSourceTimestamps_.empty() &&
-                    config_.codec == VideoCodec::H264 && matchesPreferredHardware(activeEncoderName(), HardwareEncoder::NVENC)) {
+                if (wasAsyncMft && eventGenerator_ &&
+                    matchesPreferredHardware(activeEncoderName(), HardwareEncoder::NVENC)) {
                     if (drainNvidiaOutput()) spdlog::debug("[VideoEncoder] NVIDIA MFT drained");
                     else spdlog::warn("[VideoEncoder] NVIDIA MFT drain incomplete, flushing remaining samples");
                 }
@@ -6548,6 +6561,8 @@ class VideoEncoder::Impl {
     unsigned long long packedTextureHandoffs_ = 0;
     unsigned long long packedTextureHandoffRefusals_ = 0;
     unsigned long long packedHandoffUnconfirmed_ = 0;
+    detail::FrameWaiter inputWaiter_;
+    uint64_t asyncInputFailures_ = 0;
 };
 
 // Test-only seam for the hand-off's ownership rule: forces the next hand-off to

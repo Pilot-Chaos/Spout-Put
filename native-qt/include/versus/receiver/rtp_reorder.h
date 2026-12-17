@@ -68,9 +68,16 @@ struct RtpFrame {
 class RtpReorderBuffer {
   public:
     // How long a missing packet may hold its frame back, 0-250 ms. The operator buffer is the
-    // effective value of that setting; 0 releases a frame as soon as a newer packet arrives.
+    // effective value of that setting; 0 releases a frame as soon as a newer packet arrives unless
+    // adaptive recovery is enabled.
     void setBufferMs(int ms);
     int bufferMs() const;
+
+    void setRttMs(int rttMs);
+    [[nodiscard]] int rttMs() const;
+    void setRecoveryFloorEnabled(bool enabled);
+    [[nodiscard]] bool recoveryFloorEnabled() const;
+    [[nodiscard]] int effectiveRecoveryWindowMs() const;
 
     // The RTX payload type and the media payload type it repairs, from the negotiated SDP. Without
     // the mapping pushRtx() leaves the packet alone: guessing would feed a decoder a retransmission
@@ -113,7 +120,13 @@ class RtpReorderBuffer {
     struct FrameState {
         std::vector<std::int64_t> sequences;  // extended sequence numbers, arrival order
         std::int64_t firstArrivalMs = 0;
+        std::int64_t waitStartMs = -1;
         bool markerSeen = false;
+    };
+    struct MissingPacket {
+        std::int64_t firstNackMs = 0;
+        std::int64_t lastNackMs = 0;
+        int retries = 0;
     };
 
     // Sequence numbers are unwrapped into a monotonic 64-bit space. Signed, because a packet that is
@@ -126,7 +139,7 @@ class RtpReorderBuffer {
     // True when the packet was stored: false for a late or duplicate one. pushRtx() counts a restored
     // packet only on true, so the counter means "restored into a frame", not "seen on the wire".
     bool accept(RtpPacket packet);
-    void noteGap(std::int64_t from, std::int64_t to);
+    void noteGap(std::int64_t from, std::int64_t to, std::int64_t nowMs);
     void collect(std::int64_t nowMs);
     bool isComplete(const FrameState &state) const;
     std::int64_t frameHighest(const FrameState &state) const;
@@ -134,6 +147,9 @@ class RtpReorderBuffer {
     bool packetStartsNalUnit(const RtpPacket &packet) const;
 
     int bufferMs_ = 0;
+    int rttMs_ = 0;
+    int observedRtxRttMs_ = 0;
+    bool recoveryFloorEnabled_ = false;
     std::uint8_t rtxPayloadType_ = 0;
     std::uint8_t mediaPayloadType_ = 0;
 
@@ -150,7 +166,7 @@ class RtpReorderBuffer {
     std::map<std::int64_t, FrameState> frames_;  // unwrapped timestamp -> frame being assembled
     std::map<std::int64_t, RtpPacket> packets_;  // extended sequence -> unemitted packet
     std::deque<RtpFrame> ready_;                 // completed frames awaiting takeFrames()
-    std::set<std::int64_t> missing_;             // extended sequence -> asked for, not arrived
+    std::map<std::int64_t, MissingPacket> missing_;  // extended sequence -> asked for, not arrived
     std::deque<std::uint16_t> nacks_;
 
     bool keyframeWanted_ = false;

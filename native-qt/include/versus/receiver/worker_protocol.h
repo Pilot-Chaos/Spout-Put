@@ -97,6 +97,8 @@ struct WorkerStats {
     // means ahead. Empty when no renderer clock has measured an offset (no audio path, or an endpoint
     // without IAudioClock).
     std::optional<double> avOffsetMs;
+    // Measured SCTP/ICE round-trip time in milliseconds. Empty until measured.
+    std::optional<int> rttMs;
     // Cumulative in-process viewer-session reconnect attempts since this worker process started. The
     // supervisor adds worker-process restarts and this count into the diagnostics "reconnects" total.
     std::uint64_t viewerReconnectAttempts = 0;

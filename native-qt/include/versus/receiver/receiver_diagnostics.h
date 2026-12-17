@@ -36,6 +36,8 @@ struct ReceiverCardDiagnostics {
     // plus stream latency. Positive means audio is behind the stream (late), negative ahead. Empty
     // when no renderer clock has measured an offset; diagnostics publish null.
     std::optional<double> avOffsetMs;
+    // Measured SCTP/ICE round-trip time in milliseconds. Empty until measured; diagnostics publish null.
+    std::optional<int> rttMs;
     // Total reconnects for the card: worker-process restarts plus in-process viewer-session reconnect
     // attempts reported by its workers (accumulated by the supervisor). Saturates at INT_MAX.
     int reconnects = 0;

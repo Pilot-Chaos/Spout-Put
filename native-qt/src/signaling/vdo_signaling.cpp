@@ -230,7 +230,7 @@ std::string generateUuid() {
 std::string generateStreamId() {
     auto now = std::chrono::system_clock::now().time_since_epoch().count();
     std::stringstream ss;
-    ss << "gamecapture_" << std::hex << now;
+    ss << "spoutput_" << std::hex << now;
     return ss.str();
 }
 

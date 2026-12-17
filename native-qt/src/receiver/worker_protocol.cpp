@@ -235,6 +235,9 @@ std::string encodeWorkerEvent(const WorkerEvent &event)
             if (event.stats.avOffsetMs.has_value()) {
                 object["av_offset_ms"] = *event.stats.avOffsetMs;
             }
+            if (event.stats.rttMs.has_value()) {
+                object["rtt_ms"] = *event.stats.rttMs;
+            }
             object["viewer_reconnects"] = event.stats.viewerReconnectAttempts;
             break;
         case WorkerEventKind::Error:
@@ -458,6 +461,13 @@ std::optional<WorkerEvent> decodeWorkerEvent(std::string_view line)
                 return std::nullopt;
             }
             decoded.stats.avOffsetMs = measured;
+        }
+        if (object.contains("rtt_ms")) {
+            int rttMs = 0;
+            if (!intFieldChecked(object, "rtt_ms", rttMs) || rttMs < 0) {
+                return std::nullopt;
+            }
+            decoded.stats.rttMs = rttMs;
         }
         if (object.contains("viewer_reconnects")) {
             const auto &value = object.at("viewer_reconnects");

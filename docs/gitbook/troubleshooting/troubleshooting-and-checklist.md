@@ -40,7 +40,7 @@ Find your symptom below to fix issues quickly before a collab, or run through th
 <summary>Receive card stays in `Reconnecting` or fails to decode a partner's stream</summary>
 
 1. **Check Hardware Codec Compatibility:** Open **Settings → Run Compatibility Check** to see if your GPU supports hardware decode for the incoming codec (`AV1`, `HEVC`, or `H.264`). Older GPUs without AV1 hardware decode need the partner to send `H.264` or `HEVC` (Spout Put `0.3` senders fall back automatically when a viewer rejects their codec).
-2. **Jittery / stuttering remote partner:** Increase **Global buffer** (default `30 ms`) or set a higher per-card **Buffer override** (`50–150 ms`) inside the expanded card.
+2. **Jittery / stuttering remote partner:** Increase **Global buffer** (default `30 ms`) or set a higher per-card **Buffer override** (`50–250 ms`) inside the expanded card—both apply live without restarting. Overseas or VPN links (`≥ 100 ms` RTT) automatically display an amber status warning with a recommended **Buffer override** when the current buffer is too low.
 3. **Partner restarted their sender:** Wait a few seconds—the card holds briefly, clears the frozen Spout frame, and reconnects automatically once the partner returns.
 
 </details>

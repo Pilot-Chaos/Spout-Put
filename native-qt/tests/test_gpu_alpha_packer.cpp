@@ -434,6 +434,7 @@ class TestGpuAlphaPacker : public QObject {
     void testMaskOpaqueCeilingScaledMatchesCpuOracle();
     void testPackerDeviceAcceptsMfDeviceManager();
     void testCachesSourceViewsAndSkipsRedundantConstantUploads();
+    void testCrossDeviceSharedTextureOpaqueNv12MatchesCpuReference();
 };
 
 void TestGpuAlphaPacker::testUnavailablePackerReturnsFalse() {
@@ -2218,6 +2219,86 @@ void TestGpuAlphaPacker::testCachesSourceViewsAndSkipsRedundantConstantUploads()
     }
     QCOMPARE(p.residentViewCreations() - beforeNv12Creations, 8ull);
     QCOMPARE(p.constantBufferUploads() - beforeNv12Uploads, 1ull);
+}
+
+void TestGpuAlphaPacker::testCrossDeviceSharedTextureOpaqueNv12MatchesCpuReference() {
+    GpuAlphaPacker p;
+    if (!p.available()) {
+        QSKIP("no D3D11 device on this host");
+    }
+    QCOMPARE(std::string(p.activePackStepName()), std::string("idle"));
+
+    D3D_FEATURE_LEVEL featureLevels[] = {
+        D3D_FEATURE_LEVEL_11_1,
+        D3D_FEATURE_LEVEL_11_0,
+        D3D_FEATURE_LEVEL_10_1,
+        D3D_FEATURE_LEVEL_10_0,
+    };
+    Microsoft::WRL::ComPtr<ID3D11Device> secondDevice;
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext> secondContext;
+    const HRESULT createHr = D3D11CreateDevice(
+        nullptr,
+        D3D_DRIVER_TYPE_HARDWARE,
+        nullptr,
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+        featureLevels,
+        ARRAYSIZE(featureLevels),
+        D3D11_SDK_VERSION,
+        secondDevice.GetAddressOf(),
+        nullptr,
+        secondContext.GetAddressOf());
+    QVERIFY2(SUCCEEDED(createHr) && secondDevice && secondContext,
+             qPrintable(QString("D3D11CreateDevice for second device failed hr=0x%1")
+                            .arg(static_cast<uint>(createHr), 8, 16, QChar('0'))));
+
+    constexpr int kWidth = 64;
+    constexpr int kHeight = 36;
+    const std::vector<uint8_t> bgra = makeAlphaTestPattern(kWidth, kHeight);
+
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = kWidth;
+    desc.Height = kHeight;
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+    desc.CPUAccessFlags = 0;
+    desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
+
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> sharedSource;
+    const HRESULT texHr = secondDevice->CreateTexture2D(&desc, nullptr, sharedSource.GetAddressOf());
+    QVERIFY2(SUCCEEDED(texHr) && sharedSource,
+             qPrintable(QString("CreateTexture2D(MISC_SHARED) failed hr=0x%1")
+                            .arg(static_cast<uint>(texHr), 8, 16, QChar('0'))));
+
+    secondContext->UpdateSubresource(sharedSource.Get(), 0, nullptr, bgra.data(), kWidth * 4u, 0);
+    secondContext->Flush();
+
+    Microsoft::WRL::ComPtr<IDXGIResource> dxgiResource;
+    QVERIFY(SUCCEEDED(sharedSource.As(&dxgiResource)) && dxgiResource);
+    HANDLE sharedHandle = nullptr;
+    QVERIFY(SUCCEEDED(dxgiResource->GetSharedHandle(&sharedHandle)) && sharedHandle != nullptr);
+
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> openedOnPacker;
+    const HRESULT openHr = p.device()->OpenSharedResource(
+        sharedHandle,
+        __uuidof(ID3D11Texture2D),
+        reinterpret_cast<void **>(openedOnPacker.GetAddressOf()));
+    QVERIFY2(SUCCEEDED(openHr) && openedOnPacker,
+             qPrintable(QString("OpenSharedResource failed hr=0x%1")
+                            .arg(static_cast<uint>(openHr), 8, 16, QChar('0'))));
+
+    std::vector<uint8_t> fromGpu;
+    QVERIFY(p.convertOpaqueToNv12(openedOnPacker.Get(), kWidth, kHeight, kWidth, kHeight, fromGpu));
+    QCOMPARE(std::string(p.activePackStepName()), std::string("idle"));
+
+    std::vector<uint8_t> fromCpu(versus::video::nv12FrameBytes(kWidth, kHeight), 0);
+    versus::video::testOnlyConvertBGRAtoNV12ForOracle(
+        bgra.data(), kWidth, kHeight, static_cast<std::size_t>(kWidth) * 4u,
+        fromCpu.data(), kWidth, kHeight);
+    QCOMPARE(fromGpu, fromCpu);
 }
 
 QTEST_MAIN(TestGpuAlphaPacker)

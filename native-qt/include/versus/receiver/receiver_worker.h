@@ -94,6 +94,7 @@ class WorkerAudioOutput {
 struct WorkerAccessUnit {
     std::vector<std::uint8_t> bytes;
     std::int64_t ptsMicroseconds = 0;
+    bool keyframe = true;
 };
 
 // The seam the video path pulls from: the receive pipeline in production, a fixture in the tests.
@@ -247,15 +248,28 @@ class ReceiverWorker {
     // No video for this long means the sender link is gone: retries start while the last frame is
     // still being held.
     static constexpr int kVideoSilenceMs = 2000;
+    // When RTP is still arriving (e.g. waiting for a keyframe over high RTT / packet loss), allow
+    // this long before tearing down the live WebRTC session.
+    static constexpr int kVideoRecoverySilenceMs = 6000;
     // Then keep holding the last frame until this point, where a transparent frame is published.
     // Matches the browser source's visible fade on a dropped sender.
     static constexpr int kVideoHoldMs = 5000;
-    // Interval between full-session reconnect attempts while stalled. 4 s gives WSS + offer/answer +
-    // ICE/DTLS + first HEVC/H.264 keyframe time to land without tearing down an in-flight handshake.
+    // Initial interval between full-session reconnect attempts while stalled, backing off up to
+    // kReconnectRetryMaxMs so a stalled sender is not hammered every 4 s with new UUIDs.
     static constexpr int kReconnectRetryMs = 4000;
-    // 15 attempts * 4 s = 60 s total retry window, then the card fails and the supervisor
-    // deactivates it with the attempt count.
-    static constexpr int kReconnectAttempts = 15;
+    static constexpr int kReconnectRetryMaxMs = 15000;
+    // 8 attempts with exponential backoff (4s, 8s, 15s x5) = ~87 s total retry window before the
+    // card fails and the supervisor deactivates it with the attempt count.
+    static constexpr int kReconnectAttempts = 8;
+
+    [[nodiscard]] static constexpr int reconnectDelayMsForAttempt(int attemptNumber) {
+        if (attemptNumber <= 1) {
+            return kReconnectRetryMs;
+        }
+        const int shift = (attemptNumber - 1) > 4 ? 4 : (attemptNumber - 1);
+        const int scaled = kReconnectRetryMs << shift;
+        return scaled > kReconnectRetryMaxMs ? kReconnectRetryMaxMs : scaled;
+    }
 
     ReceiverWorker();
     ~ReceiverWorker();
@@ -576,6 +590,17 @@ class ReceiverWorker {
     std::int64_t statsWindowStartMs_ = -1;
     double statsFps_ = 0.0;
     int statsBitrateKbps_ = 0;
+    std::int64_t lastRttPollMs_ = -1;
+    int lastLoggedRttMs_ = -1;
+    int lastLoggedRecoveryMs_ = -1;
+    std::optional<int> lastMeasuredRttMs_;
+    std::int64_t lastNetStatsLogMs_ = -1;
+    std::uint64_t lastLoggedRtxRestored_ = 0;
+    std::uint64_t lastLoggedNacks_ = 0;
+    std::uint64_t lastLoggedFramesLost_ = 0;
+    std::uint64_t lastLoggedLateDrops_ = 0;
+    std::uint64_t lastLoggedKeyframes_ = 0;
+    std::uint64_t preKeyframeUnitsSkipped_ = 0;
 };
 
 }  // namespace versus::receiver

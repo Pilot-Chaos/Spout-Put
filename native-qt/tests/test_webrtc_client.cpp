@@ -1012,6 +1012,61 @@ class VersusAppTestAccess {
         std::lock_guard<std::mutex> lock(app.peerSessionsMutex_);
         return app.hasViewerCapacityLocked(maxViewers);
     }
+
+    static void adoptClient(const OpaquePeer &opaque,
+                            std::unique_ptr<versus::webrtc::WebRtcClient> replacement) {
+        const auto peer = cast(opaque);
+        if (!peer) {
+            return;
+        }
+        std::lock_guard<std::recursive_mutex> lock(peer->clientOperationMutex);
+        peer->client = std::move(replacement);
+    }
+
+    static void whileOwningVideoSendMutex(VersusApp &app,
+                                          const std::function<void()> &operation) {
+        std::lock_guard<std::mutex> lock(app.videoSendMutex_);
+        if (operation) {
+            operation();
+        }
+    }
+
+    static void sendPeerDataInfo(VersusApp &app,
+                                 const OpaquePeer &opaque,
+                                 bool includeMiniStats) {
+        app.sendPeerDataInfo(cast(opaque), includeMiniStats);
+    }
+
+    static void dispatchClosedState(VersusApp &app, const OpaquePeer &opaque) {
+        const auto peer = cast(opaque);
+        if (!peer) {
+            return;
+        }
+        uint64_t gen = 0;
+        {
+            std::lock_guard<std::mutex> lock(peer->negotiationMutex);
+            gen = peer->clientTransportGeneration;
+        }
+        app.handlePeerConnectionState(peer, versus::webrtc::ConnectionState::Closed, gen);
+    }
+
+    static std::size_t peerSessionCount(VersusApp &app) {
+        std::lock_guard<std::mutex> lock(app.peerSessionsMutex_);
+        return app.peerSessions_.size();
+    }
+
+    static void collectPeerCountTotals(VersusApp &app, int &total, int &hq, int &lq) {
+        const auto counts = app.collectPeerCounts();
+        total = counts.total;
+        hq = counts.hq;
+        lq = counts.lq;
+    }
+
+    static void setAssignedTierHq(const OpaquePeer &opaque) {
+        if (const auto peer = cast(opaque)) {
+            peer->assignedTier.store(StreamTier::HQ, std::memory_order_relaxed);
+        }
+    }
 };
 
 }  // namespace versus::app
@@ -1091,6 +1146,9 @@ class TestWebRtcClient : public QObject {
     void testCallbackCanShutdownClientWithoutDeadlock();
     void testConcurrentSendResetAndShutdownCompletes();
     void testVideoSendFailureClassification();
+    void testSendPeerDataInfoDoesNotBlockOnVideoSendMutex();
+    void testClosedDirectPeerRemovedImmediately();
+    void testPeerCountsExcludeTerminallyRetiredPeers();
 };
 
 namespace {
@@ -6738,6 +6796,124 @@ void TestWebRtcClient::testViewerLimitCountsOnlyActivePeers() {
              "live, transiently disconnected, or rebuilding peers did not hold their slots");
     QVERIFY2(Access::hasViewerCapacity(app, 4),
              "capacity check miscounted active + recovering peers");
+}
+
+void TestWebRtcClient::testSendPeerDataInfoDoesNotBlockOnVideoSendMutex() {
+    using Access = versus::app::VersusAppTestAccess;
+    auto app = std::make_shared<versus::app::VersusApp>();
+    const auto peer = Access::createPeer(*app, "-data-info-no-video-lock");
+    QVERIFY(peer != nullptr);
+
+    auto offerer = std::make_unique<versus::webrtc::WebRtcClient>();
+    auto answerer = std::make_unique<versus::webrtc::WebRtcClient>();
+    offerer->setIceCandidateCallback(
+        [ans = answerer.get()](const std::string &candidate,
+                               const std::string &mid,
+                               int mlineIndex,
+                               uint64_t) {
+            ans->addRemoteCandidate(candidate, mid, mlineIndex);
+        });
+    answerer->setIceCandidateCallback(
+        [off = offerer.get()](const std::string &candidate,
+                              const std::string &mid,
+                              int mlineIndex,
+                              uint64_t) {
+            off->addRemoteCandidate(candidate, mid, mlineIndex);
+        });
+
+    versus::webrtc::PeerConfig offerConfig;
+    offerConfig.enableDataChannel = true;
+    offerConfig.initialVideo = false;
+    offerConfig.initialAudio = false;
+    versus::webrtc::PeerConfig answerConfig;
+    answerConfig.enableDataChannel = false;
+    answerConfig.initialVideo = false;
+    answerConfig.initialAudio = false;
+    QVERIFY(offerer->initialize(offerConfig));
+    QVERIFY(answerer->initialize(answerConfig));
+    const std::string offer = offerer->createOffer();
+    QVERIFY(!offer.empty());
+    const std::string answer = answerer->createAnswer(offer);
+    QVERIFY(!answer.empty());
+    QVERIFY(offerer->setRemoteDescription(answer, "answer"));
+    QVERIFY(waitUntil(
+        [&offerer]() { return offerer->isDataChannelOpen(); },
+        std::chrono::seconds(8),
+        std::chrono::milliseconds(10)));
+
+    std::atomic<int> receivedInfoCount{0};
+    answerer->setDataMessageCallback([&receivedInfoCount](const std::string &msg, uint64_t) {
+        if (msg.find("\"info\"") != std::string::npos) {
+            receivedInfoCount.fetch_add(1, std::memory_order_relaxed);
+        }
+    });
+
+    Access::adoptClient(peer, std::move(offerer));
+    QVERIFY(Access::client(peer) != nullptr);
+    QVERIFY(Access::client(peer)->isDataChannelOpen());
+
+    std::atomic<bool> completed{false};
+    BoundedTask infoTask([app, peer, &completed]() {
+        Access::sendPeerDataInfo(*app, peer, true);
+        completed.store(true, std::memory_order_release);
+    });
+    // Previously sendPeerDataInfo() acquired videoSendMutex_ unconditionally,
+    // which wedged the peer callback executor whenever encodeThread_ stalled.
+    bool finishedWhileLocked = false;
+    Access::whileOwningVideoSendMutex(*app, [&infoTask, &finishedWhileLocked]() {
+        finishedWhileLocked = infoTask.waitFor(std::chrono::seconds(2));
+    });
+    infoTask.finishWithoutBlocking();
+    QVERIFY2(finishedWhileLocked && completed.load(std::memory_order_acquire),
+             "sendPeerDataInfo() blocked on videoSendMutex_");
+    QVERIFY(waitUntil(
+        [&receivedInfoCount]() { return receivedInfoCount.load(std::memory_order_relaxed) > 0; },
+        std::chrono::seconds(4),
+        std::chrono::milliseconds(10)));
+
+    BoundedTask answererShutdown([&answerer]() { answerer->shutdown(); });
+    QVERIFY(answererShutdown.waitFor(std::chrono::seconds(4)));
+    answererShutdown.finishWithoutBlocking();
+
+    BoundedTask shutdownTask([app]() { app->shutdown(); });
+    QVERIFY(shutdownTask.waitFor(std::chrono::seconds(4)));
+    shutdownTask.finishWithoutBlocking();
+}
+
+void TestWebRtcClient::testClosedDirectPeerRemovedImmediately() {
+    using Access = versus::app::VersusAppTestAccess;
+    auto app = std::make_shared<versus::app::VersusApp>();
+    const auto peer = Access::createPeer(*app, "-closed-direct-remove");
+    QVERIFY(peer != nullptr);
+    QCOMPARE(Access::peerSessionCount(*app), std::size_t{1});
+
+    Access::dispatchClosedState(*app, peer);
+    QCOMPARE(Access::peerSessionCount(*app), std::size_t{0});
+    QVERIFY(Access::removed(peer));
+
+    BoundedTask shutdownTask([app]() { app->shutdown(); });
+    QVERIFY(shutdownTask.waitFor(std::chrono::seconds(4)));
+    shutdownTask.finishWithoutBlocking();
+}
+
+void TestWebRtcClient::testPeerCountsExcludeTerminallyRetiredPeers() {
+    using Access = versus::app::VersusAppTestAccess;
+    versus::app::VersusApp app;
+
+    for (int i = 0; i < 6; ++i) {
+        auto retired = Access::createCapacityPeer(app, "retired-count-" + std::to_string(i), 1000, true);
+        Access::setAssignedTierHq(retired);
+    }
+    auto live = Access::createCapacityPeer(app, "live-count-0", 0, false);
+    Access::setAssignedTierHq(live);
+
+    int total = -1;
+    int hq = -1;
+    int lq = -1;
+    Access::collectPeerCountTotals(app, total, hq, lq);
+    QCOMPARE(total, 1);
+    QCOMPARE(hq, 1);
+    QCOMPARE(lq, 0);
 }
 
 QTEST_MAIN(TestWebRtcClient)

@@ -971,6 +971,10 @@ bool VersusApp::startCapture(VideoSourceMode mode, const std::string &sourceId) 
     } startupRollback{this};
 
     audioPts100ns_.store(0);
+    {
+        std::lock_guard<std::mutex> encodeLock(audioEncodeMutex_);
+        audioPtsFraction_.reset();
+    }
     audioLevelRms_.store(0.0f);
     audioPeak_.store(0.0f);
     primaryAudioLevelRms_.store(0.0f, std::memory_order_relaxed);
@@ -1198,6 +1202,12 @@ bool VersusApp::startCapture(VideoSourceMode mode, const std::string &sourceId) 
     video::EncoderConfig config;
     {
         std::lock_guard<std::mutex> lock(videoSendMutex_);
+        if (mode != VideoSourceMode::Spout &&
+            videoConfig_.alphaPacking != video::AlphaPacking::None) {
+            spdlog::info("[App] Disabling side-by-side alpha packing for non-Spout source");
+            videoConfig_.alphaPacking = video::AlphaPacking::None;
+            publishVideoStateSnapshotLocked();
+        }
         config = videoConfig_;
     }
     if (config.width == 0 || config.height == 0) {
@@ -1649,6 +1659,9 @@ bool VersusApp::goLive(const StartOptions &options) {
     pliWindowCount_.store(0, std::memory_order_relaxed);
     lastCpuWarningMs_.store(0, std::memory_order_relaxed);
     softwareOverloadSamples_.store(0, std::memory_order_relaxed);
+    encodeStage_.store(static_cast<uint8_t>(EncodeStage::Idle), std::memory_order_relaxed);
+    encodeStageEnteredMs_.store(0, std::memory_order_relaxed);
+    lastEncodeStallWarningMs_.store(0, std::memory_order_relaxed);
     hardwareEncodeSampleCount_ = 0;
     hardwareEncodeFailCount_ = 0;
     hardwareRecoveryAttemptCount_ = 0;
@@ -1818,7 +1831,7 @@ bool VersusApp::goLive(const StartOptions &options) {
         resolvedStreamId = signaling::VdoSignaling::sanitizeStreamId(options.streamId);
     }
     if (resolvedStreamId.empty()) {
-        resolvedStreamId = "gamecapture_" + std::to_string(std::chrono::system_clock::now().time_since_epoch().count());
+        resolvedStreamId = "spoutput_" + std::to_string(std::chrono::system_clock::now().time_since_epoch().count());
     }
     std::string resolvedRemoteControlToken = options.remoteControlToken;
     if (resolvedRemoteControlToken.empty() &&
@@ -1884,6 +1897,9 @@ void VersusApp::stopLive() {
     reconnecting_.store(false);
     videoTrackActive_.store(false);
     pendingGlobalKeyframe_.store(false);
+    encodeStage_.store(static_cast<uint8_t>(EncodeStage::Idle), std::memory_order_relaxed);
+    encodeStageEnteredMs_.store(0, std::memory_order_relaxed);
+    lastEncodeStallWarningMs_.store(0, std::memory_order_relaxed);
     stopSignalingRecoveryThread();
     stopVideoMaintenanceThread();
     if (external) {
@@ -2238,8 +2254,14 @@ StreamMetrics VersusApp::getStreamMetrics() const {
 }
 
 SourceHealth VersusApp::getSourceHealth() const {
-    std::lock_guard<std::mutex> lock(sourceHealthMutex_);
-    return sourceHealth_;
+    SourceHealth snapshot;
+    {
+        std::lock_guard<std::mutex> lock(sourceHealthMutex_);
+        snapshot = sourceHealth_;
+    }
+    snapshot.windowMinimized =
+        snapshot.mode == VideoSourceMode::Window && windowCapture_.isTargetMinimized();
+    return snapshot;
 }
 
 std::shared_ptr<const video::CapturedFrame> VersusApp::getPublisherPreviewFrame() {
@@ -2771,7 +2793,8 @@ std::string VersusApp::buildDiagnosticsJson() const {
         {"color_content_ratio", sourceHealth.colorContentRatio},
         {"alpha_detected", sourceHealth.alphaDetected},
         {"green_background_likely", sourceHealth.greenBackgroundLikely},
-        {"large_source", sourceHealth.largeSource}
+        {"large_source", sourceHealth.largeSource},
+        {"window_minimized", sourceHealth.windowMinimized}
     };
     root["signaling"] = {
         {"server", diagnosticsServer},
@@ -3649,17 +3672,20 @@ void VersusApp::encodeNormalizedAudio(std::vector<float> &normalizedSamples, int
     constexpr uint32_t kOpusSampleRate = 48000;
     const uint32_t kOpusChannels = audioOutputChannels_.load() == 6 ? 6 : 2;
     const size_t frames = normalizedSamples.size() / kOpusChannels;
-    const int64_t chunkDuration100ns =
+    const int64_t approxChunkDuration100ns =
         static_cast<int64_t>(frames) * 10000000LL / static_cast<int64_t>(kOpusSampleRate);
     // Anchor the sample clock to the capture clock, not stream startup or the
     // time a queued packet happens to be sent. Keep device/callback jitter out
     // of individual packets, but re-anchor after a real capture interruption.
     if (captureTime100ns <= 0) {
-        captureTime100ns = outputFrameTimestamp100ns(std::chrono::steady_clock::now()) - chunkDuration100ns;
+        captureTime100ns = outputFrameTimestamp100ns(std::chrono::steady_clock::now()) - approxChunkDuration100ns;
     }
     int64_t pts = audioPts100ns_.load();
-    if (!pts || std::abs(captureTime100ns - pts) > 500000) pts = captureTime100ns;
-    audioPts100ns_.store(pts + chunkDuration100ns);
+    if (!pts || std::abs(captureTime100ns - pts) > 500000) {
+        pts = captureTime100ns;
+        audioPtsFraction_.reset();
+    }
+    audioPts100ns_.store(pts + audioPtsFraction_.duration100ns(static_cast<uint32_t>(frames)));
     if (auto external = externalOutput_.load(); external && external->usesPcmInput()) {
         if (external->wantsAudio() && !external->sendPcm(normalizedSamples, pts))
             audioSendFailures_.fetch_add(1, std::memory_order_relaxed);
@@ -3858,6 +3884,16 @@ void VersusApp::installPeerOperationCallbacks(
             if (!peerPtr) {
                 return;
             }
+            if (state == webrtc::ConnectionState::Disconnected ||
+                state == webrtc::ConnectionState::Failed ||
+                state == webrtc::ConnectionState::Closed) {
+                int64_t expected = 0;
+                peerPtr->disconnectedSinceMs.compare_exchange_strong(
+                    expected,
+                    steadyNowMs(),
+                    std::memory_order_relaxed,
+                    std::memory_order_relaxed);
+            }
             enqueuePeerCallbackOperation(
                 peerPtr,
                 clientTransportGeneration,
@@ -3992,13 +4028,16 @@ void VersusApp::handlePeerConnectionState(
         return;
     }
     // Closed is libdatachannel's terminal state, not a transient ICE outage.
-    // A room guest can close before its final BYE reaches the data callback.
-    // Release that owner instead of occupying a guest slot for the recovery
-    // timeout. Preserve an already requested transport replacement; its
-    // generation guards must continue to protect the replacement connection.
-    if (state == webrtc::ConnectionState::Closed && peer->roomMode &&
-        peer->roleValid.load(std::memory_order_relaxed) &&
-        peer->role.load(std::memory_order_relaxed) == PeerRole::Guest) {
+    // Room guests and direct viewers can close before a final BYE reaches the
+    // data callback. Release them immediately instead of holding a dead
+    // transport and pacing thread open for 90 s, unless a transport replacement
+    // is already pending.
+    const bool closeRemovesImmediately =
+        (peer->roomMode &&
+         peer->roleValid.load(std::memory_order_relaxed) &&
+         peer->role.load(std::memory_order_relaxed) == PeerRole::Guest) ||
+        !peer->roomMode;
+    if (state == webrtc::ConnectionState::Closed && closeRemovesImmediately) {
         bool transitionPending = false;
         {
             std::lock_guard<std::mutex> negotiationLock(peer->negotiationMutex);
@@ -4007,7 +4046,7 @@ void VersusApp::handlePeerConnectionState(
                 peer->mediaPlanApplicationInProgress;
         }
         if (!transitionPending) {
-            removePeerSession(peer, "closed-room-guest");
+            removePeerSession(peer, peer->roomMode ? "closed-room-guest" : "closed-direct-peer");
             return;
         }
     }
@@ -5253,12 +5292,17 @@ void VersusApp::applyPeerInitState(const std::shared_ptr<PeerSession> &peer,
         const bool initReady = roleValid;
         StreamTier tier = StreamTier::None;
         {
-            std::lock_guard<std::mutex> videoLock(videoSendMutex_);
+            std::unique_lock<std::mutex> videoLock(videoSendMutex_, std::try_to_lock);
             std::lock_guard<std::mutex> decisionLock(roomQualityDecisionMutex_);
+            const bool lqAllowed = videoLock.owns_lock()
+                ? lqRoutingAllowedLocked(roomQualityState_.decision)
+                : (roomQualityState_.decision.effective &&
+                   roomQualityState_.codec == video::VideoCodec::H264 &&
+                   videoStateSnapshot().config.codec == video::VideoCodec::H264);
             tier = roomQualityPeerTierLocked(
                 peer,
                 roomQualityState_.decision,
-                lqRoutingAllowedLocked(roomQualityState_.decision));
+                lqAllowed);
             peer->assignedTier.store(tier, std::memory_order_relaxed);
         }
         peer->initReceived.store(initReady, std::memory_order_relaxed);
@@ -5484,9 +5528,12 @@ void VersusApp::sendPeerDataInfo(const std::shared_ptr<PeerSession> &peer, bool 
     StreamTier assignedTier = StreamTier::None;
     bool alphaReceiverUsesHq = false;
     {
-        std::lock_guard<std::mutex> videoLock(videoSendMutex_);
         std::lock_guard<std::mutex> decisionLock(roomQualityDecisionMutex_);
         roomQuality = roomQualityState_.decision;
+        const bool lqRoutingAllowed =
+            roomQuality.effective &&
+            videoState.config.codec == video::VideoCodec::H264 &&
+            roomQualityState_.codec == video::VideoCodec::H264;
         const StreamTier policyTier = assignStreamTier(
             peer->roomMode,
             roomQuality.effective,
@@ -5495,7 +5542,7 @@ void VersusApp::sendPeerDataInfo(const std::shared_ptr<PeerSession> &peer, bool 
         assignedTier = roomQualityPeerTierLocked(
             peer,
             roomQuality,
-            lqRoutingAllowedLocked(roomQuality));
+            lqRoutingAllowed);
         alphaReceiverUsesHq =
             videoEnabled &&
             policyTier == StreamTier::LQ &&
@@ -7795,6 +7842,20 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
             std::memory_order_relaxed);
     }
 
+    const auto enterEncodeStage = [this](EncodeStage stage) {
+        encodeStageEnteredMs_.store(steadyNowMs(), std::memory_order_relaxed);
+        encodeStage_.store(static_cast<uint8_t>(stage), std::memory_order_release);
+    };
+    struct EncodeStageGuard {
+        std::atomic<uint8_t> &stage;
+        std::atomic<int64_t> &enteredMs;
+        ~EncodeStageGuard() {
+            stage.store(static_cast<uint8_t>(EncodeStage::Idle), std::memory_order_release);
+            enteredMs.store(0, std::memory_order_relaxed);
+        }
+    } encodeStageGuard{encodeStage_, encodeStageEnteredMs_};
+
+    enterEncodeStage(EncodeStage::LockWait);
     const auto lockWaitStart = std::chrono::steady_clock::now();
     std::unique_lock<std::mutex> lock(videoSendMutex_);
     lockWaitElapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -7875,6 +7936,7 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
         return false;
     }
 
+    enterEncodeStage(EncodeStage::Adapt);
     const int64_t nowMs = steadyNowMs();
 
     if (!hqPeers.empty() || externalVideo) {
@@ -8043,6 +8105,7 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
             !packingPrimaryFrame && frame.texture && frame.data.empty();
         // Recorded for every HQ frame, so the pack/GPU conversion cost is known
         // even when packing is off.
+        enterEncodeStage(EncodeStage::PrepareGpu);
         const auto fuseStart = std::chrono::steady_clock::now();
         bool packOk = true;
         if (packingPrimaryFrame) {
@@ -8107,6 +8170,7 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
                          primaryWireHeight);
         }
 
+        enterEncodeStage(EncodeStage::EncodeHq);
         const auto encodeStart = std::chrono::steady_clock::now();
         const bool hardwareEncodingBefore = videoEncoder_.isHardwareEncoderActive();
         const int64_t encoderSourceTimestamp = alphaFrameAdmission.valid()
@@ -8504,6 +8568,7 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
         return false;
     }
 
+    enterEncodeStage(EncodeStage::EncodeLq);
     bool lqFrameSkipped = false;
     if (!lqPeers.empty()) {
         if (ensureLqEncoderInitializedLocked()) {
@@ -8637,6 +8702,7 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
     int sentHeight = 0;
     const auto sendStart = std::chrono::steady_clock::now();
 
+    enterEncodeStage(EncodeStage::SendPeers);
     // One iteration per packet, in submission order. The alpha pairer survives
     // the batch because it resolves by identity below, not by call.
     for (video::EncodedPacket &hqPacket : hqPacketsToSend) {
@@ -9271,6 +9337,7 @@ void VersusApp::startVideoMaintenanceThread() {
     const VideoSourceMode sourceMode = lifecycleStateSnapshot().videoSourceMode;
     videoMaintenanceThread_ = std::thread([this, sourceMode]() {
         int64_t lastInfoBroadcastMs = 0;
+        bool wasWindowMinimized = false;
         while (videoMaintenanceRunning_.load()) {
             bool sourceCapturing = false;
             switch (sourceMode) {
@@ -9306,7 +9373,9 @@ void VersusApp::startVideoMaintenanceThread() {
                         default:
                             message = windowCapture_.lastError();
                             if (message.empty()) {
-                                message = "Window capture stopped. Select a valid window and start streaming again.";
+                                message = windowCapture_.isTargetClosed()
+                                    ? "Target window closed — streaming stopped."
+                                    : "Window capture stopped. Select a valid window and start streaming again.";
                             }
                             break;
                     }
@@ -9320,6 +9389,19 @@ void VersusApp::startVideoMaintenanceThread() {
                 videoTrackActive_.store(false, std::memory_order_relaxed);
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
                 continue;
+            }
+
+            if (sourceMode == VideoSourceMode::Window) {
+                const bool minimized = windowCapture_.isTargetMinimized();
+                if (minimized != wasWindowMinimized) {
+                    wasWindowMinimized = minimized;
+                    if (minimized) {
+                        spdlog::info("[App] Target window minimized; holding last frame until restored.");
+                    } else {
+                        spdlog::info("[App] Target window restored; resuming live capture.");
+                        pendingGlobalKeyframe_.store(true, std::memory_order_relaxed);
+                    }
+                }
             }
 
             // A Spout sender that stops responding is ended deliberately rather
@@ -9349,14 +9431,38 @@ void VersusApp::startVideoMaintenanceThread() {
 
             const int64_t nowMs = steadyNowMs();
             pruneTimedOutPeerInits(nowMs);
+            {
+                const EncodeStage activeStage =
+                    static_cast<EncodeStage>(encodeStage_.load(std::memory_order_acquire));
+                const int64_t enteredMs = encodeStageEnteredMs_.load(std::memory_order_relaxed);
+                if (activeStage != EncodeStage::Idle && enteredMs > 0 && (nowMs - enteredMs) >= 5000) {
+                    const int64_t lastWarnMs =
+                        lastEncodeStallWarningMs_.load(std::memory_order_relaxed);
+                    if (lastWarnMs == 0 || (nowMs - lastWarnMs) >= 10000) {
+                        lastEncodeStallWarningMs_.store(nowMs, std::memory_order_relaxed);
+                        const VideoStateSnapshot stateSnapshot = videoStateSnapshot();
+                        spdlog::error(
+                            "[VideoPath] Encode thread stalled for {}ms in stage={} packerStep={} encoder='{}' codec={}",
+                            nowMs - enteredMs,
+                            encodeStageName(activeStage),
+                            gpuPacker_.activePackStepName(),
+                            stateSnapshot.encoderName,
+                            stateSnapshot.codecName);
+                    }
+                }
+            }
             const bool trackActive = hasAnyActiveVideoTrack();
             const bool wasTrackActive = videoTrackActive_.exchange(trackActive, std::memory_order_relaxed);
             if (trackActive && !wasTrackActive) {
                 pendingGlobalKeyframe_.store(true, std::memory_order_relaxed);
             }
             if (!trackActive) {
-                std::lock_guard<std::mutex> lock(videoSendMutex_);
-                shutdownLqEncoderLocked();
+                if (lqEncoderInitialized_.load(std::memory_order_relaxed)) {
+                    std::unique_lock<std::mutex> lock(videoSendMutex_, std::try_to_lock);
+                    if (lock.owns_lock()) {
+                        shutdownLqEncoderLocked();
+                    }
+                }
                 std::this_thread::sleep_for(std::chrono::milliseconds(120));
                 continue;
             }
@@ -10022,7 +10128,7 @@ VersusApp::roomQualityDiagnosticsSnapshot() const {
     snapshot.peers.reserve(peerSessions_.size());
     for (const auto &entry : peerSessions_) {
         const auto &peer = entry.second;
-        if (!peer) {
+        if (!peer || isPeerTerminallyRetired(*peer)) {
             continue;
         }
         const StreamTier assignedTier =
@@ -12053,6 +12159,27 @@ bool VersusApp::isPeerTerminallyRetired(const PeerSession &peer) {
         !peer.queuedOfferTransition;
 }
 
+const char *VersusApp::encodeStageName(EncodeStage stage) {
+    switch (stage) {
+        case EncodeStage::Idle:
+            return "idle";
+        case EncodeStage::LockWait:
+            return "lock_wait";
+        case EncodeStage::Adapt:
+            return "adapt";
+        case EncodeStage::PrepareGpu:
+            return "prepare_gpu";
+        case EncodeStage::EncodeHq:
+            return "encode_hq";
+        case EncodeStage::EncodeLq:
+            return "encode_lq";
+        case EncodeStage::SendPeers:
+            return "send_peers";
+        default:
+            return "unknown";
+    }
+}
+
 bool VersusApp::hasViewerCapacityLocked(int maxViewers) const {
     if (maxViewers <= 0) {
         return true;
@@ -12449,9 +12576,11 @@ void VersusApp::removePeerSession(const std::shared_ptr<PeerSession> &peer, cons
                  hasRemainingPeers ? "yes" : "no");
     recordPeerEvent(removedPeer, std::string("session-removed reason=") + (reason ? reason : "unspecified"));
     shutdownPeerClientAsync(removedPeer);
-    if (!hasRemainingPeers) {
-        std::lock_guard<std::mutex> lock(videoSendMutex_);
-        shutdownLqEncoderLocked();
+    if (!hasRemainingPeers && lqEncoderInitialized_.load(std::memory_order_relaxed)) {
+        std::unique_lock<std::mutex> lock(videoSendMutex_, std::try_to_lock);
+        if (lock.owns_lock()) {
+            shutdownLqEncoderLocked();
+        }
     }
 }
 
@@ -12555,8 +12684,12 @@ void VersusApp::clearPeerSessions() {
         shutdownPeerClientAsync(peer);
     }
     cancelDuplicateOfferRechecks(false, "clear-peer-sessions");
-    std::lock_guard<std::mutex> lock(videoSendMutex_);
-    shutdownLqEncoderLocked();
+    if (lqEncoderInitialized_.load(std::memory_order_relaxed)) {
+        std::unique_lock<std::mutex> lock(videoSendMutex_, std::try_to_lock);
+        if (lock.owns_lock()) {
+            shutdownLqEncoderLocked();
+        }
+    }
 }
 
 }  // namespace versus::app

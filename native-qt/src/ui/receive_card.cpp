@@ -285,7 +285,12 @@ QString ReceiveCard::sectionId() const
 QString ReceiveCard::statusText() const
 {
     QString text;
-    if (state_ == ReceiveCardUiState::Failed || state_ == ReceiveCardUiState::Live) {
+    if (state_ == ReceiveCardUiState::Live && lowBufferRecommendedMs_ > 0) {
+        text = QStringLiteral("%1: High RTT (%2 ms) \u2014 set buffer override to %3 ms")
+                   .arg(stateText(state_))
+                   .arg(warningRttMs_)
+                   .arg(lowBufferRecommendedMs_);
+    } else if (state_ == ReceiveCardUiState::Failed || state_ == ReceiveCardUiState::Live) {
         text = detail_.isEmpty() ? stateText(state_)
                                  : QStringLiteral("%1: %2").arg(stateText(state_), detail_);
     } else {
@@ -302,9 +307,53 @@ QString ReceiveCard::statusText() const
 
 void ReceiveCard::setState(ReceiveCardUiState state, const QString &detail)
 {
+    const bool clearedWarning =
+        state != ReceiveCardUiState::Live && (warningRttMs_ != 0 || lowBufferRecommendedMs_ != 0);
+    const bool changed = (state_ != state || detail_ != detail || clearedWarning);
     state_ = state;
     detail_ = detail;
+    if (state_ != ReceiveCardUiState::Live) {
+        warningRttMs_ = 0;
+        lowBufferRecommendedMs_ = 0;
+    }
     refreshStatusAppearance();
+    if (changed) {
+        emit statusChanged(index_);
+    }
+}
+
+int ReceiveCard::recommendedBufferMsForRtt(int rttMs, int effectiveBufferMs)
+{
+    // Only warn on high-RTT links (>= 100 ms); domestic/LAN links intentionally run low
+    // playout buffers and adaptive NACK handles minor loss without nagging.
+    if (rttMs < 100) {
+        return 0;
+    }
+    const int clampedBuf =
+        std::clamp(effectiveBufferMs, 0, versus::receiver::ReceiveSettings::kMaxBufferMs);
+    // Target ~RTT + 20 ms rounded up to the nearest 10 ms, capped at kMaxBufferMs (250 ms).
+    const int target = std::min(versus::receiver::ReceiveSettings::kMaxBufferMs,
+                                ((rttMs + 29) / 10) * 10);
+    // 20 ms hysteresis prevents flickering near the threshold and never warns once already at max.
+    if (clampedBuf + 20 >= target) {
+        return 0;
+    }
+    return target;
+}
+
+void ReceiveCard::setBufferRttWarning(int rttMs, int recommendedBufferMs)
+{
+    const int nextRtt = (state_ == ReceiveCardUiState::Live && recommendedBufferMs > 0) ? rttMs : 0;
+    const int nextRec = (state_ == ReceiveCardUiState::Live && recommendedBufferMs > 0)
+                            ? recommendedBufferMs
+                            : 0;
+    if (warningRttMs_ == nextRtt && lowBufferRecommendedMs_ == nextRec) {
+        return;
+    }
+    warningRttMs_ = nextRtt;
+    lowBufferRecommendedMs_ = nextRec;
+    refreshStatusAppearance();
+    emit statusChanged(index_);
 }
 
 void ReceiveCard::refreshStatusAppearance()
@@ -315,12 +364,27 @@ void ReceiveCard::refreshStatusAppearance()
     }
     // Same palette as the send side's status line; the class name is not a stylesheet key because the
     // receive page carries no per-class QSS of its own.
+    const bool lowBufferWarn =
+        state_ == ReceiveCardUiState::Live && lowBufferRecommendedMs_ > 0;
     const bool bold = state_ == ReceiveCardUiState::Live;
+    const QString color =
+        lowBufferWarn ? QStringLiteral("#f0b84d") : statusColor(state_);
     const QString style = QStringLiteral("color: %1; font-weight: %2;")
-                              .arg(statusColor(state_), bold ? QStringLiteral("bold")
-                                                             : QStringLiteral("normal"));
+                              .arg(color, bold ? QStringLiteral("bold") : QStringLiteral("normal"));
     if (statusLabel_->styleSheet() != style) {
         statusLabel_->setStyleSheet(style);
+    }
+    if (lowBufferWarn) {
+        const QString streamPrefix =
+            detail_.isEmpty() ? QString() : QStringLiteral("%1 — ").arg(detail_);
+        statusLabel_->setToolTip(
+            QStringLiteral("%1Measured RTT is %2 ms. Increase this card's Advanced -> Buffer "
+                           "override to %3 ms (or raise Global buffer) to clear this warning.")
+                .arg(streamPrefix)
+                .arg(warningRttMs_)
+                .arg(lowBufferRecommendedMs_));
+    } else if (!statusLabel_->toolTip().isEmpty()) {
+        statusLabel_->setToolTip(QString());
     }
 
     // At rest the card offers Activate; once a stream is starting or live the same button is Stop.
@@ -487,7 +551,8 @@ QString ReceiveCard::link() const {
     return urlEdit_ != nullptr ? urlEdit_->text().trimmed() : QString();
 }
 
-void ReceiveCard::setSupervisorDetails(int restarts, double fps, int bitrateKbps) {
+void ReceiveCard::setSupervisorDetails(int restarts, double fps, int bitrateKbps,
+                                       std::optional<int> rttMs) {
     QStringList parts;
     if (restarts > 0) {
         parts << QStringLiteral("restarts: %1").arg(restarts);
@@ -499,11 +564,15 @@ void ReceiveCard::setSupervisorDetails(int restarts, double fps, int bitrateKbps
         parts << QStringLiteral("%1 kbps").arg(bitrateKbps);
     }
     supervisorDetailsText_ = parts.join(QStringLiteral("  "));
+    QStringList statsParts = parts;
+    if (rttMs.has_value() && *rttMs > 0) {
+        statsParts << QStringLiteral("%1 ms RTT").arg(*rttMs);
+    }
     // The statistics get their own label: the status line names what the card is doing, and "No stream
     // statistics yet" used to sit there for ever because nothing ever wrote it.
     if (statsLabel_ != nullptr) {
-        statsLabel_->setText(parts.isEmpty() ? QStringLiteral("No stream statistics yet")
-                                             : parts.join(QStringLiteral("  ")));
+        statsLabel_->setText(statsParts.isEmpty() ? QStringLiteral("No stream statistics yet")
+                                                  : statsParts.join(QStringLiteral("  ")));
     }
     refreshStatusAppearance();
 }

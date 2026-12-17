@@ -449,6 +449,7 @@ nlohmann::json ReceiverSupervisor::receiveDiagnostics() const
             entry.displayHeight = card.lastStats->displayHeight;
             entry.decodeMs = card.lastStats->decodeMs;
             entry.avOffsetMs = card.lastStats->avOffsetMs;
+            entry.rttMs = card.lastStats->rttMs;
             // late_drops used to be published as a permanent 0: the field existed, the worker counted
             // it, and the wiring stopped one line short. A bundle that says "0 late drops" while the
             // worker reports thousands is worse than no field at all.

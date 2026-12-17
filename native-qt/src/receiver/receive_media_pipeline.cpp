@@ -709,6 +709,43 @@ int ReceiveMediaPipeline::bufferMs() const
     return impl_->buffer.bufferMs();
 }
 
+void ReceiveMediaPipeline::setRttMs(int rttMs)
+{
+    std::lock_guard lock(impl_->mutex);
+    impl_->buffer.setRttMs(rttMs);
+}
+
+void ReceiveMediaPipeline::setRecoveryFloorEnabled(bool enabled)
+{
+    std::lock_guard lock(impl_->mutex);
+    impl_->buffer.setRecoveryFloorEnabled(enabled);
+}
+
+int ReceiveMediaPipeline::effectiveRecoveryWindowMs() const
+{
+    std::lock_guard lock(impl_->mutex);
+    return impl_->buffer.effectiveRecoveryWindowMs();
+}
+
+std::int64_t ReceiveMediaPipeline::lastRtpArrivalMs() const
+{
+    std::lock_guard lock(impl_->mutex);
+    return impl_->lastArrivalMs;
+}
+
+void ReceiveMediaPipeline::requestKeyframe()
+{
+    std::vector<rtc::message_ptr> outbox;
+    {
+        std::lock_guard lock(impl_->mutex);
+        impl_->buffer.requestKeyframe();
+        if (impl_->sink) {
+            impl_->flushFeedback(outbox);
+        }
+    }
+    impl_->deliverAll(outbox);
+}
+
 bool ReceiveMediaPipeline::codecSupported() const { return true; }
 
 std::string ReceiveMediaPipeline::codecRefusal() const { return {}; }

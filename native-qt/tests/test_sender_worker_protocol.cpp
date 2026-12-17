@@ -299,11 +299,15 @@ class TestSenderWorkerProtocol : public QObject {
             ev.stats.metrics.videoBitrateKbps = 9500.0;
             ev.stats.codecName = "H265";
             ev.stats.hardwareEncoder = true;
+            ev.stats.sourceHealth.mode = VideoSourceMode::Window;
+            ev.stats.sourceHealth.windowMinimized = true;
             const auto d = decodeSenderEvent(encodeSenderEvent(ev));
             QVERIFY(d.has_value());
             QCOMPARE(d->kind, SenderEventKind::Stats);
             QVERIFY(qFuzzyCompare(d->stats.metrics.frameRate, 59.9));
             QVERIFY(qFuzzyCompare(d->stats.metrics.videoBitrateKbps, 9500.0));
+            QCOMPARE(d->stats.sourceHealth.mode, VideoSourceMode::Window);
+            QCOMPARE(d->stats.sourceHealth.windowMinimized, true);
         }
         {
             SenderEvent ev;

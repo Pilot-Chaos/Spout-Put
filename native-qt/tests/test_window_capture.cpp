@@ -1,4 +1,5 @@
 #include <QtTest/QtTest>
+#include <atomic>
 #include <future>
 #include <thread>
 
@@ -7,6 +8,18 @@
 #endif
 
 #include "versus/video/window_capture.h"
+#include "versus/video/gpu_alpha_packer.h"
+
+namespace versus::video {
+
+class WindowCaptureTestAccess {
+  public:
+    static bool startCompatibilityCapture(WindowCapture &capture, const std::string &windowId, int fps) {
+        return capture.startCompatibilityCaptureForTesting(windowId, fps);
+    }
+};
+
+}  // namespace versus::video
 
 class TestWindowCapture : public QObject {
     Q_OBJECT
@@ -22,6 +35,8 @@ class TestWindowCapture : public QObject {
     void testFramePacerToleratesCallbackJitterWithoutIncreasingAverageRate();
     void testFrameAdmissionCallbackCanRejectBeforeReadback();
     void testCapturedFrameTextureOutlivesThePublishingFrame();
+    void testSetGpuPackerAttachesAndDetachesCleanly();
+    void testMinimizedAndClosedWindowStateTracking();
 };
 
 void TestWindowCapture::testFindBestWindowMatchPrefersTitleMatchOverExecutableOnly() {
@@ -197,6 +212,93 @@ void TestWindowCapture::testCapturedFrameTextureOutlivesThePublishingFrame() {
     // Would be 0 here if the copy had not shared the ownership at all, which
     // would leak the receiver's texture instead.
     QCOMPARE(releases, 1);
+}
+
+void TestWindowCapture::testSetGpuPackerAttachesAndDetachesCleanly() {
+    versus::video::WindowCapture capture;
+    versus::video::GpuAlphaPacker packer;
+    capture.setGpuPacker(&packer, []() { return true; });
+    capture.setGpuPacker(nullptr, {});
+    QVERIFY(!capture.isCapturing());
+}
+
+void TestWindowCapture::testMinimizedAndClosedWindowStateTracking() {
+#ifdef _WIN32
+    std::promise<HWND> created;
+    auto ready = created.get_future();
+    std::thread source([&created]() {
+        WNDCLASSW windowClass{};
+        windowClass.hInstance = GetModuleHandleW(nullptr);
+        windowClass.hbrBackground = static_cast<HBRUSH>(GetStockObject(WHITE_BRUSH));
+        windowClass.lpszClassName = L"WindowStateTrackingFixture";
+        windowClass.lpfnWndProc = [](HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) -> LRESULT {
+            if (message == WM_PRINT || message == WM_PRINTCLIENT) {
+                RECT rect{};
+                GetClientRect(hwnd, &rect);
+                FillRect(reinterpret_cast<HDC>(wparam), &rect,
+                         static_cast<HBRUSH>(GetStockObject(WHITE_BRUSH)));
+                return 0;
+            }
+            return DefWindowProcW(hwnd, message, wparam, lparam);
+        };
+        RegisterClassW(&windowClass);
+        HWND window = CreateWindowExW(0, windowClass.lpszClassName, L"Window state tracking fixture",
+                                      WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                                      40, 40, 240, 180, nullptr, nullptr,
+                                      GetModuleHandleW(nullptr), nullptr);
+        if (window) UpdateWindow(window);
+        created.set_value(window);
+        MSG message{};
+        while (window && IsWindow(window) && GetMessageW(&message, nullptr, 0, 0) > 0) {
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+        UnregisterClassW(windowClass.lpszClassName, windowClass.hInstance);
+    });
+    HWND window = ready.get();
+    const auto cleanup = qScopeGuard([window, &source]() {
+        if (window && IsWindow(window)) PostMessageW(window, WM_CLOSE, 0, 0);
+        if (source.joinable()) source.join();
+    });
+    QVERIFY(window != nullptr);
+    QTest::qWait(250);
+
+    std::atomic<int> frames{0};
+    versus::video::WindowCapture capture;
+    capture.setFrameCallback([&frames](versus::video::CapturedFrame) {
+        frames.fetch_add(1, std::memory_order_relaxed);
+    });
+    const std::string windowId = std::to_string(reinterpret_cast<uintptr_t>(window));
+    QVERIFY2(versus::video::WindowCaptureTestAccess::startCompatibilityCapture(capture, windowId, 30),
+             capture.lastError().c_str());
+    QVERIFY(capture.isCapturing());
+    QVERIFY(!capture.isTargetMinimized());
+    QVERIFY(!capture.isTargetClosed());
+    QTRY_VERIFY_WITH_TIMEOUT(frames.load(std::memory_order_relaxed) >= 1, 2000);
+
+    ShowWindow(window, SW_MINIMIZE);
+    QTRY_VERIFY_WITH_TIMEOUT(capture.isTargetMinimized(), 2000);
+    QVERIFY(capture.isCapturing());
+    const int framesWhileMinimized = frames.load(std::memory_order_relaxed);
+    QTest::qWait(250);
+    QVERIFY(capture.isCapturing());
+    QVERIFY(capture.isTargetMinimized());
+    QCOMPARE(frames.load(std::memory_order_relaxed), framesWhileMinimized);
+
+    ShowWindow(window, SW_RESTORE);
+    QTRY_VERIFY_WITH_TIMEOUT(!capture.isTargetMinimized(), 2000);
+    QVERIFY(capture.isCapturing());
+    QTRY_VERIFY_WITH_TIMEOUT(frames.load(std::memory_order_relaxed) > framesWhileMinimized, 2000);
+
+    PostMessageW(window, WM_CLOSE, 0, 0);
+    QTRY_VERIFY_WITH_TIMEOUT(!capture.isCapturing(), 2000);
+    QVERIFY(capture.isTargetClosed());
+    QVERIFY(!capture.isTargetMinimized());
+    QTRY_VERIFY_WITH_TIMEOUT(capture.lastError().find("Target window closed") != std::string::npos, 2000);
+    capture.stopCapture();
+#else
+    QSKIP("Windows window capture state tracking workflow");
+#endif
 }
 
 QTEST_MAIN(TestWindowCapture)

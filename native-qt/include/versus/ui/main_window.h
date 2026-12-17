@@ -172,6 +172,7 @@ class MainWindow : public QMainWindow {
     QWidget *senderStatusStrip_ = nullptr;
     QHBoxLayout *senderStatusLayout_ = nullptr;
     QMap<int, QPushButton *> senderStatusChips_;
+    QPushButton *receiveStatusChip_ = nullptr;
     QLabel *gpuLoadWarningBanner_ = nullptr;
     QLabel *updateStatusLabel_ = nullptr;
 

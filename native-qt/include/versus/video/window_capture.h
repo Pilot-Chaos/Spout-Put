@@ -19,6 +19,7 @@ struct ID3D11Texture2D;
 namespace versus::video {
 
 class GpuAlphaPacker;
+class WindowCaptureTestAccess;
 
 struct WindowInfo {
     std::string id;
@@ -107,6 +108,8 @@ class WindowCapture {
                       bool preserveAlpha = false);
     void stopCapture();
     bool isCapturing() const;
+    bool isTargetMinimized() const;
+    bool isTargetClosed() const;
     std::string lastError() const;
     bool usingCompatibilityCapture() const;
     void setFrameRate(int fps);
@@ -124,6 +127,9 @@ class WindowCapture {
     static QPixmap captureWindowThumbnail(const std::string &windowId, int maxWidth = 120, int maxHeight = 68);
 
   private:
+    friend class WindowCaptureTestAccess;
+    bool startCompatibilityCaptureForTesting(const std::string &windowId, int fps);
+
     struct Impl;
     std::unique_ptr<Impl> impl_;
     FrameCallback frameCallback_;

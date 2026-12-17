@@ -50,6 +50,7 @@ ReceiverCardDiagnostics sampleCard()
     card.lateDrops = 2;
     card.decodeMs = 3.5;
     card.avOffsetMs = -12.0;
+    card.rttMs = 219;
     card.reconnects = 1;
     card.lastError = "";
     return card;
@@ -228,7 +229,7 @@ void TestReceiverDiagnostics::receiveArrayCarriesEveryField()
     for (const char *key : {"card", "state", "pid", "log_path", "url", "sender_name", "codec",
                             "decoder_backend", "coded_width", "coded_height", "display_width",
                             "display_height", "fps", "bitrate_kbps", "buffer_ms", "late_drops",
-                            "decode_ms", "av_offset_ms", "reconnects", "last_error"}) {
+                            "decode_ms", "av_offset_ms", "rtt_ms", "reconnects", "last_error"}) {
         QVERIFY2(card.contains(key), key);
     }
     QCOMPARE(card["card"].get<int>(), 1);
@@ -236,6 +237,7 @@ void TestReceiverDiagnostics::receiveArrayCarriesEveryField()
     QCOMPARE(card["buffer_ms"].get<int>(), 60);
     QCOMPARE(card["decode_ms"].get<double>(), 3.5);
     QCOMPARE(card["av_offset_ms"].get<double>(), -12.0);
+    QCOMPARE(card["rtt_ms"].get<int>(), 219);
     // The URL in diagnostics is the redacted one the caller stored, never a live password.
     QVERIFY2(card["url"].get<std::string>().find("***") != std::string::npos, card["url"].dump().c_str());
 
@@ -243,11 +245,14 @@ void TestReceiverDiagnostics::receiveArrayCarriesEveryField()
     ReceiverCardDiagnostics unmeasured = sampleCard();
     unmeasured.decodeMs.reset();
     unmeasured.avOffsetMs.reset();
+    unmeasured.rttMs.reset();
     const nlohmann::json unknown = receiveDiagnosticsJson({unmeasured});
     QVERIFY(unknown[0].contains("decode_ms"));
     QVERIFY(unknown[0]["decode_ms"].is_null());
     QVERIFY(unknown[0].contains("av_offset_ms"));
     QVERIFY(unknown[0]["av_offset_ms"].is_null());
+    QVERIFY(unknown[0].contains("rtt_ms"));
+    QVERIFY(unknown[0]["rtt_ms"].is_null());
 }
 
 void TestReceiverDiagnostics::receiveArrayIsEmptyArray()

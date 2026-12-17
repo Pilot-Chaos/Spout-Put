@@ -3,6 +3,7 @@
 #include <QString>
 #include <QWidget>
 
+#include <optional>
 #include <vector>
 
 #include "versus/audio/window_audio_capture_core.h"
@@ -71,10 +72,18 @@ class ReceiveCard : public QWidget {
     // a named failure on the card instead of a worker that starts and dies.
     [[nodiscard]] QString link() const;
 
-    // Supervisor-derived detail: restarts and the decode stats. Rendered under the status line, which
-    // is where a reader looks after a reconnect.
-    void setSupervisorDetails(int restarts, double fps, int bitrateKbps);
+    // Supervisor-derived detail: restarts, the decode stats, and optional RTT. Rendered under the
+    // status line, which is where a reader looks after a reconnect.
+    void setSupervisorDetails(int restarts, double fps, int bitrateKbps,
+                              std::optional<int> rttMs = std::nullopt);
     [[nodiscard]] QString supervisorDetailsText() const;
+
+    // Returns the recommended playout buffer in ms (rounded up to 10 ms, capped at kMaxBufferMs)
+    // when a live link's RTT is high enough that the current effective buffer is too small to
+    // absorb NACK/RTX retransmission jitter; returns 0 when no warning is needed.
+    [[nodiscard]] static int recommendedBufferMsForRtt(int rttMs, int effectiveBufferMs);
+    void setBufferRttWarning(int rttMs, int recommendedBufferMs);
+    [[nodiscard]] bool hasBufferRttWarning() const { return lowBufferRecommendedMs_ > 0; }
 
     // The render devices the tab hands in; the card does not enumerate them itself so the UI stays
     // free of a link dependency on the audio renderer.
@@ -92,6 +101,7 @@ class ReceiveCard : public QWidget {
     void stopRequested(int index);
     void settingsEdited(int index);
     void sceneSetupRequested(int index);
+    void statusChanged(int index);
 
   private:
     [[nodiscard]] QWidget *buildAdvancedSection();
@@ -107,6 +117,8 @@ class ReceiveCard : public QWidget {
     ReceiveCardUiState state_ = ReceiveCardUiState::Stopped;
     QString detail_;
     QString supervisorDetailsText_;
+    int warningRttMs_ = 0;
+    int lowBufferRecommendedMs_ = 0;
     // The value updateAutoLabel() wrote last: a URL edit refreshes the label only while the user has
     // not typed a custom one.
     QString labelAuto_;

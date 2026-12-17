@@ -223,6 +223,7 @@ class ViewerSession {
     [[nodiscard]] ViewerCodec codec() const;
     [[nodiscard]] int videoPayloadType() const;
     [[nodiscard]] int videoRtxPayloadType() const;
+    [[nodiscard]] std::optional<int> roundTripTimeMs() const;
     // The receive video track, once the answer has created it; null before that.
     [[nodiscard]] std::shared_ptr<rtc::Track> videoTrack() const;
     // The receive audio track (Opus), once the answer has created it; null before that. The worker

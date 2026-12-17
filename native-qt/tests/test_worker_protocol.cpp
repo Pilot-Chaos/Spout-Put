@@ -214,7 +214,7 @@ void TestWorkerProtocol::decodesStatsEvent()
         R"("frames_dropped":3,"audio_level_rms":0.125,"buffer_ms":80,)"
         R"("codec":"H.264","decoder_backend":"Media Foundation",)"
         R"("coded_width":1920,"coded_height":1088,"display_width":1920,"display_height":1080,)"
-        R"("decode_ms":3.5,"av_offset_ms":-12.25,"viewer_reconnects":4})");
+        R"("decode_ms":3.5,"av_offset_ms":-12.25,"rtt_ms":219,"viewer_reconnects":4})");
     QVERIFY(event.has_value());
     QCOMPARE(event->kind, WorkerEventKind::Stats);
     QVERIFY(qAbs(event->stats.fps - 59.94) < 0.001);
@@ -234,6 +234,8 @@ void TestWorkerProtocol::decodesStatsEvent()
     QVERIFY(qAbs(*event->stats.decodeMs - 3.5) < 0.0001);
     QVERIFY(event->stats.avOffsetMs.has_value());
     QVERIFY(qAbs(*event->stats.avOffsetMs - (-12.25)) < 0.0001);
+    QVERIFY(event->stats.rttMs.has_value());
+    QCOMPARE(*event->stats.rttMs, 219);
     QCOMPARE(event->stats.viewerReconnectAttempts, uint64_t{4});
 }
 
@@ -243,6 +245,10 @@ void TestWorkerProtocol::refusesNegativeGeometryInStats()
     QVERIFY(!decodeWorkerEvent(
                  R"({"event":"stats","fps":30,"bitrate_kbps":0,"frames_decoded":0,)"
                  R"("frames_dropped":0,"audio_level_rms":0,"buffer_ms":0,"coded_width":-1})")
+                 .has_value());
+    QVERIFY(!decodeWorkerEvent(
+                 R"({"event":"stats","fps":30,"bitrate_kbps":0,"frames_decoded":0,)"
+                 R"("frames_dropped":0,"audio_level_rms":0,"buffer_ms":0,"rtt_ms":-5})")
                  .has_value());
 }
 
@@ -283,6 +289,7 @@ void TestWorkerProtocol::encodesStatsEvent()
     event.stats.bufferMs = 40;
     event.stats.decodeMs = 3.5;
     event.stats.avOffsetMs = -12.0;
+    event.stats.rttMs = 219;
     event.stats.viewerReconnectAttempts = 2;
 
     const std::optional<WorkerEvent> decoded =
@@ -299,6 +306,8 @@ void TestWorkerProtocol::encodesStatsEvent()
     QVERIFY(qAbs(*decoded->stats.decodeMs - 3.5) < 0.0001);
     QVERIFY(decoded->stats.avOffsetMs.has_value());
     QVERIFY(qAbs(*decoded->stats.avOffsetMs - (-12.0)) < 0.0001);
+    QVERIFY(decoded->stats.rttMs.has_value());
+    QCOMPARE(*decoded->stats.rttMs, 219);
     QCOMPARE(decoded->stats.viewerReconnectAttempts, uint64_t{2});
 }
 

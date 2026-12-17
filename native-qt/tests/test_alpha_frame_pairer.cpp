@@ -1,6 +1,7 @@
 #include <QtTest/QtTest>
 
 #include "versus/app/alpha_frame_pairer.h"
+#include "versus/video/async_mft.h"
 #include "versus/video/h264_color_metadata.h"
 
 #include <algorithm>
@@ -92,6 +93,7 @@ class TestAlphaFramePairer : public QObject {
     void testPairLevelContractRecoveryIsOnceAndCooldownBounded();
     void testAlphaFailureSuppressesPrimary();
     void testDispatchIsAlphaFirstAndAtomicAgainstReset();
+    void testAsyncInputWaitServicesOutput();
 };
 
 void TestAlphaFramePairer::testH264MissingPairRequiresNewPredictionChain() {
@@ -1229,6 +1231,112 @@ void TestAlphaFramePairer::testDispatchIsAlphaFirstAndAtomicAgainstReset() {
     QCOMPARE(order[0], std::string("alpha"));
     QCOMPARE(order[1], std::string("primary"));
     QCOMPARE(order[2], std::string("reset"));
+}
+
+void TestAlphaFramePairer::testAsyncInputWaitServicesOutput() {
+    {
+        // Servicing one queued output unblocks the transform's NeedInput event.
+        int needInput = 0;
+        int haveOutput = 1;
+        int pullCount = 0;
+        int submitCount = 0;
+        int waitCount = 0;
+        const bool ok = versus::video::detail::submitAsyncInput(
+            needInput,
+            haveOutput,
+            []() {},
+            [&]() {
+                ++pullCount;
+                --haveOutput;
+                ++needInput;
+                return true;
+            },
+            [&]() {
+                ++submitCount;
+                return true;
+            },
+            [&]() {
+                ++waitCount;
+                return false;
+            });
+        QVERIFY(ok);
+        QCOMPARE(pullCount, 1);
+        QCOMPARE(submitCount, 1);
+        QCOMPARE(waitCount, 0);
+        QCOMPARE(needInput, 0);
+        QCOMPARE(haveOutput, 0);
+    }
+
+    {
+        // A stale NeedInput whose ProcessInput fails resets needInput=0, waits,
+        // services a newly arrived output/NeedInput, and succeeds next pass.
+        int needInput = 1;
+        int haveOutput = 0;
+        int pullCount = 0;
+        int submitCount = 0;
+        int waitCount = 0;
+        const bool ok = versus::video::detail::submitAsyncInput(
+            needInput,
+            haveOutput,
+            []() {},
+            [&]() {
+                ++pullCount;
+                --haveOutput;
+                ++needInput;
+                return true;
+            },
+            [&]() {
+                ++submitCount;
+                return submitCount > 1;
+            },
+            [&]() {
+                ++waitCount;
+                if (waitCount == 1) {
+                    haveOutput = 1;
+                    // Leave a bogus extra needInput? No, leave 0 so pull->needInput triggers.
+                    return true;
+                }
+                return false;
+            });
+        QVERIFY(ok);
+        QCOMPARE(submitCount, 2);
+        QCOMPARE(waitCount, 1);
+        QCOMPARE(pullCount, 1);
+        QCOMPARE(needInput, 0);
+        QCOMPARE(haveOutput, 0);
+    }
+
+    {
+        // At most one earlier packet is pulled per invocation even if haveOutput
+        // remains positive across waits, and wait returning false terminates.
+        int needInput = 0;
+        int haveOutput = 3;
+        int pullCount = 0;
+        int submitCount = 0;
+        int waitCount = 0;
+        const bool ok = versus::video::detail::submitAsyncInput(
+            needInput,
+            haveOutput,
+            []() {},
+            [&]() {
+                ++pullCount;
+                --haveOutput;
+                return true;
+            },
+            [&]() {
+                ++submitCount;
+                return false;
+            },
+            [&]() {
+                ++waitCount;
+                return waitCount < 3;
+            });
+        QVERIFY(!ok);
+        QCOMPARE(pullCount, 1);
+        QCOMPARE(submitCount, 0);
+        QCOMPARE(waitCount, 3);
+        QCOMPARE(haveOutput, 2);
+    }
 }
 
 QTEST_MAIN(TestAlphaFramePairer)

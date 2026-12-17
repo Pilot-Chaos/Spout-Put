@@ -21,7 +21,7 @@
 #include <windows.h>
 #include <appmodel.h>
 #include <dwmapi.h>
-#include <d3d11.h>
+#include <d3d11_4.h>
 #include <dxgi1_2.h>
 #include <Psapi.h>
 
@@ -378,11 +378,11 @@ std::shared_future<ThumbnailPixels> requestCompatibilityFrame(HWND hwnd) {
     return compatibilityWorkerResult;
 }
 
-bool compatibilityWindowAllowed(HWND hwnd, DWORD expectedProcess, DWORD expectedThread) {
+bool compatibilityWindowAllowed(HWND hwnd, DWORD expectedProcess, DWORD expectedThread, bool allowMinimized = false) {
     DWORD process = 0;
     const DWORD thread = GetWindowThreadProcessId(hwnd, &process);
     if (process != expectedProcess || thread != expectedThread ||
-        !IsWindowVisible(hwnd) || IsIconic(hwnd)) {
+        !IsWindowVisible(hwnd) || (!allowMinimized && IsIconic(hwnd))) {
         return false;
     }
     // Full-content printing of a child HWND can include its parent's pixels;
@@ -440,6 +440,34 @@ bool hasPackageIdentity() {
 
 #endif
 
+bool devicesShareAdapter(ID3D11Device *a, ID3D11Device *b) {
+    if (!a || !b) {
+        return false;
+    }
+    auto adapterLuidFor = [](ID3D11Device *device, LUID &luidOut) -> bool {
+        winrt::com_ptr<IDXGIDevice> dxgiDevice;
+        if (FAILED(device->QueryInterface(dxgiDevice.put())) || !dxgiDevice) {
+            return false;
+        }
+        winrt::com_ptr<IDXGIAdapter> adapter;
+        if (FAILED(dxgiDevice->GetAdapter(adapter.put())) || !adapter) {
+            return false;
+        }
+        DXGI_ADAPTER_DESC desc{};
+        if (FAILED(adapter->GetDesc(&desc))) {
+            return false;
+        }
+        luidOut = desc.AdapterLuid;
+        return true;
+    };
+    LUID luidA{};
+    LUID luidB{};
+    if (!adapterLuidFor(a, luidA) || !adapterLuidFor(b, luidB)) {
+        return false;
+    }
+    return luidA.LowPart == luidB.LowPart && luidA.HighPart == luidB.HighPart;
+}
+
 }  // namespace
 
 class WindowCapture::Impl {
@@ -472,6 +500,10 @@ class WindowCapture::Impl {
         if (FAILED(hr)) {
             spdlog::warn("[Capture::Impl] D3D11CreateDevice failed hr=0x{:08x}", static_cast<unsigned int>(hr));
             return false;
+        }
+        winrt::com_ptr<ID3D11Multithread> multithread;
+        if (SUCCEEDED(ownedDevice_->QueryInterface(multithread.put())) && multithread) {
+            multithread->SetMultithreadProtected(TRUE);
         }
         bindDevice(ownedDevice_.get(), ownedContext_.get(), false);
 
@@ -534,13 +566,15 @@ class WindowCapture::Impl {
         gpuPacker_ = packer;
         textureRoutePredicate_ = std::move(predicate);
         textureRouteLogged_ = false;
-        if (!capturing_.load(std::memory_order_acquire)) {
-            if (packer && packer->available() && packer->device() && packer->immediateContext()) {
-                packer->ensureMultithreadProtected();
-                bindDevice(packer->device(), packer->immediateContext(), true);
-            } else if (ownedDevice_ && ownedContext_) {
-                bindDevice(ownedDevice_.get(), ownedContext_.get(), false);
-            }
+        resetTexturePool();
+        sharedBridgeSupported_ =
+            packer != nullptr &&
+            packer->available() &&
+            packer->device() != nullptr &&
+            ownedDevice_ != nullptr &&
+            devicesShareAdapter(ownedDevice_.get(), packer->device());
+        if (sharedBridgeSupported_) {
+            packer->ensureMultithreadProtected();
         }
     }
 
@@ -621,7 +655,7 @@ class WindowCapture::Impl {
         // Retire the old worker before clearing its error/backend state.
         setLastError({});
         compatibilityCapture_.store(false, std::memory_order_release);
-        targetHwnd_ = hwnd;
+        targetHwnd_.store(hwnd, std::memory_order_release);
         targetWidth_ = width;
         targetHeight_ = height;
         targetFps_ = fps;
@@ -666,6 +700,12 @@ class WindowCapture::Impl {
             frameCallbackState_->owner = nullptr;
         }
         frameCallbackState_.reset();
+        // Stop the capture session before closing the frame pool so no new WGC
+        // frames arrive while pool buffers are being torn down.
+        if (captureSession_) {
+            captureSession_.Close();
+            captureSession_ = nullptr;
+        }
         // Retire the frame pool before releasing resources used by its callbacks.
         if (framePool_) {
             framePool_.Close();
@@ -685,10 +725,6 @@ class WindowCapture::Impl {
         stagingHeight_ = 0;
         resetTexturePool();
         textureRouteLogged_ = false;
-        if (captureSession_) {
-            captureSession_.Close();
-            captureSession_ = nullptr;
-        }
 #ifdef VERSUS_USE_GRAPHICS_CAPTURE
         if (captureItemClosedTokenSet_ && captureItem_) {
             try {
@@ -700,6 +736,7 @@ class WindowCapture::Impl {
 #endif
         captureItem_ = nullptr;
         graphicsDevice_ = nullptr;
+        targetHwnd_.store(nullptr, std::memory_order_release);
         lastContentWidth_ = 0;
         lastContentHeight_ = 0;
         const uint64_t skipped = framesSkippedBeforeReadback_.load(std::memory_order_relaxed);
@@ -748,6 +785,7 @@ class WindowCapture::Impl {
                 setLastError(rejection + " The player could not render a compatibility image. Try a different video renderer or the player's main window.");
                 return false;
             }
+            targetHwnd_.store(hwnd, std::memory_order_release);
             compatibilityCapture_.store(true, std::memory_order_release);
             capturing_.store(true, std::memory_order_release);
             setLastError({});
@@ -755,16 +793,48 @@ class WindowCapture::Impl {
                 try {
                     auto pending = first;
                     while (capturing_.load(std::memory_order_acquire)) {
+                        if (!IsWindow(hwnd)) {
+                            setLastError("Target window closed — streaming stopped.");
+                            break;
+                        }
+                        if (IsIconic(hwnd)) {
+                            if (!compatibilityWindowAllowed(hwnd, process, thread, /*allowMinimized=*/true)) {
+                                break;
+                            }
+                            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                            continue;
+                        }
+                        if (!pending.valid()) {
+                            pending = requestCompatibilityFrame(hwnd);
+                            if (!pending.valid()) {
+                                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                                continue;
+                            }
+                        }
                         const auto started = std::chrono::steady_clock::now();
-                        if (!compatibilityWindowAllowed(hwnd, process, thread)) break;
-                        if (!pending.valid()) break;
+                        if (!compatibilityWindowAllowed(hwnd, process, thread, /*allowMinimized=*/true)) break;
                         while (pending.wait_for(std::chrono::milliseconds(20)) != std::future_status::ready &&
                                capturing_.load(std::memory_order_acquire) &&
                                std::chrono::steady_clock::now() - started < std::chrono::seconds(1)) {}
                         if (!capturing_.load(std::memory_order_acquire)) return;
                         if (pending.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready) break;
                         const auto &pixels = pending.get();
-                        if (pixels.pixels.empty() || !compatibilityWindowAllowed(hwnd, process, thread)) break;
+                        if (!IsWindow(hwnd)) {
+                            setLastError("Target window closed — streaming stopped.");
+                            break;
+                        }
+                        if (IsIconic(hwnd)) {
+                            pending = {};
+                            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                            continue;
+                        }
+                        if (!compatibilityWindowAllowed(hwnd, process, thread, /*allowMinimized=*/true)) break;
+                        if (IsIconic(hwnd)) {
+                            pending = {};
+                            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                            continue;
+                        }
+                        if (pixels.pixels.empty()) break;
                         if (detail::frameAdmissionAllowed(frameAdmissionCallback_)) {
                             CapturedFrame frame;
                             frame.width = pixels.width;
@@ -790,9 +860,27 @@ class WindowCapture::Impl {
                             std::this_thread::sleep_for(std::chrono::milliseconds(5));
                         }
                         if (!capturing_.load(std::memory_order_acquire)) return;
+                        if (!IsWindow(hwnd)) {
+                            setLastError("Target window closed — streaming stopped.");
+                            break;
+                        }
+                        if (IsIconic(hwnd)) {
+                            pending = {};
+                            continue;
+                        }
                         pending = requestCompatibilityFrame(hwnd);
                     }
-                    setLastError("Compatibility capture stopped: the selected window closed, became unavailable, or stopped responding. Restore the player and start again.");
+                    if (!IsWindow(hwnd)) {
+                        setLastError("Target window closed — streaming stopped.");
+                    } else {
+                        // DestroyWindow unmaps/hides the window slightly before invalidating its HWND.
+                        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                        if (!IsWindow(hwnd)) {
+                            setLastError("Target window closed — streaming stopped.");
+                        } else if (lastError().empty()) {
+                            setLastError("Compatibility capture stopped: the selected window closed, became unavailable, or stopped responding. Restore the player and start again.");
+                        }
+                    }
                 } catch (const std::exception &error) {
                     setLastError(std::string("Compatibility capture failed: ") + error.what());
                 } catch (...) {
@@ -811,6 +899,16 @@ class WindowCapture::Impl {
         }
     }
 
+    bool startCompatibilityCaptureForTesting(HWND hwnd, int fps) {
+        stopCapture();
+        setLastError({});
+        preserveAlpha_ = false;
+        targetFps_ = fps;
+        requestedFps_.store(fps, std::memory_order_relaxed);
+        framePacer_.reset(fps);
+        return startCompatibilityCapture(hwnd);
+    }
+
     void setFrameRate(int fps) {
         requestedFps_.store(std::clamp(fps, 1, 120), std::memory_order_relaxed);
     }
@@ -823,7 +921,29 @@ class WindowCapture::Impl {
         return framesSkippedBeforeReadback_.load(std::memory_order_relaxed);
     }
 
-    bool isCapturing() const { return capturing_.load(std::memory_order_acquire); }
+    bool isCapturing() const {
+        if (!capturing_.load(std::memory_order_acquire)) {
+            return false;
+        }
+        const HWND hwnd = targetHwnd_.load(std::memory_order_acquire);
+        if (hwnd != nullptr && !IsWindow(hwnd)) {
+            return false;
+        }
+        return true;
+    }
+
+    bool isTargetMinimized() const {
+        if (!isCapturing()) {
+            return false;
+        }
+        const HWND hwnd = targetHwnd_.load(std::memory_order_acquire);
+        return hwnd != nullptr && IsWindow(hwnd) != FALSE && IsIconic(hwnd) != FALSE;
+    }
+
+    bool isTargetClosed() const {
+        const HWND hwnd = targetHwnd_.load(std::memory_order_acquire);
+        return hwnd != nullptr && IsWindow(hwnd) == FALSE;
+    }
 
   private:
 #ifdef VERSUS_USE_GRAPHICS_CAPTURE
@@ -917,6 +1037,7 @@ class WindowCapture::Impl {
                 std::lock_guard<std::mutex> callbackLock(callbackState->mutex);
                 if (!callbackState->owner) return;
                 spdlog::warn("[Capture::Impl] Graphics capture item closed");
+                callbackState->owner->setLastError("Target window closed — streaming stopped.");
                 callbackState->owner->capturing_.store(false, std::memory_order_release);
             });
             captureItemClosedTokenSet_ = true;
@@ -1082,6 +1203,11 @@ class WindowCapture::Impl {
             framesSkippedBeforeReadback_.fetch_add(1, std::memory_order_relaxed);
         }
 
+        const HWND targetHwnd = targetHwnd_.load(std::memory_order_acquire);
+        if (targetHwnd && IsIconic(targetHwnd)) {
+            return;
+        }
+
         const auto contentSize = frame.ContentSize();
         const int contentWidth = contentSize.Width;
         const int contentHeight = contentSize.Height;
@@ -1154,10 +1280,14 @@ class WindowCapture::Impl {
             int sourceY = 0;
             int contentWidth = static_cast<int>(desc.Width);
             int contentHeight = static_cast<int>(desc.Height);
-            if (targetHwnd_) {
+            const HWND ddTargetHwnd = targetHwnd_.load(std::memory_order_acquire);
+            if (ddTargetHwnd) {
                 RECT windowRect = {};
-                if (!IsWindow(targetHwnd_) || !GetWindowRect(targetHwnd_, &windowRect)) {
+                if (!IsWindow(ddTargetHwnd) || !GetWindowRect(ddTargetHwnd, &windowRect)) {
                     spdlog::warn("[Capture::Impl] Target window closed during desktop duplication capture");
+                    if (!IsWindow(ddTargetHwnd)) {
+                        setLastError("Target window closed — streaming stopped.");
+                    }
                     capturing_.store(false, std::memory_order_release);
                     break;
                 }
@@ -1445,6 +1575,10 @@ class WindowCapture::Impl {
             return;
         }
         std::lock_guard<std::mutex> processLock(processFrameMutex_);
+        const HWND targetHwnd = targetHwnd_.load(std::memory_order_acquire);
+        if (targetHwnd && IsIconic(targetHwnd)) {
+            return;
+        }
         // Reset the limiter on its owning capture thread. Runtime controls must
         // not leave fresh image capture capped at the startup frame rate while
         // the output thread fills the higher requested cadence with repeats.
@@ -1484,12 +1618,13 @@ class WindowCapture::Impl {
         contentWidth = std::max(1, std::min<int>(contentWidth, static_cast<int>(desc.Width) - sourceX));
         contentHeight = std::max(1, std::min<int>(contentHeight, static_cast<int>(desc.Height) - sourceY));
 
-        // Zero-copy GPU route: when sharing GpuAlphaPacker's device and the
-        // downstream pipeline wants a resident texture, copy GPU->GPU into a
-        // pooled SRV texture and emit an empty-data CapturedFrame. This avoids
-        // staging readback, blocking Map(), and the 8.3 MB/frame heap alloc.
+        // Zero-copy cross-device GPU bridge: capture copies on its own isolated
+        // D3D11 device into a DXGI-shared pooled texture opened on GpuAlphaPacker's
+        // device, flushes, and emits an empty-data CapturedFrame. This keeps WGC,
+        // the capture callback, GpuAlphaPacker, and Media Foundation MFTs off each
+        // other's immediate contexts while avoiding host readbacks.
         const bool useTextureRoute =
-            usingSharedDevice_ &&
+            sharedBridgeSupported_ &&
             gpuPacker_ != nullptr &&
             !preserveAlpha_ &&
             paced &&
@@ -1497,31 +1632,30 @@ class WindowCapture::Impl {
             textureRoutePredicate_() &&
             GpuAlphaPacker::acceptsSourceTextureFormat(desc.Format);
         if (useTextureRoute) {
-            auto dst = acquirePooledTexture(
+            SharedTextureSlot slot = acquirePooledSharedTexture(
                 static_cast<UINT>(contentWidth),
                 static_cast<UINT>(contentHeight),
                 desc.Format);
-            if (dst) {
-                {
-                    std::lock_guard<std::mutex> ctxLock(gpuPacker_->contextMutex());
-                    if (sourceX == 0 && sourceY == 0 &&
-                        static_cast<UINT>(contentWidth) == desc.Width &&
-                        static_cast<UINT>(contentHeight) == desc.Height) {
-                        context_->CopyResource(dst.get(), texture);
-                    } else {
-                        D3D11_BOX box{};
-                        box.left = static_cast<UINT>(sourceX);
-                        box.top = static_cast<UINT>(sourceY);
-                        box.front = 0;
-                        box.right = static_cast<UINT>(sourceX + contentWidth);
-                        box.bottom = static_cast<UINT>(sourceY + contentHeight);
-                        box.back = 1;
-                        context_->CopySubresourceRegion(dst.get(), 0, 0, 0, 0, texture, 0, &box);
-                    }
+            if (slot.captureTex && slot.packerTex) {
+                if (sourceX == 0 && sourceY == 0 &&
+                    static_cast<UINT>(contentWidth) == desc.Width &&
+                    static_cast<UINT>(contentHeight) == desc.Height) {
+                    context_->CopyResource(slot.captureTex.get(), texture);
+                } else {
+                    D3D11_BOX box{};
+                    box.left = static_cast<UINT>(sourceX);
+                    box.top = static_cast<UINT>(sourceY);
+                    box.front = 0;
+                    box.right = static_cast<UINT>(sourceX + contentWidth);
+                    box.bottom = static_cast<UINT>(sourceY + contentHeight);
+                    box.back = 1;
+                    context_->CopySubresourceRegion(
+                        slot.captureTex.get(), 0, 0, 0, 0, texture, 0, &box);
                 }
+                context_->Flush();
                 if (!textureRouteLogged_) {
                     textureRouteLogged_ = true;
-                    spdlog::info("[Capture::Impl] Window capture using zero-copy GPU texture route ({}x{}, format={})",
+                    spdlog::info("[Capture::Impl] Window capture using zero-copy cross-device GPU texture route ({}x{}, format={})",
                                  contentWidth,
                                  contentHeight,
                                  static_cast<unsigned>(desc.Format));
@@ -1533,7 +1667,7 @@ class WindowCapture::Impl {
                 frame.timestamp = timestamp;
                 frame.timestampIsSteadyClock = timestamp > 0;
                 frame.format = CapturedFrame::Format::BGRA;
-                frame.texture = std::move(dst);
+                frame.texture = std::move(slot.packerTex);
                 if (frameCallback_) {
                     frame.captureEntryTimestamp = std::chrono::duration_cast<std::chrono::nanoseconds>(
                                                       std::chrono::steady_clock::now().time_since_epoch())
@@ -1543,11 +1677,6 @@ class WindowCapture::Impl {
                 }
                 return;
             }
-        }
-
-        std::unique_lock<std::mutex> sharedCtxLock;
-        if (usingSharedDevice_ && gpuPacker_ != nullptr) {
-            sharedCtxLock = std::unique_lock<std::mutex>(gpuPacker_->contextMutex());
         }
 
         // A same-size BGRA image already has the encoder's capture layout.
@@ -1641,9 +1770,6 @@ class WindowCapture::Impl {
         }
         context_->Unmap(stagingTexture_.get(), 0);
         mapped.active = false;
-        if (sharedCtxLock.owns_lock()) {
-            sharedCtxLock.unlock();
-        }
 
         if (!paced) {
             app::detail::FrameTrace::instance().record("capture-rejected-pixels", &frame, timestamp);
@@ -1658,17 +1784,23 @@ class WindowCapture::Impl {
         }
     }
 
+    struct SharedTextureSlot {
+        winrt::com_ptr<ID3D11Texture2D> captureTex;
+        std::shared_ptr<ID3D11Texture2D> packerTex;
+    };
+
     void resetTexturePool() {
         for (auto &slot : texturePool_) {
-            slot.reset();
+            slot.captureTex = nullptr;
+            slot.packerTex.reset();
         }
         poolWidth_ = 0;
         poolHeight_ = 0;
         poolFormat_ = DXGI_FORMAT_UNKNOWN;
     }
 
-    std::shared_ptr<ID3D11Texture2D> createGpuTexture(UINT width, UINT height, DXGI_FORMAT format) {
-        if (!device_ || width == 0 || height == 0) {
+    SharedTextureSlot createSharedGpuTexture(UINT width, UINT height, DXGI_FORMAT format) {
+        if (!ownedDevice_ || !gpuPacker_ || !gpuPacker_->device() || width == 0 || height == 0) {
             return {};
         }
         D3D11_TEXTURE2D_DESC desc{};
@@ -1679,19 +1811,44 @@ class WindowCapture::Impl {
         desc.Format = format;
         desc.SampleDesc.Count = 1;
         desc.Usage = D3D11_USAGE_DEFAULT;
-        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-        ID3D11Texture2D *raw = nullptr;
-        if (FAILED(device_->CreateTexture2D(&desc, nullptr, &raw)) || !raw) {
+        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+        desc.CPUAccessFlags = 0;
+        desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
+
+        SharedTextureSlot slot;
+        if (FAILED(ownedDevice_->CreateTexture2D(&desc, nullptr, slot.captureTex.put())) ||
+            !slot.captureTex) {
             return {};
         }
-        return std::shared_ptr<ID3D11Texture2D>(raw, [](ID3D11Texture2D *p) {
-            if (p) {
-                p->Release();
-            }
-        });
+
+        winrt::com_ptr<IDXGIResource> dxgiResource;
+        HANDLE sharedHandle = nullptr;
+        if (FAILED(slot.captureTex->QueryInterface(dxgiResource.put())) || !dxgiResource ||
+            FAILED(dxgiResource->GetSharedHandle(&sharedHandle)) || !sharedHandle) {
+            return {};
+        }
+
+        ID3D11Texture2D *openedRaw = nullptr;
+        if (FAILED(gpuPacker_->device()->OpenSharedResource(
+                sharedHandle,
+                __uuidof(ID3D11Texture2D),
+                reinterpret_cast<void **>(&openedRaw))) ||
+            !openedRaw) {
+            return {};
+        }
+
+        winrt::com_ptr<ID3D11Texture2D> backingOwner = slot.captureTex;
+        slot.packerTex = std::shared_ptr<ID3D11Texture2D>(
+            openedRaw,
+            [backingOwner](ID3D11Texture2D *p) {
+                if (p) {
+                    p->Release();
+                }
+            });
+        return slot;
     }
 
-    std::shared_ptr<ID3D11Texture2D> acquirePooledTexture(UINT width, UINT height, DXGI_FORMAT format) {
+    SharedTextureSlot acquirePooledSharedTexture(UINT width, UINT height, DXGI_FORMAT format) {
         if (poolWidth_ != width || poolHeight_ != height || poolFormat_ != format) {
             resetTexturePool();
             poolWidth_ = width;
@@ -1699,17 +1856,18 @@ class WindowCapture::Impl {
             poolFormat_ = format;
         }
         for (auto &slot : texturePool_) {
-            if (!slot) {
-                slot = createGpuTexture(width, height, format);
+            if (!slot.captureTex || !slot.packerTex) {
+                slot = createSharedGpuTexture(width, height, format);
                 return slot;
             }
-            if (slot.use_count() == 1) {
+            if (slot.packerTex.use_count() == 1) {
                 return slot;
             }
         }
         // All pooled slots are still held downstream (e.g. cached frame + queue).
-        // Allocate an unpooled texture so an in-flight consumer is never mutated.
-        return createGpuTexture(width, height, format);
+        // Allocate an unpooled shared pair; backingOwner in the deleter keeps the
+        // underlying capture texture alive until the consumer releases packerTex.
+        return createSharedGpuTexture(width, height, format);
     }
 
     winrt::com_ptr<ID3D11Device> ownedDevice_;
@@ -1727,9 +1885,10 @@ class WindowCapture::Impl {
     GpuAlphaPacker *gpuPacker_ = nullptr;
     TextureRoutePredicate textureRoutePredicate_;
     bool usingSharedDevice_ = false;
+    bool sharedBridgeSupported_ = false;
     bool textureRouteLogged_ = false;
     static constexpr size_t kTexturePoolSize = 4;
-    std::array<std::shared_ptr<ID3D11Texture2D>, kTexturePoolSize> texturePool_{};
+    std::array<SharedTextureSlot, kTexturePoolSize> texturePool_{};
     UINT poolWidth_ = 0;
     UINT poolHeight_ = 0;
     DXGI_FORMAT poolFormat_ = DXGI_FORMAT_UNKNOWN;
@@ -1745,7 +1904,7 @@ class WindowCapture::Impl {
     winrt::Windows::Graphics::Capture::GraphicsCaptureSession captureSession_{nullptr};
     winrt::Windows::Graphics::DirectX::Direct3D11::IDirect3DDevice graphicsDevice_{nullptr};
 
-    HWND targetHwnd_ = nullptr;
+    std::atomic<HWND> targetHwnd_{nullptr};
     int targetWidth_ = 0;
     int targetHeight_ = 0;
     int targetFps_ = 60;
@@ -1800,6 +1959,8 @@ class WindowCapture::Impl {
     void setFrameRate(int) {}
     uint64_t framesSkippedBeforeReadback() const { return 0; }
     bool isCapturing() const { return false; }
+    bool isTargetMinimized() const { return false; }
+    bool isTargetClosed() const { return false; }
     std::string lastError() const { return "Window capture is only available on Windows"; }
     void setLastError(std::string) {}
     bool usingCompatibilityCapture() const { return false; }
@@ -1858,6 +2019,23 @@ bool WindowCapture::startCapture(const std::string &windowId,
 #endif
 }
 
+bool WindowCapture::startCompatibilityCaptureForTesting(const std::string &windowId, int fps) {
+#ifdef _WIN32
+    HWND hwnd = nullptr;
+    if (!tryParseWindowHandle(windowId, hwnd) || !IsWindow(hwnd)) {
+        return false;
+    }
+    capturing_.store(
+        impl_->startCompatibilityCaptureForTesting(hwnd, fps),
+        std::memory_order_release);
+    return capturing_.load(std::memory_order_acquire);
+#else
+    (void)windowId;
+    (void)fps;
+    return false;
+#endif
+}
+
 void WindowCapture::stopCapture() {
     impl_->stopCapture();
     capturing_.store(false, std::memory_order_release);
@@ -1865,6 +2043,14 @@ void WindowCapture::stopCapture() {
 
 bool WindowCapture::isCapturing() const {
     return impl_->isCapturing();
+}
+
+bool WindowCapture::isTargetMinimized() const {
+    return impl_->isTargetMinimized();
+}
+
+bool WindowCapture::isTargetClosed() const {
+    return impl_->isTargetClosed();
 }
 
 std::string WindowCapture::lastError() const { return impl_->lastError(); }

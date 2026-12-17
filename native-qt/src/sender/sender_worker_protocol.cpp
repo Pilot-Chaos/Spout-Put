@@ -482,6 +482,7 @@ std::string encodeSenderEvent(const SenderEvent &event)
                 {"alpha_detected", sh.alphaDetected},
                 {"green_background_likely", sh.greenBackgroundLikely},
                 {"large_source", sh.largeSource},
+                {"window_minimized", sh.windowMinimized},
             };
             object["output_status"] = {
                 {"state", outputStateWireName(os.state)},
@@ -833,6 +834,7 @@ std::optional<SenderEvent> decodeSenderEvent(std::string_view line)
             st.sourceHealth.alphaDetected = boolField(sh, "alpha_detected", false);
             st.sourceHealth.greenBackgroundLikely = boolField(sh, "green_background_likely", false);
             st.sourceHealth.largeSource = boolField(sh, "large_source", false);
+            st.sourceHealth.windowMinimized = boolField(sh, "window_minimized", false);
         }
         if (const auto osIt = object.find("output_status"); osIt != object.end() && osIt->is_object()) {
             const json &os = *osIt;

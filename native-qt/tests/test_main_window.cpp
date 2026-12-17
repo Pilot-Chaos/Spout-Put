@@ -26,12 +26,15 @@
 #include <QJsonObject>
 #include <QMenu>
 #include <QMenuBar>
+#include <QPalette>
 #include <QProgressBar>
 #include <QScrollArea>
 #include <QScrollBar>
 #include <QSettings>
 #include <QSignalBlocker>
 #include <QStringList>
+#include <QStyle>
+#include <QStyleHints>
 #include <QSystemTrayIcon>
 
 #include <algorithm>
@@ -419,6 +422,14 @@ void selectOffPacking(versus::ui::MainWindow *window) {
     }
 }
 
+void selectSpoutSource(versus::ui::MainWindow *window) {
+    if (auto *source = window->findChild<QComboBox *>(QStringLiteral("sourceModeSelect"))) {
+        const int index = source->findData(QStringLiteral("spout"));
+        if (index >= 0) source->setCurrentIndex(index);
+        QCoreApplication::processEvents();
+    }
+}
+
 void selectH264(versus::ui::MainWindow *window) {
     if (auto *codec = window->findChild<QComboBox *>(QStringLiteral("codecSelect"))) {
         const int index = codec->findData(QStringLiteral("h264"));
@@ -587,6 +598,9 @@ private slots:
     void testExternalOutputsPreserveVdoAlphaSettings();
     void testCameraModeDecouplesCaptureAndCapsEncodeFps();
     void testOutputProtocolHidesVdoOnlyControls();
+    void testMinimizedWindowStatusAndRestoredLive();
+    void testEmptyStreamIdGeneratesAndRetainsSpoutputPrefix();
+    void testAlphaPackingLockedOutForWindowAndCamera();
 
 private:
     QTemporaryDir settingsDir_;
@@ -652,6 +666,7 @@ void TestMainWindow::testNonPresetResolutionFallsBackToPreset() {
 }
 
 void TestMainWindow::testResolutionGatingUnderH264Packing() {
+    selectSpoutSource(window_);
     auto *resolution = window_->findChild<QComboBox *>("resolutionSelect");
     auto *codec = window_->findChild<QComboBox *>("codecSelect");
     auto *packing = window_->findChild<QComboBox *>("alphaPackingSelect");
@@ -695,6 +710,7 @@ void TestMainWindow::testResolutionGatingUnderH264Packing() {
 }
 
 void TestMainWindow::testResolutionGatingClearsForHevcAndUnpacked() {
+    selectSpoutSource(window_);
     auto *resolution = window_->findChild<QComboBox *>("resolutionSelect");
     auto *codec = window_->findChild<QComboBox *>("codecSelect");
     auto *packing = window_->findChild<QComboBox *>("alphaPackingSelect");
@@ -728,6 +744,7 @@ void TestMainWindow::testResolutionGatingClearsForHevcAndUnpacked() {
 }
 
 void TestMainWindow::testPortraitPresetsStayEnabledUnderH264Packing() {
+    selectSpoutSource(window_);
     auto *resolution = window_->findChild<QComboBox *>("resolutionSelect");
     auto *codec = window_->findChild<QComboBox *>("codecSelect");
     auto *packing = window_->findChild<QComboBox *>("alphaPackingSelect");
@@ -760,6 +777,22 @@ void TestMainWindow::testDarkThemeApplied() {
     QVERIFY(stylesheet.contains("QPushButton:focus"));
     QVERIFY(stylesheet.contains("selection-color: #06131a"));
     QVERIFY(stylesheet.contains("QWidget#itemWidget[selectedSource=\"true\"]"));
+    QVERIFY(stylesheet.contains("QTabWidget::pane"));
+    QVERIFY(stylesheet.contains("QTabBar::tab"));
+    QVERIFY(stylesheet.contains("QTabBar::tab:selected"));
+    QVERIFY(stylesheet.contains("QGroupBox"));
+
+    // Windows Light Mode protection: palette & color scheme must stay dark.
+    QVERIFY(qApp->palette().color(QPalette::Window).lightness() < 64);
+    QVERIFY(qApp->palette().color(QPalette::WindowText).lightness() > 180);
+    QVERIFY(qApp->palette().color(QPalette::Button).lightness() < 64);
+    QVERIFY(qApp->palette().color(QPalette::ButtonText).lightness() > 180);
+    QVERIFY(qApp->style() != nullptr);
+#if QT_VERSION >= QT_VERSION_CHECK(6, 8, 0)
+    if (const QStyleHints *hints = QGuiApplication::styleHints()) {
+        QVERIFY(hints->colorScheme() != Qt::ColorScheme::Light);
+    }
+#endif
 }
 
 void TestMainWindow::testGoLiveButtonDisabledInitially() {
@@ -2957,6 +2990,7 @@ void TestMainWindow::testAlphaWorkflowMessaging() {
 }
 
 void TestMainWindow::testAlphaPackingDefaultsSbsAndRoundTrips() {
+    selectSpoutSource(window_);
     auto *packingCombo = versus::ui::MainWindowTestAccess::alphaPackingSelect(*window_);
     QVERIFY(packingCombo != nullptr);
 
@@ -3017,6 +3051,7 @@ void TestMainWindow::testAlphaPackingDefaultsSbsAndRoundTrips() {
 }
 
 void TestMainWindow::testPackedBitrateAutoScaleAppliesAndClamps() {
+    selectSpoutSource(window_);
     auto *packingCombo = versus::ui::MainWindowTestAccess::alphaPackingSelect(*window_);
     auto *autoScaleCheck = versus::ui::MainWindowTestAccess::packedBitrateAutoScaleCheck(*window_);
     auto *bitrateCombo = window_->findChild<QComboBox*>("bitrateSelect");
@@ -3051,6 +3086,7 @@ void TestMainWindow::testPackedBitrateAutoScaleAppliesAndClamps() {
 
 void TestMainWindow::testPackedAlphaShoulderClampControl() {
     using Access = versus::ui::MainWindowTestAccess;
+    selectSpoutSource(window_);
     auto *clamp = window_->findChild<QCheckBox *>(QStringLiteral("packedAlphaShoulderClampCheck"));
     QVERIFY2(clamp != nullptr, "The Mask Shoulder control needs a stable object name");
     auto *packing = Access::alphaPackingSelect(*window_);
@@ -3100,6 +3136,7 @@ void TestMainWindow::testPackedAlphaShoulderClampControl() {
 }
 
 void TestMainWindow::testAlphaPackingForcesNoBackgroundCompositing() {
+    selectSpoutSource(window_);
     auto *packingCombo = versus::ui::MainWindowTestAccess::alphaPackingSelect(*window_);
     auto *backgroundCombo = window_->findChild<QComboBox*>("alphaBackgroundModeSelect");
     auto *alphaCheck = window_->findChild<QCheckBox*>("alphaWorkflowCheck");
@@ -3951,6 +3988,11 @@ void TestMainWindow::testFreshInstallDefaultsSbsPacking()
 {
     auto *packing = versus::ui::MainWindowTestAccess::alphaPackingSelect(*window_);
     QVERIFY(packing != nullptr);
+    // Window capture starts locked to Off; Spout2 defaults to SBS packing.
+    QVERIFY(!packing->isEnabled());
+    QCOMPARE(packing->currentData().toString(), QStringLiteral("none"));
+    selectSpoutSource(window_);
+    QVERIFY(packing->isEnabled());
     QCOMPARE(packing->currentData().toString(), QStringLiteral("side-by-side-horizontal"));
 }
 
@@ -4441,6 +4483,7 @@ void TestMainWindow::testTemporarySettingsStillGateTheResolutionPresets()
     options.persistedSettingsEnabled = false;
     options.systemIntegrationsEnabled = false;
     versus::ui::MainWindow window(nullptr, options);
+    selectSpoutSource(&window);
 
     auto *codec = window.findChild<QComboBox *>(QStringLiteral("codecSelect"));
     auto *packing = window.findChild<QComboBox *>(QStringLiteral("alphaPackingSelect"));
@@ -4757,6 +4800,7 @@ void TestMainWindow::externalOutputForcesH264Gating()
     // Review 04#16: the gate read codecSelect_ directly, so HEVC + SBS kept 2560x1440 (packed 5120)
     // selectable while an SRT output was encoding H.264, whose limit is 4096.
     versus::ui::MainWindow window(nullptr);
+    selectSpoutSource(&window);
     auto *packing = versus::ui::MainWindowTestAccess::alphaPackingSelect(window);
     auto *codec = window.findChild<QComboBox *>(QStringLiteral("codecSelect"));
     auto *resolution = window.findChild<QComboBox *>(QStringLiteral("resolutionSelect"));
@@ -5103,6 +5147,150 @@ void TestMainWindow::testOutputProtocolHidesVdoOnlyControls() {
     QVERIFY(!codec->isHidden());
     QVERIFY(!fallback->isHidden());
     QVERIFY(!alpha->isHidden());
+}
+
+void TestMainWindow::testMinimizedWindowStatusAndRestoredLive() {
+    auto *tab = window_->primarySendTab();
+    QVERIFY(tab != nullptr);
+
+    versus::sender::SenderWorkerStats liveStats;
+    liveStats.health.width = 1920;
+    liveStats.health.height = 1080;
+    liveStats.health.frameRate = 60.0;
+    liveStats.health.codec = "AV1";
+    liveStats.metrics.width = 1920;
+    liveStats.metrics.height = 1080;
+    liveStats.metrics.frameRate = 60.0;
+    liveStats.metrics.codec = "AV1";
+
+    tab->syncWithSupervisorState(versus::sender::SenderSlotState::Live, QString());
+    QCOMPARE(tab->currentStatusClass(), QStringLiteral("live"));
+    QCOMPARE(tab->currentStatusText(), QStringLiteral("LIVE"));
+
+    // Minimizing transitions status & top pill to warning without dropping Live state.
+    liveStats.sourceHealth.mode = versus::app::VideoSourceMode::Window;
+    liveStats.sourceHealth.windowMinimized = true;
+    tab->applySupervisorStats(liveStats);
+    QCoreApplication::processEvents();
+    QVERIFY(tab->isLive());
+    QCOMPARE(tab->currentStatusClass(), QStringLiteral("connecting"));
+    QCOMPARE(tab->currentStatusText(),
+             QStringLiteral("Window minimized — holding last frame. Re-open window to resume."));
+    QVERIFY(tab->oneLineStatusSummary().contains(QStringLiteral("MINIMIZED")));
+
+    auto *chip0 = window_->findChild<QPushButton *>(QStringLiteral("senderStatusChip_0"));
+    QVERIFY(chip0 != nullptr);
+    QVERIFY(chip0->styleSheet().contains(QStringLiteral("#f0b84d")));
+
+    // Restoring returns status & chip to normal LIVE state.
+    liveStats.sourceHealth.windowMinimized = false;
+    tab->applySupervisorStats(liveStats);
+    QCoreApplication::processEvents();
+    QCOMPARE(tab->currentStatusClass(), QStringLiteral("live"));
+    QCOMPARE(tab->currentStatusText(), QStringLiteral("LIVE"));
+    QVERIFY(tab->oneLineStatusSummary().contains(QStringLiteral("LIVE (1920x1080 @ 60 fps AV1)")));
+}
+
+void TestMainWindow::testEmptyStreamIdGeneratesAndRetainsSpoutputPrefix() {
+    QTemporaryDir logDir;
+    QVERIFY(logDir.isValid());
+    const QString fakeWorker =
+        QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("fake_sender_worker.exe"));
+    versus::sender::SenderSupervisor sup(fakeWorker, {QStringLiteral("--mode=live")});
+    sup.setLogDirectory(logDir.path());
+
+    versus::ui::SendTab::Dependencies deps;
+    deps.slot = 0;
+    deps.persistedSettingsEnabled = true;
+    deps.systemIntegrationsEnabled = false;
+    deps.supervisor = &sup;
+
+    versus::ui::SendTab tab(deps);
+    QObject::connect(&sup, &versus::sender::SenderSupervisor::slotStateChanged,
+                     &tab, [&tab](int, versus::sender::SenderSlotState st, const QString &detail) {
+                         tab.syncWithSupervisorState(st, detail);
+                     });
+    auto *streamInput = tab.findChild<QLineEdit *>(QStringLiteral("streamIdInput"));
+    QVERIFY(streamInput != nullptr);
+    streamInput->clear();
+    tab.savePersistedSettings();
+
+    tab.triggerGoLiveOrStop();
+    const QString generatedId = streamInput->text();
+    QVERIFY2(generatedId.startsWith(QStringLiteral("spoutput_")), qUtf8Printable(generatedId));
+    QCOMPARE(generatedId.size(), 21);  // "spoutput_" (9) + 12 digits
+    QCOMPARE(versus::ui::presets::uiSettings().value(QStringLiteral("stream/target")).toString(),
+             generatedId);
+
+    QTRY_COMPARE_WITH_TIMEOUT(sup.state(0), versus::sender::SenderSlotState::Live, 10000);
+    QTRY_VERIFY_WITH_TIMEOUT(tab.isLive(), 5000);
+    sup.stop(0);
+    QTRY_COMPARE_WITH_TIMEOUT(sup.state(0), versus::sender::SenderSlotState::Stopped, 10000);
+    QTRY_VERIFY_WITH_TIMEOUT(!tab.isLive(), 5000);
+
+    // Stopping and going live again retains the same tab stream ID instead of randomizing a new one.
+    QCOMPARE(streamInput->text(), generatedId);
+    tab.triggerGoLiveOrStop();
+    QCOMPARE(streamInput->text(), generatedId);
+    QTRY_COMPARE_WITH_TIMEOUT(sup.state(0), versus::sender::SenderSlotState::Live, 10000);
+    sup.stopAll();
+}
+
+void TestMainWindow::testAlphaPackingLockedOutForWindowAndCamera() {
+    using Access = versus::ui::MainWindowTestAccess;
+    auto *source = window_->findChild<QComboBox *>(QStringLiteral("sourceModeSelect"));
+    auto *codec = window_->findChild<QComboBox *>(QStringLiteral("codecSelect"));
+    auto *packing = Access::alphaPackingSelect(*window_);
+    auto *autoScale = Access::packedBitrateAutoScaleCheck(*window_);
+    auto *clamp = window_->findChild<QCheckBox *>(QStringLiteral("packedAlphaShoulderClampCheck"));
+    auto *resolution = window_->findChild<QComboBox *>(QStringLiteral("resolutionSelect"));
+    QVERIFY(source && codec && packing && autoScale && clamp && resolution);
+
+    // Default Window capture locks out SBS packing and allows H.264 1440p/4K.
+    source->setCurrentIndex(source->findData(QStringLiteral("window")));
+    codec->setCurrentIndex(codec->findData(QStringLiteral("h264")));
+    QCoreApplication::processEvents();
+    QVERIFY(!packing->isEnabled());
+    QCOMPARE(packing->currentData().toString(), QStringLiteral("none"));
+    QVERIFY(!autoScale->isEnabled());
+    QVERIFY(!clamp->isEnabled());
+    QCOMPARE(Access::buildEncoderConfigFromUi(*window_, 1920, 1080, 60, 12000).alphaPacking,
+             versus::video::AlphaPacking::None);
+    QVERIFY(Access::resolutionPresetEnabled(*window_, QStringLiteral("2560x1440")));
+    QVERIFY(Access::resolutionPresetEnabled(*window_, QStringLiteral("3840x2160")));
+
+    // Camera capture also locks out SBS packing.
+    source->setCurrentIndex(source->findData(QStringLiteral("camera")));
+    QCoreApplication::processEvents();
+    QVERIFY(!packing->isEnabled());
+    QCOMPARE(packing->currentData().toString(), QStringLiteral("none"));
+    QCOMPARE(Access::buildEncoderConfigFromUi(*window_, 1920, 1080, 60, 12000).alphaPacking,
+             versus::video::AlphaPacking::None);
+
+    // Switching to Spout2 unlocks SBS packing and restores the saved Spout preference.
+    source->setCurrentIndex(source->findData(QStringLiteral("spout")));
+    QCoreApplication::processEvents();
+    QVERIFY(packing->isEnabled());
+    QCOMPARE(packing->currentData().toString(), QStringLiteral("side-by-side-horizontal"));
+    QCOMPARE(Access::buildEncoderConfigFromUi(*window_, 1920, 1080, 60, 12000).alphaPacking,
+             versus::video::AlphaPacking::SideBySideHorizontal);
+
+    // Explicit Spout preference ("none") survives round-trips through Window capture.
+    packing->setCurrentIndex(packing->findData(QStringLiteral("none")));
+    QCoreApplication::processEvents();
+    source->setCurrentIndex(source->findData(QStringLiteral("window")));
+    QCoreApplication::processEvents();
+    source->setCurrentIndex(source->findData(QStringLiteral("spout")));
+    QCoreApplication::processEvents();
+    QCOMPARE(packing->currentData().toString(), QStringLiteral("none"));
+
+    packing->setCurrentIndex(packing->findData(QStringLiteral("side-by-side-horizontal")));
+    QCoreApplication::processEvents();
+    source->setCurrentIndex(source->findData(QStringLiteral("window")));
+    QCoreApplication::processEvents();
+    source->setCurrentIndex(source->findData(QStringLiteral("spout")));
+    QCoreApplication::processEvents();
+    QCOMPARE(packing->currentData().toString(), QStringLiteral("side-by-side-horizontal"));
 }
 
 QTEST_MAIN(TestMainWindow)

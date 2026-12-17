@@ -104,9 +104,10 @@ class TestMultistreamSendUi : public QObject {
             QCOMPARE(window.senderTabCount(), 5);
             QVERIFY(!banner->isHidden());
 
-            // Status strip shows 5 chips and remains outside mainTabs even on Settings tab.
+            // Status strip shows 5 sender chips + 1 aggregate receive chip and remains outside mainTabs even on Settings tab.
             tabs->setCurrentIndex(tabs->count() - 1);
-            QCOMPARE(strip->findChildren<QPushButton *>().size(), 5);
+            QCOMPARE(strip->findChildren<QPushButton *>().size(), 6);
+            QVERIFY(strip->findChild<QPushButton *>(QStringLiteral("receiveStatusChip")) != nullptr);
             QVERIFY(!strip->isHidden());
 
             // Fill to hard cap 8: "+ New sender" disappears.

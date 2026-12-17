@@ -35,6 +35,7 @@
 #include "versus/audio/pcm_encoder.h"
 #include "versus/audio/window_audio_capture_core.h"
 #include "versus/audio/audio_format_converter.h"
+#include "versus/audio/sample_clock.h"
 #include "versus/output/output_session.h"
 
 namespace versus::app {
@@ -206,6 +207,7 @@ struct SourceHealth {
     bool alphaDetected = false;
     bool greenBackgroundLikely = false;
     bool largeSource = false;
+    bool windowMinimized = false;
 };
 
 struct StartOptions {
@@ -697,6 +699,7 @@ class VersusApp : public ProcessMediaRuntime {
     VideoSourceMode videoSourceMode_ = VideoSourceMode::Window;
     std::atomic<VideoSourceMode> activeVideoSourceMode_{VideoSourceMode::Window};
     std::atomic<int64_t> audioPts100ns_{0};
+    audio::SampleClockFraction audioPtsFraction_; // Protected by audioEncodeMutex_.
     std::atomic<float> audioLevelRms_{0.0f};
     std::atomic<float> audioPeak_{0.0f};
     std::atomic<float> primaryAudioLevelRms_{0.0f};
@@ -766,6 +769,19 @@ class VersusApp : public ProcessMediaRuntime {
     std::atomic<int> pliWindowCount_{0};
     std::atomic<int64_t> lastCpuWarningMs_{0};
     std::atomic<int> softwareOverloadSamples_{0};
+    enum class EncodeStage : uint8_t {
+        Idle = 0,
+        LockWait,
+        Adapt,
+        PrepareGpu,
+        EncodeHq,
+        EncodeLq,
+        SendPeers,
+    };
+    static const char *encodeStageName(EncodeStage stage);
+    std::atomic<uint8_t> encodeStage_{static_cast<uint8_t>(EncodeStage::Idle)};
+    std::atomic<int64_t> encodeStageEnteredMs_{0};
+    std::atomic<int64_t> lastEncodeStallWarningMs_{0};
     std::vector<versus::webrtc::IceServerConfig> resolvedIceServers_;
     versus::webrtc::TurnRegistryProvenance resolvedTurnRegistry_;
     versus::webrtc::IceMode iceMode_ = versus::webrtc::IceMode::All;

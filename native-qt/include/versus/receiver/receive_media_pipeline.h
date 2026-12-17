@@ -72,6 +72,12 @@ class ReceiveMediaPipeline {
     void setBufferMs(int ms);
     int bufferMs() const;
 
+    void setRttMs(int rttMs);
+    void setRecoveryFloorEnabled(bool enabled);
+    [[nodiscard]] int effectiveRecoveryWindowMs() const;
+    [[nodiscard]] std::int64_t lastRtpArrivalMs() const;
+    void requestKeyframe();
+
     // Every ReceiveCodec value has a depacketizer (AV1 via Av1Depacketizer), so both always answer
     // supported/empty. They remain as a query seam for callers that ask before constructing.
     [[nodiscard]] bool codecSupported() const;

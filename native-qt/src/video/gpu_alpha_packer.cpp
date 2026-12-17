@@ -554,7 +554,47 @@ void copyRgbaRowAsBgra(const uint8_t *source, uint8_t *destination, std::size_t 
     }
 }
 
+enum class PackStep : uint8_t {
+    Idle = 0,
+    WaitContextMutex,
+    EnsureOutput,
+    Upload,
+    ResidentView,
+    TimingQuery,
+    Dispatch,
+    Flush,
+    ReadbackMap,
+};
+
+const char *packStepName(PackStep step) {
+    switch (step) {
+        case PackStep::Idle:
+            return "idle";
+        case PackStep::WaitContextMutex:
+            return "wait_context_mutex";
+        case PackStep::EnsureOutput:
+            return "ensure_output";
+        case PackStep::Upload:
+            return "upload";
+        case PackStep::ResidentView:
+            return "resident_view";
+        case PackStep::TimingQuery:
+            return "timing_query";
+        case PackStep::Dispatch:
+            return "dispatch";
+        case PackStep::Flush:
+            return "flush";
+        case PackStep::ReadbackMap:
+            return "readback_map";
+    }
+    return "unknown";
+}
+
 }  // namespace
+
+const char *GpuAlphaPacker::activePackStepName() const {
+    return packStepName(static_cast<PackStep>(activePackStep_.load(std::memory_order_acquire)));
+}
 
 // The tick conversion resolvePreviousGpuPhase uses, deliberately outside the anonymous
 // namespace so the timing gate can exercise it. It is here because the MEASURED
@@ -1646,7 +1686,18 @@ bool GpuAlphaPacker::packPixels(const uint8_t *bgra,
     if (!ready_) {
         return false;
     }
+    struct PackStepGuard {
+        std::atomic<uint8_t> &step;
+        ~PackStepGuard() {
+            step.store(static_cast<uint8_t>(PackStep::Idle), std::memory_order_release);
+        }
+    } stepGuard{activePackStep_};
+    const auto setPackStep = [this](PackStep step) {
+        activePackStep_.store(static_cast<uint8_t>(step), std::memory_order_release);
+    };
+    setPackStep(PackStep::WaitContextMutex);
     std::lock_guard<std::mutex> contextLock(contextMutex_);
+    setPackStep(PackStep::EnsureOutput);
     if (mode == DispatchMode::ScaleNv12) {
         if (sourceTexture == nullptr || width <= 0 || height <= 0) {
             return false;
@@ -1728,37 +1779,52 @@ bool GpuAlphaPacker::packPixels(const uint8_t *bgra,
     }
     const bool timing = timingQueriesReady_;
     if (mode == DispatchMode::ScaleNv12) {
+        setPackStep(PackStep::ResidentView);
         if (!createNv12ResidentViews(sourceTexture)) {
             return false;
         }
     } else if (sampleSourceTexture) {
+        setPackStep(PackStep::ResidentView);
         if (!createResidentView(sourceTexture)) {
             return false;
         }
     } else if (sourceTexture != nullptr) {
+        setPackStep(PackStep::Upload);
         if (!uploadTexture(sourceTexture, width, height)) {
             return false;
         }
-    } else if (!uploadPixels(bgra, width, height, srcStride)) {
-        return false;
+    } else {
+        setPackStep(PackStep::Upload);
+        if (!uploadPixels(bgra, width, height, srcStride)) {
+            return false;
+        }
     }
     lastUploadUs_ = steadyNowUs() - uploadStart;
 
     if (timing) {
+        setPackStep(PackStep::TimingQuery);
         resolvePreviousGpuPhase();
         openGpuPhaseInterval();
     }
-    if (!dispatchPacking(association, sampleSourceTexture, mode)) {
-        return false;
-    }
+    setPackStep(PackStep::Dispatch);
+    const bool dispatched = dispatchPacking(association, sampleSourceTexture, mode);
     if (timing) {
+        setPackStep(PackStep::TimingQuery);
         closeGpuPhaseInterval();
     }
+    if (!dispatched) {
+        return false;
+    }
     if (nv12Out == nullptr) {
+        // Flush so the compute dispatch is queued on the GPU before the MFT reads
+        // activeOutputTexture() via IMFDXGIDeviceManager on another submission.
+        setPackStep(PackStep::Flush);
+        context_->Flush();
         lastBytesOut_ = packedBytes_;
         lastPackTextureOnly_ = true;
         return true;
     }
+    setPackStep(PackStep::ReadbackMap);
     const int64_t readbackStart = steadyNowUs();
     if (!readbackOutput()) {
         return false;

@@ -72,6 +72,8 @@ class TestReceiveUi : public QObject {
     void aNonZeroCardIndexDrivesItsOwnSupervisorSlot();
     void anEditedLinkIsReparsedOnReactivation();
     void receiveFieldsIgnoreScrollWheelExceptVolumeAndGlobalBuffer();
+    void lowBufferForRttWarnsAndClearsOnOverride();
+    void topBarReceiveChipReflectsAggregateStatusAndJumpsToAttentionCard();
 
   private:
     QTemporaryDir settingsDir_;
@@ -1155,6 +1157,94 @@ void TestReceiveUi::receiveFieldsIgnoreScrollWheelExceptVolumeAndGlobalBuffer()
     const int beforeVolume = volumeSlider->value();
     sendWheelUp(volumeSlider);
     QVERIFY(volumeSlider->value() > beforeVolume);
+}
+
+void TestReceiveUi::lowBufferForRttWarnsAndClearsOnOverride()
+{
+    QCOMPARE(ReceiveCard::recommendedBufferMsForRtt(60, 0), 0);
+    QCOMPARE(ReceiveCard::recommendedBufferMsForRtt(219, 0), 240);
+    QCOMPARE(ReceiveCard::recommendedBufferMsForRtt(280, 0), 250);
+    QCOMPARE(ReceiveCard::recommendedBufferMsForRtt(280, 250), 0);
+    QCOMPARE(ReceiveCard::recommendedBufferMsForRtt(219, 230), 0);
+
+    ReceiveTab tab;
+    tab.setCardCount(1);
+    ReceiveCard *card = tab.card(0);
+    QVERIFY(card != nullptr);
+    auto *statusLabel = card->findChild<QLabel *>(QStringLiteral("receiveCard0Status"));
+    auto *statsLabel = card->findChild<QLabel *>(QStringLiteral("receiveCard0Stats"));
+    QVERIFY(statusLabel != nullptr);
+    QVERIFY(statsLabel != nullptr);
+
+    card->setState(ReceiveCardUiState::Live, QStringLiteral("SpoutPut: Manila"));
+    card->setSupervisorDetails(0, 30.0, 4500, 219);
+    QVERIFY2(statsLabel->text().contains(QStringLiteral("219 ms RTT")), qPrintable(statsLabel->text()));
+
+    card->setBufferRttWarning(219, 240);
+    QVERIFY(card->hasBufferRttWarning());
+    QVERIFY2(card->statusText().contains(QStringLiteral("High RTT (219 ms)")),
+             qPrintable(card->statusText()));
+    QVERIFY2(card->statusText().contains(QStringLiteral("240 ms")),
+             qPrintable(card->statusText()));
+    QVERIFY2(statusLabel->styleSheet().contains(QStringLiteral("#f0b84d")),
+             qPrintable(statusLabel->styleSheet()));
+
+    card->setBufferRttWarning(0, 0);
+    QVERIFY(!card->hasBufferRttWarning());
+    QVERIFY2(card->statusText().contains(QStringLiteral("Live: SpoutPut: Manila")),
+             qPrintable(card->statusText()));
+    QVERIFY2(!statusLabel->styleSheet().contains(QStringLiteral("#f0b84d")),
+             qPrintable(statusLabel->styleSheet()));
+
+    card->setBufferRttWarning(219, 240);
+    QVERIFY(card->hasBufferRttWarning());
+    card->setState(ReceiveCardUiState::Stopped, QString());
+    QVERIFY(!card->hasBufferRttWarning());
+}
+
+void TestReceiveUi::topBarReceiveChipReflectsAggregateStatusAndJumpsToAttentionCard()
+{
+    MainWindow window(nullptr);
+    auto *tabs = window.findChild<QTabWidget *>(QStringLiteral("mainTabs"));
+    auto *receiveTab = window.findChild<ReceiveTab *>();
+    auto *chip = window.findChild<QPushButton *>(QStringLiteral("receiveStatusChip"));
+    QVERIFY(tabs != nullptr);
+    QVERIFY(receiveTab != nullptr);
+    QVERIFY(chip != nullptr);
+
+    QCOMPARE(chip->text(), QStringLiteral("Receive: Idle"));
+
+    receiveTab->setCardCount(3);
+    for (int i = 0; i < 3; ++i) {
+        receiveTab->card(i)->setState(ReceiveCardUiState::Live, QStringLiteral("Stream %1").arg(i));
+    }
+    QCOMPARE(chip->text(), QStringLiteral("Receive: 3 LIVE"));
+    QVERIFY2(chip->styleSheet().contains(QStringLiteral("#00c2ff")),
+             qPrintable(chip->styleSheet()));
+    QCOMPARE(receiveTab->focusAttentionCard(), -1);
+
+    receiveTab->card(2)->setBufferRttWarning(219, 240);
+    QCOMPARE(chip->text(), QStringLiteral("Receive: 3 LIVE \u00b7 1 WARN"));
+    QVERIFY2(chip->styleSheet().contains(QStringLiteral("#f0b84d")),
+             qPrintable(chip->styleSheet()));
+    QCOMPARE(receiveTab->statusSummary().firstAttentionCard, 2);
+
+    tabs->setCurrentIndex(0);
+    QVERIFY(tabs->currentWidget() != receiveTab);
+    chip->click();
+    QCOMPARE(tabs->currentWidget(), receiveTab);
+    QCOMPARE(receiveTab->focusAttentionCard(), 2);
+
+    receiveTab->card(1)->setState(ReceiveCardUiState::Failed, QStringLiteral("timeout"));
+    QCOMPARE(chip->text(), QStringLiteral("Receive: 2 LIVE \u00b7 1 WARN \u00b7 1 FAILED"));
+    QVERIFY2(chip->styleSheet().contains(QStringLiteral("#ff4d5a")),
+             qPrintable(chip->styleSheet()));
+    QCOMPARE(receiveTab->statusSummary().firstAttentionCard, 1);
+
+    for (int i = 0; i < 3; ++i) {
+        receiveTab->card(i)->setState(ReceiveCardUiState::Stopped, QString());
+    }
+    QCOMPARE(chip->text(), QStringLiteral("Receive: Idle"));
 }
 
 QTEST_MAIN(TestReceiveUi)

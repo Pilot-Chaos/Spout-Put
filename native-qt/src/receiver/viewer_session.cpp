@@ -1541,6 +1541,30 @@ int ViewerSession::videoRtxPayloadType() const
     return d_->videoRtxPayloadType;
 }
 
+std::optional<int> ViewerSession::roundTripTimeMs() const
+{
+    std::shared_ptr<rtc::PeerConnection> peer;
+    {
+        std::lock_guard<std::mutex> lock(d_->mutex);
+        peer = d_->peer;
+    }
+    if (!peer) {
+        return std::nullopt;
+    }
+    try {
+        const auto rtt = peer->rtt();
+        if (!rtt.has_value()) {
+            return std::nullopt;
+        }
+        const auto count = rtt->count();
+        if (count > 0 && count <= 5000) {
+            return static_cast<int>(count);
+        }
+    } catch (...) {
+    }
+    return std::nullopt;
+}
+
 std::shared_ptr<rtc::Track> ViewerSession::videoTrack() const
 {
     std::lock_guard<std::mutex> lock(d_->mutex);

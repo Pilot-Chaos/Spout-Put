@@ -372,6 +372,10 @@ nlohmann::json receiveDiagnosticsJson(const std::vector<ReceiverCardDiagnostics>
         if (card.avOffsetMs.has_value()) {
             entry["av_offset_ms"] = *card.avOffsetMs;
         }
+        entry["rtt_ms"] = nullptr;
+        if (card.rttMs.has_value()) {
+            entry["rtt_ms"] = *card.rttMs;
+        }
         entry["reconnects"] = card.reconnects;
         entry["last_error"] = card.lastError;
         receive.push_back(std::move(entry));

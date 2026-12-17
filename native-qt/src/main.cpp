@@ -13,9 +13,12 @@
 #include "versus/receiver/reader_gate.h"
 #include <QDir>
 #include <QFileInfo>
+#include <QGuiApplication>
 #include <QIcon>
 #include <QScreen>
 #include <QSettings>
+#include <QStyleFactory>
+#include <QStyleHints>
 #include <QThread>
 #include <QJsonArray>
 #include <QJsonObject>
@@ -1165,6 +1168,14 @@ int main(int argc, char *argv[]) {
                                   localControlDiscoveryArg, logPath);
     }
     QApplication app(argc, argv);
+#if QT_VERSION >= QT_VERSION_CHECK(6, 8, 0)
+    if (QStyleHints *hints = QGuiApplication::styleHints()) {
+        hints->setColorScheme(Qt::ColorScheme::Dark);
+    }
+#endif
+    if (QStyleFactory::keys().contains(QStringLiteral("Fusion"), Qt::CaseInsensitive)) {
+        app.setStyle(QStringLiteral("Fusion"));
+    }
     app.setWindowIcon(QIcon(":/icons/spout-put.ico"));
     app.setProperty("force_exit_without_shutdown", false);
     auto coreHolder = std::make_unique<versus::app::VersusApp>();

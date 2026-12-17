@@ -29,6 +29,16 @@ namespace versus::ui {
 
 class ReceiveCard;
 
+struct ReceiveStatusSummary {
+    int liveCount = 0;
+    int warningCount = 0;
+    int connectingCount = 0;
+    int failedCount = 0;
+    int firstAttentionCard = -1;
+    QString text;
+    QString tooltip;
+};
+
 // The Receive page: a scroll area holding one ReceiveCard per configured stream, plus the card-count
 // control and the warning it shows past the recommended ceiling. The tab owns an optional supervisor
 // once a card is activated or auto-started; the supervisor owns the worker processes.
@@ -90,6 +100,11 @@ class ReceiveTab : public QWidget {
     [[nodiscard]] QString formattedLuaSenderNames() const;
     int copyLuaSenderNamesToClipboard();
 
+    [[nodiscard]] ReceiveStatusSummary statusSummary() const;
+    // Scrolls the highest-priority card needing attention (Failed -> Warned -> Connecting) into view.
+    // Returns the card index scrolled to, or -1 if no card needs attention.
+    int focusAttentionCard();
+
   signals:
     // Emitted when a card asks to activate or stop; the tab immediately drives the supervisor.
     void activateRequested(int index);
@@ -98,6 +113,7 @@ class ReceiveTab : public QWidget {
     void settingsEdited(int index);
     // Fired when the user toggles the "run immediately" option in the scene setup dialog.
     void sceneSetupConfigChanged(const versus::receiver::SceneSetupConfig &config);
+    void statusSummaryChanged();
 
   protected:
     void showEvent(QShowEvent *event) override;
@@ -138,9 +154,11 @@ class ReceiveTab : public QWidget {
     // Supervisor slot -> UI card index. The supervisor names its cards by slot, and a slot is only the
     // UI index by coincidence: rendering by slot is how card 2 used to update card 0.
     QHash<int, int> uiIndexForSlot_;
+    QHash<int, int> lastMeasuredRttMs_;
     void ensureSupervisor();
     void connectSupervisor();
     void applySupervisorState(int index, versus::receiver::ReceiveCardState state, const QString &detail);
+    void updateBufferRttWarning(int uiIndex);
     void updateSceneSetupUi();
     void triggerSceneSetup(const QVector<int> &cardIndices);
 };

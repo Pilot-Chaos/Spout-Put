@@ -201,6 +201,7 @@ class SessionAccessUnitSource final : public WorkerAccessUnitSource {
         unit.bytes = std::move(access->data);
         unit.ptsMicroseconds = static_cast<std::int64_t>(
             (static_cast<std::uint64_t>(access->timestamp) * 1000000ULL) / 90000ULL);
+        unit.keyframe = access->keyframe;
         return true;
     }
 
@@ -216,6 +217,7 @@ class SessionAccessUnitSource final : public WorkerAccessUnitSource {
         unit.bytes = std::move(access->data);
         unit.ptsMicroseconds = static_cast<std::int64_t>(
             (static_cast<std::uint64_t>(access->timestamp) * 1000000ULL) / 90000ULL);
+        unit.keyframe = access->keyframe;
         return true;
     }
 
@@ -714,6 +716,17 @@ void ReceiverWorker::closeVideoPath()
     reconnectAttempts_ = 0;
     nextReconnectAtMs_ = -1;
     lastDecodeMs_.reset();
+    lastRttPollMs_ = -1;
+    lastLoggedRttMs_ = -1;
+    lastLoggedRecoveryMs_ = -1;
+    lastMeasuredRttMs_.reset();
+    lastNetStatsLogMs_ = -1;
+    lastLoggedRtxRestored_ = 0;
+    lastLoggedNacks_ = 0;
+    lastLoggedFramesLost_ = 0;
+    lastLoggedLateDrops_ = 0;
+    lastLoggedKeyframes_ = 0;
+    preKeyframeUnitsSkipped_ = 0;
 }
 
 namespace {
@@ -852,6 +865,10 @@ void ReceiverWorker::wireSessionCallbacks()
         }
         auto pipeline = std::make_shared<ReceiveMediaPipeline>(*receiveCodec, 48);
         pipeline->setBufferMs(bufferMs);
+        pipeline->setRecoveryFloorEnabled(true);
+        if (const auto rtt = session->roundTripTimeMs()) {
+            pipeline->setRttMs(*rtt);
+        }
         const int mediaPt = session->videoPayloadType();
         const int rtxPt = session->videoRtxPayloadType();
         if (mediaPt > 0 && mediaPt <= 127 && rtxPt > 0 && rtxPt <= 127) {
@@ -932,6 +949,17 @@ bool ReceiverWorker::restartVideoSession(std::string *error)
     videoError_.clear();
     fatalVideoError_ = false;
     decodeErrorLogged_ = false;
+    lastRttPollMs_ = -1;
+    lastLoggedRttMs_ = -1;
+    lastLoggedRecoveryMs_ = -1;
+    lastMeasuredRttMs_.reset();
+    lastNetStatsLogMs_ = -1;
+    lastLoggedRtxRestored_ = 0;
+    lastLoggedNacks_ = 0;
+    lastLoggedFramesLost_ = 0;
+    lastLoggedLateDrops_ = 0;
+    lastLoggedKeyframes_ = 0;
+    preKeyframeUnitsSkipped_ = 0;
     // The replacement stream starts from the card's own declaration, not from the dead stream's
     // acknowledged announcement or its geometry (review t1 M1).
     config_.packedAlpha = cardSendsSbs_;
@@ -961,6 +989,20 @@ void ReceiverWorker::serviceVideoStall(std::int64_t nowMs)
     if (silentMs < kVideoSilenceMs) {
         return;
     }
+    std::shared_ptr<ReceiveMediaPipeline> pipeline;
+    {
+        std::lock_guard<std::mutex> lock(trackMutex_);
+        pipeline = pipeline_;
+    }
+    if (pipeline != nullptr) {
+        const std::int64_t lastRtp = pipeline->lastRtpArrivalMs();
+        if (lastRtp > 0 && nowMs >= lastRtp &&
+            (nowMs - lastRtp) < kVideoSilenceMs &&
+            silentMs < kVideoRecoverySilenceMs) {
+            pipeline->requestKeyframe();
+            return;
+        }
+    }
     if (!stallStarted_) {
         stallStarted_ = true;
         nextReconnectAtMs_ = nowMs;
@@ -981,8 +1023,7 @@ void ReceiverWorker::serviceVideoStall(std::int64_t nowMs)
     if (reconnectAttempts_ >= kReconnectAttempts) {
         setState(WorkerState::Failed,
                  "sender stopped responding: " + std::to_string(kReconnectAttempts) +
-                     " reconnect attempts every " + std::to_string(kReconnectRetryMs / 1000) +
-                     "s failed; card deactivated");
+                     " reconnect attempts failed; card deactivated");
         return;
     }
     if (nowMs < nextReconnectAtMs_) {
@@ -990,7 +1031,8 @@ void ReceiverWorker::serviceVideoStall(std::int64_t nowMs)
     }
     ++reconnectAttempts_;
     ++viewerReconnectAttempts_;
-    nextReconnectAtMs_ = nowMs + kReconnectRetryMs;
+    const int nextDelayMs = reconnectDelayMsForAttempt(reconnectAttempts_);
+    nextReconnectAtMs_ = nowMs + nextDelayMs;
     stateDetail_ = "attempt " + std::to_string(reconnectAttempts_) + "/" +
                    std::to_string(kReconnectAttempts);
     std::string error;
@@ -998,8 +1040,10 @@ void ReceiverWorker::serviceVideoStall(std::int64_t nowMs)
         spdlog::warn("[Reconnect] attempt {}/{} failed: {}", reconnectAttempts_,
                      kReconnectAttempts, error);
     } else {
-        spdlog::info("[Reconnect] viewer session restarted (attempt {}/{})", reconnectAttempts_,
-                     kReconnectAttempts);
+        spdlog::info("[Reconnect] viewer session restarted (attempt {}/{}, next retry in {}s)",
+                     reconnectAttempts_,
+                     kReconnectAttempts,
+                     nextDelayMs / 1000);
     }
 }
 
@@ -1341,6 +1385,17 @@ bool ReceiverWorker::start(const WorkerConfig &config, std::string *error)
     videoError_.clear();
     fatalVideoError_ = false;
     decodeErrorLogged_ = false;
+    lastRttPollMs_ = -1;
+    lastLoggedRttMs_ = -1;
+    lastLoggedRecoveryMs_ = -1;
+    lastMeasuredRttMs_.reset();
+    lastNetStatsLogMs_ = -1;
+    lastLoggedRtxRestored_ = 0;
+    lastLoggedNacks_ = 0;
+    lastLoggedFramesLost_ = 0;
+    lastLoggedLateDrops_ = 0;
+    lastLoggedKeyframes_ = 0;
+    preKeyframeUnitsSkipped_ = 0;
     setState(WorkerState::Starting, "waiting for the first frame");
     return true;
 }
@@ -1860,13 +1915,77 @@ bool ReceiverWorker::pump(std::int64_t nowMs)
     applyPackedAlphaAnnouncement();
 
     std::shared_ptr<WorkerAccessUnitSource> source;
+    std::shared_ptr<ReceiveMediaPipeline> pipeline;
     {
         std::lock_guard<std::mutex> lock(trackMutex_);
         source = source_;
+        pipeline = pipeline_;
+    }
+    if (session_ != nullptr && pipeline != nullptr &&
+        (lastRttPollMs_ < 0 || nowMs - lastRttPollMs_ >= 1000)) {
+        lastRttPollMs_ = nowMs;
+        if (const auto rtt = session_->roundTripTimeMs()) {
+            lastMeasuredRttMs_ = *rtt;
+            pipeline->setRttMs(*rtt);
+            const int recoveryMs = pipeline->effectiveRecoveryWindowMs();
+            if (lastLoggedRecoveryMs_ < 0 || std::abs(recoveryMs - lastLoggedRecoveryMs_) >= 50) {
+                spdlog::info("[Net] RTT={} ms -> NACK recovery window={} ms (playout buffer={} ms)",
+                             *rtt, recoveryMs, pipeline->bufferMs());
+                lastLoggedRttMs_ = *rtt;
+                lastLoggedRecoveryMs_ = recoveryMs;
+            }
+        }
+    }
+    if (pipeline != nullptr && firstFrameSeen_ &&
+        (lastNetStatsLogMs_ < 0 || nowMs - lastNetStatsLogMs_ >= 10000)) {
+        lastNetStatsLogMs_ = nowMs;
+        const std::uint64_t rtx = pipeline->rtxPacketsRestored();
+        const std::uint64_t nacks = pipeline->nackPacketsSent();
+        const std::uint64_t lost = pipeline->framesLost();
+        const std::uint64_t late = pipeline->lateDropped();
+        const std::uint64_t plis = pipeline->keyframeRequests();
+        if (rtx > lastLoggedRtxRestored_ || nacks > lastLoggedNacks_ ||
+            lost > lastLoggedFramesLost_ || late > lastLoggedLateDrops_ ||
+            plis > lastLoggedKeyframes_) {
+            spdlog::info("[Net] video rtx_restored={} (+{}) nacks={} (+{}) frames_lost={} (+{}) "
+                         "late_drops={} (+{}) plis={} (+{}) rtt={}ms buf={}ms",
+                         rtx, rtx - lastLoggedRtxRestored_,
+                         nacks, nacks - lastLoggedNacks_,
+                         lost, lost - lastLoggedFramesLost_,
+                         late, late - lastLoggedLateDrops_,
+                         plis, plis - lastLoggedKeyframes_,
+                         lastMeasuredRttMs_.value_or(-1),
+                         pipeline->bufferMs());
+            lastLoggedRtxRestored_ = rtx;
+            lastLoggedNacks_ = nacks;
+            lastLoggedFramesLost_ = lost;
+            lastLoggedLateDrops_ = late;
+            lastLoggedKeyframes_ = plis;
+        }
     }
     WorkerAccessUnit unit;
     const bool haveUnit = source != nullptr && source->nextAt(unit, nowMs);
     if (haveUnit) {
+        if (!firstFrameSeen_ && !unit.keyframe) {
+            ++preKeyframeUnitsSkipped_;
+            if (preKeyframeUnitsSkipped_ == 1) {
+                spdlog::info("[Decode] Waiting for first complete keyframe before decoding");
+            }
+            if (pipeline != nullptr) {
+                pipeline->requestKeyframe();
+            }
+            if (nowMs - startedAtMs_ >= kFirstFrameTimeoutMs) {
+                if (videoError_.empty()) {
+                    videoError_ = "no complete keyframe received; check packet loss or RTT";
+                }
+                std::string detail =
+                    "no first frame within " + std::to_string(kFirstFrameTimeoutMs) +
+                    " ms (" + videoError_ + ")";
+                spdlog::error("[Decode] {}", detail);
+                setState(WorkerState::Failed, std::move(detail));
+            }
+            return false;
+        }
         ++framesFetched_;
         statsWindowBytes_ += unit.bytes.size();
         const int published = deliverAccessUnitFrames(unit);
@@ -1915,6 +2034,8 @@ bool ReceiverWorker::pump(std::int64_t nowMs)
             "no first frame within " + std::to_string(kFirstFrameTimeoutMs) + " ms";
         if (!videoError_.empty()) {
             detail += " (" + videoError_ + ")";
+        } else if (preKeyframeUnitsSkipped_ > 0) {
+            detail += " (no complete keyframe received; check packet loss or RTT)";
         }
         spdlog::error("[Decode] {}", detail);
         setState(WorkerState::Failed, std::move(detail));
@@ -2002,12 +2123,14 @@ WorkerStats ReceiverWorker::stats() const
     stats.displayWidth = displayWidth_;
     stats.displayHeight = displayHeight_;
     stats.decodeMs = lastDecodeMs_;
+    stats.avOffsetMs = std::nullopt;
     if (audioOutput_ != nullptr) {
         const std::optional<int> offset = audioOutput_->avOffsetMs();
         if (offset.has_value()) {
             stats.avOffsetMs = static_cast<double>(*offset);
         }
     }
+    stats.rttMs = lastMeasuredRttMs_;
     stats.viewerReconnectAttempts = viewerReconnectAttempts_;
     return stats;
 }

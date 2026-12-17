@@ -56,6 +56,7 @@ Spout Put has three top-level workspace areas in one window—**Send tabs** (wit
 * **Send tabs (`+ New sender`):** Send your avatar, webcam, and a game/art window at the same time from **one window** (up to **8** independent sender tabs, each running independently so a heavy game or shader never stalls your avatar), with live status chips right on each tab.
 * **Receive tab:** Pull partners' VDO.Ninja streams straight into Spout Put, hardware-decode them on your GPU, and send them into OBS Studio or Streamlabs Desktop via **Spout2 Capture**—avoiding per-source OBS Browser Source overhead. See [Built-in Spout Receiver & Auto Scene Setup](../obs-receiver/built-in-receiver.md).
 * **Settings tab:** Run the one-click **Hardware Codec Compatibility** probe (`H.264`, `HEVC`, `AV1` encode/decode) and configure **Automatic Scene Setup** for OBS Studio (WebSocket) or Streamlabs Desktop (Third Party Connections).
+* **Top Status Strip:** Always visible above the tabs, showing each `Send` slot's live chip alongside an aggregate **`Receive:`** chip (`LIVE` / `WARN` / `FAILED`). Clicking a `Send` chip jumps to that sender; clicking `Receive:` switches to the **Receive** tab and scrolls straight to the first failed or warned card.
 
 ### Always-Visible Controls (Inside Each Send Tab)
 

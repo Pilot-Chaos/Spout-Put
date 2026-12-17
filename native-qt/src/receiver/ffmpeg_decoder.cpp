@@ -762,11 +762,14 @@ class FfmpegDecoder final : public VideoDecoder {
             // of the queue blocked every unit behind it and made retainedInputs() report a permanent
             // backlog, so the worker could not tell a held unit from a dead one (rejected unit, t172
             // follow-up). Only AVERROR(EAGAIN) above means "not now".
+            const std::string hint =
+                !hwFormatError_.empty()
+                    ? (": " + hwFormatError_)
+                    : (sent == AVERROR_INVALIDDATA
+                           ? ": malformed or incomplete bitstream (missing SPS/PPS or keyframe)"
+                           : ", usually because this platform cannot create the hardware decoder");
             lastError_ = "avcodec_send_packet failed (" + formatAvError(api_, sent) +
-                         "); the access unit was dropped" +
-                         (!hwFormatError_.empty()
-                              ? (": " + hwFormatError_)
-                              : ", usually because this platform cannot create the hardware decoder");
+                         "); the access unit was dropped" + hint;
             pending_.pop_front();
             return false;
         }

@@ -36,6 +36,7 @@
 #include <QMenuBar>
 #include <QMessageBox>
 #include <QPainter>
+#include <QPalette>
 #include <QPixmap>
 #include <QProcess>
 #include <QPushButton>
@@ -48,6 +49,8 @@
 #include <QSignalBlocker>
 #include <QStandardPaths>
 #include <QStyle>
+#include <QStyleFactory>
+#include <QStyleHints>
 #include <QTabBar>
 #include <QTabWidget>
 #include <QTimer>
@@ -855,6 +858,8 @@ void MainWindow::setupUI()
                   .filePath(QStringLiteral("spout-put-receiver.exe"))
             : runtimeOptions_.receiverWorkerExecutable);
     connect(receiveTab_, &ReceiveTab::settingsEdited, this, [this](int) { scheduleReceiveSave(); });
+    connect(receiveTab_, &ReceiveTab::statusSummaryChanged, this,
+            [this]() { updateSenderStatusStrip(); });
     connect(receiveTab_, &ReceiveTab::sceneSetupConfigChanged, this,
             [this](const receiver::SceneSetupConfig &cfg) {
                 if (settingsTab_) {
@@ -1082,10 +1087,112 @@ void MainWindow::onTrayIconActivated(QSystemTrayIcon::ActivationReason reason)
 
 void MainWindow::applyDarkTheme()
 {
+    if (qApp != nullptr) {
+#if QT_VERSION >= QT_VERSION_CHECK(6, 8, 0)
+        if (QStyleHints *hints = QGuiApplication::styleHints()) {
+            hints->setColorScheme(Qt::ColorScheme::Dark);
+        }
+#endif
+        if (QStyleFactory::keys().contains(QStringLiteral("Fusion"), Qt::CaseInsensitive)) {
+            qApp->setStyle(QStringLiteral("Fusion"));
+        }
+
+        const QColor bgColor(COLOR_BG);
+        const QColor inputColor(COLOR_INPUT);
+        const QColor textColor(COLOR_TEXT);
+        const QColor dimTextColor(COLOR_TEXT_DIM);
+        const QColor accentColor(COLOR_ACCENT);
+        const QColor accentTextColor(COLOR_ACCENT_TEXT);
+        const QColor disabledTextColor(QStringLiteral("#667b8f"));
+
+        QPalette darkPalette;
+        darkPalette.setColor(QPalette::Window, bgColor);
+        darkPalette.setColor(QPalette::WindowText, textColor);
+        darkPalette.setColor(QPalette::Base, inputColor);
+        darkPalette.setColor(QPalette::AlternateBase, QColor(QStringLiteral("#13212e")));
+        darkPalette.setColor(QPalette::ToolTipBase, QColor(QStringLiteral("#142332")));
+        darkPalette.setColor(QPalette::ToolTipText, textColor);
+        darkPalette.setColor(QPalette::Text, textColor);
+        darkPalette.setColor(QPalette::Button, inputColor);
+        darkPalette.setColor(QPalette::ButtonText, textColor);
+        darkPalette.setColor(QPalette::BrightText, textColor);
+        darkPalette.setColor(QPalette::Highlight, accentColor);
+        darkPalette.setColor(QPalette::HighlightedText, accentTextColor);
+        darkPalette.setColor(QPalette::PlaceholderText, dimTextColor);
+        darkPalette.setColor(QPalette::Disabled, QPalette::WindowText, disabledTextColor);
+        darkPalette.setColor(QPalette::Disabled, QPalette::Text, disabledTextColor);
+        darkPalette.setColor(QPalette::Disabled, QPalette::ButtonText, disabledTextColor);
+        darkPalette.setColor(QPalette::Disabled, QPalette::PlaceholderText, disabledTextColor);
+        qApp->setPalette(darkPalette);
+    }
+
     const QString styleSheet = QString(R"(
-        QMainWindow, QWidget {
+        QMainWindow, QWidget, QDialog, QMessageBox, QScrollArea {
             background-color: %1;
             color: %2;
+        }
+        QTabWidget::pane {
+            border: 1px solid #26384a;
+            background-color: %1;
+            top: -1px;
+        }
+        QTabBar::tab {
+            background-color: %3;
+            color: #89a2ba;
+            border: 1px solid #26384a;
+            border-bottom: none;
+            padding: 6px 12px;
+            margin-right: 2px;
+            border-top-left-radius: 4px;
+            border-top-right-radius: 4px;
+        }
+        QTabBar::tab:selected {
+            background-color: #162634;
+            color: %2;
+            border-color: #50667b;
+            border-bottom: 2px solid %4;
+        }
+        QTabBar::tab:hover:!selected {
+            background-color: #13212e;
+            color: %2;
+        }
+        QTabBar::tab:disabled {
+            background-color: #0d141b;
+            color: #5f7285;
+        }
+        QTabBar::scroller, QTabBar QToolButton {
+            background-color: %3;
+            color: %2;
+            border: 1px solid #26384a;
+        }
+        QGroupBox {
+            border: 1px solid #2c3d4d;
+            border-radius: 6px;
+            margin-top: 12px;
+            padding-top: 8px;
+            background-color: %1;
+            color: %2;
+        }
+        QGroupBox::title {
+            subcontrol-origin: margin;
+            subcontrol-position: top left;
+            left: 10px;
+            padding: 0 6px;
+            color: %2;
+            background-color: %1;
+        }
+        QHeaderView::section {
+            background-color: #0e1822;
+            color: #89a2ba;
+            border: 1px solid #2c3d4d;
+            padding: 4px 6px;
+            font-weight: 600;
+        }
+        QTableWidget, QTableCornerButton::section {
+            background-color: %3;
+            color: %2;
+            border: 1px solid #2c3d4d;
+            gridline-color: #2c3d4d;
         }
         QLineEdit, QComboBox, QSpinBox {
             background-color: %3;
@@ -1253,6 +1360,22 @@ void MainWindow::applyDarkTheme()
         }
         QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
             height: 0px;
+        }
+        QScrollBar:horizontal {
+            background-color: %3;
+            height: 12px;
+            border-radius: 6px;
+        }
+        QScrollBar::handle:horizontal {
+            background-color: #667d92;
+            border-radius: 6px;
+            min-width: 20px;
+        }
+        QScrollBar::handle:horizontal:hover {
+            background-color: #89a2ba;
+        }
+        QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {
+            width: 0px;
         }
         QMenu {
             background-color: %3;
@@ -1641,6 +1764,14 @@ void MainWindow::updateSenderStatusStrip()
         senderStatusLayout_->count() > 0 &&
         senderStatusLayout_->itemAt(senderStatusLayout_->count() - 1)->spacerItem() != nullptr;
 
+    auto makeChipStyle = [](const QString &fg, const QString &border) {
+        return QStringLiteral(
+                   "QPushButton { background: #101b27; color: %1; border: 1px solid %2; "
+                   "border-radius: 4px; padding: 3px 8px; font-size: 11px; }"
+                   "QPushButton:hover:enabled { background: #162634; border-color: #eaf4ff; color: #eaf4ff; }")
+            .arg(fg, border);
+    };
+
     int layoutPos = 0;
     for (SendTab *tab : senderTabs_) {
         if (tab == nullptr) {
@@ -1674,23 +1805,64 @@ void MainWindow::updateSenderStatusStrip()
         }
 
         const QString cls = tab->currentStatusClass();
-        const bool isLive = tab->isLive() || cls == QStringLiteral("live");
+        const bool isLiveWarning = tab->isLive() && cls == QStringLiteral("connecting");
+        const bool isLive = !isLiveWarning && (tab->isLive() || cls == QStringLiteral("live"));
         const bool isError = !tab->isLive() && cls == QStringLiteral("error");
-        const QString border = isLive
-                                   ? COLOR_ACCENT
-                                   : (isError ? COLOR_RED : QStringLiteral("#263443"));
-        const QString fg = isLive
-                               ? COLOR_ACCENT
-                               : (isError ? COLOR_RED : COLOR_TEXT_DIM);
-        const QString style = QStringLiteral(
-            "QPushButton { background: #101b27; color: %1; border: 1px solid %2; "
-            "border-radius: 4px; padding: 3px 8px; font-size: 11px; }"
-            "QPushButton:hover:enabled { background: #162634; border-color: #eaf4ff; color: #eaf4ff; }")
-                                  .arg(fg, border);
+        const QString border = isLiveWarning
+                                   ? COLOR_YELLOW
+                                   : (isLive ? COLOR_ACCENT : (isError ? COLOR_RED : QStringLiteral("#263443")));
+        const QString fg = isLiveWarning
+                               ? COLOR_YELLOW
+                               : (isLive ? COLOR_ACCENT : (isError ? COLOR_RED : COLOR_TEXT_DIM));
+        const QString style = makeChipStyle(fg, border);
         if (chip->styleSheet() != style) {
             chip->setStyleSheet(style);
         }
     }
+
+    if (receiveStatusChip_ == nullptr) {
+        receiveStatusChip_ = new QPushButton(senderStatusStrip_);
+        receiveStatusChip_->setObjectName(QStringLiteral("receiveStatusChip"));
+        receiveStatusChip_->setFlat(true);
+        receiveStatusChip_->setCursor(Qt::PointingHandCursor);
+        connect(receiveStatusChip_, &QPushButton::clicked, this, [this]() {
+            if (mainTabs_ != nullptr && receiveTab_ != nullptr) {
+                mainTabs_->setCurrentWidget(receiveTab_);
+                receiveTab_->focusAttentionCard();
+            }
+        });
+        senderStatusLayout_->insertWidget(layoutPos, receiveStatusChip_);
+    } else if (senderStatusLayout_->indexOf(receiveStatusChip_) != layoutPos) {
+        senderStatusLayout_->removeWidget(receiveStatusChip_);
+        senderStatusLayout_->insertWidget(layoutPos, receiveStatusChip_);
+    }
+    ++layoutPos;
+
+    const ReceiveStatusSummary rxSummary =
+        receiveTab_ != nullptr ? receiveTab_->statusSummary() : ReceiveStatusSummary{};
+    const QString rxText =
+        rxSummary.text.isEmpty() ? QStringLiteral("Receive: Idle") : rxSummary.text;
+    if (receiveStatusChip_->text() != rxText) {
+        receiveStatusChip_->setText(rxText);
+    }
+    if (receiveStatusChip_->toolTip() != rxSummary.tooltip) {
+        receiveStatusChip_->setToolTip(rxSummary.tooltip);
+    }
+    const bool rxFailed = rxSummary.failedCount > 0;
+    const bool rxWarn = !rxFailed && (rxSummary.warningCount > 0 || rxSummary.connectingCount > 0);
+    const bool rxLive = !rxFailed && !rxWarn && rxSummary.liveCount > 0;
+    const QString rxBorder = rxFailed
+                                 ? COLOR_RED
+                                 : (rxWarn ? COLOR_YELLOW
+                                           : (rxLive ? COLOR_ACCENT : QStringLiteral("#263443")));
+    const QString rxFg = rxFailed
+                             ? COLOR_RED
+                             : (rxWarn ? COLOR_YELLOW : (rxLive ? COLOR_ACCENT : COLOR_TEXT_DIM));
+    const QString rxStyle = makeChipStyle(rxFg, rxBorder);
+    if (receiveStatusChip_->styleSheet() != rxStyle) {
+        receiveStatusChip_->setStyleSheet(rxStyle);
+    }
+
     if (!hasTrailingSpacer) {
         senderStatusLayout_->addStretch(1);
     }

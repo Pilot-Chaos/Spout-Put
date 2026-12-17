@@ -227,6 +227,10 @@ class TestRtpReorder : public QObject {
     void playoutBufferDoesNotResetAnchorAtOneSecond();
     void popAccessUnitAtPreservesPendingPliUntilFeedbackSenderBound();
     void popAccessUnitAtNeverUsesTheTransientBurstSender();
+
+    void adaptiveRecoveryWaitsForHighRttRtxEvenWithZeroBuffer();
+    void adaptiveRecoveryReNacksLostPacketsWhileWaiting();
+    void adaptiveRecoveryAddsZeroDelayToCompleteFrames();
 };
 
 void TestRtpReorder::parseRtpPacketRecordsThePayloadOffsetAndPadding()
@@ -1731,6 +1735,113 @@ void TestRtpReorder::popAccessUnitAtNeverUsesTheTransientBurstSender()
     QVERIFY2(senderCalls >= 1, "the gap must have produced feedback for the sender");
     QCOMPARE(senderCallsDuringNestedPop, 0);
     QCOMPARE(keyframeRequestsAfterNestedPop, std::uint64_t{1});
+}
+
+void TestRtpReorder::adaptiveRecoveryWaitsForHighRttRtxEvenWithZeroBuffer()
+{
+    RtpReorderBuffer buffer;
+    buffer.setBufferMs(0);
+    buffer.setRecoveryFloorEnabled(true);
+    buffer.setRttMs(280);
+    buffer.setRtxPayloadType(kH264RtxPayloadType, kH264PayloadType);
+    // Floor at RTT=280 ms is clamp((280 * 5) / 2 + 150, 150, 1400) = 850 ms.
+    QCOMPARE(buffer.effectiveRecoveryWindowMs(), 850);
+
+    // Paced 100 ms H.264 IDR FU-A keyframe: seq 10 at t=0, seq 11 missing, seq 12 marker at t=100.
+    const std::vector<std::uint8_t> fuStart{0x7C, 0x85, 0x01, 0x02};
+    const std::vector<std::uint8_t> fuMid{0x7C, 0x05, 0x03, 0x04};
+    const std::vector<std::uint8_t> fuEnd{0x7C, 0x45, 0x05, 0x06};
+
+    buffer.push(packet(10, 900, false, fuStart, kH264PayloadType, 0));
+    buffer.push(packet(12, 900, true, fuEnd, kH264PayloadType, 100));
+    QCOMPARE(buffer.takeNackSequenceNumbers(), (std::vector<std::uint16_t>{11}));
+    QVERIFY(buffer.takeFrames().empty());
+
+    // Subsequent P-frame arrives at t=105..500; adaptive recovery must NOT expire at buffer_ms=0.
+    buffer.push(packet(13, 3900, true, {0x41, 0x01}, kH264PayloadType, 105));
+    buffer.expire(500);
+    QVERIFY(buffer.takeFrames().empty());
+    QCOMPARE(buffer.framesLost(), std::uint64_t{0});
+
+    // RTX restoration arrives 300 ms after the marker (t=400).
+    // Verify RTX arrival inside the 680 ms wait window restores and completes the keyframe.
+    buffer.pushRtx(rtxPacket(500, 900, false, 11, fuMid, kSsrc, 400));
+    const auto frames = buffer.takeFrames();
+    QCOMPARE(frames.size(), std::size_t{2});
+    QVERIFY(frames[0].complete);
+    QCOMPARE(sequencesOf(frames[0]), (std::vector<std::uint16_t>{10, 11, 12}));
+    QVERIFY(frames[1].complete);
+    QCOMPARE(sequencesOf(frames[1]), (std::vector<std::uint16_t>{13}));
+    QCOMPARE(buffer.framesLost(), std::uint64_t{0});
+    QCOMPARE(buffer.rtxPacketsRestored(), std::uint64_t{1});
+}
+
+void TestRtpReorder::adaptiveRecoveryReNacksLostPacketsWhileWaiting()
+{
+    RtpReorderBuffer buffer;
+    buffer.setBufferMs(0);
+    buffer.setRecoveryFloorEnabled(true);
+    buffer.setRttMs(280);
+    // reNackInterval = clamp(280 + 50, 80, 350) = 330 ms; recoveryWindow = 850 ms.
+
+    buffer.push(packet(10, 900, false, {0x65, 0x01}, kH264PayloadType, 0));
+    buffer.push(packet(12, 900, true, {0x65, 0x03}, kH264PayloadType, 20));
+    QCOMPARE(buffer.takeNackSequenceNumbers(), (std::vector<std::uint16_t>{11}));
+
+    // Before the re-NACK interval elapses, no duplicate NACK is queued.
+    buffer.expire(200);
+    QVERIFY(buffer.takeNackSequenceNumbers().empty());
+
+    // After 330 ms (first NACK was at t=20 -> t=350), one re-NACK is queued.
+    buffer.expire(350);
+    QCOMPARE(buffer.takeNackSequenceNumbers(), (std::vector<std::uint16_t>{11}));
+    QVERIFY(buffer.takeFrames().empty());
+
+    // Test up to 3 re-NACK retries on a higher RTT window (RTT=1000 -> window=1400, reNack=350).
+    buffer.reset();
+    buffer.setRttMs(1000);
+    QCOMPARE(buffer.effectiveRecoveryWindowMs(), 1400);
+    buffer.push(packet(1, 900, false, {0x65, 0x01}, kH264PayloadType, 0));
+    buffer.push(packet(3, 900, true, {0x65, 0x03}, kH264PayloadType, 20));
+    QCOMPARE(buffer.takeNackSequenceNumbers(), (std::vector<std::uint16_t>{2}));
+
+    buffer.expire(370);   // retry 1
+    QCOMPARE(buffer.takeNackSequenceNumbers(), (std::vector<std::uint16_t>{2}));
+    buffer.expire(720);   // retry 2
+    QCOMPARE(buffer.takeNackSequenceNumbers(), (std::vector<std::uint16_t>{2}));
+    buffer.expire(1070);  // retry 3
+    QCOMPARE(buffer.takeNackSequenceNumbers(), (std::vector<std::uint16_t>{2}));
+
+    // 4th attempt before window expiry (t=1419) must not queue a 4th NACK (3-retry cap),
+    // and at t=1420 it expires as incomplete.
+    buffer.expire(1419);
+    QVERIFY(buffer.takeNackSequenceNumbers().empty());
+    buffer.expire(1420);
+    const auto frames = buffer.takeFrames();
+    QCOMPARE(frames.size(), std::size_t{1});
+    QVERIFY(!frames[0].complete);
+    QCOMPARE(buffer.framesLost(), std::uint64_t{1});
+}
+
+void TestRtpReorder::adaptiveRecoveryAddsZeroDelayToCompleteFrames()
+{
+    ReceiveMediaPipeline pipeline(ReceiveCodec::H264);
+    pipeline.setBufferMs(0);
+    pipeline.setRecoveryFloorEnabled(true);
+    pipeline.setRttMs(280);
+
+    const auto f1 = makeRtp(1, 900, true, kH264PayloadType, h264Nal(5));
+    const auto f2 = makeRtp(2, 3900, true, kH264PayloadType, h264Nal(1));
+    pipeline.pushRtp(f1.data(), f1.size(), 100);
+    pipeline.pushRtp(f2.data(), f2.size(), 105);
+
+    QCOMPARE(pipeline.nextReleaseDelayMs(100), std::optional<std::int64_t>{0});
+    const auto u1 = pipeline.popAccessUnitAt(100);
+    const auto u2 = pipeline.popAccessUnitAt(105);
+    QVERIFY(u1.has_value());
+    QVERIFY(u2.has_value());
+    QVERIFY(u1->keyframe);
+    QVERIFY(!u2->keyframe);
 }
 
 QTEST_MAIN(TestRtpReorder)

@@ -987,6 +987,7 @@ class TestReceiverWorkerIntegration : public QObject {
     void senderPacksSbsUnpacksAnUnannouncedPackedFrame();
     void deviceEnablesVideoSupportWhereSupported();
     void firstFrameTimeoutIncludesDecoderTakeError();
+    void skipsPreKeyframeAccessUnitsUntilFirstKeyframe();
 };
 
 void TestReceiverWorkerIntegration::ownsOneDeviceWithMultithreadProtection()
@@ -1408,24 +1409,20 @@ void TestReceiverWorkerIntegration::transientSessionFailureDoesNotKillALiveOrRec
     QVERIFY(!worker.pump(1500));
     QCOMPARE(worker.state(), WorkerState::Live);
 
-    const std::int64_t firstAttemptMs = 1000 + ReceiverWorker::kVideoSilenceMs;
+    std::int64_t nextAttemptMs = 1000 + ReceiverWorker::kVideoSilenceMs;
     for (int attempt = 1; attempt <= ReceiverWorker::kReconnectAttempts; ++attempt) {
-        const std::int64_t nowMs =
-            firstAttemptMs +
-            static_cast<std::int64_t>(attempt - 1) * ReceiverWorker::kReconnectRetryMs;
-        QVERIFY(!worker.pump(nowMs));
+        QVERIFY(!worker.pump(nextAttemptMs));
         QCOMPARE(worker.state(), WorkerState::Live);
         QCOMPARE(worker.stats().viewerReconnectAttempts, static_cast<std::uint64_t>(attempt));
         QVERIFY(worker.session() != nullptr);
         signaling->deliverError("transient signalling error");
         QCOMPARE(worker.session()->state(), versus::receiver::ViewerState::Failed);
+        nextAttemptMs += ReceiverWorker::reconnectDelayMsForAttempt(attempt);
     }
 
     // Only exhausting the whole reconnect budget fails the card, and it names the attempt count rather
     // than the last transient signalling error.
-    QVERIFY(!worker.pump(firstAttemptMs +
-                         static_cast<std::int64_t>(ReceiverWorker::kReconnectAttempts) *
-                             ReceiverWorker::kReconnectRetryMs));
+    QVERIFY(!worker.pump(nextAttemptMs));
     QCOMPARE(worker.state(), WorkerState::Failed);
     QVERIFY2(worker.stateDetail().find("reconnect attempts") != std::string::npos,
              worker.stateDetail().c_str());
@@ -1887,27 +1884,37 @@ void TestReceiverWorkerIntegration::stallWipesAndRestartsTheSession()
                                          "clear")),
              0);
 
-    // One attempt every kReconnectRetryMs (4 s), kReconnectAttempts (15) total (~60 s window).
+    // Exponential backoff across kReconnectAttempts (8 total: 4s, 8s, 15s... capped at 15s).
     // The 5 s tick also replaces the held frame with a transparent one.
-    const std::int64_t lastAttemptSec =
-        (ReceiverWorker::kVideoSilenceMs +
-         static_cast<std::int64_t>(ReceiverWorker::kReconnectAttempts - 1) *
-             ReceiverWorker::kReconnectRetryMs) /
-        1000;
-    for (std::int64_t second = 3; second <= lastAttemptSec; ++second) {
-        QVERIFY(!worker.pump(1000 + second * 1000));
-        if (second == 5) {
+    QCOMPARE(ReceiverWorker::reconnectDelayMsForAttempt(1), 4000);
+    QCOMPARE(ReceiverWorker::reconnectDelayMsForAttempt(2), 8000);
+    QCOMPARE(ReceiverWorker::reconnectDelayMsForAttempt(3), 15000);
+    std::int64_t attemptMs = 1000 + ReceiverWorker::kVideoSilenceMs;
+    for (int attempt = 2; attempt <= ReceiverWorker::kReconnectAttempts; ++attempt) {
+        const std::int64_t delayMs = ReceiverWorker::reconnectDelayMsForAttempt(attempt - 1);
+        const std::int64_t nextAtMs = attemptMs + delayMs;
+        // Before the backoff interval expires, no retry fires.
+        QVERIFY(!worker.pump(nextAtMs - 1));
+        QCOMPARE(worker.stats().viewerReconnectAttempts, static_cast<std::uint64_t>(attempt - 1));
+        if (attempt == 2) {
+            // Crossing the 5 s hold mark (1000 + 5000 = 6000 ms) clears the frozen frame once.
+            QVERIFY(!worker.pump(1000 + ReceiverWorker::kVideoHoldMs));
             QCOMPARE(static_cast<int>(std::count(sinkRaw->operations.begin(),
                                                  sinkRaw->operations.end(), "clear")),
                      1);
         }
+        QVERIFY(!worker.pump(nextAtMs));
+        QCOMPARE(worker.stats().viewerReconnectAttempts, static_cast<std::uint64_t>(attempt));
+        attemptMs = nextAtMs;
     }
+    const std::int64_t finalBudgetMs =
+        attemptMs + ReceiverWorker::reconnectDelayMsForAttempt(ReceiverWorker::kReconnectAttempts);
     QCOMPARE(worker.state(), WorkerState::Live);  // final attempt just ran; no frame came back
     QCOMPARE(worker.stats().viewerReconnectAttempts,
              std::uint64_t{ReceiverWorker::kReconnectAttempts});
 
-    // The next tick gives up, deactivates the card, and names the count for the supervisor/UI.
-    QVERIFY(!worker.pump(1000 + (lastAttemptSec + 1) * 1000));
+    // Once the final attempt's cooldown elapses (or before, at exhaustion check), the worker fails.
+    QVERIFY(!worker.pump(finalBudgetMs));
     QCOMPARE(worker.state(), WorkerState::Failed);
     QVERIFY2(worker.stateDetail().find(std::to_string(ReceiverWorker::kReconnectAttempts) +
                                        " reconnect attempts") != std::string::npos,
@@ -3362,6 +3369,114 @@ void TestReceiverWorkerIntegration::firstFrameTimeoutIncludesDecoderTakeError()
     QVERIFY2(worker.stateDetail().find("avcodec_receive_frame failed (-542398533)") !=
                  std::string::npos,
              worker.stateDetail().c_str());
+    worker.stop();
+}
+
+void TestReceiverWorkerIntegration::skipsPreKeyframeAccessUnitsUntilFirstKeyframe()
+{
+    class ScriptedKeyframeSource final : public WorkerAccessUnitSource {
+      public:
+        explicit ScriptedKeyframeSource(std::vector<WorkerAccessUnit> units)
+            : units_(std::move(units))
+        {
+        }
+
+        bool next(WorkerAccessUnit &unit) override
+        {
+            if (index_ >= units_.size()) {
+                return false;
+            }
+            unit = units_[index_++];
+            return true;
+        }
+
+      private:
+        std::vector<WorkerAccessUnit> units_;
+        std::size_t index_ = 0;
+    };
+
+    class CountingDecoder final : public versus::receiver::VideoDecoder {
+      public:
+        CountingDecoder(ID3D11Device *device, int width, int height)
+            : inner_(device, width, height, 1)
+        {
+        }
+
+        bool init(ID3D11Device *device, VideoCodec codec, int width, int height) override
+        {
+            return inner_.init(device, codec, width, height);
+        }
+
+        bool decode(const std::uint8_t *data, std::size_t size, std::int64_t ptsUs) override
+        {
+            ++decodeCalls;
+            return inner_.decode(data, size, ptsUs);
+        }
+
+        std::optional<DecodedFrame> take() override { return inner_.take(); }
+        DecoderBackend backend() const override { return inner_.backend(); }
+        std::string lastError() const override { return inner_.lastError(); }
+
+        int decodeCalls = 0;
+
+      private:
+        ScriptedDecoder inner_;
+    };
+
+    ReceiverWorker worker;
+    std::string error;
+    QVERIFY2(worker.initialize(&error), error.c_str());
+    auto *sink = new StubFrameSink();
+    worker.setFrameSink(std::unique_ptr<StubFrameSink>(sink));
+    auto decoder = std::make_unique<CountingDecoder>(worker.device(), 320, 180);
+    CountingDecoder *decoderRaw = decoder.get();
+    worker.setDecoderForTesting(std::move(decoder), 320, 180);
+
+    WorkerAccessUnit p1;
+    p1.bytes = {0x00, 0x00, 0x00, 0x01, 0x41, 0x9A};
+    p1.ptsMicroseconds = 1000;
+    p1.keyframe = false;
+
+    WorkerAccessUnit p2;
+    p2.bytes = {0x00, 0x00, 0x00, 0x01, 0x41, 0x9B};
+    p2.ptsMicroseconds = 2000;
+    p2.keyframe = false;
+
+    WorkerAccessUnit keyframe;
+    keyframe.bytes = {0x00, 0x00, 0x00, 0x01, 0x65, 0x88};
+    keyframe.ptsMicroseconds = 3000;
+    keyframe.keyframe = true;
+
+    WorkerAccessUnit p3;
+    p3.bytes = {0x00, 0x00, 0x00, 0x01, 0x41, 0x9C};
+    p3.ptsMicroseconds = 4000;
+    p3.keyframe = false;
+
+    worker.setAccessUnitSource(
+        std::make_unique<ScriptedKeyframeSource>(std::vector<WorkerAccessUnit>{p1, p2, keyframe, p3}));
+
+    WorkerConfig config;
+    config.streamId = "keyframe-gate";
+    QVERIFY2(worker.start(config, &error), error.c_str());
+
+    // Pre-keyframe P-frames are skipped without calling decode().
+    QVERIFY(!worker.pump(1000));
+    QCOMPARE(decoderRaw->decodeCalls, 0);
+    QCOMPARE(worker.state(), WorkerState::Starting);
+
+    QVERIFY(!worker.pump(1033));
+    QCOMPARE(decoderRaw->decodeCalls, 0);
+    QCOMPARE(worker.state(), WorkerState::Starting);
+
+    // The first keyframe enters the decoder and transitions to Live.
+    QVERIFY(worker.pump(1066));
+    QCOMPARE(decoderRaw->decodeCalls, 1);
+    QCOMPARE(worker.state(), WorkerState::Live);
+
+    // Once Live, subsequent P-frames decode normally.
+    QVERIFY(worker.pump(1100));
+    QCOMPARE(decoderRaw->decodeCalls, 2);
+    QCOMPARE(sink->operations.size(), std::size_t{2});
     worker.stop();
 }
 

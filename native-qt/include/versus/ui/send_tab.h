@@ -176,6 +176,7 @@ class SendTab : public QScrollArea {
     void switchOutputProtocol();
     void updateOutputControls();
     int requestedBitrateKbps() const;
+    [[nodiscard]] bool alphaPackingSupportedForSource() const;
     bool alphaPackingSelected() const;
     bool packedBitrateAutoScaleActive() const;
     QString audioSourceSummaryText() const;
@@ -343,6 +344,7 @@ class SendTab : public QScrollArea {
     bool roomModeLqPreference_ = true;
     bool sendPacingPreference_ = false;
     int sendPacingQueueMsPreference_ = 50;
+    QString alphaPackingPreference_ = QStringLiteral("side-by-side-horizontal");
     bool configControlsEnabled_ = true;
     QString previousSourceMode_ = QStringLiteral("window");
     QString preferredWindowAudioSource_ = QStringLiteral("selected-window");
@@ -350,6 +352,9 @@ class SendTab : public QScrollArea {
     std::vector<versus::video::WindowInfo> spoutSenders_;
     QColor alphaBackgroundColor_ = QColor(0, 255, 0);
     QString currentStatusClass_ = QStringLiteral("idle");
+    bool liveWindowMinimized_ = false;
+    QString liveBaseStatusText_;
+    QString liveBaseStatusClass_;
     QString liveShareLink_;
     sender::SenderWorkerStats lastWorkerStats_;
     bool hasLastWorkerStats_ = false;

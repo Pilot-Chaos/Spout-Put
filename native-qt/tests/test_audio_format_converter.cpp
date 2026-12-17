@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "versus/audio/audio_format_converter.h"
+#include "versus/audio/sample_clock.h"
 
 class TestAudioFormatConverter : public QObject {
     Q_OBJECT
@@ -27,6 +28,7 @@ class TestAudioFormatConverter : public QObject {
     void testStreamingResamplingIsIndependentOfChunkBoundaries();
     void testStreamingResamplingIsIndependentOfChunkBoundaries_data();
     void testSixChannelsPreserveIdentityAcrossChunks();
+    void testSampleClockFractionPreservesExact48kHzRate();
 };
 
 namespace {
@@ -346,6 +348,29 @@ void TestAudioFormatConverter::testInvalidFormatsRejected() {
     invalid.channels = 1;
     invalid.samples = {0.1f};
     QVERIFY(versus::audio::normalizeAudioForOpus(invalid).empty());
+}
+
+void TestAudioFormatConverter::testSampleClockFractionPreservesExact48kHzRate() {
+    versus::audio::SampleClockFraction clock;
+    const int64_t d0 = clock.duration100ns(512);
+    const int64_t d1 = clock.duration100ns(512);
+    const int64_t d2 = clock.duration100ns(512);
+    QCOMPARE(d0, int64_t{106666});
+    QCOMPARE(d1, int64_t{106667});
+    QCOMPARE(d2, int64_t{106667});
+    QCOMPARE(d0 + d1 + d2, int64_t{320000});
+
+    // Finish the 40-second run (3,750 callbacks * 512 frames = 1,920,000 frames = 40 s @ 48 kHz).
+    int64_t total100ns = d0 + d1 + d2;
+    for (int i = 3; i < 3750; ++i) {
+        total100ns += clock.duration100ns(512);
+    }
+    QCOMPARE(total100ns, int64_t{40} * 10000000LL);
+
+    // A partial cycle carries a non-zero remainder until reset().
+    QCOMPARE(clock.duration100ns(512), int64_t{106666});
+    clock.reset();
+    QCOMPARE(clock.duration100ns(512), int64_t{106666});
 }
 
 QTEST_MAIN(TestAudioFormatConverter)

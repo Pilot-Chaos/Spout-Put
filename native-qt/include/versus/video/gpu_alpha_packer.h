@@ -178,6 +178,9 @@ class GpuAlphaPacker {
         return maskOpaqueCeiling_.load(std::memory_order_relaxed);
     }
 
+    // Returns the active packPixels step name for stall diagnostics without locking.
+    const char *activePackStepName() const;
+
     // Enables D3D11 multithread protection on `device()` once. Required when
     // WinRT WGC or Media Foundation's IMFDXGIDeviceManager shares this device
     // alongside the encode thread.
@@ -518,6 +521,7 @@ class GpuAlphaPacker {
     int cFitW_ = 0;
     int cFitH_ = 0;
     std::atomic<int> maskOpaqueCeiling_{255};
+    std::atomic<uint8_t> activePackStep_{0};
     bool multithreadProtected_ = false;
     // The OUTPUT base geometry, which equals the source geometry on every
     // identity path and differs only when the letterbox scale is in use.

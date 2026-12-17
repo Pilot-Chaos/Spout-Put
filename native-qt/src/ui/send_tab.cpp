@@ -31,6 +31,7 @@
 #include <QMessageBox>
 #include <QProgressBar>
 #include <QPushButton>
+#include <QRandomGenerator>
 #include <QRegularExpression>
 #include <QScrollArea>
 #include <QScrollBar>
@@ -208,6 +209,11 @@ QString alphaPackingTooltipFor(bool alphaWorkflowChecked) {
             "the two must be cleared.";
     }
     return tooltip;
+}
+
+QString alphaPackingUnsupportedSourceTooltip() {
+    return "Alpha packing is only available for Spout2 sources (window and camera captures do not carry transparency). "
+           "Your Spout2 packing preference is preserved.";
 }
 
 QString packedModeAlphaWorkflowTooltip() {
@@ -596,6 +602,8 @@ void SendTab::setupUI() {
             "idle");
         refreshWindowList();
         refreshSelectedWindowPreview();
+        syncCodecUiState();
+        updateResolutionGating();
         updateGoLiveButton();
         savePersistedSettings();
     });
@@ -1277,6 +1285,9 @@ void SendTab::setupUI() {
     });
     connect(alphaBackgroundModeSelect_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int) { syncCodecUiState(); });
     connect(alphaPackingSelect_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int) {
+        if (!loadingPersistedSettings_ && alphaPackingSupportedForSource() && alphaPackingSelect_) {
+            alphaPackingPreference_ = alphaPackingSelect_->currentData().toString();
+        }
         syncCodecUiState();
         updateResolutionGating();
     });
@@ -1710,8 +1721,16 @@ void SendTab::loadPersistedSettings() {
     if (alphaBackgroundModeSelect_) {
         restoreComboByData(alphaBackgroundModeSelect_, readSetting("video/alphaBackgroundMode", "none"));
     }
+    alphaPackingPreference_ = readSetting("video/alphaPacking", "side-by-side-horizontal").toString();
+    if (alphaPackingPreference_ != QStringLiteral("none") &&
+        alphaPackingPreference_ != QStringLiteral("side-by-side-horizontal")) {
+        alphaPackingPreference_ = QStringLiteral("side-by-side-horizontal");
+    }
     if (alphaPackingSelect_) {
-        restoreComboByData(alphaPackingSelect_, readSetting("video/alphaPacking", "side-by-side-horizontal"));
+        QSignalBlocker blocker(alphaPackingSelect_);
+        restoreComboByData(
+            alphaPackingSelect_,
+            alphaPackingSupportedForSource() ? alphaPackingPreference_ : QStringLiteral("none"));
     }
     if (packedBitrateAutoScaleCheck_) {
         packedBitrateAutoScaleCheck_->setChecked(readSetting("video/packedBitrateAutoScale", false).toBool());
@@ -1814,8 +1833,7 @@ void SendTab::savePersistedSettings() {
     settings.setValue(settingsKey("video/alphaWorkflow"), alphaWorkflowCheck_ ? alphaWorkflowCheck_->isChecked() : false);
     settings.setValue(settingsKey("video/alphaBackgroundMode"),
                       alphaBackgroundModeSelect_ ? alphaBackgroundModeSelect_->currentData().toString() : QString("none"));
-    settings.setValue(settingsKey("video/alphaPacking"),
-                      alphaPackingSelect_ ? alphaPackingSelect_->currentData().toString() : QString("none"));
+    settings.setValue(settingsKey("video/alphaPacking"), alphaPackingPreference_);
     settings.setValue(settingsKey("video/packedBitrateAutoScale"),
                       packedBitrateAutoScaleCheck_ ? packedBitrateAutoScaleCheck_->isChecked() : false);
     settings.setValue(settingsKey("video/packedAlphaShoulderClamp"),
@@ -2316,8 +2334,10 @@ versus::video::EncoderConfig SendTab::buildEncoderConfigFromUi(
     config.alphaBackgroundRed = static_cast<uint8_t>(std::clamp(alphaBackgroundColor_.red(), 0, 255));
     config.alphaBackgroundGreen = static_cast<uint8_t>(std::clamp(alphaBackgroundColor_.green(), 0, 255));
     config.alphaBackgroundBlue = static_cast<uint8_t>(std::clamp(alphaBackgroundColor_.blue(), 0, 255));
-    config.alphaPacking = alphaPackingFromUiValue(
-        alphaPackingSelect_ ? alphaPackingSelect_->currentData().toString() : QString("none"));
+    config.alphaPacking = alphaPackingSupportedForSource()
+        ? alphaPackingFromUiValue(
+              alphaPackingSelect_ ? alphaPackingSelect_->currentData().toString() : QString("none"))
+        : versus::video::AlphaPacking::None;
 
     if (config.enableAlpha && !codecSupportsAlphaWorkflow(config.codec)) config.enableAlpha = false;
     if (config.enableAlpha) config.alphaBackgroundMode = versus::video::AlphaBackgroundMode::None;
@@ -2441,6 +2461,9 @@ QString SendTab::oneLineStatusSummary() const {
         return QStringLiteral("%1: Starting...").arg(name);
     }
     if (isLive_) {
+        if (liveWindowMinimized_) {
+            return QStringLiteral("%1: MINIMIZED — holding last frame").arg(name);
+        }
         if (hasLastWorkerStats_) {
             const auto &h = lastWorkerStats_.health;
             const QString codec = QString::fromStdString(h.codec.empty() ? std::string("...") : h.codec);
@@ -2588,6 +2611,10 @@ void SendTab::onGoLiveClicked() {
     QString resolvedStreamId = parsedTarget.streamId;
     if (resolvedStreamId.isEmpty()) resolvedStreamId = streamTargetRaw;
     if (!resolvedStreamId.isEmpty()) resolvedStreamId = share::sanitizeStreamId(resolvedStreamId);
+    if (!externalOutput && resolvedStreamId.isEmpty()) {
+        const quint64 randVal = QRandomGenerator::global()->generate64() % 1000000000000ULL;
+        resolvedStreamId = QStringLiteral("spoutput_%1").arg(randVal, 12, 10, QLatin1Char('0'));
+    }
 
     const auto outputError = output::validateConfig(outputConfigFromUi());
     if (!outputError.empty()) {
@@ -2682,15 +2709,21 @@ void SendTab::syncWithSupervisorState(sender::SenderSlotState state, const QStri
                         : QString("color: %1; font-size: 11px; font-weight: bold;").arg(COLOR_YELLOW));
                 }
                 if (liveInfo->isExternalOutput) {
-                    updateStatus("Connecting to output...", "connecting");
+                    liveBaseStatusText_ = QStringLiteral("Connecting to output...");
+                    liveBaseStatusClass_ = QStringLiteral("connecting");
                 } else if (!fallbackReason.isEmpty()) {
-                    updateStatus("LIVE (fallback encoder)", "live");
+                    liveBaseStatusText_ = QStringLiteral("LIVE (fallback encoder)");
+                    liveBaseStatusClass_ = QStringLiteral("live");
                 } else {
-                    updateStatus("LIVE", "live");
+                    liveBaseStatusText_ = QStringLiteral("LIVE");
+                    liveBaseStatusClass_ = QStringLiteral("live");
                 }
             } else {
-                updateStatus("LIVE", "live");
+                liveBaseStatusText_ = QStringLiteral("LIVE");
+                liveBaseStatusClass_ = QStringLiteral("live");
             }
+            liveWindowMinimized_ = false;
+            updateStatus(liveBaseStatusText_, liveBaseStatusClass_);
             refreshSelectedWindowPreview();
             updateShareLinkState();
             if (statsPanel_) statsPanel_->setVisible(true);
@@ -2716,8 +2749,22 @@ void SendTab::transitionToStoppedUi(const QString &statusText, const QString &st
     startInProgress_ = false;
     stopInProgress_ = false;
     restarting_ = false;
+    liveWindowMinimized_ = false;
+    liveBaseStatusText_.clear();
+    liveBaseStatusClass_.clear();
     liveShareLink_.clear();
     hasLastWorkerStats_ = false;
+
+    const bool windowClosedError =
+        statusClass == QStringLiteral("error") &&
+        statusText.contains(QStringLiteral("Target window closed"), Qt::CaseInsensitive);
+    if (windowClosedError) {
+        selectedWindowId_.clear();
+        if (windowListWidget_) {
+            windowListWidget_->clearSelection();
+        }
+        refreshWindowList();
+    }
 
     if (previewTimer_) previewTimer_->start();
     updateStatus(statusText, statusClass);
@@ -2757,9 +2804,13 @@ void SendTab::applySupervisorStats(const sender::SenderWorkerStats &workerStats)
     stats.audioBitrate = metrics.audioBitrateKbps > 0.0 ? metrics.audioBitrateKbps : 0.0;
     if (workerStats.isExternalOutput) {
         const auto &st = workerStats.outputStatus;
-        updateStatus(QString::fromStdString(st.message),
-                     st.state == output::State::Live ? "live"
-                                                     : (st.state == output::State::Error ? "error" : "connecting"));
+        liveBaseStatusText_ = QString::fromStdString(st.message);
+        liveBaseStatusClass_ = st.state == output::State::Live
+            ? QStringLiteral("live")
+            : (st.state == output::State::Error ? QStringLiteral("error") : QStringLiteral("connecting"));
+        if (!workerStats.sourceHealth.windowMinimized) {
+            updateStatus(liveBaseStatusText_, liveBaseStatusClass_);
+        }
         const auto protocol = outputConfigFromUi().protocol;
         if (protocol == output::Protocol::Srt || protocol == output::Protocol::Udp ||
             protocol == output::Protocol::Rist || protocol == output::Protocol::Rtmp ||
@@ -2768,6 +2819,17 @@ void SendTab::applySupervisorStats(const sender::SenderWorkerStats &workerStats)
                 audioSourceSelect_->currentData().toString() != "none" ||
                 includeMicrophoneCheck_->isChecked();
             stats.audioBitrate = stats.audioBitrateIsTarget ? aacBitrateSpin_->value() : 0;
+        }
+    }
+    const bool minimized = workerStats.sourceHealth.windowMinimized;
+    if (minimized != liveWindowMinimized_) {
+        liveWindowMinimized_ = minimized;
+        if (minimized) {
+            updateStatus(QStringLiteral("Window minimized — holding last frame. Re-open window to resume."),
+                         QStringLiteral("connecting"));
+        } else {
+            updateStatus(liveBaseStatusText_.isEmpty() ? QStringLiteral("LIVE") : liveBaseStatusText_,
+                         liveBaseStatusClass_.isEmpty() ? QStringLiteral("live") : liveBaseStatusClass_);
         }
     }
     stats.frameRateIsTarget = metrics.frameRate <= 0.0;
@@ -3121,6 +3183,19 @@ void SendTab::syncCodecUiState() {
     const bool usesExternalFfmpeg = codecUsesExternalFfmpeg(selectedCodec);
     const QString mode = encoderSelect_->currentData().toString();
     const bool alphaWorkflowRequested = alphaWorkflowEffectiveForSelectedCodec();
+    const bool packingSupported = alphaPackingSupportedForSource();
+    if (alphaPackingSelect_) {
+        const QString displayedPacking =
+            packingSupported ? alphaPackingPreference_ : QStringLiteral("none");
+        {
+            QSignalBlocker blocker(alphaPackingSelect_);
+            restoreComboByData(alphaPackingSelect_, displayedPacking);
+        }
+        alphaPackingSelect_->setEnabled(configControlsEnabled_ && packingSupported);
+        alphaPackingSelect_->setToolTip(
+            packingSupported ? alphaPackingTooltipFor(alphaWorkflowRequested)
+                             : alphaPackingUnsupportedSourceTooltip());
+    }
     const bool packingSelected = alphaPackingSelected();
     const bool alphaWorkflowEnabled = alphaWorkflowRequested && !packingSelected;
     const bool enableFfmpegFields = muxedOutput || mode == "ffmpeg_nvenc" || mode == "qsv" ||
@@ -3129,10 +3204,6 @@ void SendTab::syncCodecUiState() {
     if (ffmpegOptionsInput_) ffmpegOptionsInput_->setEnabled(configControlsEnabled_ && enableFfmpegFields);
 
     const bool supportsAlpha = codecSupportsAlphaWorkflow(selectedCodec);
-    if (alphaPackingSelect_) {
-        alphaPackingSelect_->setEnabled(configControlsEnabled_);
-        alphaPackingSelect_->setToolTip(alphaPackingTooltipFor(alphaWorkflowRequested));
-    }
     if (packedBitrateAutoScaleCheck_) {
         packedBitrateAutoScaleCheck_->setEnabled(configControlsEnabled_ && packingSelected);
     }
@@ -3358,14 +3429,20 @@ int SendTab::requestedBitrateKbps() const {
     return customBitrateSpin_ ? customBitrateSpin_->value() : 12000;
 }
 
+bool SendTab::alphaPackingSupportedForSource() const {
+    return sourceModeSelect_ &&
+        sourceModeSelect_->currentData().toString() == QStringLiteral("spout");
+}
+
 bool SendTab::alphaPackingSelected() const {
-    return alphaPackingSelect_ &&
+    return alphaPackingSupportedForSource() &&
+        alphaPackingSelect_ &&
         alphaPackingFromUiValue(alphaPackingSelect_->currentData().toString()) != versus::video::AlphaPacking::None;
 }
 
 bool SendTab::packedBitrateAutoScaleActive() const {
-    return packedBitrateAutoScaleCheck_ && packedBitrateAutoScaleCheck_->isChecked() &&
-        alphaPackingSelect_ &&
+    return alphaPackingSelected() &&
+        packedBitrateAutoScaleCheck_ && packedBitrateAutoScaleCheck_->isChecked() &&
         alphaPackingFromUiValue(alphaPackingSelect_->currentData().toString()) == versus::video::AlphaPacking::SideBySideHorizontal;
 }
 

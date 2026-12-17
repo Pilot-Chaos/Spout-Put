@@ -65,7 +65,7 @@ Under **Live Tweaks** (which stays unlocked while streaming), Spout Put provides
 * **Turn ON** if a partner across the country or overseas sees periodic micro-stuttering even though CPU/GPU load and average bandwidth look fine.
 * **How to tune `Send buffer length`:** Start at **`50 ms`** and step up toward **`150–250 ms`** only if bursts persist. Pacing trades a small, controlled buffer delay for steadier frame delivery.
 * **Live Bitrate (`Current Bitrate` / `Set Bitrate` + `Apply`):** Adjusts video bitrate between `500–50,000 kbps` mid-stream without restarting. Takes effect immediately on the in-process Media Foundation hardware encoder (external FFmpeg child encoders do not support live bitrate changes).
-* **Receive-Side Playback Buffer & Alpha Lift:** On the **Receive** tab, Spout Put uses a **smooth playback buffer** (`Global buffer`, default `30 ms`, `0–250 ms`) with per-card `Buffer override` so jittery connections render cleanly without slowing down low-latency partners, and defaults **Alpha lift** to `0.25` to protect soft Warudo hair/glow edges from compression clipping.
+* **Receive-Side Playback Buffer & Alpha Lift:** On the **Receive** tab, Spout Put uses a **smooth playback buffer** (`Global buffer`, default `30 ms`, `0–250 ms`) with per-card `Buffer override` so jittery connections render cleanly without slowing down low-latency partners, displays a live amber recommendation (`Buffer override` up to `250 ms`) on overseas/high-RTT links (`≥ 100 ms`), and defaults **Alpha lift** to `0.25` to protect soft Warudo hair/glow edges from compression clipping.
 
 ---
 

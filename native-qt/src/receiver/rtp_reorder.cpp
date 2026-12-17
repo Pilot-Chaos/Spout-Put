@@ -1,6 +1,7 @@
 #include "versus/receiver/rtp_reorder.h"
 
 #include <algorithm>
+#include <cmath>
 #include <utility>
 
 namespace versus::receiver {
@@ -84,6 +85,30 @@ void RtpReorderBuffer::setBufferMs(int ms)
 
 int RtpReorderBuffer::bufferMs() const { return bufferMs_; }
 
+void RtpReorderBuffer::setRttMs(int rttMs)
+{
+    rttMs_ = std::clamp(rttMs, 0, 5000);
+}
+
+int RtpReorderBuffer::rttMs() const { return rttMs_; }
+
+void RtpReorderBuffer::setRecoveryFloorEnabled(bool enabled)
+{
+    recoveryFloorEnabled_ = enabled;
+}
+
+bool RtpReorderBuffer::recoveryFloorEnabled() const { return recoveryFloorEnabled_; }
+
+int RtpReorderBuffer::effectiveRecoveryWindowMs() const
+{
+    if (!recoveryFloorEnabled_ && rttMs_ <= 0) {
+        return bufferMs_;
+    }
+    const int rtt = rttMs_ > 0 ? rttMs_ : observedRtxRttMs_;
+    const int floor = rtt > 0 ? std::clamp((rtt * 5) / 2 + 150, 150, 1400) : 450;
+    return std::max(bufferMs_, floor);
+}
+
 void RtpReorderBuffer::setRtxPayloadType(std::uint8_t rtxPayloadType,
                                          std::uint8_t mediaPayloadType)
 {
@@ -123,6 +148,14 @@ void RtpReorderBuffer::pushRtx(RtpPacket packet)
 
     const std::uint16_t original = static_cast<std::uint16_t>(
         (std::uint16_t(packet.data[headerSize]) << 8) | packet.data[headerSize + 1]);
+    const std::int64_t originalExtended =
+        hasHighest_ ? extend(original) : std::int64_t(original);
+    std::optional<std::int64_t> firstNackMs;
+    if (const auto missingIt = missing_.find(originalExtended); missingIt != missing_.end()) {
+        firstNackMs = missingIt->second.firstNackMs;
+    }
+    const std::int64_t rtxArrivalMs = packet.arrivalMs;
+
     packet.sequenceNumber = original;
     packet.payloadType = mediaPayloadType_;
     packet.data[1] = static_cast<std::uint8_t>((packet.data[1] & 0x80) | mediaPayloadType_);
@@ -137,6 +170,16 @@ void RtpReorderBuffer::pushRtx(RtpPacket packet)
     // before accept() had a say (review 02#16).
     if (accept(std::move(packet))) {
         ++rtxPacketsRestored_;
+        if (firstNackMs.has_value()) {
+            const std::int64_t sample = rtxArrivalMs - *firstNackMs;
+            if (sample >= 5 && sample <= 2500) {
+                observedRtxRttMs_ =
+                    observedRtxRttMs_ <= 0
+                        ? static_cast<int>(sample)
+                        : static_cast<int>(std::llround(0.7 * observedRtxRttMs_ +
+                                                        0.3 * static_cast<double>(sample)));
+            }
+        }
     }
 }
 
@@ -193,7 +236,7 @@ bool RtpReorderBuffer::accept(RtpPacket packet)
         requestKeyframe();
     } else {
         if (extended - highestExtended_ > 1) {
-            noteGap(highestExtended_ + 1, extended - 1);
+            noteGap(highestExtended_ + 1, extended - 1, packet.arrivalMs);
         }
         if (extended > highestExtended_) {
             highestExtended_ = extended;
@@ -217,11 +260,11 @@ bool RtpReorderBuffer::accept(RtpPacket packet)
     return true;
 }
 
-void RtpReorderBuffer::noteGap(std::int64_t from, std::int64_t to)
+void RtpReorderBuffer::noteGap(std::int64_t from, std::int64_t to, std::int64_t nowMs)
 {
     const std::int64_t last = std::min<std::int64_t>(to, from + kMaxNackPerGap - 1);
     for (std::int64_t sequence = from; sequence <= last; ++sequence) {
-        if (missing_.insert(sequence).second) {
+        if (missing_.try_emplace(sequence, MissingPacket{nowMs, nowMs, 0}).second) {
             nacks_.push_back(static_cast<std::uint16_t>(sequence & 0xFFFF));
         }
     }
@@ -290,18 +333,48 @@ void RtpReorderBuffer::collect(std::int64_t nowMs)
         // (its arrivalMs is already 1 ms past the first packet's), losing the tail and raising a PLI
         // for a frame that was arriving normally. With a window, a packet that arrives bufferMs after
         // the frame started also counts as "later".
-        const bool zeroWindow = bufferMs_ <= 0;
+        const int recoveryWindowMs = effectiveRecoveryWindowMs();
+        const bool adaptive = recoveryFloorEnabled_ || rttMs_ > 0;
+        const bool zeroWindow = recoveryWindowMs <= 0;
         const bool newerFrameWaiting = std::next(frame) != frames_.end();
         // A frame that has neither seen its marker nor been superseded by a newer frame is still
         // actively arriving (e.g. a paced keyframe taking longer than bufferMs_ on the wire). Never
         // let a frame's own in-flight packets expire it before its marker arrives.
         const bool canExpire = newerFrameWaiting || frame->second.markerSeen;
+        if (!complete && canExpire && frame->second.waitStartMs < 0) {
+            frame->second.waitStartMs = adaptive ? nowMs : frame->second.firstArrivalMs;
+        }
         const bool expired =
             !complete && canExpire &&
             (zeroWindow ? newerFrameWaiting
-                        : (nowMs > frame->second.firstArrivalMs &&
-                           (nowMs - frame->second.firstArrivalMs) >= bufferMs_));
+                        : (nowMs > frame->second.waitStartMs &&
+                           (nowMs - frame->second.waitStartMs) >= recoveryWindowMs));
         if (!complete && !expired) {
+            if (adaptive && !missing_.empty()) {
+                const int rtt = rttMs_ > 0 ? rttMs_ : observedRtxRttMs_;
+                const std::int64_t reNackIntervalMs =
+                    std::clamp(rtt > 0 ? rtt + 50 : 140, 80, 350);
+                std::int64_t limit = frameHighest(frame->second);
+                if (newerFrameWaiting) {
+                    const auto &nextSeqs = std::next(frame)->second.sequences;
+                    if (!nextSeqs.empty()) {
+                        const std::int64_t nextMin =
+                            *std::min_element(nextSeqs.begin(), nextSeqs.end());
+                        limit = std::max(limit, nextMin - 1);
+                    }
+                }
+                for (auto &[seq, entry] : missing_) {
+                    if (seq > limit) {
+                        break;
+                    }
+                    if (entry.retries < 3 && nowMs - entry.lastNackMs >= reNackIntervalMs &&
+                        nacks_.size() < static_cast<std::size_t>(kMaxNackPerGap)) {
+                        nacks_.push_back(static_cast<std::uint16_t>(seq & 0xFFFF));
+                        entry.lastNackMs = nowMs;
+                        ++entry.retries;
+                    }
+                }
+            }
             return;
         }
 
@@ -419,6 +492,7 @@ void RtpReorderBuffer::reset()
     duplicatesDropped_ = 0;
     framesLost_ = 0;
     rtxPacketsRestored_ = 0;
+    observedRtxRttMs_ = 0;
 }
 
 }  // namespace versus::receiver
