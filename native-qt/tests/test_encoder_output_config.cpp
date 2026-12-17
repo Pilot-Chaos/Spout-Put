@@ -81,6 +81,7 @@ class TestEncoderOutputConfig : public QObject {
     void testWarmupProbeFrameIsGrayForTheAlphaTrack();
     void testMfInputPreferenceNeedsAHardwareEncoder();
     void testMfInputPreferenceIgnoresNonVendorEncoders();
+    void testEffectiveCameraEncodeFps();
 };
 
 namespace {
@@ -688,6 +689,28 @@ void TestEncoderOutputConfig::testPackedZeroCopyReasonNamesTheFirstFailingCondit
             std::string::npos);
     QVERIFY(reason(true, false, false, false, false, false, true, false).find("FFmpeg child") !=
             std::string::npos);
+}
+
+void TestEncoderOutputConfig::testEffectiveCameraEncodeFps() {
+    using versus::video::effectiveCameraEncodeFps;
+
+    // Encoding FPS above camera FPS is capped to camera FPS.
+    QCOMPARE(effectiveCameraEncodeFps(60, 30), 30);
+    QCOMPARE(effectiveCameraEncodeFps(60, 60, 29.97), 30);
+    QCOMPARE(effectiveCameraEncodeFps(60, 30, 23.976), 24);
+
+    // Encoding FPS below camera FPS is preserved.
+    QCOMPARE(effectiveCameraEncodeFps(30, 60), 30);
+    QCOMPARE(effectiveCameraEncodeFps(30, 60, 59.94), 30);
+    QCOMPARE(effectiveCameraEncodeFps(60, 60, 60.0), 60);
+
+    // Bogus < 5.0 negotiated FPS is ignored in favor of requested camera FPS.
+    QCOMPARE(effectiveCameraEncodeFps(60, 30, 0.0), 30);
+    QCOMPARE(effectiveCameraEncodeFps(60, 60, 2.5), 60);
+
+    // Non-positive encode FPS falls back to the camera rate (or 30 when unconfigured).
+    QCOMPARE(effectiveCameraEncodeFps(0, 24), 24);
+    QCOMPARE(effectiveCameraEncodeFps(0, 0, 0.0), 30);
 }
 
 QTEST_MAIN(TestEncoderOutputConfig)

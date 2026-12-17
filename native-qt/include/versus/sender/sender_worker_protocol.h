@@ -31,6 +31,9 @@ struct SenderStartConfig {
     std::string logPath;
     app::VideoSourceMode videoSourceMode = app::VideoSourceMode::Window;
     std::string selectedSourceId;
+    int cameraCaptureWidth = 0;
+    int cameraCaptureHeight = 0;
+    int cameraCaptureFps = 0;
     video::EncoderConfig encoderConfig;
     app::StartOptions startOptions;
     app::AudioSourceMode audioSourceMode = app::AudioSourceMode::SelectedWindow;

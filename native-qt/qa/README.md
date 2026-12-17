@@ -136,7 +136,7 @@ is outside the writable workspace, so the sandbox refuses it and the worker prin
 line per run:
 
 ```text
-worker: cannot open log C:\Users\<user>\AppData\Local\SpoutPut\logs\receiver\card-0.log: <reason>
+worker: cannot open log C:\Users\<user>\AppData\Local\SpoutPut\logs\receiver\card-0-<uuid>.log: <reason>
 ```
 
 This is expected, not a failure. `makeReceiverLogger` cannot return a null logger any

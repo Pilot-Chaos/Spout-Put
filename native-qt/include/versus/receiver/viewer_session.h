@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -235,6 +236,10 @@ class ViewerSession {
     [[nodiscard]] std::string videoMid() const;
     // True once the publisher's announcement was acknowledged; false when it never came.
     [[nodiscard]] bool alphaAcknowledged() const;
+    // Monotonic count of accepted publisher announcements on this session. Incremented only when an
+    // announcement commits (the ack was sent and the peer has not been replaced or closed); it is
+    // never reset by handleOffer(), so a same-session re-offer still produces a newer revision.
+    [[nodiscard]] std::uint64_t alphaAnnouncementRevision() const;
     // The metadata the publisher announced, as a copy: the announcement arrives on the data-channel
     // thread and this is read from the worker's, so handing out a reference would race.
     [[nodiscard]] PackedAlphaMeta alphaMeta() const;

@@ -244,10 +244,10 @@ function Get-ReleaseSourceProvenance([string]$SourceRoot) {
                 $commitText.Trim() -match '^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$') {
                 $gitCommit = $commitText.Trim().ToLowerInvariant()
             }
-            # Match the native-qt scope of the source snapshot and the release guard: edits elsewhere
-            # in the repository (docs, local tooling) are not part of the packaged payload and must
-            # not mark this release dirty.
-            $statusEntries = @(& $git.Source -C $SourceRoot status --porcelain=v1 --untracked-files=all -- . 2>$null)
+            # Match the source snapshot and release guard scope: native-qt plus the OBS scene-setup
+            # script staged into every package. Edits elsewhere in the repository (docs, local
+            # tooling) are not part of the packaged payload and must not mark this release dirty.
+            $statusEntries = @(& $git.Source -C $SourceRoot status --porcelain=v1 --untracked-files=all -- . ../receiver/obs/setup-receiver-spout.lua 2>$null)
             if ($LASTEXITCODE -eq 0) {
                 $statusEntryCount = $statusEntries.Count
                 $dirty = $statusEntryCount -gt 0
@@ -260,11 +260,11 @@ function Get-ReleaseSourceProvenance([string]$SourceRoot) {
         gitCommit = $gitCommit
         dirty = $dirty
         statusEntryCount = $statusEntryCount
-        statusScope = 'native-qt'
+        statusScope = 'native-qt + receiver/obs/setup-receiver-spout.lua'
         snapshotSha256 = if ($snapshot) { $snapshot.sha256 } else { $null }
         snapshotFileCount = if ($snapshot) { $snapshot.fileCount } else { $null }
         snapshotAlgorithm = if ($snapshot) { $snapshot.algorithm } else { $null }
-        snapshotScope = 'native-qt tracked and untracked non-ignored files at packaging time; not a reproducible-build claim'
+        snapshotScope = 'native-qt tracked and untracked non-ignored files plus receiver/obs/setup-receiver-spout.lua at packaging time; not a reproducible-build claim'
     })
 }
 
@@ -571,6 +571,7 @@ foreach ($dependency in $runtimeDlls) {
 }
 
 Write-Step "FFmpeg Bundle"
+$utf8WithoutBom = New-Object System.Text.UTF8Encoding($false)
 $ffmpegStageDir = Join-Path $stageDir "ffmpeg"
 if ($ffmpegManifest) {
     if (Test-Path $ffmpegStageDir) {
@@ -581,6 +582,16 @@ if ($ffmpegManifest) {
     # its DLLs. Keep include/ in the staging bundle root and leave it out of the shipped payload.
     foreach ($item in @(Get-ChildItem -LiteralPath $FfmpegBundleRoot -Force)) {
         if ($item.PSIsContainer -and $item.Name -ieq 'include') {
+            continue
+        }
+        if (-not $item.PSIsContainer -and $item.Name -ieq 'SHA256SUMS.txt') {
+            # The bundle's hash list also covers include/ headers, which are deliberately left out
+            # of the shipped payload; drop those entries so the remaining list matches what ships.
+            $sumLines = @(Get-Content -LiteralPath $item.FullName | Where-Object {
+                $_ -notmatch '^\s*[0-9a-fA-F]{64}\s+\*?include[/\\]'
+            })
+            $sumContent = if ($sumLines.Count -gt 0) { ($sumLines -join "`n") + "`n" } else { "" }
+            [System.IO.File]::WriteAllText((Join-Path $ffmpegStageDir $item.Name), $sumContent, $utf8WithoutBom)
             continue
         }
         Copy-Item -LiteralPath $item.FullName -Destination (Join-Path $ffmpegStageDir $item.Name) -Recurse -Force
@@ -647,7 +658,6 @@ if ($ffmpegManifest) {
     Remove-Item -Recurse -Force $sourceInfoDir
 }
 
-$utf8WithoutBom = New-Object System.Text.UTF8Encoding($false)
 $qtConfiguration = @'
 [Paths]
 Prefix=.

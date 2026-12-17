@@ -1089,24 +1089,26 @@ int main(int argc, char *argv[]) {
                 std::abort();
         }
     });
-    if (const char *rtcLog = std::getenv("GAME_CAPTURE_RTC_LOG"); boolEnvEnabled(rtcLog)) {
+    if (const char *rtcLog = std::getenv("GAME_CAPTURE_RTC_LOG"); rtcLog != nullptr) {
         std::string normalized = rtcLog;
         std::transform(normalized.begin(), normalized.end(), normalized.begin(), [](unsigned char ch) {
             return static_cast<char>(std::tolower(ch));
         });
-        const rtc::LogLevel rtcLevel = normalized == "verbose"
-            ? rtc::LogLevel::Verbose
-            : rtc::LogLevel::Debug;
-        rtc::InitLogger(rtcLevel, [](rtc::LogLevel level, std::string message) {
-            if (level <= rtc::LogLevel::Error) {
-                spdlog::error("[libdatachannel] {}", message);
-            } else if (level == rtc::LogLevel::Warning) {
-                spdlog::warn("[libdatachannel] {}", message);
-            } else {
-                spdlog::debug("[libdatachannel] {}", message);
-            }
-        });
-        spdlog::info("[Main] libdatachannel diagnostic logging enabled ({})", normalized);
+        if (boolEnvEnabled(rtcLog) || normalized == "verbose") {
+            const rtc::LogLevel rtcLevel = normalized == "verbose"
+                ? rtc::LogLevel::Verbose
+                : rtc::LogLevel::Debug;
+            rtc::InitLogger(rtcLevel, [](rtc::LogLevel level, std::string message) {
+                if (level <= rtc::LogLevel::Error) {
+                    spdlog::error("[libdatachannel] {}", message);
+                } else if (level == rtc::LogLevel::Warning) {
+                    spdlog::warn("[libdatachannel] {}", message);
+                } else {
+                    spdlog::debug("[libdatachannel] {}", message);
+                }
+            });
+            spdlog::info("[Main] libdatachannel diagnostic logging enabled ({})", normalized);
+        }
     }
     versus::diagnostics::installCrashReporter({
         versus::diagnostics::defaultCrashDirectory(),

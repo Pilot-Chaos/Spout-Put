@@ -43,8 +43,8 @@ struct CongestionCounters {
 //   * frameDropPercent is per-interval, so a drop that happened once does not keep reporting itself
 //     every later second, and
 //   * no decode-time figure is derived here. The only decode number derivable from these counters
-//     is 1000/fps, which calls a healthy 20 fps feed a slow decoder. The worker reports no decode
-//     time today, so none is invented.
+//     is 1000/fps, which calls a healthy 20 fps feed a slow decoder. Decode time is not used by
+//     CongestionMonitor, so none is invented.
 [[nodiscard]] CongestionSample congestionSampleForInterval(const CongestionCounters &previous,
                                                            const CongestionCounters &current);
 

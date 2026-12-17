@@ -46,6 +46,8 @@ constexpr int kDefaultFadeMs = 20;
 constexpr int kStopSilenceMs = 200;
 constexpr DWORD kBufferWaitMs = 50;
 constexpr std::int64_t kHnsPerSecond = 10000000;
+// A media-position step larger than this is a new timeline (track replacement), not drift.
+constexpr double kClockOriginJumpSeconds = 0.5;
 
 std::string wideToUtf8(const wchar_t *text)
 {
@@ -571,6 +573,13 @@ struct AudioRenderer::Impl {
     std::atomic<std::uint64_t> reconnects{0};
     std::atomic<std::uint64_t> mediaBaseFrames{0};
     std::atomic<double> mediaBaseSeconds{0.0};
+    // Guarded by clockMutex. Set once real media time is submitted and cleared on reopen, so the
+    // render clock does not measure startup silence.
+    bool hasMediaPosition = false;
+    // Guarded by clockMutex. The clock origin is latched on the first measurement and re-latched
+    // after a discontinuous media jump.
+    bool hasClockOrigin = false;
+    double clockOriginSeconds = 0.0;
 
     mutable std::mutex errorMutex;
     std::string lastError;
@@ -728,6 +737,43 @@ struct AudioRenderer::Impl {
         return createClient(device, withoutTrim);
     }
 
+    void updateClock(std::uint64_t renderedFrames, std::int64_t framesPlayed,
+                     std::int64_t qpcPosition)
+    {
+        // The base pair is written together under clockMutex (setMediaPositionSeconds /
+        // prepareForReopen), so the media position cannot be half-updated here.
+        std::lock_guard<std::mutex> lock(clockMutex);
+        // Startup silence plays before any packet carries media time: with no submitted position
+        // there is nothing to compare, so hasOffset() stays false.
+        if (!hasMediaPosition) {
+            return;
+        }
+        const double baseSeconds = mediaBaseSeconds.load();
+        const std::uint64_t baseFrames = mediaBaseFrames.load();
+        // Signed difference: a base frame count set between two fills must not wrap.
+        const auto elapsedFrames = static_cast<std::int64_t>(renderedFrames) -
+                                   static_cast<std::int64_t>(baseFrames);
+        const double mediaSeconds = baseSeconds + (static_cast<double>(elapsedFrames) /
+                                                    static_cast<double>(kSampleRate));
+        const std::uint32_t frequency = clockFrequency.load(std::memory_order_relaxed);
+        const double streamSeconds =
+            static_cast<double>(framesPlayed) /
+                static_cast<double>(frequency > 0 ? frequency : kSampleRate) +
+            static_cast<double>(streamLatencyHns) / static_cast<double>(kHnsPerSecond);
+        // The endpoint clock starts at Start, but media time 0.0 arrives with the first RTP audio
+        // packet, which can be seconds later. Latch the origin on the first measurement and re-latch
+        // on a discontinuous media jump (track replacement); otherwise the unaligned origin is a
+        // permanent multi-second offset that pins the rate trim at its 0.5 % clamp.
+        if (!hasClockOrigin ||
+            std::abs(mediaSeconds - (streamSeconds - clockOriginSeconds)) >
+                kClockOriginJumpSeconds) {
+            clockOriginSeconds = streamSeconds - mediaSeconds;
+            hasClockOrigin = true;
+        }
+        clock.onWrite(framesPlayed, frequency, qpcPosition, streamLatencyHns,
+                      mediaSeconds + clockOriginSeconds);
+    }
+
     bool pump()
     {
         UINT32 padding = 0;
@@ -764,21 +810,8 @@ struct AudioRenderer::Impl {
             UINT64 framesPlayed = 0;
             UINT64 qpcPosition = 0;
             if (SUCCEEDED(audioClock->GetPosition(&framesPlayed, &qpcPosition))) {
-                // The base pair is written together under clockMutex (setMediaPositionSeconds /
-                // prepareForReopen), so the media position cannot be half-updated here.
-                std::lock_guard<std::mutex> lock(clockMutex);
-                const double baseSeconds = mediaBaseSeconds.load();
-                const std::uint64_t baseFrames = mediaBaseFrames.load();
-                // Signed difference: a base frame count set between two fills must not wrap.
-                const auto elapsedFrames =
-                    static_cast<std::int64_t>(renderedFrames) -
-                    static_cast<std::int64_t>(baseFrames);
-                const double mediaSeconds =
-                    baseSeconds + (static_cast<double>(elapsedFrames) /
-                                   static_cast<double>(kSampleRate));
-                clock.onWrite(static_cast<std::int64_t>(framesPlayed), clockFrequency,
-                              static_cast<std::int64_t>(qpcPosition), streamLatencyHns,
-                              mediaSeconds);
+                updateClock(renderedFrames, static_cast<std::int64_t>(framesPlayed),
+                            static_cast<std::int64_t>(qpcPosition));
             }
         }
 
@@ -839,11 +872,11 @@ struct AudioRenderer::Impl {
         {
             std::lock_guard<std::mutex> lock(clockMutex);
             clock = RenderClock{};
-        }
-        {
-            std::lock_guard<std::mutex> lock(clockMutex);
             mediaBaseFrames.store(0);
             mediaBaseSeconds.store(0.0);
+            hasMediaPosition = false;
+            hasClockOrigin = false;
+            clockOriginSeconds = 0.0;
         }
         clockFrequency.store(kSampleRate, std::memory_order_relaxed);
     }
@@ -1009,6 +1042,7 @@ void AudioRenderer::setMediaPositionSeconds(double seconds)
         state.mediaBaseFrames.store(state.sink.framesRendered() + state.sink.queuedFrames());
     }
     state.mediaBaseSeconds.store(seconds);
+    state.hasMediaPosition = true;
 }
 
 void AudioRenderer::prepareForReopen()
@@ -1036,6 +1070,19 @@ AudioSink &AudioRenderer::sinkForTesting()
 std::uint32_t AudioRenderer::clockFrequency() const
 {
     return impl_->clockFrequency.load(std::memory_order_relaxed);
+}
+
+void AudioRenderer::updateClockForTesting(std::uint64_t renderedFrames, std::int64_t framesPlayed,
+                                          std::int64_t streamLatencyHns)
+{
+    impl_->streamLatencyHns = streamLatencyHns;
+    impl_->updateClock(renderedFrames, framesPlayed, 0);
+}
+
+double AudioRenderer::rateCorrectionForTesting() const
+{
+    std::lock_guard<std::mutex> lock(impl_->clockMutex);
+    return impl_->clock.rateCorrection();
 }
 
 bool AudioRenderer::isOpen() const
@@ -1104,6 +1151,8 @@ void AudioRenderer::close() {}
 void AudioRenderer::setMediaPositionSeconds(double) {}
 void AudioRenderer::prepareForReopen() {}
 bool AudioRenderer::reconnectForTesting(std::uint32_t) { return false; }
+void AudioRenderer::updateClockForTesting(std::uint64_t, std::int64_t, std::int64_t) {}
+double AudioRenderer::rateCorrectionForTesting() const { return 1.0; }
 AudioSink &AudioRenderer::sinkForTesting()
 {
     return impl_->sink;

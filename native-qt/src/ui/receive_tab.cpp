@@ -194,6 +194,17 @@ ReceiveTab::ReceiveTab(QWidget *parent)
     updateSceneSetupUi();
 }
 
+ReceiveTab::~ReceiveTab()
+{
+    // The queued finished handler targets this object and cannot run during destruction; join the
+    // worker so its transport teardown completes before the tab (and static state) goes away.
+    if (sceneSetupWorker_ != nullptr) {
+        sceneSetupWorker_->wait();
+        delete sceneSetupWorker_;
+        sceneSetupWorker_ = nullptr;
+    }
+}
+
 void ReceiveTab::refreshAudioDevices()
 {
     // One enumeration for the page; a card that is added later gets the same list.
@@ -366,7 +377,12 @@ void ReceiveTab::applySupervisorState(int index, versus::receiver::ReceiveCardSt
     if (uiIndex < 0) {
         return;
     }
-    ReceiveCard *target = card(uiIndex);
+    // Index cards_ directly: a card being lowered out of the configured count is already hidden,
+    // so card(uiIndex) would be null and drop the Stopped transition that resets it.
+    if (uiIndex < 0 || uiIndex >= cards_.size()) {
+        return;
+    }
+    ReceiveCard *target = cards_.at(uiIndex);
     if (target == nullptr) {
         return;
     }
@@ -574,8 +590,16 @@ bool ReceiveTab::activateCard(int index) {
 }
 
 void ReceiveTab::deactivateCard(int index) {
+    // Index cards_ directly: setCardCount() lowers configuredCount_ before deactivating the cards it
+    // hides, so card(index) would be null and leave the hidden card stuck in its old state.
+    auto cardAt = [this, index]() -> ReceiveCard * {
+        if (index < 0 || index >= cards_.size()) {
+            return nullptr;
+        }
+        return cards_.at(index);
+    };
     if (supervisor_ == nullptr) {
-        if (ReceiveCard *target = card(index)) {
+        if (ReceiveCard *target = cardAt()) {
             target->setState(ReceiveCardUiState::Stopped, QString());
             target->setSupervisorDetails(0, 0.0, 0);
         }
@@ -591,7 +615,7 @@ void ReceiveTab::deactivateCard(int index) {
     if (slot >= 0) {
         supervisor_->deactivate(slot);
     }
-    if (ReceiveCard *target = card(index)) {
+    if (ReceiveCard *target = cardAt()) {
         target->setState(ReceiveCardUiState::Stopped, QString());
         target->setSupervisorDetails(0, 0.0, 0);
     }
@@ -864,25 +888,30 @@ void ReceiveTab::triggerSceneSetup(const QVector<int> &cardIndices)
         statusLabel->setVisible(true);
 
         const receiver::SceneSetupConfig snapshot = sceneSetupConfig_;
-        QPointer<ReceiveTab> self(this);
-        QPointer<QDialog> dlg(&dialog);
-        QThread *worker = QThread::create([self, dlg, snapshot, targets, statusLabel, runButton,
-                                           closeButton, running]() {
-            const receiver::SceneSetupResult res = receiver::runSceneSetup(snapshot, targets);
-            QMetaObject::invokeMethod(
-                self,
-                [self, dlg, res, statusLabel, runButton, closeButton, running]() {
-                    *running = false;
-                    if (self) {
-                        self->sceneSetupInFlight_ = false;
-                        self->updateSceneSetupUi();
+        // The result is written on the worker and read on the GUI thread only after finished: no
+        // QPointer is touched from the background thread.
+        auto result = std::make_shared<receiver::SceneSetupResult>();
+        QThread *worker = QThread::create([snapshot, targets, result]() {
+            *result = receiver::runSceneSetup(snapshot, targets);
+        });
+        // Context `this` queues the handler onto the GUI thread and Qt drops it when the tab is gone.
+        connect(worker, &QThread::finished, this,
+                [this, worker, result, dlg = QPointer<QDialog>(&dialog), statusLabel, runButton,
+                 closeButton, running]() {
+                    if (sceneSetupWorker_ == worker) {
+                        sceneSetupWorker_ = nullptr;
                     }
+                    worker->deleteLater();
+                    *running = false;
+                    sceneSetupInFlight_ = false;
+                    updateSceneSetupUi();
                     if (!dlg) return;
                     runButton->setVisible(false);
                     closeButton->setText(QStringLiteral("Close"));
                     closeButton->setEnabled(true);
                     closeButton->setDefault(true);
 
+                    const receiver::SceneSetupResult &res = *result;
                     if (!res.ok) {
                         statusLabel->setStyleSheet(QStringLiteral("color: #ff4d5a;"));
                         statusLabel->setText(QString::fromStdString(res.error));
@@ -901,10 +930,8 @@ void ReceiveTab::triggerSceneSetup(const QVector<int> &cardIndices)
                         statusLabel->setStyleSheet(QStringLiteral("color: #00c2ff;"));
                     }
                     statusLabel->setText(message);
-                },
-                Qt::QueuedConnection);
-        });
-        connect(worker, &QThread::finished, worker, &QObject::deleteLater);
+                });
+        sceneSetupWorker_ = worker;
         worker->start();
     };
 

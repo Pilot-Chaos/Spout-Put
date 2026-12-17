@@ -1314,7 +1314,11 @@ if ($makensis) {
             }
         }
         $installerOutput = Join-Path $reportDir "installer-smoke-$timestamp.exe"
-        & $makensis.Path /V2 "/DBUILD_BIN_DIR=$installerBinDir" "/DOUTFILE=$installerOutput" installer.nsi
+        $installerVersion = (Get-Content -LiteralPath $script:artifactManifestPathBinding -Raw | ConvertFrom-Json).version
+        if ([string]$installerVersion -notmatch '^\d+\.\d+\.\d+$') {
+            throw "Release artifact manifest has no valid version for the installer smoke: $installerVersion"
+        }
+        & $makensis.Path /V2 "/DVERSION=$installerVersion" "/DBUILD_BIN_DIR=$installerBinDir" "/DOUTFILE=$installerOutput" installer.nsi
         if ($LASTEXITCODE -ne 0) {
             throw "makensis failed with exit code $LASTEXITCODE"
         }

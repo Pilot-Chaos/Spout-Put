@@ -26,12 +26,15 @@ elseif(EXISTS "${VERSUS_FFMPEG_SOURCE}/bin/ffmpeg.exe")
 endif()
 set(_expected_stamp "${VERSUS_FFMPEG_SOURCE}|${_source_digest}")
 
-# Any avcodec major is acceptable: the decoder probes for the v60/v61/v62 DLL names at runtime, so a
-# hardcoded one would delete and recopy a valid bundle on every build.
+# Any avcodec major is acceptable: ffmpeg_decoder.cpp derives the DLL names it loads from the
+# LIBAVCODEC_VERSION_MAJOR and LIBAVUTIL_VERSION_MAJOR headers it was built against, so a hardcoded
+# major would delete and recopy a valid bundle on every build. Require both DLL families to exist.
 file(GLOB _staged_avcodec "${VERSUS_FFMPEG_DEST}/bin/avcodec-*.dll")
+file(GLOB _staged_avutil "${VERSUS_FFMPEG_DEST}/bin/avutil-*.dll")
 list(LENGTH _staged_avcodec _staged_avcodec_count)
+list(LENGTH _staged_avutil _staged_avutil_count)
 set(_restage FALSE)
-if(NOT EXISTS "${VERSUS_FFMPEG_DEST}/bin/ffmpeg.exe" OR _staged_avcodec_count EQUAL 0)
+if(NOT EXISTS "${VERSUS_FFMPEG_DEST}/bin/ffmpeg.exe" OR _staged_avcodec_count EQUAL 0 OR _staged_avutil_count EQUAL 0)
     set(_restage TRUE)
 elseif(NOT "${_staged_stamp}" STREQUAL "${_expected_stamp}")
     set(_restage TRUE)

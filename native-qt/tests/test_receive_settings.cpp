@@ -225,8 +225,9 @@ void TestReceiveSettings::storedBlobDecryptsBackToTheSameCard()
 }
 void TestReceiveSettings::globalBufferPersistsAndClamps()
 {
-    // Review 04#13: the page had no global buffer at all, so every card ran on its own value and the
-    // spec's max(global, per-card) rule had nothing to apply. This pins the stored value.
+    // Review 04#13: the page had no global buffer at all, so every card ran on its own value. The
+    // global buffer is the default for cards set to Global, and a nonzero per-card value overrides
+    // it (ReceiveSettings::effectiveBufferMs). This pins the stored value.
     ReceiveSettings settings;
     QCOMPARE(settings.globalBufferMs(), ReceiveSettings::kDefaultGlobalBufferMs);
 

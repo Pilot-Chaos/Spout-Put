@@ -249,6 +249,9 @@ std::string encodeSenderCommand(const SenderCommand &command)
             }
             object["video_source_mode"] = videoSourceModeName(s.videoSourceMode);
             object["selected_source_id"] = s.selectedSourceId;
+            object["camera_capture_width"] = s.cameraCaptureWidth;
+            object["camera_capture_height"] = s.cameraCaptureHeight;
+            object["camera_capture_fps"] = s.cameraCaptureFps;
 
             const auto &enc = s.encoderConfig;
             object["encoder"] = {
@@ -554,6 +557,9 @@ std::optional<SenderCommand> decodeSenderCommand(std::string_view line)
         s.logPath = stringField(object, "log_path");
         s.videoSourceMode = parseVideoSourceMode(stringField(object, "video_source_mode", "window"));
         s.selectedSourceId = stringField(object, "selected_source_id");
+        s.cameraCaptureWidth = std::max(0, intField(object, "camera_capture_width", 0));
+        s.cameraCaptureHeight = std::max(0, intField(object, "camera_capture_height", 0));
+        s.cameraCaptureFps = std::max(0, intField(object, "camera_capture_fps", 0));
 
         if (const auto encIt = object.find("encoder"); encIt != object.end() && encIt->is_object()) {
             const json &e = *encIt;

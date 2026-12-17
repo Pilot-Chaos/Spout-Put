@@ -105,7 +105,7 @@ Requests must use fixed-length bodies (`Content-Length`); transfer encoding is n
 
 ## Diagnostics Source Health and Pipeline Fields
 
-`GET /diagnostics` returns top-level `app`, `room_quality`, `source`, `signaling`, `peer_operation_executor`, `video`, `audio`, and `metrics` objects (plus `schema`, `version`, and `generated_steady_ms`).
+`GET /diagnostics` top-level keys depend on the mode. A GUI session returns the sender diagnostics document plus `senders`; a headless sender (`--headless`) returns that sender document without `senders`; a headless `--receive` run returns only `ok`, `schema`, `hardware`, and `receive`. The sender document carries `schema`, `version`, `generated_steady_ms`, `hardware`, `receive`, and the `app`, `room_quality`, `source`, `signaling`, `peer_operation_executor`, `video`, `audio`, `metrics`, `system`, and `peer_counts` objects.
 
 `source` provides quick capture-source checks:
 
@@ -175,7 +175,7 @@ Invoke-RestMethod "$($control.base_url)/commands" -Headers $headers -Method Post
   -ContentType "application/json" -Body '{"command":"refresh_peer_transports"}'
 ```
 
-This command returns `accepted_peer_count`. Recovery is asynchronous; inspect subsequent diagnostics and receiver playback. HTTP 409 means no active peers were accepted for refresh.
+This command returns `accepted_peer_count` and `ok`. Recovery is asynchronous; inspect subsequent diagnostics and receiver playback. In a GUI session `accepted_peer_count` is the number of open Send tabs (the refresh is broadcast to running sender workers and no peer confirms it), so it can be non-zero with no active peer; in a headless sender run it is the number of active peers accepted for refresh. HTTP 409 (with `ok: false`) means that count is `0`.
 
 ## Receive control
 
@@ -227,9 +227,12 @@ diagnostics `receive` array (see below) is present in both modes.
   does not measure decode time or whole-GPU engine counters. A `clear` level is not a claim about
   other applications.
 - `redacted_url` masks password-family parameters as `***` and drops any userinfo.
-- The snapshot omits the counters. Per-card `reconnects`, `fps`, `bitrate_kbps`, `frames_decoded`,
-  `frames_dropped`, `buffer_ms`, `log_path` and `last_error` live in the diagnostics `receive` array,
-  which is the same card object with `includeStats` set.
+- The snapshot omits the stats. Per-card `reconnects`, `fps`, `bitrate_kbps`, `buffer_ms`,
+  `log_path`, and `last_error` live in the diagnostics `receive` array (base keys; see Receiver
+  diagnostics). In a headless `--receive` run the single `receive[]` object also carries the
+  `/receive` snapshot fields plus the headless-only `frames_decoded`, `frames_dropped`, and
+  `restarts` overlays; a GUI session has no `/receive` snapshot and its `receive[]` entries carry
+  only the base keys.
 
 ### Receive commands
 
@@ -297,16 +300,25 @@ The diagnostics document now carries two additive receiver blocks; the schema id
 - `os.version`, `os.build` — the runtime OS version, not the compatibility-shimmed one.
 - `mf_decoders.h264|hevc|av1` — how many Media Foundation decoder MFTs this machine can instantiate
   for that codec. `0` means the codec package is not installed; `-1` means the probe did not answer.
+- `mf_decoder_kinds.h264|hevc|av1` — `{hardware, software}` counts of those Media Foundation decoder
+  MFTs: D3D11-aware MFTs are `hardware`, the rest are `software`. Each is `-1` when the probe did not
+  answer.
 - `ffmpeg.present` and `ffmpeg.h264|hevc|av1` — whether the bundled FFmpeg DLLs are next to the
   executable. This is a file check, not a decode test, hence `ffmpeg.source: "dll-presence"`.
 - `error` — empty when the probe completed, otherwise the named failure. A probe failure never
   removes the block or fails the request.
 
-`receive` is an array with one object per active card: `card`, `state`, `pid`, `log_path`, `url`
+`receive` is an array with one object per configured card, in any state (`stopped`, `starting`,
+`live`, `reconnecting`, `failed`): the 20 base keys are `card`, `state`, `pid`, `log_path`, `url`
 (redacted), `sender_name`, `codec`, `decoder_backend`, `coded_width`, `coded_height`,
 `display_width`, `display_height`, `fps`, `bitrate_kbps`, `buffer_ms`, `late_drops`, `decode_ms`,
-`av_offset_ms`, `reconnects`, `last_error`, `congestion`. Every key is always present; unknown values
+`av_offset_ms`, `reconnects`, and `last_error`. Every base key is always present; unknown values
 are zero or empty, except `decode_ms` and `av_offset_ms`, which are JSON `null` until measured.
+`decoder_backend` is `Media Foundation` or `FFmpeg D3D11VA`. A headless `--receive` run adds
+headless-only overlays to its single card object: the `/receive` snapshot fields (`card`, `index`,
+`label`, `state`, `detail`, `spout_name`, `audio_device`, `buffer_ms`, `auto_start`, `redacted_url`,
+`congestion`) plus `restarts`, `frames_decoded`, and `frames_dropped`. The `congestion`,
+`frames_decoded`, `frames_dropped`, and `restarts` keys do not appear in a GUI session's `receive[]`.
 `decode_ms` is the measured time spent in the decoder's `decode()`/`take()` calls for the most
 recently processed access unit, in milliseconds; a measured `0.0` is preserved. `av_offset_ms` is the
 audio renderer's measured A/V offset in milliseconds, computed as media position minus the played

@@ -294,6 +294,7 @@ class VersusApp : public ProcessMediaRuntime {
     bool packedAlphaShoulderClampEnabled() const;
 
     void setVideoConfig(const versus::video::EncoderConfig &config);
+    void setCameraCaptureConfig(int width, int height, int fps);
     void setAudioSourceMode(AudioSourceMode mode);
     void setIncludeMicrophone(bool enabled);
     void setMicrophoneMuted(bool muted);
@@ -606,6 +607,7 @@ class VersusApp : public ProcessMediaRuntime {
         int64_t outputTimestamp = std::numeric_limits<int64_t>::min(),
         versus::diag::FramePhases *phases = nullptr);
     bool adaptHqEncoderToFrameLocked(const versus::video::CapturedFrame &frame, int64_t nowMs);
+    int activeCameraFpsCapLocked() const;
     versus::video::EncoderConfig primaryEncoderConfigForActiveSource(
         const versus::video::EncoderConfig &config) const;
     bool packAlphaFrameForHq(const versus::video::CapturedFrame &frame);
@@ -742,6 +744,11 @@ class VersusApp : public ProcessMediaRuntime {
     // belongs to, so a peer created later inherits both together.
     std::atomic<int> sendPacingMaxQueueMs_{
         static_cast<int>(webrtc::kSendPacingMaxQueueSeconds * 1000.0)};
+    // One pacing timer shared by every peer WebRtcClient, so concurrent viewers
+    // do not each start a PacerScheduler thread. Clients fall back to a local
+    // scheduler when none is injected; its thread starts with the first pacer.
+    std::shared_ptr<webrtc::PacerScheduler> pacerScheduler_ =
+        std::make_shared<webrtc::PacerScheduler>();
     std::atomic<int> audioEncoderBitrateKbps_{defaults::AudioBitrateKbps};
     std::atomic<int> configuredAudioBitrateKbps_{defaults::AudioBitrateKbps};
     std::atomic<int> audioOutputChannels_{2};
@@ -1035,6 +1042,9 @@ class VersusApp : public ProcessMediaRuntime {
     uint64_t duplicateOfferRecheckSerial_ = 0;
     std::vector<std::future<void>> peerShutdownFutures_;
     versus::video::EncoderConfig videoConfig_{};
+    int cameraCaptureWidth_ = 0;
+    int cameraCaptureHeight_ = 0;
+    int cameraCaptureFps_ = 0;
     mutable std::mutex captureErrorMutex_;
     std::string lastCaptureError_;
     std::atomic<int> configuredVideoBitrateKbps_{defaults::VideoBitrateKbps};

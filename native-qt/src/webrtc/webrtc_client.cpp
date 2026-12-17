@@ -59,6 +59,33 @@ std::string newMediaIdentity() {
     return text.str();
 }
 
+// Thin wrapper over libdatachannel's NACK responder so repair packets handed
+// back to the transport are counted for video transport diagnostics. Only the
+// repair send is counted, never a NACK that finds nothing to resend.
+class VideoNackResponder final : public rtc::MediaHandler {
+  public:
+    explicit VideoNackResponder(std::shared_ptr<ReceiverFeedback> feedback)
+        : inner_(std::make_shared<rtc::RtcpNackResponder>()),
+          feedback_(std::move(feedback)) {}
+
+    void incoming(rtc::message_vector &messages, const rtc::message_callback &send) override {
+        const rtc::message_callback countingSend =
+            [feedback = feedback_, send](rtc::message_ptr packet) {
+                send(std::move(packet));
+                if (feedback) feedback->videoRetransmitted();
+            };
+        inner_->incoming(messages, countingSend);
+    }
+
+    void outgoing(rtc::message_vector &messages, const rtc::message_callback &send) override {
+        inner_->outgoing(messages, send);
+    }
+
+  private:
+    std::shared_ptr<rtc::RtcpNackResponder> inner_;
+    std::shared_ptr<ReceiverFeedback> feedback_;
+};
+
 rtc::binary toBinary(const std::vector<uint8_t> &data) {
     rtc::binary out;
     out.reserve(data.size());
@@ -355,6 +382,9 @@ struct WebRtcClient::Impl : std::enable_shared_from_this<WebRtcClient::Impl> {
     // declaration order, so the pacing thread is joined before the transport
     // bundle whose chain callbacks and DTLS transport a drain can reach.
     std::shared_ptr<PacerScheduler> pacerScheduler_;
+    // True when pacerScheduler_ was injected by the owner and is shared with
+    // other clients, so this client must not stop it on shutdown.
+    bool pacerSchedulerShared = false;
     // The pacing state a transport is built with, so a transport rebuilt by a
     // renegotiation inherits it. Written under operationMutex, read at
     // track-build time.
@@ -435,7 +465,25 @@ struct WebRtcClient::Impl : std::enable_shared_from_this<WebRtcClient::Impl> {
     // flight holds a strong reference to a pacer that remove() would not take
     // away. It waits for the drain already running, never for an interval.
     void stopPacingScheduler() {
-        if (pacerScheduler_) pacerScheduler_->stop();
+        if (pacerScheduler_ && !pacerSchedulerShared) pacerScheduler_->stop();
+    }
+
+    // Adopt the owner's shared scheduler, or fall back to a local one when the
+    // owner passed none. A shared scheduler is never stopped here; its owner
+    // stops it. Called under operationMutex from initialize().
+    void setPacerScheduler(std::shared_ptr<PacerScheduler> scheduler) {
+        if (scheduler) {
+            if (pacerScheduler_ && !pacerSchedulerShared) pacerScheduler_->stop();
+            pacerScheduler_ = std::move(scheduler);
+            pacerSchedulerShared = true;
+            return;
+        }
+        if (pacerSchedulerShared) {
+            // Back to the local fallback on the next paced transport; the
+            // shared scheduler belongs to its owner and is left untouched.
+            pacerScheduler_.reset();
+            pacerSchedulerShared = false;
+        }
     }
 
     // Lazily creates the one pacing thread and registers a pacer with it. Called
@@ -889,8 +937,8 @@ struct WebRtcClient::Impl : std::enable_shared_from_this<WebRtcClient::Impl> {
                 break;
         }
         if (packetizer) {
-            auto reporter = std::make_shared<CaptureSrReporter>(rtpConfig, target->mediaClock, target->receiverFeedback);
-            auto nack = std::make_shared<rtc::RtcpNackResponder>();
+            auto reporter = std::make_shared<CaptureSrReporter>(rtpConfig, target->mediaClock, target->receiverFeedback, true);
+            auto nack = std::make_shared<VideoNackResponder>(target->receiverFeedback);
             auto pli = std::make_shared<rtc::PliHandler>([weakSelf, weakTarget, generation]() {
                 auto self = weakSelf.lock();
                 auto state = weakTarget.lock();
@@ -934,8 +982,8 @@ struct WebRtcClient::Impl : std::enable_shared_from_this<WebRtcClient::Impl> {
             // Manual VP9 already supplies complete RTP packets. Cache those
             // packets directly so receiver NACKs can recover a missing fragment
             // without discarding the entire independently decodable frame.
-            auto reporter = std::make_shared<CaptureSrReporter>(rtpConfig, target->mediaClock, target->receiverFeedback);
-            reporter->addToChain(std::make_shared<rtc::RtcpNackResponder>());
+            auto reporter = std::make_shared<CaptureSrReporter>(rtpConfig, target->mediaClock, target->receiverFeedback, true);
+            reporter->addToChain(std::make_shared<VideoNackResponder>(target->receiverFeedback));
             reporter->addToChain(std::make_shared<rtc::PliHandler>([weakSelf, weakTarget, generation]() {
                 auto self = weakSelf.lock();
                 auto state = weakTarget.lock();
@@ -992,7 +1040,7 @@ struct WebRtcClient::Impl : std::enable_shared_from_this<WebRtcClient::Impl> {
         auto rtpConfig = std::make_shared<rtc::RtpPacketizationConfig>(
             target->alphaVideoSsrc, target->mediaIdentity, kAlphaVideoPayloadType, kVideoClockRate);
         auto reporter = std::make_shared<CaptureSrReporter>(rtpConfig, target->mediaClock, target->receiverFeedback);
-        reporter->addToChain(std::make_shared<rtc::RtcpNackResponder>());
+        reporter->addToChain(std::make_shared<VideoNackResponder>(target->receiverFeedback));
         track->setMediaHandler(reporter);
         // Alpha is built as a VP9 chain above -- the description advertises VP9
         // and sendAlphaVideo hand-builds its RTP -- so the codec gate declines to
@@ -1197,7 +1245,8 @@ struct WebRtcClient::Impl : std::enable_shared_from_this<WebRtcClient::Impl> {
 WebRtcClient::WebRtcClient() : impl_(std::make_shared<Impl>()) {}
 WebRtcClient::~WebRtcClient() { shutdown(); }
 
-bool WebRtcClient::initialize(const PeerConfig &config) {
+bool WebRtcClient::initialize(const PeerConfig &config,
+                              std::shared_ptr<PacerScheduler> pacerScheduler) {
     // Relay mode cannot work without at least one TURN server. Authoritative
     // Auto/Relay registry validation happens before the client is created.
     if (config.iceMode == IceMode::Relay && !config.allowRelayDiscovery) {
@@ -1254,6 +1303,7 @@ bool WebRtcClient::initialize(const PeerConfig &config) {
                 ? config.sendPacingMaxQueueMs
                 : static_cast<int>(kSendPacingMaxQueueSeconds * 1000.0),
             std::memory_order_release);
+        impl_->setPacerScheduler(std::move(pacerScheduler));
         impl_->configuredVideoCodec = config.videoCodec;
         impl_->enableAlphaTrack = config.enableAlphaTrack;
         impl_->reserveAlphaTrack = config.reserveAlphaTrack;
@@ -1577,6 +1627,12 @@ ReceiverFeedbackStatus WebRtcClient::receiverFeedback() const {
         std::lock_guard lock(target->audioSendMutex); status.audioRed = target->useRed;
     }
     return status;
+}
+
+VideoTransportStats WebRtcClient::videoTransportStats() const {
+    auto target = impl_->transportSnapshot();
+    if (!target || !target->receiverFeedback) return {};
+    return target->receiverFeedback->videoStats();
 }
 
 bool WebRtcClient::iceGatheringComplete() const {
@@ -2321,6 +2377,11 @@ WebRtcClient::AudioNegotiation WebRtcClient::audioNegotiationForTesting() const 
 void WebRtcClient::pauseSendPacingForTesting() {
     std::lock_guard<std::recursive_mutex> operationLock(impl_->operationMutex);
     impl_->stopPacingScheduler();
+}
+
+std::shared_ptr<PacerScheduler> WebRtcClient::pacerSchedulerForTesting() const {
+    std::lock_guard<std::recursive_mutex> operationLock(impl_->operationMutex);
+    return impl_->pacerScheduler_;
 }
 
 SelectedIcePath WebRtcClient::selectedIcePath() const {

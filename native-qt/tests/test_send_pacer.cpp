@@ -125,6 +125,8 @@ class TestSendPacer : public QObject {
     void testDestructorWithQueuedPacketsDoesNotHang();
     void testSchedulerDoesNotKeepDestroyedPacersAlive();
     void testSchedulerWithNoPacersIsClean();
+    void testMultiPacerTickRotatesFairly();
+    void testMultiPacerTickPrunesExpiredAndRemovedPacers();
 };
 
 // Pacing off has to be today's behaviour: the packets go out during outgoing, in
@@ -1184,6 +1186,94 @@ void TestSendPacer::testSchedulerWithNoPacersIsClean() {
              "start() with a registered pacer never ticked, so the empty-registry case proves nothing");
     scheduler.stop();
     QCOMPARE(scheduler.pacerCount(), std::size_t{1});
+}
+
+// One shared timer drains every viewer's pacer. The starting peer has to rotate
+// each tick (so no viewer is always last) without blocking on wall-clock sleeps
+// inside `drainTick(now)`. The order is asserted exactly: tick 1 starts at pacer
+// 0, tick 2 at pacer 1, tick 3 releases nothing (credit is in debt), tick 4
+// wraps back to pacer 0.
+//
+// The credit arithmetic at 1000 kbps: one 5 ms interval earns 625 bytes and one
+// 1000-byte packet leaves on the permitted overshoot, so each pacer releases one
+// packet on a tick, is in debt for one tick (no release), and recovers after --
+// giving 1, 11, 21 in tick 1; 12, 22, 2 in tick 2; and 3, 13, 23 in tick 4.
+// Synthetic future timestamps verify both exact credit math and that `drainTick`
+// never sleeps until `now`.
+void TestSendPacer::testMultiPacerTickRotatesFairly() {
+    FakeTransport transport;
+    std::vector<std::shared_ptr<versus::webrtc::SendPacer>> pacers;
+    for (int i = 0; i < 3; ++i) {
+        auto pacer = std::make_shared<versus::webrtc::SendPacer>(1000.0);
+        pacer->setEnabled(true);
+        rtc::message_vector messages;
+        for (int j = 1; j <= 3; ++j)
+            messages.push_back(payloadPacket(1000, static_cast<std::uint8_t>(i * 10 + j)));
+        pacer->outgoing(messages, transport.callback());
+        QCOMPARE(pacer->stats().queuedPackets, uint64_t{3});
+        pacers.push_back(pacer);
+    }
+
+    versus::webrtc::PacerScheduler scheduler(std::chrono::milliseconds(5));
+    for (const auto &pacer : pacers) scheduler.add(pacer);
+    QCOMPARE(scheduler.pacerCount(), std::size_t{3});
+
+    const auto wallStart = Clock::now();
+    const auto base = wallStart + std::chrono::seconds(1);
+    for (int tick = 1; tick <= 4; ++tick) {
+        // Exact 5 ms steps from a future base keep credit arithmetic deterministic
+        // and prove drainTick(now) does not sleep on wall time.
+        const auto now = base + std::chrono::milliseconds(5 * tick);
+        scheduler.drainTick(now);
+    }
+    const auto wallElapsed = Clock::now() - wallStart;
+    QVERIFY2(wallElapsed < std::chrono::milliseconds(200),
+             "drainTick blocked on synthetic timestamps");
+
+    QCOMPARE(transport.sequence(),
+             QStringLiteral("1,11,21,12,22,2,3,13,23"));
+    for (const auto &pacer : pacers) {
+        QCOMPARE(pacer->stats().queuedPackets, uint64_t{0});
+        QCOMPARE(pacer->stats().releasedPackets, uint64_t{3});
+        verifyPacketsConserved(pacer->stats(), 3, "multi-pacer tick released all three");
+    }
+}
+
+// Expired and removed peers must leave no hole in the rotation: a tick after
+// removal drains only the live pacer, prunes the expired registration, and a
+// tick with nothing live is a safe no-op.
+void TestSendPacer::testMultiPacerTickPrunesExpiredAndRemovedPacers() {
+    FakeTransport transport;
+    auto live = std::make_shared<versus::webrtc::SendPacer>(8000.0);
+    live->setEnabled(true);
+    auto removed = std::make_shared<versus::webrtc::SendPacer>(8000.0);
+    auto expired = std::make_shared<versus::webrtc::SendPacer>(8000.0);
+    for (const auto &pacer : {live, removed, expired}) {
+        auto messages = messagesOf({{1000, 7}});
+        pacer->outgoing(messages, transport.callback());
+    }
+
+    versus::webrtc::PacerScheduler scheduler(std::chrono::milliseconds(5));
+    scheduler.add(live);
+    scheduler.add(removed);
+    scheduler.add(expired);
+    QCOMPARE(scheduler.pacerCount(), std::size_t{3});
+
+    scheduler.remove(removed.get());
+    QCOMPARE(scheduler.pacerCount(), std::size_t{2});
+    expired.reset();  // weak registration expires without remove()
+    QCOMPARE(scheduler.pacerCount(), std::size_t{1});
+
+    QTest::qWait(6);
+    scheduler.drainTick(Clock::now());
+    QCOMPARE(scheduler.pacerCount(), std::size_t{1});
+    QCOMPARE(live->stats().releasedPackets, uint64_t{1});
+    QCOMPARE(live->stats().queuedPackets, uint64_t{0});
+    QCOMPARE(transport.sequence(), QStringLiteral("7"));
+
+    scheduler.remove(live.get());
+    QCOMPARE(scheduler.pacerCount(), std::size_t{0});
+    scheduler.drainTick(Clock::now());
 }
 
 QTEST_MAIN(TestSendPacer)

@@ -82,39 +82,34 @@ QByteArray buildSupportBundle(const QByteArray &diagnosticsJson, const QString &
         logs.insert(QStringLiteral("parent_error"), parentError);
     }
 
-    QJsonArray receivers;
-    const QJsonArray receive = root.value(QStringLiteral("receive")).toArray();
-    for (const QJsonValue value : receive) {
-        const QJsonObject card = value.toObject();
-        QJsonObject entry;
-        entry.insert(QStringLiteral("card"), card.value(QStringLiteral("card")).toInt(-1));
-        const QString logPath = card.value(QStringLiteral("log_path")).toString();
-        entry.insert(QStringLiteral("path"), logPath);
-        QString error;
-        entry.insert(QStringLiteral("lines"), readTail(logPath, bound, &error));
-        if (!error.isEmpty()) {
-            entry.insert(QStringLiteral("error"), error);
+    auto appendWorkerLogs = [bound](const QJsonArray &sourceList, const char *indexKey) {
+        QJsonArray out;
+        for (const QJsonValue value : sourceList) {
+            const QJsonObject item = value.toObject();
+            QJsonObject entry;
+            entry.insert(QLatin1String(indexKey), item.value(QLatin1String(indexKey)).toInt(-1));
+            const QString logPath = item.value(QStringLiteral("log_path")).toString();
+            entry.insert(QStringLiteral("path"), logPath);
+            const QString state = item.value(QStringLiteral("state")).toString();
+            if (state == QStringLiteral("stopped") && !logPath.isEmpty() &&
+                !QFileInfo::exists(logPath)) {
+                entry.insert(QStringLiteral("lines"), QJsonArray{});
+            } else {
+                QString error;
+                entry.insert(QStringLiteral("lines"), readTail(logPath, bound, &error));
+                if (!error.isEmpty()) {
+                    entry.insert(QStringLiteral("error"), error);
+                }
+            }
+            out.append(entry);
         }
-        receivers.append(entry);
-    }
-    logs.insert(QStringLiteral("receivers"), receivers);
+        return out;
+    };
 
-    QJsonArray senders;
-    const QJsonArray sendList = root.value(QStringLiteral("senders")).toArray();
-    for (const QJsonValue value : sendList) {
-        const QJsonObject sender = value.toObject();
-        QJsonObject entry;
-        entry.insert(QStringLiteral("slot"), sender.value(QStringLiteral("slot")).toInt(-1));
-        const QString logPath = sender.value(QStringLiteral("log_path")).toString();
-        entry.insert(QStringLiteral("path"), logPath);
-        QString error;
-        entry.insert(QStringLiteral("lines"), readTail(logPath, bound, &error));
-        if (!error.isEmpty()) {
-            entry.insert(QStringLiteral("error"), error);
-        }
-        senders.append(entry);
-    }
-    logs.insert(QStringLiteral("senders"), senders);
+    logs.insert(QStringLiteral("receivers"),
+                appendWorkerLogs(root.value(QStringLiteral("receive")).toArray(), "card"));
+    logs.insert(QStringLiteral("senders"),
+                appendWorkerLogs(root.value(QStringLiteral("senders")).toArray(), "slot"));
 
     root.insert(QStringLiteral("logs"), logs);
     return QJsonDocument(root).toJson(QJsonDocument::Indented);

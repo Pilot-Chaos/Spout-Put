@@ -120,6 +120,8 @@ class TestAudioRenderer : public QObject {
     void clockUsesTheReportedFrequency();
     void clockBudgetBoundary();
     void clockRateCorrectionDeadbandAndClamp();
+    void startupSilenceDoesNotBiasTheClockOrigin();
+    void mediaPositionJumpRelatchesTheClockOrigin();
     void renderDevicesAreWellFormed();
     void windowHasTheFlagsStreamlabsRequires();
 };
@@ -452,6 +454,65 @@ void TestAudioRenderer::clockRateCorrectionDeadbandAndClamp()
     clock.onWrite(48000, 48000, 0, 0, 6.0);
     QVERIFY2(std::abs(clock.rateCorrection() - 1.005) < 1e-9,
              qPrintable(QString("clamp %1").arg(clock.rateCorrection(), 0, 'f', 6)));
+}
+
+void TestAudioRenderer::startupSilenceDoesNotBiasTheClockOrigin()
+{
+    // WASAPI's clock starts advancing at Start, but media time 0.0 only arrives with the first RTP
+    // audio packet, 0.5-5+ s later. Startup silence must not be measured, and when the first delayed
+    // media position arrives the clock origin must be latched so that the elapsed silence is not read
+    // as a multi-second offset that pins the rate trim at its 0.5 % clamp.
+    AudioRenderer renderer;
+    AudioSink &sink = renderer.sinkForTesting();
+    std::vector<float> silence(480 * 2, 0.0f);
+    for (int block = 0; block < 200; ++block) {  // 2.0 s of startup silence at 48 kHz
+        sink.fill(silence.data(), 480);
+    }
+    QCOMPARE(sink.framesRendered(), std::uint64_t{96000});
+
+    // pump() runs while the endpoint clock advances, before any media position was submitted.
+    renderer.updateClockForTesting(sink.framesRendered(), 96000);
+    QVERIFY2(!renderer.hasOffset(),
+             "startup silence before any media position must not report a clock offset");
+
+    // The first audio packet lands 2 s after Start with media time 0.0 -> 0.01 s for its block.
+    const auto audio = constantBlock(480, 0.25f);
+    sink.push(audio.data(), 480);
+    renderer.setMediaPositionSeconds(0.01);
+    std::vector<float> out(480 * 2, 0.0f);
+    sink.fill(out.data(), 480);
+    QCOMPARE(sink.framesRendered(), std::uint64_t{96480});
+
+    renderer.updateClockForTesting(sink.framesRendered(), 96480);
+    QVERIFY2(renderer.hasOffset(), "a media position plus a played position must be measured");
+    QVERIFY2(std::abs(renderer.offsetMs()) <= 1,
+             qPrintable(QString("offset %1 ms after startup silence").arg(renderer.offsetMs())));
+    QCOMPARE(renderer.rateCorrectionForTesting(), 1.0);
+}
+
+void TestAudioRenderer::mediaPositionJumpRelatchesTheClockOrigin()
+{
+    // A track replacement rebases media time without stopping the endpoint clock. That jump is not
+    // drift: latch a new origin so the trim stays inside the deadband instead of saturating.
+    AudioRenderer renderer;
+    AudioSink &sink = renderer.sinkForTesting();
+    const auto audio = constantBlock(480, 0.25f);
+    std::vector<float> out(480 * 2, 0.0f);
+
+    sink.push(audio.data(), 480);
+    renderer.setMediaPositionSeconds(0.01);
+    sink.fill(out.data(), 480);
+    renderer.updateClockForTesting(sink.framesRendered(), 480);
+    QCOMPARE(renderer.offsetMs(), 0);
+
+    sink.push(audio.data(), 480);
+    renderer.setMediaPositionSeconds(300.0);  // the replacement track starts at 300 s
+    sink.fill(out.data(), 480);
+    renderer.updateClockForTesting(sink.framesRendered(), 960);
+    QVERIFY2(renderer.hasOffset(), "the new track's media position must be measured");
+    QVERIFY2(std::abs(renderer.offsetMs()) <= 1,
+             qPrintable(QString("offset %1 ms after a media jump").arg(renderer.offsetMs())));
+    QCOMPARE(renderer.rateCorrectionForTesting(), 1.0);
 }
 
 void TestAudioRenderer::renderDevicesAreWellFormed()

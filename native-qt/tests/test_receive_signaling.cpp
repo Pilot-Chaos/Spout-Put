@@ -8,7 +8,6 @@
 #include "versus/receiver/receive_url.h"
 #include "versus/signaling/vdo_signaling.h"
 
-using versus::signaling::ParsedSignalMessage;
 using versus::signaling::RoomConfig;
 using versus::signaling::VdoSignaling;
 using versus::signaling::answerStreamId;

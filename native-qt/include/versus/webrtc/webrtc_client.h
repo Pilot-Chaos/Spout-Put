@@ -123,6 +123,16 @@ struct ReceiverFeedbackStatus {
     uint64_t retransmitted = 0, repairMisses = 0;
 };
 
+// Video-only RTCP receiver-report telemetry. lossPercent and rttMs are -1 when
+// no usable report is current (never received, no LSR, or older than 10 s);
+// retransmitted is the cumulative count of repair packets handed to the
+// transport on the video chains.
+struct VideoTransportStats {
+    double lossPercent = -1.0;
+    double rttMs = -1.0;
+    uint64_t retransmitted = 0;
+};
+
 struct MediaPlanChange {
     bool changed = false;
     bool videoAdded = false;
@@ -152,7 +162,10 @@ class WebRtcClient {
     WebRtcClient(WebRtcClient &&) = delete;
     WebRtcClient &operator=(WebRtcClient &&) = delete;
 
-    bool initialize(const PeerConfig &config);
+    // `pacerScheduler` lets the owner share one pacing timer across clients;
+    // null keeps a client-local PacerScheduler (the standalone/test default).
+    bool initialize(const PeerConfig &config,
+                    std::shared_ptr<PacerScheduler> pacerScheduler = {});
     void shutdown();
     bool resetPeerConnection(bool initialVideo = false, bool initialAudio = false, bool initialAlpha = false);
     void setVideoCodec(PeerConfig::VideoCodec codec, bool enableAlphaTrack = false);
@@ -270,6 +283,9 @@ class WebRtcClient {
     // primary destination exists. See round_trip_time_policy.h.
     std::optional<int> roundTripTimeMs() const;
     ReceiverFeedbackStatus receiverFeedback() const;
+    // RFC 3550 receiver-report loss/RTT for the primary video SSRC plus the
+    // video-chain retransmission count; independent of receiverFeedback().
+    VideoTransportStats videoTransportStats() const;
 
   private:
     friend class WebRtcClientTestAccess;
@@ -335,6 +351,9 @@ class WebRtcClient {
     // tick. Only a test calls it, from the thread that would otherwise drive the
     // scheduler's start/stop.
     void pauseSendPacingForTesting();
+    // The scheduler this client drains through: the injected shared one or the
+    // lazily created local fallback. Null until a paced transport exists.
+    std::shared_ptr<PacerScheduler> pacerSchedulerForTesting() const;
 
     struct Impl;
     // libdatachannel callbacks can finish after a transport has been retired.

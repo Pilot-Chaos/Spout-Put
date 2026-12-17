@@ -12,6 +12,7 @@ class QLineEdit;
 class QPushButton;
 class QSpinBox;
 class QTableWidget;
+class QThread;
 
 namespace versus::ui {
 
@@ -22,6 +23,7 @@ class SettingsTab : public QWidget {
 
   public:
     explicit SettingsTab(QWidget *parent = nullptr);
+    ~SettingsTab() override;
 
     [[nodiscard]] receiver::SceneSetupConfig config() const;
     void applyConfig(const receiver::SceneSetupConfig &config);
@@ -88,6 +90,9 @@ class SettingsTab : public QWidget {
     // value instead of losing it on the next Settings edit.
     bool skipConfirm_ = false;
     bool testInFlight_ = false;
+    // Connection test worker. Joined in ~SettingsTab() so thread-local network state cannot outlive
+    // the tab; cleared by the queued finished handler on the GUI thread.
+    QThread *testWorker_ = nullptr;
 };
 
 }  // namespace versus::ui

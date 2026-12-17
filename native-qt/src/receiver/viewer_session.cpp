@@ -801,6 +801,12 @@ struct ViewerSession::Impl : std::enable_shared_from_this<ViewerSession::Impl> {
     // Highest positive generation accepted on this connection; reset when a new offer replaces the
     // peer. Zero-generation legacy announcements do not advance it.
     int lastPositiveAlphaGeneration = 0;
+    // Incremented whenever handleOffer() commits a replacement peer. An announcement still inside
+    // sendText(ack) from the old peer must not commit its generation or ack onto the new one.
+    std::uint64_t offerEpoch = 0;
+    // Monotonic over the session's lifetime: handleOffer() replaces peer announcement state but must
+    // not reset this, or a same-session re-offer could reuse a revision a worker already applied.
+    std::uint64_t alphaAnnouncementRevision = 0;
     mutable std::mutex mutex;
     // Serializes the announcement check -> ack -> commit sequence so duplicate messages cannot race.
     std::mutex alphaMutex;
@@ -856,9 +862,14 @@ struct ViewerSession::Impl : std::enable_shared_from_this<ViewerSession::Impl> {
     std::string handleAlphaMessage(std::string_view text)
     {
         std::string midCopy;
+        std::uint64_t epoch = 0;
         {
             std::lock_guard<std::mutex> lock(mutex);
+            if (state == ViewerState::Closed) {
+                return {};
+            }
             midCopy = mid;
+            epoch = offerEpoch;
         }
         const auto parsed = parsePackedAlpha(text, midCopy);
         if (!parsed.has_value()) {
@@ -872,6 +883,9 @@ struct ViewerSession::Impl : std::enable_shared_from_this<ViewerSession::Impl> {
             std::lock_guard<std::mutex> alphaLock(alphaMutex);
             {
                 std::lock_guard<std::mutex> lock(mutex);
+                if (state == ViewerState::Closed || offerEpoch != epoch) {
+                    return {};
+                }
                 // Positive generations must advance. Zero is the legacy form and is still accepted
                 // until a positive-generation peer has been seen; after that zero is a downgrade.
                 if (lastPositiveAlphaGeneration > 0 &&
@@ -890,12 +904,18 @@ struct ViewerSession::Impl : std::enable_shared_from_this<ViewerSession::Impl> {
                 return {};
             }
             // Acknowledged only once the ack actually left: an ack that never arrived grants nothing.
+            // The offer epoch may have advanced during sendText (a replacement offer committed), in
+            // which case this acknowledgement belongs to the old peer and must not touch the new one.
             {
                 std::lock_guard<std::mutex> lock(mutex);
+                if (state == ViewerState::Closed || offerEpoch != epoch) {
+                    return {};
+                }
                 if (generation > 0) {
                     lastPositiveAlphaGeneration = generation;
                 }
                 acknowledged = true;
+                ++alphaAnnouncementRevision;
             }
             return ack;
         }
@@ -1168,6 +1188,7 @@ struct ViewerSession::Impl : std::enable_shared_from_this<ViewerSession::Impl> {
                 acknowledged = false;
                 meta = {};
                 lastPositiveAlphaGeneration = 0;
+                ++offerEpoch;
             }
         }
         auto teardownPeer = [](const std::shared_ptr<rtc::PeerConnection> &target) {
@@ -1560,6 +1581,12 @@ PackedAlphaMeta ViewerSession::alphaMeta() const
 {
     std::lock_guard<std::mutex> lock(d_->mutex);
     return d_->meta;
+}
+
+std::uint64_t ViewerSession::alphaAnnouncementRevision() const
+{
+    std::lock_guard<std::mutex> lock(d_->mutex);
+    return d_->alphaAnnouncementRevision;
 }
 
 int ViewerSession::announcedDisplayWidth() const

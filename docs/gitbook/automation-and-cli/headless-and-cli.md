@@ -143,6 +143,7 @@ When `--headless` is passed, Spout Put skips the GUI window, logs to both `%LOCA
 | **`0`** | Clean exit | `--duration-ms` timer completed or `/commands` `quit` succeeded. |
 | **`2`** | Invalid CLI arguments or missing target source | Bad flag range, invalid protocol combo (e.g. PCM/RED/non-H.264 with external output), or no source matched `--window` / `--camera` / `--spout-sender`. |
 | **`3`** | Runtime or startup failure | Capture failed to start, `goLive` failed, fatal runtime error, or external output (`WHIP` auth/negotiation) errored. |
+| **`4`** | Headless `--receive` worker failure | The receive card reached `Failed` (for example salt/password mismatch, unsupported codec, or decoder init failed). |
 
 ---
 
@@ -158,6 +159,7 @@ When `--headless` is passed, Spout Put skips the GUI window, logs to both `%LOCA
 | `--window=<filter>` | Substring / window match | Also reads `GAME_CAPTURE_WINDOW_FILTER` env var. |
 | `--spout-sender=<filter>` | Substring / sender match | Also reads `GAME_CAPTURE_SPOUT_SENDER` env var. |
 | `--camera=<filter>` | Substring / device match | Also reads `GAME_CAPTURE_CAMERA` env var. |
+| `--camera-id=<id>` | Exact camera device ID | Selects a camera by exact device ID for headless capture and overrides `--camera`; no fallback to another camera (a missing ID exits `2`). |
 | `--stream=<id>` | Stream ID *(default `steve123`)* | Unique VDO.Ninja stream ID. |
 | `--password=<pw>` | Password string | Pass `false`, `0`, or `off` to disable stream password. |
 | `--room=<name>` | Room name *(empty)* | Optional VDO.Ninja room name. |
@@ -174,7 +176,7 @@ When `--headless` is passed, Spout Put skips the GUI window, logs to both `%LOCA
 | Flag | Values / Default | Notes |
 | --- | --- | --- |
 | `--video-encoder=<enc>` | `auto` \| `nvenc` \| `qsv` \| `amf` \| `software` \| `ffmpeg` | `amf` runs the FFmpeg AMF child encoder (works without a native AMD MFT) and fails visibly if it cannot start; `ffmpeg` forces experimental external FFmpeg NVENC; prefer `nvenc`, `amf`, or `auto`. |
-| `--video-codec=<codec>` | `av1` \| `h264` \| `h265` | `hevc` is accepted as an alias for `h265` (requires OBS 33+ receivers). |
+| `--video-codec=<codec>` | `av1` \| `h264` \| `h265` (legacy `vp9`) | `avc` is accepted as an alias for `h264`, and `hevc` for `h265` (requires OBS 33+ receivers). `vp9` is a legacy software-encode value; keep it off. |
 | `--resolution=<WxH>` | Even `160–3840` × `90–2160` | Or pass `--width=<W>` and `--height=<H>` separately. |
 | `--fps=<n>` | `1–120` | Frame rate and 1-second GOP keyframe interval. |
 | `--bitrate-kbps=<kbps>` | `250–100000` | Video target/ceiling bitrate in kbps. |
@@ -204,7 +206,7 @@ When `--headless` is passed, Spout Put skips the GUI window, logs to both `%LOCA
 | `--receive-label=<text>` | Non-empty label | Sets the card display label and default `SpoutPut: <label>` sender name. |
 | `--receive-spout-name=<name>` | `1–255` chars | Overrides the exact Spout2 sender name (capped at 255 chars to avoid SpoutDX truncation collisions). |
 | `--receive-audio-device=<id>` | Audio endpoint ID | Selects a specific Windows playback device (omit for system default). |
-| `--receive-buffer-ms=<ms>` | `0–250` ms *(default `30`)* | Playout buffer floor in milliseconds (`0` = minimum latency). |
+| `--receive-buffer-ms=<ms>` | `0–250` ms *(default `0`)* | Playout buffer floor in milliseconds (`0` = minimum latency). The GUI **Global buffer** setting defaults to `30` ms. |
 | `--codec-probe` | Flag | Probes hardware encode and decode support (`H.264`, `HEVC`, `AV1`) out of process and exits with JSON results. |
 
 ### External Output Flags (Headless Only)

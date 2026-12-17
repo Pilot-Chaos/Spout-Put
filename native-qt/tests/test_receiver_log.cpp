@@ -42,6 +42,7 @@ class TestReceiverLog : public QObject {
     void formatsOnlyCarriedFields();
     void openFailureYieldsAUsableLogger();
     void rotatingLoggerWritesTheLine();
+    void infoLineFlushesWithoutClosingLogger();
     void wideLocalAppDataKeepsTheCardLog();
     void wideParentLogPathOpensTheExactFile();
     void runIdCannotEscapeTheLogDirectory();
@@ -447,6 +448,22 @@ void TestReceiverLog::runIdCannotEscapeTheLogDirectory()
     // A legitimate id is untouched.
     const QString plain = QString::fromStdString(versus::receiver::receiverLogPath(0, "8f14e45f"));
     QCOMPARE(QFileInfo(plain).fileName(), QStringLiteral("card-0-8f14e45f.log"));
+}
+void TestReceiverLog::infoLineFlushesWithoutClosingLogger()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const std::string path =
+        (QDir(dir.path()).filePath(QStringLiteral("card-0-flush.log"))).toStdString();
+
+    auto logger = makeReceiverLogger(path, "receiver.card0.flush");
+    QVERIFY(logger != nullptr);
+    logger->info("{}", "info-flushed-immediately");
+
+    QFile file(QString::fromStdString(path));
+    QVERIFY2(file.open(QIODevice::ReadOnly), qPrintable(QString::fromStdString(path)));
+    const QString contents = QString::fromUtf8(file.readAll());
+    QVERIFY2(contents.contains(QStringLiteral("info-flushed-immediately")), qPrintable(contents));
 }
 QTEST_GUILESS_MAIN(TestReceiverLog)
 #include "test_receiver_log.moc"

@@ -7,9 +7,12 @@
 
 extern "C" {
 #include <libavcodec/avcodec.h>
+#include <libavcodec/version.h>
+#include <libavutil/error.h>
 #include <libavutil/hwcontext.h>
 #include <libavutil/hwcontext_d3d11va.h>
 #include <libavutil/pixdesc.h>
+#include <libavutil/version.h>
 }
 
 #include <algorithm>
@@ -55,6 +58,7 @@ struct FfmpegApi {
     decltype(&av_buffer_ref) bufferRef = nullptr;
     decltype(&av_buffer_unref) bufferUnref = nullptr;
     decltype(&av_get_pix_fmt_name) pixFmtName = nullptr;
+    decltype(&av_strerror) strError = nullptr;
 
     bool ready = false;
     std::string error;
@@ -78,23 +82,30 @@ FfmpegApi &ffmpegApi()
         const std::wstring base = moduleDirectory();
         // The staged bundle, then the executable's own directory (a worker could stage them either
         // way), and nothing else: no PATH search, no system-wide FFmpeg.
+        // The bundle may carry any FFmpeg major; follow the headers this decoder was built against
+        // instead of pinning one DLL name, or a valid bundle would be refused as missing.
+        const std::wstring codecDll =
+            L"avcodec-" + std::to_wstring(LIBAVCODEC_VERSION_MAJOR) + L".dll";
+        const std::wstring utilDll =
+            L"avutil-" + std::to_wstring(LIBAVUTIL_VERSION_MAJOR) + L".dll";
         const std::wstring candidates[] = {base + L"ffmpeg\\bin\\", base};
         std::wstring bin;
         for (const std::wstring &candidate : candidates) {
-            if (GetFileAttributesW((candidate + L"avcodec-62.dll").c_str()) !=
+            if (GetFileAttributesW((candidate + codecDll).c_str()) !=
                 INVALID_FILE_ATTRIBUTES) {
                 bin = candidate;
                 break;
             }
         }
         if (bin.empty()) {
-            loaded.error = "avcodec-62.dll is not staged next to the executable";
+            loaded.error = "avcodec-" + std::to_string(LIBAVCODEC_VERSION_MAJOR) +
+                           ".dll is not staged next to the executable";
             return loaded;
         }
 
-        loaded.util = LoadLibraryExW((bin + L"avutil-60.dll").c_str(), nullptr,
+        loaded.util = LoadLibraryExW((bin + utilDll).c_str(), nullptr,
                                      LOAD_WITH_ALTERED_SEARCH_PATH);
-        loaded.codec = LoadLibraryExW((bin + L"avcodec-62.dll").c_str(), nullptr,
+        loaded.codec = LoadLibraryExW((bin + codecDll).c_str(), nullptr,
                                       LOAD_WITH_ALTERED_SEARCH_PATH);
         if (loaded.util == nullptr || loaded.codec == nullptr) {
             loaded.error = "the staged FFmpeg DLLs could not be loaded";
@@ -133,6 +144,8 @@ FfmpegApi &ffmpegApi()
         bind(loaded.util, "av_buffer_ref", loaded.bufferRef);
         bind(loaded.util, "av_buffer_unref", loaded.bufferUnref);
         bind(loaded.util, "av_get_pix_fmt_name", loaded.pixFmtName);
+        loaded.strError =
+            reinterpret_cast<decltype(loaded.strError)>(GetProcAddress(loaded.util, "av_strerror"));
         if (!bound) {
             loaded.error = "the staged FFmpeg DLLs are missing an entry point";
             return loaded;
@@ -158,38 +171,123 @@ const char *decoderNameFor(VideoCodec codec)
 // Runs before the first decode: FFmpeg asks which pixel format to use for hardware frames.
 // Attach a pool with D3D11_BIND_SHADER_RESOURCE via avcodec_get_hw_frames_parameters so the
 // decoded slices can be unpacked in place without a staging copy (falling back cleanly to
-// FFmpeg's default BIND_DECODER-only pool if a driver refuses the combined bind flags).
+// D3D11_BIND_DECODER-only on drivers like AMD that reject combined bind flags). Refuses software
+// formats so CPU decode failures surface immediately instead of stalling until the timeout.
+std::string formatAvError(const FfmpegApi &api, int code)
+{
+    if (api.strError != nullptr) {
+        char buf[AV_ERROR_MAX_STRING_SIZE]{};
+        if (api.strError(code, buf, sizeof(buf)) == 0 && buf[0] != '\0') {
+            return std::to_string(code) + " (" + buf + ")";
+        }
+    }
+    return std::to_string(code);
+}
+
+AVBufferRef *allocateD3d11Frames(FfmpegApi &api, AVBufferRef *deviceRef,
+                                 enum AVPixelFormat swFormat, int width, int height)
+{
+    if (deviceRef == nullptr) {
+        return nullptr;
+    }
+    const UINT bindAttempts[] = {
+        D3D11_BIND_DECODER | D3D11_BIND_SHADER_RESOURCE,
+        D3D11_BIND_DECODER,
+    };
+    for (UINT bindFlags : bindAttempts) {
+        AVBufferRef *ref = api.hwFramesAlloc(deviceRef);
+        if (ref == nullptr) {
+            return nullptr;
+        }
+        auto *frames = reinterpret_cast<AVHWFramesContext *>(ref->data);
+        frames->format = AV_PIX_FMT_D3D11;
+        frames->sw_format = swFormat;
+        frames->width = width;
+        frames->height = height;
+        auto *d3dFrames = reinterpret_cast<AVD3D11VAFramesContext *>(frames->hwctx);
+        if (d3dFrames != nullptr) {
+            if (bindFlags == D3D11_BIND_DECODER) {
+                d3dFrames->BindFlags = D3D11_BIND_DECODER;
+            } else {
+                d3dFrames->BindFlags |= bindFlags;
+            }
+        }
+        if (api.hwFramesInit(ref) == 0) {
+            return ref;
+        }
+        api.bufferUnref(&ref);
+    }
+    return nullptr;
+}
+
 enum AVPixelFormat pickD3d11Format(AVCodecContext *context, const enum AVPixelFormat *formats)
 {
+    auto *hwFormatError =
+        context != nullptr ? static_cast<std::string *>(context->opaque) : nullptr;
+    if (hwFormatError != nullptr) {
+        hwFormatError->clear();
+    }
     for (const enum AVPixelFormat *format = formats; *format != AV_PIX_FMT_NONE; ++format) {
         if (*format == AV_PIX_FMT_D3D11) {
             FfmpegApi &api = ffmpegApi();
             if (context != nullptr && context->hw_device_ctx != nullptr &&
                 api.getHwFramesParameters != nullptr) {
-                AVBufferRef *framesRef = nullptr;
-                if (api.getHwFramesParameters(context, context->hw_device_ctx, AV_PIX_FMT_D3D11,
-                                              &framesRef) == 0 &&
-                    framesRef != nullptr) {
+                AVBufferRef *installed = nullptr;
+                for (int attempt = 0; attempt < 2; ++attempt) {
+                    AVBufferRef *framesRef = nullptr;
+                    if (api.getHwFramesParameters(context, context->hw_device_ctx, AV_PIX_FMT_D3D11,
+                                                  &framesRef) != 0 ||
+                        framesRef == nullptr) {
+                        api.bufferUnref(&framesRef);
+                        break;
+                    }
                     auto *frames = reinterpret_cast<AVHWFramesContext *>(framesRef->data);
                     auto *d3dFrames =
                         frames != nullptr
                             ? reinterpret_cast<AVD3D11VAFramesContext *>(frames->hwctx)
                             : nullptr;
                     if (d3dFrames != nullptr) {
-                        d3dFrames->BindFlags |= D3D11_BIND_DECODER | D3D11_BIND_SHADER_RESOURCE;
+                        if (attempt == 0) {
+                            d3dFrames->BindFlags |=
+                                D3D11_BIND_DECODER | D3D11_BIND_SHADER_RESOURCE;
+                        } else {
+                            // Some AMD drivers reject combining BIND_DECODER + BIND_SHADER_RESOURCE;
+                            // ReceiverWorker::stageDecodedSlice() copies non-SRV slices on the GPU.
+                            d3dFrames->BindFlags = D3D11_BIND_DECODER;
+                        }
                     }
                     if (api.hwFramesInit(framesRef) == 0) {
-                        api.bufferUnref(&context->hw_frames_ctx);
-                        context->hw_frames_ctx = framesRef;
-                    } else {
-                        api.bufferUnref(&framesRef);
+                        installed = framesRef;
+                        break;
                     }
+                    api.bufferUnref(&framesRef);
+                }
+                api.bufferUnref(&context->hw_frames_ctx);
+                if (installed != nullptr) {
+                    context->hw_frames_ctx = installed;
                 }
             }
             return *format;
         }
     }
-    return formats[0];
+    if (hwFormatError != nullptr) {
+        FfmpegApi &api = ffmpegApi();
+        std::string offered;
+        for (const enum AVPixelFormat *format = formats; *format != AV_PIX_FMT_NONE; ++format) {
+            if (!offered.empty()) {
+                offered += ", ";
+            }
+            const char *name = api.pixFmtName != nullptr ? api.pixFmtName(*format) : nullptr;
+            offered += name != nullptr ? name : std::to_string(static_cast<int>(*format));
+        }
+        const int profile = context != nullptr ? context->profile : -1;
+        *hwFormatError = "D3D11VA hardware decode was refused by the driver (profile=" +
+                         std::to_string(profile) + ", offered=[" + offered + "])";
+    }
+    // Never silently accept CPU software decode: ReceiverWorker refuses software frames, so
+    // returning AV_PIX_FMT_NONE makes sendPacket fail immediately with a named error instead of
+    // spinning until the first-frame timeout.
+    return AV_PIX_FMT_NONE;
 }
 
 // Strip Annex-B emulation prevention bytes (0x00 0x00 0x03 -> 0x00 0x00) per H.264/H.265 §7.3.1.
@@ -556,28 +654,21 @@ class FfmpegDecoder final : public VideoDecoder {
             return false;
         }
         context_->get_format = pickD3d11Format;
+        context_->opaque = &hwFormatError_;
+        // Allow hardware D3D11VA decoding for streams tagged as unconstrained H.264 Baseline
+        // (profile_idc=66, constraint_set1_flag=0) — e.g. AMD's AMDh264Encoder MF MFT — which
+        // conform to Constrained Baseline in practice. Software decoding remains strictly refused
+        // in pickD3d11Format and receiveOne.
+        context_->hwaccel_flags |= AV_HWACCEL_FLAG_ALLOW_PROFILE_MISMATCH;
         context_->hw_device_ctx = api_.bufferRef(deviceRef_);
         // An explicit frame pool: the HEVC hardware decoder will not derive one from the SPS on its
         // own (measured: d3d11va_decode_init fails without it, H.264 tolerates its absence). The
         // pool is one array texture, which is what D3D11VA decoding requires.
-        framesRef_ = api_.hwFramesAlloc(deviceRef_);
+        poolWidth_ = width > 0 ? width : 1920;
+        poolHeight_ = height > 0 ? height : 1080;
+        framesRef_ = allocateD3d11Frames(api_, deviceRef_, AV_PIX_FMT_NV12, poolWidth_, poolHeight_);
         if (framesRef_ != nullptr) {
-            auto *frames = reinterpret_cast<AVHWFramesContext *>(framesRef_->data);
-            frames->format = AV_PIX_FMT_D3D11;
-            frames->sw_format = AV_PIX_FMT_NV12;
-            frames->width = width > 0 ? width : 1920;
-            frames->height = height > 0 ? height : 1080;
-            poolWidth_ = static_cast<int>(frames->width);
-            poolHeight_ = static_cast<int>(frames->height);
-            auto *d3dFrames = reinterpret_cast<AVD3D11VAFramesContext *>(frames->hwctx);
-            if (d3dFrames != nullptr) {
-                d3dFrames->BindFlags |= D3D11_BIND_DECODER | D3D11_BIND_SHADER_RESOURCE;
-            }
-            if (api_.hwFramesInit(framesRef_) == 0) {
-                context_->hw_frames_ctx = api_.bufferRef(framesRef_);
-            } else {
-                api_.bufferUnref(&framesRef_);
-            }
+            context_->hw_frames_ctx = api_.bufferRef(framesRef_);
         }
         context_->pkt_timebase = AVRational{1, 1000000};  // packet timestamps are microseconds
         if (api_.open(context_, decoder, nullptr) < 0) {
@@ -653,6 +744,7 @@ class FfmpegDecoder final : public VideoDecoder {
                 sent = AVERROR(EAGAIN);  // the test seam: the same refusal a full decoder gives
                 api_.packetUnref(packet_);
             } else {
+                hwFormatError_.clear();
                 sent = api_.sendPacket(context_, packet_);
                 api_.packetUnref(packet_);
             }
@@ -670,9 +762,11 @@ class FfmpegDecoder final : public VideoDecoder {
             // of the queue blocked every unit behind it and made retainedInputs() report a permanent
             // backlog, so the worker could not tell a held unit from a dead one (rejected unit, t172
             // follow-up). Only AVERROR(EAGAIN) above means "not now".
-            lastError_ = "avcodec_send_packet failed (" + std::to_string(sent) +
-                         "); the access unit was dropped, usually because this platform cannot create "
-                         "the hardware decoder";
+            lastError_ = "avcodec_send_packet failed (" + formatAvError(api_, sent) +
+                         "); the access unit was dropped" +
+                         (!hwFormatError_.empty()
+                              ? (": " + hwFormatError_)
+                              : ", usually because this platform cannot create the hardware decoder");
             pending_.pop_front();
             return false;
         }
@@ -736,22 +830,10 @@ class FfmpegDecoder final : public VideoDecoder {
         if (framesRef_ != nullptr) {
             api_.bufferUnref(&framesRef_);
         }
-        framesRef_ = api_.hwFramesAlloc(deviceRef_);
+        framesRef_ = allocateD3d11Frames(
+            api_, deviceRef_, target == PoolFormat::P010 ? AV_PIX_FMT_P010 : AV_PIX_FMT_NV12,
+            poolWidth_ > 0 ? poolWidth_ : 1920, poolHeight_ > 0 ? poolHeight_ : 1080);
         if (framesRef_ == nullptr) {
-            lastError_ = "the P010 frame pool could not be allocated";
-            return;
-        }
-        auto *frames = reinterpret_cast<AVHWFramesContext *>(framesRef_->data);
-        frames->format = AV_PIX_FMT_D3D11;
-        frames->sw_format = target == PoolFormat::P010 ? AV_PIX_FMT_P010 : AV_PIX_FMT_NV12;
-        frames->width = poolWidth_ > 0 ? poolWidth_ : 1920;
-        frames->height = poolHeight_ > 0 ? poolHeight_ : 1080;
-        auto *d3dFrames = reinterpret_cast<AVD3D11VAFramesContext *>(frames->hwctx);
-        if (d3dFrames != nullptr) {
-            d3dFrames->BindFlags |= D3D11_BIND_DECODER | D3D11_BIND_SHADER_RESOURCE;
-        }
-        if (api_.hwFramesInit(framesRef_) != 0) {
-            api_.bufferUnref(&framesRef_);
             lastError_ = "the P010 frame pool could not be initialised";
             return;
         }
@@ -835,6 +917,7 @@ class FfmpegDecoder final : public VideoDecoder {
     AVCodecContext *context_ = nullptr;
     AVPacket *packet_ = nullptr;
     AVFrame *frame_ = nullptr;
+    std::string hwFormatError_;
     std::string lastError_;
 };
 

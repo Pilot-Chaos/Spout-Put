@@ -18,8 +18,11 @@ class TestSenderWorkerProtocol : public QObject {
         cmd.kind = SenderCommandKind::Start;
         cmd.start.slot = 3;
         cmd.start.logPath = "C:/logs/sender_3.log";
-        cmd.start.videoSourceMode = VideoSourceMode::Spout;
+        cmd.start.videoSourceMode = VideoSourceMode::Camera;
         cmd.start.selectedSourceId = "SpoutCamA";
+        cmd.start.cameraCaptureWidth = 1920;
+        cmd.start.cameraCaptureHeight = 1080;
+        cmd.start.cameraCaptureFps = 30;
         EncoderConfig &enc = cmd.start.encoderConfig;
         enc.codec = VideoCodec::AV1;
         enc.preferredHardware = HardwareEncoder::NVENC;
@@ -91,8 +94,11 @@ class TestSenderWorkerProtocol : public QObject {
         const SenderStartConfig &d = decoded->start;
         QCOMPARE(d.slot, 3);
         QCOMPARE(d.logPath, std::string("C:/logs/sender_3.log"));
-        QCOMPARE(d.videoSourceMode, VideoSourceMode::Spout);
+        QCOMPARE(d.videoSourceMode, VideoSourceMode::Camera);
         QCOMPARE(d.selectedSourceId, std::string("SpoutCamA"));
+        QCOMPARE(d.cameraCaptureWidth, 1920);
+        QCOMPARE(d.cameraCaptureHeight, 1080);
+        QCOMPARE(d.cameraCaptureFps, 30);
 
         QCOMPARE(d.encoderConfig.codec, VideoCodec::AV1);
         QCOMPARE(d.encoderConfig.preferredHardware, HardwareEncoder::NVENC);
@@ -155,6 +161,12 @@ class TestSenderWorkerProtocol : public QObject {
         QCOMPARE(d.sendPacingEnabled, true);
         QCOMPARE(d.sendPacingMaxQueueMs, 75);
         QCOMPARE(d.packedAlphaShoulderClamp, true);
+
+        const auto minimal = decodeSenderCommand("{\"cmd\":\"start\"}");
+        QVERIFY(minimal.has_value());
+        QCOMPARE(minimal->start.cameraCaptureWidth, 0);
+        QCOMPARE(minimal->start.cameraCaptureHeight, 0);
+        QCOMPARE(minimal->start.cameraCaptureFps, 0);
     }
 
     void senderPreflightFollowsTheDerivedEncoderRoute()

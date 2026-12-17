@@ -49,13 +49,13 @@ Run `spout-put-setup.exe` to install the Spout Put desktop application.
 
 Spout Put has three top-level workspace areas in one window—**Send tabs** (with `+ New sender` for up to **8 isolated senders**), the **Receive** tab, and the **Settings** tab.
 
-<!-- TODO: screenshot [19-multistream-sender-tabs.png] Main window showing multiple Send tabs with live status chips alongside Receive and Settings tabs -->
+![Spout Put window showing multiple Send tabs with live status chips alongside the Receive and Settings tabs](../.gitbook/assets/19-multistream-sender-tabs.png)
 
 ### Top-Level Tabs
 
 * **Send tabs (`+ New sender`):** Send your avatar, webcam, and a game/art window at the same time from **one window** (up to **8** independent sender tabs, each running independently so a heavy game or shader never stalls your avatar), with live status chips right on each tab.
 * **Receive tab:** Pull partners' VDO.Ninja streams straight into Spout Put, hardware-decode them on your GPU, and send them into OBS Studio or Streamlabs Desktop via **Spout2 Capture**—avoiding per-source OBS Browser Source overhead. See [Built-in Spout Receiver & Auto Scene Setup](../obs-receiver/built-in-receiver.md).
-* **Settings tab:** Run the one-click **Hardware Codec Compatibility** probe (`H.264`, `HEVC`, `AV1` encode/decode) and configure **Automatic Scene Setup** for OBS Studio (WebSocket) or Streamlabs Desktop (Local Control API).
+* **Settings tab:** Run the one-click **Hardware Codec Compatibility** probe (`H.264`, `HEVC`, `AV1` encode/decode) and configure **Automatic Scene Setup** for OBS Studio (WebSocket) or Streamlabs Desktop (Third Party Connections).
 
 ### Always-Visible Controls (Inside Each Send Tab)
 

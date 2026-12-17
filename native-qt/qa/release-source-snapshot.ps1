@@ -7,9 +7,11 @@ function Get-ReleaseSourceSnapshot {
     if (-not $git) {
         return $null
     }
+    # The release packages ship receiver/obs/setup-receiver-spout.lua beside native-qt, so the
+    # snapshot scope includes it even though it lives outside the native-qt source root.
     $rawRelativePaths = @(
         & $git.Source -C $SourceRoot -c core.quotePath=false `
-            ls-files --cached --others --exclude-standard 2>$null
+            ls-files --cached --others --exclude-standard -- . ../receiver/obs/setup-receiver-spout.lua 2>$null
     )
     if ($LASTEXITCODE -ne 0 -or $rawRelativePaths.Count -eq 0) {
         return $null
@@ -47,14 +49,14 @@ function Get-ReleaseSourceSnapshot {
             $fullPath = [System.IO.Path]::GetFullPath(
                 (Join-Path $SourceRoot $relativePath)
             )
+            $normalizedPath = $relativePath.Replace('\', '/')
             if (-not $fullPath.StartsWith(
                     $sourceRootPrefix,
                     [System.StringComparison]::OrdinalIgnoreCase
-                )) {
+                ) -and $normalizedPath -cne '../receiver/obs/setup-receiver-spout.lua') {
                 return $null
             }
 
-            $normalizedPath = $relativePath.Replace('\', '/')
             if (Test-Path -LiteralPath $fullPath -PathType Leaf) {
                 $fileInfo = Get-Item -LiteralPath $fullPath -ErrorAction Stop
                 $header = $utf8.GetBytes(

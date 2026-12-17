@@ -18,7 +18,7 @@ Starting in **Spout Put v0.3**, Windows collab hosts no longer need to pack OBS 
 
 ## 1. Quick Start: Receiving Your First Collab Partner
 
-<!-- TODO: screenshot [15-receive-tab-overview.png] Receive tab showing multiple active partner cards, Global buffer control, and Setup all button -->
+![Spout Put Receive tab showing partner cards, Global buffer control, and Setup all in OBS button](../.gitbook/assets/15-receive-tab-overview.png)
 
 {% stepper %}
 {% step %}
@@ -37,7 +37,7 @@ Open the **Receive** tab. Each card represents one incoming partner stream (defa
 
 1. Paste your partner's **VDO.Ninja viewer link** (`?view=...` or full share link with password/room) into the card's URL field.
 2. Give the card a clear **Label** (for example `CoHost1`)—this sets the default Spout sender name (`SpoutPut: CoHost1`).
-3. Click **Activate**. The status badge moves from `Stopped` → `Starting` → `Live` (and `Reconnecting` if the partner drops), and shows live FPS, bitrate, and the active hardware decoder.
+3. Click **Activate**. The status badge moves from `Stopped` → `Starting` → `Live` (and `Reconnecting` if the partner drops), and shows live FPS, bitrate, and restarts. The active decoder and late drops are reported in diagnostics and Support Bundles.
 
 {% hint style="tip" %}
 **Connecting to older Game Capture (`0.2.68`) or Spout Put `0.2.82` senders?** Spout Put `0.3` senders automatically announce Side-by-Side (SBS) transparency. If a partner is still running an older sender that packs SBS without announcing it, expand the card and check **Sender packs SBS (2W x H)** before clicking **Activate**. Leave it **off** for normal webcams, screenshares, and `0.3` senders.
@@ -66,7 +66,7 @@ This is the primary path for OBS Studio and Streamlabs Desktop. Both the OBS Web
 **Safe by design:** Automatic Scene Setup never deletes scenes or sources, never switches your active scene, and never moves or resizes sources you have already arranged. It only creates or updates Spout Put's own `Spout2 Capture` sources inside the dedicated scene.
 {% endhint %}
 
-<!-- TODO: screenshot [16-settings-tab-scene-and-codecs.png] Settings tab showing Automatic Scene Setup (OBS/Streamlabs) and Hardware Codec Compatibility table -->
+![Spout Put Settings tab showing OBS Studio WebSocket / Streamlabs Desktop scene setup and Hardware Codec Compatibility table](../.gitbook/assets/16-settings-tab-scene-and-codecs.png)
 
 #### Option B: Manual Setup in OBS Studio or Streamlabs Desktop
 
@@ -77,7 +77,7 @@ If you prefer not to let Spout Put control OBS or Streamlabs, use the low-trust 
 3. Set **Composite mode** to **`Default`**. (`Opaque` removes transparency; premultiplied modes cause dark or bright halos around edges.)
 4. Repeat for each partner. You can copy/duplicate that Spout2 Capture source across as many OBS scenes as you want—OBS reuses the exact same GPU texture for virtually zero extra CPU or RAM.
 
-<!-- TODO: screenshot [17-obs-spout2-capture-properties.png] OBS Studio Spout2 Capture properties window showing exact sender selection and Composite mode set to Default -->
+![OBS Studio Spout2 Capture properties window showing exact SpoutPut sender selection and Composite mode set to Default](../.gitbook/assets/17-obs-spout2-capture-properties.png)
 
 {% endstep %}
 
@@ -88,7 +88,7 @@ If you prefer not to let Spout Put control OBS or Streamlabs, use the low-trust 
 Each active Receive card runs in its own worker process (`spout-put-receiver.exe`) and also exposes a per-card **Volume** slider, **Mute** button, and **Output audio device** picker inside the card:
 
 * **Cleanest OBS/Streamlabs mixing (recommended):** Leave **Output audio device** on `System default` (or a muted virtual output if you don't want to hear it twice) and add an **Application Audio Capture (BETA)** source in OBS pointing to that card's `spout-put-receiver.exe` audio window—so every partner gets their own fader and noise gate in OBS.
-* **Quick local monitoring:** Use the card's **Volume** (`0–100+`) and **Mute** directly inside Spout Put.
+* **Quick local monitoring:** Use the card's **Volume** (`0–100%`) and **Mute** directly inside Spout Put.
 
 {% endstep %}
 {% endstepper %}
@@ -97,9 +97,9 @@ Each active Receive card runs in its own worker process (`spout-put-receiver.exe
 
 ## 2. Per-Card Settings & GPU Transparency Tuning
 
-Expanding a Receive card reveals its live controls and stats (`FPS`, `bitrate`, `decoder`, `late drops`, `reconnects`):
+Expanding a Receive card reveals its live controls and stats (`FPS`, `bitrate`, `restarts`). The active decoder and late drops are reported in diagnostics and Support Bundles:
 
-<!-- TODO: screenshot [18-receive-card-expanded.png] Expanded Receive card showing Buffer override, Sender packs SBS checkbox, Alpha gain, Alpha lift (0.25), Split point, and live stats -->
+![Expanded Receive card showing Buffer override, Sender packs SBS checkbox, Alpha gain, Alpha lift (0.25), Split point, and live stats](../.gitbook/assets/18-receive-card-expanded.png)
 
 | Control | Default | What It Does (In Plain English) |
 | --- | --- | --- |

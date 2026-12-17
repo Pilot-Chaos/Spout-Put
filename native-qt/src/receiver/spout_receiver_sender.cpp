@@ -471,6 +471,16 @@ bool SpoutReceiverSender::clearAsync(int width, int height)
         d_->refusal = SendRefusal::NameRejected;
         return false;
     }
+    if (d_->sendFailed) {
+        d_->rejected.fetch_add(1);
+        d_->refusal = SendRefusal::SendFailed;
+        return false;
+    }
+    if (d_->notRegistered) {
+        d_->rejected.fetch_add(1);
+        d_->refusal = SendRefusal::NotRegistered;
+        return false;
+    }
     // A clear replaces content: nothing that was queued before it may land after it.
     //
     // Discarding the pending frame must also release the send() that queued it. send() waits for
@@ -502,12 +512,13 @@ bool SpoutReceiverSender::clear(int width, int height)
         return false;
     }
 
-    // Wait out the window. The sender thread does the publishing; this loop only watches for a stop
-    // or a rejected name so close() and a `_N` collision are not waited out.
+    // Wait out the window. The sender thread does the publishing; this loop only watches for a stop,
+    // a rejected name, or a failed/unregistered sender so those are not waited out.
     for (;;) {
         {
             std::unique_lock<std::mutex> lock(d_->mutex);
-            if (d_->stop || d_->mismatch || std::chrono::steady_clock::now() >= d_->clearUntil) {
+            if (d_->stop || d_->mismatch || d_->sendFailed || d_->notRegistered ||
+                std::chrono::steady_clock::now() >= d_->clearUntil) {
                 d_->clearing = false;
                 // A hold window that published no zero frame - or a sender that has failed or lost
                 // its registration - is a failed clear, not a silently wrapped one (review t3 #3).

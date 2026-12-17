@@ -29,10 +29,52 @@ function Clear-ProxyEnv {
     }
 }
 
-$repoRoot = Resolve-Path (Join-Path $PSScriptRoot "..\..")
-Set-Location $repoRoot
+function Invoke-GhApiJson([string]$Endpoint, [string]$Purpose) {
+    # Windows PowerShell 5.1 turns a native command's stderr into a terminating error when it is
+    # redirected with 2>&1 under ErrorActionPreference=Stop. Relax the preference for this probe and
+    # decide from the exit code; the output is still kept for the error message.
+    $previousErrorAction = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $output = & gh api $Endpoint 2>&1
+        $exitCode = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $previousErrorAction
+    }
+    if ($exitCode -ne 0) {
+        throw "$Purpose failed (exit=$exitCode): $($output | Out-String)"
+    }
+    $text = ($output | Out-String).Trim()
+    if ([string]::IsNullOrWhiteSpace($text)) {
+        throw "$Purpose returned no data."
+    }
+    try {
+        return ($text | ConvertFrom-Json)
+    } catch {
+        throw "$Purpose returned invalid JSON: $($_.Exception.Message)"
+    }
+}
 
-Clear-ProxyEnv
+function Assert-GhReleaseTagMatchesCommit([string]$Repo, [string]$Tag, [string]$ExpectedCommit) {
+    # The remote tag is the published target: resolve it from the GitHub API and dereference an
+    # annotated tag, failing closed when it cannot be resolved or names a different commit.
+    $tagRef = Invoke-GhApiJson -Endpoint "repos/$Repo/git/ref/tags/$Tag" -Purpose "Resolving remote tag $Tag"
+    $objectType = [string]$tagRef.object.type
+    $objectSha = [string]$tagRef.object.sha
+    if ($objectType -eq "tag") {
+        $tagObject = Invoke-GhApiJson -Endpoint "repos/$Repo/git/tags/$objectSha" -Purpose "Dereferencing remote annotated tag $Tag"
+        $objectType = [string]$tagObject.object.type
+        $objectSha = [string]$tagObject.object.sha
+    }
+    if ($objectType -cne "commit" -or $objectSha -notmatch '^[0-9a-fA-F]{40,64}$') {
+        throw "Remote tag $Tag does not resolve to a commit object (type=$objectType, sha=$objectSha); refusing to overwrite its assets."
+    }
+    $remoteCommit = $objectSha.ToLowerInvariant()
+    if ($remoteCommit -ne $ExpectedCommit.ToLowerInvariant()) {
+        throw "Release tag $Tag already points at $remoteCommit, not the built commit $ExpectedCommit; refusing to overwrite its assets."
+    }
+    return $remoteCommit
+}
 
 if ([string]::IsNullOrWhiteSpace($RoomAlphaPluginRepo)) {
     throw "RoomAlphaPluginRepo is required."
@@ -40,8 +82,16 @@ if ([string]::IsNullOrWhiteSpace($RoomAlphaPluginRepo)) {
 if ([string]::IsNullOrWhiteSpace($RoomAlphaSpoutSenderPath)) {
     throw "RoomAlphaSpoutSenderPath is required."
 }
-$RoomAlphaPluginRepo = [System.IO.Path]::GetFullPath($RoomAlphaPluginRepo)
-$RoomAlphaSpoutSenderPath = [System.IO.Path]::GetFullPath($RoomAlphaSpoutSenderPath)
+# Resolve caller-relative paths against PowerShell's current location before Set-Location changes it;
+# [System.IO.Path]::GetFullPath would instead resolve against the .NET process current directory.
+$RoomAlphaPluginRepo = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($RoomAlphaPluginRepo)
+$RoomAlphaSpoutSenderPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($RoomAlphaSpoutSenderPath)
+
+$repoRoot = Resolve-Path (Join-Path $PSScriptRoot "..\..")
+Set-Location $repoRoot
+
+Clear-ProxyEnv
+
 if (-not (Test-Path -LiteralPath $RoomAlphaPluginRepo -PathType Container)) {
     throw "ninja-plugin repository was not found: $RoomAlphaPluginRepo"
 }
@@ -50,15 +100,15 @@ if (-not (Test-Path -LiteralPath $RoomAlphaSpoutSenderPath -PathType Leaf)) {
 }
 
 $nativeQtRoot = Join-Path $repoRoot "native-qt"
-# The release snapshot covers native-qt, so refuse a dirty snapshot scope: a modified or untracked
-# file there would be built and hashed without being committed. Files outside native-qt (docs,
-# ignored local tooling) do not block the release.
-$dirtyNativeQt = @(& git -C $nativeQtRoot status --porcelain=v1 --untracked-files=all -- . 2>$null)
+# The release snapshot covers native-qt and the OBS scene-setup script packaged with it, so refuse
+# a dirty snapshot scope: a modified or untracked file there would be built and hashed without
+# being committed. Files outside that scope (docs, ignored local tooling) do not block the release.
+$dirtyNativeQt = @(& git -C $nativeQtRoot status --porcelain=v1 --untracked-files=all -- . ../receiver/obs/setup-receiver-spout.lua 2>$null)
 if ($LASTEXITCODE -ne 0) {
     throw "Could not determine whether the native-qt source tree is clean."
 }
 if ($dirtyNativeQt.Count -gt 0) {
-    throw "Release source tree has uncommitted changes or untracked files under native-qt; commit or move them before releasing: $($dirtyNativeQt -join '; ')"
+    throw "Release source tree has uncommitted changes or untracked files in the release scope (native-qt and receiver/obs/setup-receiver-spout.lua); commit or move them before releasing: $($dirtyNativeQt -join '; ')"
 }
 Set-Location $nativeQtRoot
 $preBuildSourceSnapshot = Get-ReleaseSourceSnapshot -SourceRoot $nativeQtRoot
@@ -256,15 +306,10 @@ try {
     }
 
     if ($releaseExists) {
-        # Re-uploading replaces a published tag's assets with --clobber. Refuse when the local tag
-        # already names a different commit than the one this build was made from.
-        $existingTagCommit = @(& git -C $repoRoot rev-parse -q --verify "refs/tags/$tag^{commit}" 2>$null)
-        if ($LASTEXITCODE -eq 0 -and $existingTagCommit.Count -gt 0) {
-            $existingTagCommit = ($existingTagCommit -join '').Trim().ToLowerInvariant()
-            if ($existingTagCommit -and $existingTagCommit -ne $gitCommit) {
-                throw "Release tag $tag already points at $existingTagCommit, not the built commit $gitCommit; refusing to overwrite its assets."
-            }
-        }
+        # `gh release create` creates the tag remotely, so a local tag lookup is not proof of the
+        # published target and fails open when the tag is absent locally. Re-uploading replaces a
+        # published tag's assets with --clobber: verify the remote tag names this built commit.
+        [void](Assert-GhReleaseTagMatchesCommit -Repo $Repo -Tag $tag -ExpectedCommit $gitCommit)
         $uploadAssets = @(
             $versionedSetup,
             $versionedPortable,

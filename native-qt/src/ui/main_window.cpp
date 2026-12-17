@@ -543,6 +543,16 @@ bool MainWindow::resetPersistedSettingsToDefaults()
         return false;
     }
 
+    {
+        QSettings settings = presets::uiSettings();
+        settings.clear();
+        settings.sync();
+        if (settings.status() != QSettings::NoError) {
+            // Leave the running app untouched when the store could not be reset.
+            return false;
+        }
+    }
+
     if (receiveSaveTimer_) {
         receiveSaveTimer_->stop();
     }
@@ -556,15 +566,6 @@ bool MainWindow::resetPersistedSettingsToDefaults()
         recordDiagnosticsJsonAction_->setChecked(false);
     }
 
-    {
-        QSettings settings = presets::uiSettings();
-        settings.clear();
-        settings.sync();
-        if (settings.status() != QSettings::NoError) {
-            // Leave the running app untouched when the store could not be reset.
-            return false;
-        }
-    }
     receiveSettings_.clear();
     sceneSetupSettings_.clear();
     stopReceiveWorkers();
@@ -642,6 +643,11 @@ void MainWindow::onResetToDefaults()
     }
 
     if (!resetPersistedSettingsToDefaults()) {
+        QMessageBox::warning(
+            this,
+            QStringLiteral("Reset Failed"),
+            QStringLiteral("Saved settings could not be cleared. Nothing was reset; check that the "
+                           "settings store is writable and try again."));
         return;
     }
 

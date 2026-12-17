@@ -595,10 +595,15 @@ class CameraCapture::Impl {
         activeReader_.Reset();
         activeSource_.Reset();
         activeCallback_.Reset();
+        activeFps_.store(0.0, std::memory_order_release);
     }
 
     bool isCapturing() const {
         return capturing_.load(std::memory_order_acquire);
+    }
+
+    double activeFps() const {
+        return activeFps_.load(std::memory_order_acquire);
     }
 
     std::string lastError() const {
@@ -1317,6 +1322,7 @@ class CameraCapture::Impl {
             ? static_cast<double>(selectedChoice->fpsNumerator) /
                 static_cast<double>(selectedChoice->fpsDenominator)
             : 0.0;
+        activeFps_.store(activeFps, std::memory_order_release);
         spdlog::info(
             "[CameraCapture] Opening {}x{} at {:.2f} fps; waiting for first frame",
             activeWidth,
@@ -1397,6 +1403,16 @@ class CameraCapture::Impl {
                     storedStride = activeIsNv12 ? activeWidth : activeWidth * 4;
                     changedType->GetUINT32(MF_MT_DEFAULT_STRIDE, &storedStride);
                     activeStride = static_cast<LONG>(storedStride);
+                    UINT32 changedNum = 0;
+                    UINT32 changedDen = 1;
+                    if (SUCCEEDED(MFGetAttributeRatio(
+                            changedType.Get(), MF_MT_FRAME_RATE, &changedNum, &changedDen)) &&
+                        changedNum > 0 &&
+                        changedDen > 0) {
+                        activeFps_.store(
+                            static_cast<double>(changedNum) / static_cast<double>(changedDen),
+                            std::memory_order_release);
+                    }
                 }
             }
             if (event.sample) {
@@ -1468,6 +1484,7 @@ class CameraCapture::Impl {
             reportInitialization(false);
         }
         capturing_.store(false, std::memory_order_release);
+        activeFps_.store(0.0, std::memory_order_release);
         sampleCallback->cancel();
         reader->Flush(MF_SOURCE_READER_FIRST_VIDEO_STREAM);
         resetGpuPools();
@@ -1490,6 +1507,7 @@ class CameraCapture::Impl {
     }
 
     std::atomic<bool> capturing_{false};
+    std::atomic<double> activeFps_{0.0};
     std::thread captureThread_;
     mutable std::mutex activeSourceMutex_;
     ComPtr<IMFMediaSource> activeSource_;
@@ -1518,6 +1536,7 @@ class CameraCapture::Impl {
     bool startCapture(const std::string &, int, int, int, FrameCallback) { return false; }
     void stopCapture() {}
     bool isCapturing() const { return false; }
+    double activeFps() const { return 0.0; }
     std::string lastError() const { return "Camera capture is only available on Windows"; }
     void setGpuPacker(GpuAlphaPacker *, TextureRoutePredicate) {}
 };
@@ -1545,6 +1564,10 @@ void CameraCapture::stopCapture() {
 
 bool CameraCapture::isCapturing() const {
     return impl_->isCapturing();
+}
+
+double CameraCapture::activeFps() const {
+    return impl_->activeFps();
 }
 
 std::string CameraCapture::lastError() const {

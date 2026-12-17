@@ -360,10 +360,10 @@ std::shared_ptr<spdlog::logger> makeReceiverLogger(const std::string &path, std:
             versus::diagnostics::spdlogFilename(path), kReceiverLogMaxBytes,
             kReceiverLogFileCount, true);
         auto logger = std::make_shared<spdlog::logger>(std::string(name), sink);
-        // Same level and flush policy as the parent: debug lines are wanted when a tester sends a
-        // bundle, and a crash must not lose the last few.
+        // Flush on info so live support-bundle reads never capture a 4 KB stdio buffer tail ending
+        // mid-line or drop recent diagnostic events before warn/error.
         logger->set_level(spdlog::level::debug);
-        logger->flush_on(spdlog::level::warn);
+        logger->flush_on(spdlog::level::info);
         return logger;
     } catch (const std::exception &failure) {
         if (error != nullptr) {

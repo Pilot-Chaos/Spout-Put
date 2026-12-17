@@ -60,6 +60,7 @@ class TestReceiveUi : public QObject {
     void derivedLabelUsesTheParserNotSubstrings();
     void autoLabelFollowsTheLinkUntilTheUserTypesOne();
     void hiddenCardsAreStoppedAndUnreachable();
+    void loweringCardCountResetsAHiddenLiveCard();
     void cardHeaderControlsAndDividersFollowTheLayout();
     void alphaSlidersAndSpinBoxesStayInSync();
     void statsLabelCarriesTheWorkerNumbers();
@@ -781,6 +782,36 @@ void TestReceiveUi::hiddenCardsAreStoppedAndUnreachable()
     QVERIFY(tab.card(0) != nullptr);
     // The worker behind the hidden card is gone: hiding is not stopping.
     QTRY_VERIFY_WITH_TIMEOUT(!supervisor.workerRunning(1), 15000);
+}
+
+void TestReceiveUi::loweringCardCountResetsAHiddenLiveCard()
+{
+    // Lowering the count below a live card must still deliver the supervisor's Stopped transition
+    // to the card being hidden, or re-showing it presents a stuck "Live" card with disabled inputs.
+    ReceiveTab tab;
+    tab.setCardCount(2);
+    versus::receiver::ReceiverSupervisor supervisor(fakeWorkerPath(), {QStringLiteral("--mode=live")});
+    tab.setSupervisorForTesting(&supervisor);
+    tab.card(1)->applySettings(playableCard(QStringLiteral("hidden-live")));
+    QVERIFY(tab.activateCard(1));
+    QTRY_VERIFY_WITH_TIMEOUT(supervisor.workerRunning(1), 15000);
+    QTRY_COMPARE_WITH_TIMEOUT(tab.card(1)->state(), ReceiveCardUiState::Live, 8000);
+
+    // Keep the widget alive across hiding: card(1) stops handing it out once hidden.
+    ReceiveCard *hidden = tab.card(1);
+    tab.setCardCount(1);
+    QTRY_COMPARE_WITH_TIMEOUT(hidden->state(), ReceiveCardUiState::Stopped, 15000);
+    QTRY_VERIFY_WITH_TIMEOUT(!supervisor.workerRunning(1), 15000);
+
+    // Re-showing the card must present the stopped state with editable identity inputs.
+    tab.setCardCount(2);
+    QVERIFY(tab.card(1) == hidden);
+    QCOMPARE(tab.card(1)->state(), ReceiveCardUiState::Stopped);
+    auto *urlEdit = hidden->findChild<QLineEdit *>(QStringLiteral("receiveCard1Url"));
+    QVERIFY(urlEdit != nullptr);
+    QVERIFY2(urlEdit->isEnabled(), "a re-shown hidden card kept its live inputs disabled");
+    QVERIFY2(!ReceiveCard::isRunningState(tab.card(1)->state()),
+             "a re-shown hidden card stayed in a running state");
 }
 
 void TestReceiveUi::statsLabelCarriesTheWorkerNumbers()

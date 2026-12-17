@@ -47,16 +47,15 @@ https://github.com/user-attachments/assets/ddf04c5e-14fd-4adb-90f5-930a5236b853
 
 *3D model owned by [PixiMeat](https://www.twitch.tv/pixi_meat). Thanks for all your help during development and testing!*
 
-<!-- TODO: replace outdated 0.2.x preview UI screenshots below with v0.3.0 Multistream Send + Built-in Receiver / OBS Spout2 screenshots (see untracked/v0.3.0-screenshot-todo.md) -->
 <table>
   <tr>
     <td align="center" width="50%">
-      <img src="docs/gitbook/.gitbook/assets/02-spout-put-sender-top.png" alt="Spout Put Sender UI" />
-      <br /><sub><strong>Sender UI:</strong> Spout2 source picker, presets, and encoding controls</sub>
+      <img src="docs/gitbook/.gitbook/assets/02-spout-put-sender-top.png" alt="Spout Put Multistream Sender UI" />
+      <br /><sub><strong>Multistream Sender UI:</strong> Spout2 source picker, presets, encoding controls, and live status chips</sub>
     </td>
     <td align="center" width="50%">
-      <img src="docs/gitbook/.gitbook/assets/06-obs-spout-put-scene.png" alt="OBS Spout-Put Scene Setup" />
-      <br /><sub><strong>OBS Receiving Setup:</strong> Automated <code>Spout-Put</code> scene via <code>setup-spout-put.lua</code></sub>
+      <img src="docs/gitbook/.gitbook/assets/21-readme-receiver-and-obs-spout2.png" alt="Built-in Spout Receiver and OBS Spout2 Scene" />
+      <br /><sub><strong>Built-in Spout Receiver &amp; OBS Spout2:</strong> Hardware-decoded partner feeds wired directly into OBS Studio</sub>
     </td>
   </tr>
 </table>

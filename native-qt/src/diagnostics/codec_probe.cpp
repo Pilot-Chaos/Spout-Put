@@ -32,8 +32,8 @@
 
 namespace versus::diag {
 
-constexpr int kEncodeProbeWidth = 320;
-constexpr int kEncodeProbeHeight = 240;
+constexpr int kEncodeProbeWidth = 640;
+constexpr int kEncodeProbeHeight = 360;
 
 namespace {
 
@@ -110,7 +110,14 @@ std::optional<versus::video::VideoCodec> toEncoderCodec(const std::string &codec
     return std::nullopt;
 }
 
-void probeHardwareEncode(const std::string &codec, CodecProbeEntry *entry)
+void probeHardwareEncode(
+#if defined(_WIN32)
+    ID3D11Device *device,
+#else
+    void *device,
+#endif
+    const std::string &codec,
+    CodecProbeEntry *entry)
 {
     const auto encCodec = toEncoderCodec(codec);
     if (!encCodec.has_value()) {
@@ -130,15 +137,25 @@ void probeHardwareEncode(const std::string &codec, CodecProbeEntry *entry)
 
     std::string lastNote;
     std::string lastBackend;
-    // Probe each hardware vendor with an explicit selection: that is the route a sender uses when
-    // the operator names a vendor, so an in-process vendor MFT and an FFmpeg-only vendor (AMD AMF)
-    // are both reported the way streaming will actually use them.
-    for (const auto hw : {versus::video::HardwareEncoder::NVENC,
-                          versus::video::HardwareEncoder::QuickSync,
-                          versus::video::HardwareEncoder::AMF}) {
-        const versus::video::EncoderConfig config = codecProbeEncoderConfig(*encCodec, hw);
+    // Probe the shipping Auto route first (in-process zero-copy MF hardware MFTs such as
+    // AMDh264Encoder/AMDh265Encoder or NVENC MFTs, with FFmpeg hardware fallbacks), then explicit
+    // per-vendor routes. Software-only outputs are rejected below so only hardware encodes pass.
+    const std::vector<versus::video::EncoderConfig> probeConfigs = {
+        codecProbeAutoEncoderConfig(*encCodec),
+        codecProbeEncoderConfig(*encCodec, versus::video::HardwareEncoder::NVENC),
+        codecProbeEncoderConfig(*encCodec, versus::video::HardwareEncoder::QuickSync),
+        codecProbeEncoderConfig(*encCodec, versus::video::HardwareEncoder::AMF),
+    };
+    for (const versus::video::EncoderConfig &config : probeConfigs) {
 
         versus::video::VideoEncoder encoder;
+#if defined(_WIN32)
+        if (device != nullptr) {
+            encoder.adoptD3D11Device(device);
+        }
+#else
+        (void)device;
+#endif
         if (!encoder.initialize(config)) {
             if (lastNote.empty() && !encoder.encoderFallbackReason().empty()) {
                 lastNote = encoder.encoderFallbackReason();
@@ -312,6 +329,14 @@ void probeHardwareDecode(
 
 }  // namespace
 
+video::EncoderConfig codecProbeAutoEncoderConfig(video::VideoCodec codec)
+{
+    video::EncoderConfig config = codecProbeEncoderConfig(codec, video::HardwareEncoder::NVENC);
+    config.explicitEncoderSelection = false;
+    config.preferInProcessMf = true;
+    return config;
+}
+
 video::EncoderConfig codecProbeEncoderConfig(video::VideoCodec codec, video::HardwareEncoder vendor)
 {
     video::EncoderConfig config;
@@ -401,11 +426,17 @@ CodecCompatibilityReport runCodecCompatibilityProbe()
 
     Microsoft::WRL::ComPtr<ID3D11Device> device;
     Microsoft::WRL::ComPtr<ID3D11DeviceContext> context;
-    const UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
     const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
-    D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags, levels,
-                      static_cast<UINT>(std::size(levels)), D3D11_SDK_VERSION,
-                      device.GetAddressOf(), nullptr, context.GetAddressOf());
+    auto createProbeDevice = [&](UINT flags) {
+        return D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags, levels,
+                                 static_cast<UINT>(std::size(levels)), D3D11_SDK_VERSION,
+                                 device.ReleaseAndGetAddressOf(), nullptr,
+                                 context.ReleaseAndGetAddressOf());
+    };
+    if (FAILED(createProbeDevice(D3D11_CREATE_DEVICE_BGRA_SUPPORT |
+                                 D3D11_CREATE_DEVICE_VIDEO_SUPPORT))) {
+        (void)createProbeDevice(D3D11_CREATE_DEVICE_BGRA_SUPPORT);
+    }
     if (device != nullptr) {
         Microsoft::WRL::ComPtr<ID3D11Multithread> multithread;
         if (SUCCEEDED(device.As(&multithread)) && multithread != nullptr) {
@@ -422,7 +453,7 @@ CodecCompatibilityReport runCodecCompatibilityProbe()
     ops.probeCodec = [rawDevice](const std::string &codec) {
         CodecProbeEntry entry;
         entry.codec = codec;
-        probeHardwareEncode(codec, &entry);
+        probeHardwareEncode(rawDevice, codec, &entry);
         probeHardwareDecode(rawDevice, codec, &entry);
         return entry;
     };

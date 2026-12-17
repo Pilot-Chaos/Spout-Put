@@ -614,10 +614,13 @@ void SendTab::setupUI() {
     cameraResolutionSelect_ = new QComboBox(cameraOptionsPanel_);
     cameraResolutionSelect_->setObjectName("cameraResolutionSelect");
     cameraResolutionSelect_->setAccessibleName("Camera resolution");
+    cameraResolutionSelect_->addItem("3840x2160", QVariant("3840x2160"));
+    cameraResolutionSelect_->addItem("2560x1440", QVariant("2560x1440"));
     cameraResolutionSelect_->addItem("1920x1080", QVariant("1920x1080"));
     cameraResolutionSelect_->addItem("1280x720", QVariant("1280x720"));
     cameraResolutionSelect_->addItem("960x540", QVariant("960x540"));
     cameraResolutionSelect_->addItem("640x480", QVariant("640x480"));
+    cameraResolutionSelect_->setCurrentIndex(cameraResolutionSelect_->findData("1920x1080"));
     cameraResolutionSelect_->setToolTip(
         "Requested camera capture resolution. If the camera does not offer this exact mode, Spout Put uses the closest supported mode.");
     installComboWheelGuard(cameraResolutionSelect_);
@@ -1904,13 +1907,28 @@ void SendTab::connectPersistedSettingSignals() {
     if (passwordInput_) connect(passwordInput_, &QLineEdit::textChanged, this, saveNow);
     if (labelInput_) connect(labelInput_, &QLineEdit::textChanged, this, saveNow);
 
+    auto refreshCameraPreview = [this]() {
+        if (!isLive_ && sourceModeSelect_ && sourceModeSelect_->currentData().toString() == "camera") {
+            refreshSelectedWindowPreview();
+        }
+    };
     if (resolutionSelect_) {
         connect(resolutionSelect_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, saveNow);
+        connect(resolutionSelect_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, refreshCameraPreview);
         connect(resolutionSelect_, &QComboBox::editTextChanged, this, saveNow);
     }
-    if (fpsSelect_) connect(fpsSelect_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, saveNow);
-    if (cameraResolutionSelect_) connect(cameraResolutionSelect_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, saveNow);
-    if (cameraFpsSelect_) connect(cameraFpsSelect_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, saveNow);
+    if (fpsSelect_) {
+        connect(fpsSelect_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, saveNow);
+        connect(fpsSelect_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, refreshCameraPreview);
+    }
+    if (cameraResolutionSelect_) {
+        connect(cameraResolutionSelect_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, saveNow);
+        connect(cameraResolutionSelect_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, refreshCameraPreview);
+    }
+    if (cameraFpsSelect_) {
+        connect(cameraFpsSelect_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, saveNow);
+        connect(cameraFpsSelect_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, refreshCameraPreview);
+    }
     if (bitrateSelect_) connect(bitrateSelect_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, saveNow);
     if (sourceModeSelect_) connect(sourceModeSelect_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, saveNow);
     if (customBitrateSpin_) connect(customBitrateSpin_, QOverload<int>::of(&QSpinBox::valueChanged), this, saveNow);
@@ -2159,6 +2177,16 @@ void SendTab::refreshSelectedWindowPreview() {
                 lines << QString("Requested mode: %1 at %2 fps")
                     .arg(cameraResolutionSelect_->currentData().toString())
                     .arg(cameraFpsSelect_->currentData().toInt());
+            }
+            if (resolutionSelect_ && fpsSelect_) {
+                const int selectedFps = fpsSelect_->currentData().toInt();
+                const int targetFps = effectiveTargetFps();
+                QString outputLine = QString("Stream output: %1 at %2 fps")
+                    .arg(resolutionSelect_->currentText(), QString::number(targetFps));
+                if (selectedFps > targetFps) {
+                    outputLine += QStringLiteral(" (capped to camera FPS)");
+                }
+                lines << outputLine;
             }
             const QString microphoneName = microphoneDeviceSelect_ ? microphoneDeviceSelect_->currentText().trimmed() : QString();
             lines << QString("Microphone: %1").arg(microphoneName.isEmpty() ? QStringLiteral("Windows default") : microphoneName);
@@ -2454,40 +2482,31 @@ void SendTab::requestStop() {
     }
 }
 
-void SendTab::onGoLiveClicked() {
-    if (startInProgress_ || stopInProgress_ || restarting_) {
-        return;
+int SendTab::effectiveTargetFps() const {
+    const int encodeFps = fpsSelect_ ? fpsSelect_->currentData().toInt() : versus::defaults::VideoFps;
+    const QString sourceModeValue = sourceModeSelect_ ? sourceModeSelect_->currentData().toString() : QStringLiteral("window");
+    if (sourceModeValue == QStringLiteral("camera")) {
+        const int cameraFps = cameraFpsSelect_ ? cameraFpsSelect_->currentData().toInt() : 30;
+        return versus::video::effectiveCameraEncodeFps(encodeFps, cameraFps);
     }
+    return encodeFps;
+}
 
-    if (isLive_) {
-        requestStop();
-        return;
-    }
-
-    if (!deps_.supervisor) {
-        return;
-    }
-
-    const QString sourceModeValue = sourceModeSelect_ ? sourceModeSelect_->currentData().toString() : QString("window");
-    const bool cameraMode = sourceModeValue == "camera";
-    const QComboBox *activeResolutionSelect = cameraMode && cameraResolutionSelect_ ? cameraResolutionSelect_ : resolutionSelect_;
-    const QComboBox *activeFpsSelect = cameraMode && cameraFpsSelect_ ? cameraFpsSelect_ : fpsSelect_;
-    const QString resolutionText = canonicalResolution(activeResolutionSelect
-        ? (cameraMode ? activeResolutionSelect->currentData().toString() : activeResolutionSelect->currentText())
-        : QString("1920x1080"));
+sender::SenderStartConfig SendTab::buildStartConfigFromUi() const {
+    const QString sourceModeValue = sourceModeSelect_ ? sourceModeSelect_->currentData().toString() : QStringLiteral("window");
+    const bool cameraMode = sourceModeValue == QStringLiteral("camera");
+    QString resolutionText = canonicalResolution(resolutionSelect_ ? resolutionSelect_->currentText() : QStringLiteral("1920x1080"));
     if (resolutionText.isEmpty()) {
-        updateStatus("Enter an even resolution: width 160–3840, height 90–2160 (for example 2560x1440).", "error");
-        if (resolutionSelect_) resolutionSelect_->setFocus();
-        return;
+        resolutionText = QStringLiteral("1920x1080");
     }
-    const QStringList parts = resolutionText.split('x');
+    const QStringList parts = resolutionText.split(QLatin1Char('x'));
     const int width = parts.size() > 0 ? parts[0].toInt() : 1920;
     const int height = parts.size() > 1 ? parts[1].toInt() : 1080;
-    const int fps = activeFpsSelect ? activeFpsSelect->currentData().toInt() : (cameraMode ? 30 : 60);
+    const int fps = effectiveTargetFps();
     const int bitrate = selectedBitrateKbps();
 
-    versus::video::EncoderConfig config = buildEncoderConfigFromUi(width, height, fps, bitrate);
-    const QString audioSourceValue = audioSourceSelect_ ? audioSourceSelect_->currentData().toString() : QString("selected-window");
+    const versus::video::EncoderConfig config = buildEncoderConfigFromUi(width, height, fps, bitrate);
+    const QString audioSourceValue = audioSourceSelect_ ? audioSourceSelect_->currentData().toString() : QStringLiteral("selected-window");
     const bool includeMicrophone = includeMicrophoneCheck_ ? includeMicrophoneCheck_->isChecked() : false;
     const QString microphoneDeviceId = microphoneDeviceSelect_ ? microphoneDeviceSelect_->currentData().toString() : QString();
     const float primaryAudioGain = static_cast<float>(primaryAudioGainSpin_ ? primaryAudioGainSpin_->value() : 100) / 100.0f;
@@ -2496,54 +2515,26 @@ void SendTab::onGoLiveClicked() {
     const int audioBitrateKbps = audioBitrateSpin_ ? audioBitrateSpin_->value() : versus::defaults::AudioBitrateKbps;
     const int audioChannels = audioChannelsSelect_ ? audioChannelsSelect_->currentData().toInt() : 2;
     const bool externalOutput = isExternalOutput();
-    const bool pcmAudio = !externalOutput && audioCodecSelect_->currentData().toString() == "pcm";
+    const bool pcmAudio = !externalOutput && audioCodecSelect_->currentData().toString() == QStringLiteral("pcm");
     const bool audioRed = !externalOutput && audioRedCheck_->isChecked() && !pcmAudio;
-
-    const QString streamTargetRaw = externalOutput ? QString() : streamIdInput_->text().trimmed();
-    const ParsedStreamTarget parsedTarget = parseStreamTargetInput(streamTargetRaw);
-    if (!streamTargetRaw.isEmpty() && !parsedTarget.valid) {
-        updateStatus("Invalid stream target URL", "error");
-        return;
-    }
-
-    QString resolvedStreamId = parsedTarget.streamId;
-    if (resolvedStreamId.isEmpty()) resolvedStreamId = streamTargetRaw;
-    if (!resolvedStreamId.isEmpty()) resolvedStreamId = share::sanitizeStreamId(resolvedStreamId);
-
-    versus::app::StartOptions options = buildStartOptionsFromUi();
-    const auto outputError = output::validateConfig(options.output);
-    if (!outputError.empty()) {
-        updateStatus(QString::fromStdString(outputError), "error");
-        return;
-    }
-
-    if (parsedTarget.isUrl) {
-        streamIdInput_->setText(resolvedStreamId);
-        if (roomInput_ && roomInput_->text().trimmed().isEmpty() && !parsedTarget.room.isEmpty()) {
-            roomInput_->setText(parsedTarget.room);
-        }
-        if (passwordInput_ && passwordInput_->text().trimmed().isEmpty() && !parsedTarget.password.isEmpty()) {
-            passwordInput_->setText(parsedTarget.password);
-        }
-        options = buildStartOptionsFromUi();
-    } else if (!resolvedStreamId.isEmpty() && streamIdInput_->text() != resolvedStreamId) {
-        streamIdInput_->setText(resolvedStreamId);
-    }
-
-    if (deps_.destinationValidator) {
-        const QString conflict = deps_.destinationValidator(deps_.slot, normalizedLiveDestinationKey());
-        if (!conflict.isEmpty()) {
-            updateStatus(conflict, "error");
-            return;
-        }
-    }
 
     sender::SenderStartConfig startCfg;
     startCfg.slot = deps_.slot;
     startCfg.videoSourceMode = videoSourceModeFromUiValue(sourceModeValue);
     startCfg.selectedSourceId = selectedWindowId_.toStdString();
+    if (cameraMode) {
+        QString camRes = canonicalResolution(
+            cameraResolutionSelect_ ? cameraResolutionSelect_->currentData().toString() : QStringLiteral("1920x1080"));
+        if (camRes.isEmpty()) {
+            camRes = QStringLiteral("1920x1080");
+        }
+        const QStringList camParts = camRes.split(QLatin1Char('x'));
+        startCfg.cameraCaptureWidth = camParts.size() > 0 ? camParts[0].toInt() : 1920;
+        startCfg.cameraCaptureHeight = camParts.size() > 1 ? camParts[1].toInt() : 1080;
+        startCfg.cameraCaptureFps = cameraFpsSelect_ ? cameraFpsSelect_->currentData().toInt() : 30;
+    }
     startCfg.encoderConfig = config;
-    startCfg.startOptions = options;
+    startCfg.startOptions = buildStartOptionsFromUi();
     startCfg.audioSourceMode = audioSourceModeFromUiValue(audioSourceValue);
     startCfg.includeMicrophone = includeMicrophone;
     startCfg.microphoneDeviceId = microphoneDeviceId.toStdString();
@@ -2560,6 +2551,71 @@ void SendTab::onGoLiveClicked() {
     startCfg.sendPacingMaxQueueMs = sendPacingQueueMsPreference_;
     startCfg.packedAlphaShoulderClamp =
         packedAlphaShoulderClampCheck_ && packedAlphaShoulderClampCheck_->isChecked();
+    return startCfg;
+}
+
+void SendTab::onGoLiveClicked() {
+    if (startInProgress_ || stopInProgress_ || restarting_) {
+        return;
+    }
+
+    if (isLive_) {
+        requestStop();
+        return;
+    }
+
+    if (!deps_.supervisor) {
+        return;
+    }
+
+    const QString resolutionText = canonicalResolution(resolutionSelect_
+        ? resolutionSelect_->currentText()
+        : QString("1920x1080"));
+    if (resolutionText.isEmpty()) {
+        updateStatus("Enter an even resolution: width 160–3840, height 90–2160 (for example 2560x1440).", "error");
+        if (resolutionSelect_) resolutionSelect_->setFocus();
+        return;
+    }
+
+    const bool externalOutput = isExternalOutput();
+    const QString streamTargetRaw = externalOutput ? QString() : streamIdInput_->text().trimmed();
+    const ParsedStreamTarget parsedTarget = parseStreamTargetInput(streamTargetRaw);
+    if (!streamTargetRaw.isEmpty() && !parsedTarget.valid) {
+        updateStatus("Invalid stream target URL", "error");
+        return;
+    }
+
+    QString resolvedStreamId = parsedTarget.streamId;
+    if (resolvedStreamId.isEmpty()) resolvedStreamId = streamTargetRaw;
+    if (!resolvedStreamId.isEmpty()) resolvedStreamId = share::sanitizeStreamId(resolvedStreamId);
+
+    const auto outputError = output::validateConfig(outputConfigFromUi());
+    if (!outputError.empty()) {
+        updateStatus(QString::fromStdString(outputError), "error");
+        return;
+    }
+
+    if (parsedTarget.isUrl) {
+        streamIdInput_->setText(resolvedStreamId);
+        if (roomInput_ && roomInput_->text().trimmed().isEmpty() && !parsedTarget.room.isEmpty()) {
+            roomInput_->setText(parsedTarget.room);
+        }
+        if (passwordInput_ && passwordInput_->text().trimmed().isEmpty() && !parsedTarget.password.isEmpty()) {
+            passwordInput_->setText(parsedTarget.password);
+        }
+    } else if (!resolvedStreamId.isEmpty() && streamIdInput_->text() != resolvedStreamId) {
+        streamIdInput_->setText(resolvedStreamId);
+    }
+
+    if (deps_.destinationValidator) {
+        const QString conflict = deps_.destinationValidator(deps_.slot, normalizedLiveDestinationKey());
+        if (!conflict.isEmpty()) {
+            updateStatus(conflict, "error");
+            return;
+        }
+    }
+
+    const sender::SenderStartConfig startCfg = buildStartConfigFromUi();
 
     hasLastWorkerStats_ = false;
     liveShareLink_.clear();
@@ -2715,7 +2771,7 @@ void SendTab::applySupervisorStats(const sender::SenderWorkerStats &workerStats)
         }
     }
     stats.frameRateIsTarget = metrics.frameRate <= 0.0;
-    stats.frameRate = stats.frameRateIsTarget ? fpsSelect_->currentData().toInt() : metrics.frameRate;
+    stats.frameRate = stats.frameRateIsTarget ? effectiveTargetFps() : metrics.frameRate;
     stats.width = metrics.width;
     stats.height = metrics.height;
     stats.codec = metrics.codec.empty() ? std::string("H.264") : metrics.codec;
@@ -2803,7 +2859,7 @@ QJsonObject SendTab::fallbackDiagnosticsSnapshot() const {
     root[QStringLiteral("requested_encoder")] = encVal;
     root[QStringLiteral("width")] = width;
     root[QStringLiteral("height")] = height;
-    root[QStringLiteral("fps")] = fpsSelect_ ? fpsSelect_->currentData().toInt() : 60;
+    root[QStringLiteral("fps")] = effectiveTargetFps();
     root[QStringLiteral("bitrate_kbps")] = selectedBitrateKbps();
     root[QStringLiteral("auto_codec_fallback")] = opts.autoCodecFallback;
     return root;
@@ -2963,11 +3019,17 @@ void SendTab::updateOutputControls() {
     setFormRowVisible(advancedForm_, outputPanel_, !vdo);
     outputSummaryLabel_->setVisible(!vdo);
     outputSummaryLabel_->setText(QString::fromStdString(output::destinationLabel(outputConfigFromUi())));
-    for (QWidget *field : std::initializer_list<QWidget *>{roomInput_, labelInput_, viewerLimitSpin_, roomModeLqCheck_,
-             remoteControlCheck_, remoteControlTokenInput_, codecSelect_, autoCodecFallbackCheck_, alphaWorkflowCheck_}) {
+    if (roomSection_) roomSection_->setVisible(vdo || whip);
+    for (QWidget *field : std::initializer_list<QWidget *>{roomInput_, labelInput_, viewerLimitSpin_, roomModeLqCheck_}) {
+        setFormRowVisible(roomForm_, field, vdo);
+    }
+    setFormRowVisible(roomForm_, iceModeSelect_, vdo || whip);
+    for (QWidget *field : std::initializer_list<QWidget *>{codecSelect_, autoCodecFallbackCheck_, alphaWorkflowCheck_}) {
+        setFormRowVisible(encodingForm_, field, vdo);
+    }
+    for (QWidget *field : std::initializer_list<QWidget *>{remoteControlCheck_, remoteControlTokenInput_}) {
         setFormRowVisible(advancedForm_, field, vdo);
     }
-    setFormRowVisible(advancedForm_, iceModeSelect_, vdo || whip);
     iceModeSelect_->setToolTip(whip
         ? "WHIP uses the ICE servers advertised by its endpoint. Relay Only requires an advertised TURN server."
         : "Auto allows host, STUN/direct, and TURN relay candidates. ICE selects the working path automatically.");

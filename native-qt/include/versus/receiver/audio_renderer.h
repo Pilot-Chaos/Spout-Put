@@ -143,7 +143,8 @@ class AudioRenderer {
 
     // Media time at the END of the newest submitted block, supplied by the worker from the audio
     // packet's RTP timestamp. The renderer compares it with its played position and trims drift by up
-    // to 0.5 %. Without a call the renderer assumes 1:1 playback, which is what --test-tone needs.
+    // to 0.5 %. Without a call the renderer plays 1:1 and reports no clock offset (hasOffset() stays
+    // false), which is what --test-tone needs.
     void setMediaPositionSeconds(double seconds);
 
     // The reopen bookkeeping every fresh endpoint needs: restart the sink (undo the stop fade, drop
@@ -159,6 +160,17 @@ class AudioRenderer {
     // the byte rate). Zero means the endpoint never opened and no reconnect is reported. Production
     // reconnect() supplies openDevice(); only the endpoint is substituted.
     [[nodiscard]] bool reconnectForTesting(std::uint32_t reportedClockFrequency);
+
+    // Test seam: one render-clock update exactly as pump() performs it after a fill, without WASAPI.
+    // The caller advances sinkForTesting() to simulate startup silence and passes the endpoint
+    // position IAudioClock::GetPosition would report, so the media-origin handling is testable on a
+    // machine with no audio device.
+    void updateClockForTesting(std::uint64_t renderedFrames, std::int64_t framesPlayed,
+                               std::int64_t streamLatencyHns = 0);
+
+    // Test seam: the rate trim RenderClock would apply now (1.0 while the offset is inside the
+    // deadband).
+    [[nodiscard]] double rateCorrectionForTesting() const;
 
     // Test/diagnostic seams: the sink is the whole sample stage, and the clock frequency is what the
     // endpoint actually reports (48000 until an endpoint says otherwise).

@@ -25,6 +25,8 @@
 #include <QUrl>
 #include <QVBoxLayout>
 
+#include <memory>
+
 namespace versus::ui {
 
 namespace {
@@ -126,7 +128,7 @@ SettingsTab::SettingsTab(QWidget *parent)
     obsFieldsLayout->setSpacing(8);
 
     obsAutoConfigCheck_ = new QCheckBox(
-        QStringLiteral("Auto-read port & password from OBS WebSocket config (%APPDATA%)"),
+        QStringLiteral("Auto-read port && password from OBS WebSocket config (%APPDATA%)"),
         obsFieldsHost_);
     obsAutoConfigCheck_->setObjectName(QStringLiteral("obsAutoConfigCheck"));
     obsAutoConfigCheck_->setChecked(true);
@@ -521,6 +523,17 @@ void SettingsTab::emitConfigChanged()
     emit settingsChanged(config());
 }
 
+SettingsTab::~SettingsTab()
+{
+    // The queued finished handler targets this object and cannot run during destruction; join the
+    // worker so its transport teardown completes before the tab (and static state) goes away.
+    if (testWorker_ != nullptr) {
+        testWorker_->wait();
+        delete testWorker_;
+        testWorker_ = nullptr;
+    }
+}
+
 void SettingsTab::runConnectionTest(receiver::SceneSetupBackend backend)
 {
     if (testInFlight_) return;
@@ -535,39 +548,42 @@ void SettingsTab::runConnectionTest(receiver::SceneSetupBackend backend)
     receiver::SceneSetupConfig snapshot = config();
     snapshot.backend = backend;
 
-    QPointer<SettingsTab> self(this);
-    QThread *worker = QThread::create([self, snapshot, backend]() {
-        const receiver::SceneSetupResult res = receiver::testSceneConnection(snapshot);
-        QMetaObject::invokeMethod(
-            self,
-            [self, res, backend]() {
-                if (!self) return;
-                self->testInFlight_ = false;
-                self->syncCardEnabledStates();
-                QLabel *label = (backend == receiver::SceneSetupBackend::Obs)
-                                    ? self->obsTestStatus_
-                                    : self->streamlabsTestStatus_;
-                if (res.ok) {
-                    QString text = QString::fromStdString(res.summary);
-                    if (!res.warnings.empty()) {
-                        QStringList lines;
-                        for (const auto &warning : res.warnings) {
-                            lines.append(QStringLiteral("• %1").arg(QString::fromStdString(warning)));
-                        }
-                        text += QStringLiteral("\n\nWarnings:\n") + lines.join(QStringLiteral("\n"));
-                        label->setStyleSheet(QString::fromLatin1(kWarningNoteStyle));
-                    } else {
-                        label->setStyleSheet(QString::fromLatin1(kStatusOkStyle));
-                    }
-                    label->setText(text);
-                } else {
-                    label->setStyleSheet(QString::fromLatin1(kStatusErrStyle));
-                    label->setText(QString::fromStdString(res.error));
-                }
-            },
-            Qt::QueuedConnection);
+    // The result is written on the worker and read on the GUI thread only after finished: no QPointer
+    // is touched from the background thread.
+    auto result = std::make_shared<receiver::SceneSetupResult>();
+    QThread *worker = QThread::create([snapshot, result]() {
+        *result = receiver::testSceneConnection(snapshot);
     });
-    connect(worker, &QThread::finished, worker, &QObject::deleteLater);
+    // Context `this` queues the handler onto the GUI thread and Qt drops it when the tab is gone.
+    connect(worker, &QThread::finished, this, [this, worker, result, backend]() {
+        if (testWorker_ == worker) {
+            testWorker_ = nullptr;
+        }
+        worker->deleteLater();
+        testInFlight_ = false;
+        syncCardEnabledStates();
+        QLabel *label = (backend == receiver::SceneSetupBackend::Obs) ? obsTestStatus_
+                                                                      : streamlabsTestStatus_;
+        const receiver::SceneSetupResult &res = *result;
+        if (res.ok) {
+            QString text = QString::fromStdString(res.summary);
+            if (!res.warnings.empty()) {
+                QStringList lines;
+                for (const auto &warning : res.warnings) {
+                    lines.append(QStringLiteral("• %1").arg(QString::fromStdString(warning)));
+                }
+                text += QStringLiteral("\n\nWarnings:\n") + lines.join(QStringLiteral("\n"));
+                label->setStyleSheet(QString::fromLatin1(kWarningNoteStyle));
+            } else {
+                label->setStyleSheet(QString::fromLatin1(kStatusOkStyle));
+            }
+            label->setText(text);
+        } else {
+            label->setStyleSheet(QString::fromLatin1(kStatusErrStyle));
+            label->setText(QString::fromStdString(res.error));
+        }
+    });
+    testWorker_ = worker;
     worker->start();
 }
 

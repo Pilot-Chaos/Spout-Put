@@ -91,6 +91,12 @@ class MainWindowTestAccess {
         return window.buildStartOptionsFromUi();
     }
 
+    static versus::sender::SenderStartConfig buildStartConfigFromUi(
+        const MainWindow &window) {
+        auto *tab = window.primarySendTab();
+        return tab ? tab->buildStartConfigFromUi() : versus::sender::SenderStartConfig{};
+    }
+
     static void setConfigControlsEnabled(MainWindow &window, bool enabled) {
         window.setConfigControlsEnabled(enabled);
     }
@@ -579,6 +585,8 @@ private slots:
     void testHelpMenuRecordDiagnosticsJsonWritesToLogFolderSessionOnly();
     void testStreamIdFieldSanitizesPlainInputAndPreservesUrls();
     void testExternalOutputsPreserveVdoAlphaSettings();
+    void testCameraModeDecouplesCaptureAndCapsEncodeFps();
+    void testOutputProtocolHidesVdoOnlyControls();
 
 private:
     QTemporaryDir settingsDir_;
@@ -1101,9 +1109,12 @@ void TestMainWindow::testCameraBasicOptions() {
 
     sourceCombo->setCurrentIndex(sourceCombo->findData("camera"));
     QVERIFY(!cameraPanel->isHidden());
+    QVERIFY(resolution->findData("3840x2160") >= 0);
+    QVERIFY(resolution->findData("2560x1440") >= 0);
     QVERIFY(resolution->findData("1920x1080") >= 0);
     QVERIFY(resolution->findData("1280x720") >= 0);
     QVERIFY(resolution->findData("640x480") >= 0);
+    QCOMPARE(resolution->currentData().toString(), QString("1920x1080"));
     QVERIFY(frameRate->findData(60) >= 0);
     QVERIFY(frameRate->findData(30) >= 0);
     QVERIFY(frameRate->findData(24) >= 0);
@@ -5025,6 +5036,73 @@ void TestMainWindow::testExternalOutputsPreserveVdoAlphaSettings() {
     QCOMPARE(config.alphaBackgroundMode, versus::video::AlphaBackgroundMode::None);
     QVERIFY(!background->isEnabled());
     QCOMPARE(background->currentData().toString(), QStringLiteral("chroma"));
+}
+
+void TestMainWindow::testCameraModeDecouplesCaptureAndCapsEncodeFps() {
+    auto *sourceCombo = window_->findChild<QComboBox *>(QStringLiteral("sourceModeSelect"));
+    auto *cameraRes = window_->findChild<QComboBox *>(QStringLiteral("cameraResolutionSelect"));
+    auto *cameraFps = window_->findChild<QComboBox *>(QStringLiteral("cameraFpsSelect"));
+    auto *encodeRes = window_->findChild<QComboBox *>(QStringLiteral("resolutionSelect"));
+    auto *encodeFps = window_->findChild<QComboBox *>(QStringLiteral("fpsSelect"));
+    QVERIFY(sourceCombo && cameraRes && cameraFps && encodeRes && encodeFps);
+
+    sourceCombo->setCurrentIndex(sourceCombo->findData(QStringLiteral("camera")));
+    cameraRes->setCurrentIndex(cameraRes->findData(QStringLiteral("1920x1080")));
+    cameraFps->setCurrentIndex(cameraFps->findData(30));
+    encodeRes->setCurrentIndex(encodeRes->findData(QStringLiteral("720x1280")));
+    encodeFps->setCurrentIndex(encodeFps->findData(60));
+
+    auto cfg = versus::ui::MainWindowTestAccess::buildStartConfigFromUi(*window_);
+    QCOMPARE(cfg.videoSourceMode, versus::app::VideoSourceMode::Camera);
+    QCOMPARE(cfg.cameraCaptureWidth, 1920);
+    QCOMPARE(cfg.cameraCaptureHeight, 1080);
+    QCOMPARE(cfg.cameraCaptureFps, 30);
+    QCOMPARE(cfg.encoderConfig.width, 720);
+    QCOMPARE(cfg.encoderConfig.height, 1280);
+    QCOMPARE(cfg.encoderConfig.frameRate, 30);
+
+    // Selecting 60 fps camera with 30 fps output preserves 30 fps output.
+    cameraFps->setCurrentIndex(cameraFps->findData(60));
+    encodeFps->setCurrentIndex(encodeFps->findData(30));
+    cfg = versus::ui::MainWindowTestAccess::buildStartConfigFromUi(*window_);
+    QCOMPARE(cfg.cameraCaptureFps, 60);
+    QCOMPARE(cfg.encoderConfig.frameRate, 30);
+
+    // Selecting 60 fps camera with 60 fps output preserves 60 fps output.
+    encodeFps->setCurrentIndex(encodeFps->findData(60));
+    cfg = versus::ui::MainWindowTestAccess::buildStartConfigFromUi(*window_);
+    QCOMPARE(cfg.encoderConfig.frameRate, 60);
+}
+
+void TestMainWindow::testOutputProtocolHidesVdoOnlyControls() {
+    auto *output = window_->findChild<QComboBox *>(QStringLiteral("outputSelect"));
+    auto *roomInput = window_->findChild<QLineEdit *>(QStringLiteral("roomInput"));
+    auto *iceMode = window_->findChild<QComboBox *>(QStringLiteral("iceModeSelect"));
+    auto *codec = window_->findChild<QComboBox *>(QStringLiteral("codecSelect"));
+    auto *fallback = window_->findChild<QCheckBox *>(QStringLiteral("autoCodecFallbackCheck"));
+    auto *alpha = window_->findChild<QCheckBox *>(QStringLiteral("alphaWorkflowCheck"));
+    QVERIFY(output && roomInput && iceMode && codec && fallback && alpha);
+
+    output->setCurrentIndex(output->findData(QStringLiteral("srt")));
+    QVERIFY(roomInput->isHidden());
+    QVERIFY(iceMode->isHidden());
+    QVERIFY(codec->isHidden());
+    QVERIFY(fallback->isHidden());
+    QVERIFY(alpha->isHidden());
+
+    output->setCurrentIndex(output->findData(QStringLiteral("whip")));
+    QVERIFY(roomInput->isHidden());
+    QVERIFY(!iceMode->isHidden());
+    QVERIFY(codec->isHidden());
+    QVERIFY(fallback->isHidden());
+    QVERIFY(alpha->isHidden());
+
+    output->setCurrentIndex(output->findData(QStringLiteral("vdo")));
+    QVERIFY(!roomInput->isHidden());
+    QVERIFY(!iceMode->isHidden());
+    QVERIFY(!codec->isHidden());
+    QVERIFY(!fallback->isHidden());
+    QVERIFY(!alpha->isHidden());
 }
 
 QTEST_MAIN(TestMainWindow)

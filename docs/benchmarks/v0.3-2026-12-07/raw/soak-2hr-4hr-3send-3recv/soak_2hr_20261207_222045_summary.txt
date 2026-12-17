@@ -1,6 +1,6 @@
 Spout Put 2-Hour Resource Soak Summary
 Window: 2026-12-07 22:20:46 -> 2026-12-08 00:20:47 (120.02 min) | LogicalCores: 32
-Interval: 30s | CSV: <user-home>\.gemini\antigravity\brain\8ccfd559-e81c-4be1-96e7-148d4782cd19\scratch\soak_2hr_20261207_222045.csv
+Interval: 30s | CSV: soak_2hr_20261207_222045.csv
 
 
   PID Role                 Samples Priv_Start_End Priv_Min_Max  Priv_Slope_MBh PWS_Start_End  PWS_Slope_MBh Warmup_Priv

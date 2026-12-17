@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdint>
 #include <string>
 #include <utility>
@@ -282,6 +283,23 @@ inline EncoderConfig lqVideoEncoderConfig(const EncoderConfig &baseConfig,
     config.prefersNv12Frames = false;
     config.preferInProcessMf = false;
     return config;
+}
+
+// Effective encoded FPS for Camera / Webcam capture: never encode faster than
+// the camera is capturing, so selecting 60 fps on a 30 fps webcam does not
+// halve the per-frame bit budget with duplicate frames.
+inline int effectiveCameraEncodeFps(int requestedEncodeFps,
+                                    int requestedCameraFps,
+                                    double negotiatedCameraFps = 0.0) {
+    int cap = requestedCameraFps > 0 ? requestedCameraFps : 0;
+    if (negotiatedCameraFps >= 5.0) {
+        const int negotiatedRounded = static_cast<int>(std::lround(negotiatedCameraFps));
+        cap = cap > 0 ? std::min(cap, negotiatedRounded) : negotiatedRounded;
+    }
+    if (requestedEncodeFps <= 0) {
+        return cap > 0 ? cap : 30;
+    }
+    return (cap > 0 && requestedEncodeFps > cap) ? cap : requestedEncodeFps;
 }
 
 }  // namespace versus::video

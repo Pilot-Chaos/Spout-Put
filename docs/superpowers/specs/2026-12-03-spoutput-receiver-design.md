@@ -47,7 +47,7 @@ One card per configured stream, up to 16 cards. Each card contains:
   - Spout sender name (default `SpoutPut: <label>`; label defaults to stream ID; editable).
   - Audio device, volume, mute.
   - Buffer size, split point, limited-range, alpha gain, alpha lift.
-  - Codec, resolution, fps, bitrate, decode time, dropped frames, reconnect count. **Shipped card stats** are `fps`, `bitrate_kbps`, `frames_decoded`, `frames_dropped`, `restarts`, `buffer_ms`, `log_path`, `last_error` (see §16).
+  - Codec, resolution, fps, bitrate, decode time, dropped frames, reconnect count. **Shipped card UI stats** are `FPS`, `bitrate`, and `restarts`; the active decoder and late drops are reported in diagnostics and Support Bundles (see §16).
 
 No card activates automatically on launch unless its auto-start toggle is on. Activation is a
 deliberate user action.
@@ -78,12 +78,13 @@ later:
 
 - `--receive <url>` (**one link, one card** - not repeatable in 0.3.0; see §16), `--receive-label`, `--receive-spout-name`,
   `--receive-audio-device`, `--receive-buffer-ms`; works with `--headless`.
-- `--receive-worker` stays internal and undocumented.
+- `spout-put-receiver.exe` is the internal worker launched per card; it is not a documented user entry point.
 - Local control API: `GET /receive` returns per-card state; commands `receive_stop` and
   `receive_restart` act on the card launched with `--receive`. `receive_start` is removed because a
   running session cannot add a card. The command set stays closed and additive.
-- CLI-started cards use the same per-card settings storage; they are not activated on a later
-  launch unless their auto-start toggle is on.
+- CLI `--receive` runs a card built from CLI flags only: it does not read or write `ReceiveSettings`
+  (the per-card `receive/card/<i>` storage) and is not restored on a later launch. GUI Receive cards
+  use that per-card storage and are activated on launch only when their auto-start toggle is on.
 
 ### 3.5 Scene setup
 
@@ -154,17 +155,25 @@ spout-put-receiver.exe (Qt-free worker, one stream)
 
 ### 5.1 Packed alpha handshake
 
-Adopt upstream `packed-sbs-v1` verbatim:
+Spout Put emits its own token, `spoutput-alpha-layer-v1`; VDO.Ninja's `packed-sbs-v1` spelling is
+accepted on receive only for compatibility and is never emitted:
 
-- Publisher, once per connection after the data channel opens:
-  `{"alpha_send":"packed-sbs-v1","alpha_mid":"<negotiated video MID>"}`.
-- Receiver: `{"alpha_receive":"packed-sbs-v1","alpha_mid":"<same MID>"}`.
+- Receiver capability hello, once per data channel:
+  `{"alpha_hello":"spoutput-alpha-layer-v1"}`.
+- Publisher gate: Spout Put's publisher announces only to a peer that sent that hello, once per
+  connection after the data channel opens and only while Side-by-Side horizontal packing is the
+  active layout: `{"alpha_send":"spoutput-alpha-layer-v1","alpha_mid":"<negotiated video MID>","alpha_meta":{...}}`.
+- Receiver acknowledgement: `{"alpha_receive":"<same token as the announcement>","alpha_mid":"<same MID>"}`
+  (plus `alpha_gen` when a positive generation was accepted). The receiver accepts either
+  `spoutput-alpha-layer-v1` or `packed-sbs-v1` on receive and echoes whichever token arrived.
 - Withdrawal/failure: `{"alpha_receive":"","alpha_mid":"<same MID>"}`.
-- Acceptance requires exact string equality and `alpha_mid == current videoMid()`.
+- Acceptance requires exact token equality with the accepted token and `alpha_mid == current videoMid()`.
 
-Spout Put's publisher sends the announcement but **continues sending packed frames whether or not a
-receiver acknowledged**. This preserves existing OBS Browser Source + shader compatibility. The
-receiver always acknowledges so it also works with upstream senders that gate on the ack.
+The hello gate means a VDO.Ninja browser peer and an older receiver are never told to prepare an
+alpha renderer. Spout Put's publisher **continues sending packed frames whether or not a receiver
+acknowledged**; the hello gate controls only the announcement. This preserves existing OBS Browser
+Source + shader compatibility. The receiver acknowledges a valid announcement so it also works with
+upstream senders that gate on the ack.
 
 Optional metadata goes in a sibling object only, never in the token value. The normative shape is
 **flat**, exactly the member list in `native-qt/include/versus/receiver/packed_alpha_protocol.h`:
@@ -251,8 +260,10 @@ hint for early configuration only. A receiver that ignores `alpha_meta` entirely
   when the AV1 Video Extension is not installed; the extension only adds the MF AV1 MFT. Only
   D3D11-aware hardware MFTs are accepted; a software MFT is rejected with a named reason. The
   send-side AV1 encoder MFT is a different transform and does not imply an AV1 decoder MFT.
-- The in-process FFmpeg build must be repaired: stage the headers and load the DLLs at runtime with `LoadLibraryEx` from `<bin>/ffmpeg` (the shipped receiver has **no import libraries** - see §16), define
-  `VERSUS_HAS_FFMPEG`, and load DLLs from `<bin>/ffmpeg` without relying on `PATH`.
+- The receiver stages the FFmpeg headers at build time and loads the DLLs at runtime with
+  `LoadLibraryEx` from `<bin>/ffmpeg/bin` (with a `<bin>` fallback), never from `PATH`; it links
+  **no** FFmpeg import libraries. `VERSUS_HAS_FFMPEG` is the send-side encoder link, not the
+  receiver's (see §16).
 - Unpack is one `cs_5_0` dispatch (16×8 groups) into a UAV `B8G8R8A8_UNORM` Spout texture; no
   readback. Input shapes: NV12, P010, BGRA.
 - Controls:
@@ -277,7 +288,9 @@ hint for early configuration only. A receiver that ignores `alpha_meta` entirely
 - The minimum stable value is codec and fps dependent and must be measured for H.264, HEVC and AV1
   at 30 and 60 fps, not guessed. 30 ms is the default starting point (matched to the audio cushion),
   and the measured late-drop rate is the signal to raise it; do not add buffer for smoothness beyond
-  that. The advanced section shows the configured value and the measured late-drop rate.
+  that. The advanced section shows the configured value; the card line shows `FPS`, `bitrate`, and
+  `restarts`, and the active decoder and measured late-drop rate are reported in diagnostics and
+  Support Bundles.
 
 ## 7. Spout output
 
@@ -324,8 +337,8 @@ hint for early configuration only. A receiver that ignores `alpha_meta` entirely
 - One NVDEC measured roughly 8–9 packed 3840×1080p60 AV1 streams and 14–16 H.264; 30 fps raises
   these. Guidance is measured, not contractual.
 - Congestion detection **in 0.3.0 is drops-only**: per-interval frame-drop percentage drives the
-  `unknown` / `clear` / `decoder-slow` levels and a per-card warning; decode time is not reported and
-  whole-GPU engine counters are not sampled (see §16). The spec target is Windows GPU engine counters
+  `unknown` / `clear` / `decoder-slow` levels and a per-card warning; decode time is not used by
+  CongestionMonitor and whole-GPU engine counters are not sampled (see §16). The spec target is Windows GPU engine counters
   (VideoDecode/VideoEncode) plus per-stream decode time and drop rate. Show a per-card and aggregate
   warning; do not block activation. Outside encoder sessions (other apps, Streamlabs itself) reduce
   headroom, so the warning must account for whole-GPU usage, not only our children.
@@ -343,7 +356,7 @@ Named failures, surfaced in the card status and log:
 - `audio device lost` (device change)
 
 Diagnostics JSON gains a `receive` array with per-card state, URL (password redacted), codec,
-resolution, fps, bitrate, decoder backend (`mf` or `ffmpeg`), buffer ms, late drops, decode ms,
+resolution, fps, bitrate, decoder backend (`Media Foundation` or `FFmpeg D3D11VA`), buffer ms, late drops, decode ms,
 reconnects, A/V offset, and sender name. `decode_ms` and `av_offset_ms` are JSON `null` until
 measured; `reconnects` combines worker-process restarts with in-process viewer reconnect attempts.
 The local control API exposes that array plus `receive_stop` and `receive_restart` (`receive_start`

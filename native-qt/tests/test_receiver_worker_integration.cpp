@@ -327,6 +327,7 @@ class ScriptedDecoder final : public versus::receiver::VideoDecoder {
         frame.visibleHeight = visibleHeight_ > 0 ? visibleHeight_ : height_;
         frame.format = DXGI_FORMAT_NV12;
         frame.ptsUs = ptsUs_;
+        frame.arraySlice = arraySlice_;
         return frame;
     }
 
@@ -335,6 +336,9 @@ class ScriptedDecoder final : public versus::receiver::VideoDecoder {
 
     // The next access unit is refused outright, like a decoder that cannot decode the stream.
     void failNextUnit() { failNext_ = true; }
+
+    // A decoder can report a texture array slice that is not part of the texture it handed back.
+    void setArraySlice(int slice) { arraySlice_ = slice; }
 
     // Deterministic decode cost so the measured decode_ms path can be asserted without depending
     // on how fast the scripted decoder happens to run.
@@ -357,7 +361,85 @@ class ScriptedDecoder final : public versus::receiver::VideoDecoder {
     int pending_ = 0;
     int decodeDelayMs_ = 0;
     std::int64_t ptsUs_ = 0;
+    int arraySlice_ = 0;
     bool failNext_ = false;
+};
+
+// A decoder seam installed before the worker has a device, so the texture is created on the worker's
+// device at the first decode. That models the state a failed unpacker init leaves behind: the decoder
+// exists, the unpacker does not.
+class LazyScriptedDecoder final : public versus::receiver::VideoDecoder {
+  public:
+    LazyScriptedDecoder(ReceiverWorker *worker, int width, int height)
+        : worker_(worker), width_(width), height_(height)
+    {
+    }
+
+    bool init(ID3D11Device *, VideoCodec, int, int) override { return true; }
+
+    bool decode(const std::uint8_t *data, std::size_t size, std::int64_t ptsUs) override
+    {
+        if (data == nullptr || size == 0 || worker_ == nullptr) {
+            return false;
+        }
+        if (texture_ == nullptr) {
+            ID3D11Device *device = worker_->device();
+            if (device == nullptr) {
+                return false;
+            }
+            const std::vector<std::uint8_t> bytes(
+                static_cast<std::size_t>(width_) * static_cast<std::size_t>(height_) +
+                    static_cast<std::size_t>(width_) *
+                        static_cast<std::size_t>((height_ + 1) / 2),
+                0);
+            D3D11_TEXTURE2D_DESC description{};
+            description.Width = static_cast<UINT>(width_);
+            description.Height = static_cast<UINT>(height_);
+            description.MipLevels = 1;
+            description.ArraySize = 1;
+            description.Format = DXGI_FORMAT_NV12;
+            description.SampleDesc.Count = 1;
+            description.Usage = D3D11_USAGE_DEFAULT;
+            description.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            D3D11_SUBRESOURCE_DATA init{};
+            init.pSysMem = bytes.data();
+            init.SysMemPitch = static_cast<UINT>(width_);
+            if (FAILED(device->CreateTexture2D(&description, &init, texture_.GetAddressOf()))) {
+                return false;
+            }
+        }
+        pending_ = 1;
+        ptsUs_ = ptsUs;
+        return true;
+    }
+
+    std::optional<DecodedFrame> take() override
+    {
+        if (pending_ <= 0) {
+            return std::nullopt;
+        }
+        --pending_;
+        DecodedFrame frame;
+        frame.texture = texture_.Get();
+        frame.width = width_;
+        frame.height = height_;
+        frame.visibleWidth = width_;
+        frame.visibleHeight = height_;
+        frame.format = DXGI_FORMAT_NV12;
+        frame.ptsUs = ptsUs_;
+        return frame;
+    }
+
+    DecoderBackend backend() const override { return DecoderBackend::Ffmpeg; }
+    std::string lastError() const override { return {}; }
+
+  private:
+    ReceiverWorker *worker_ = nullptr;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> texture_;
+    int width_ = 0;
+    int height_ = 0;
+    int pending_ = 0;
+    std::int64_t ptsUs_ = 0;
 };
 
 // A decoder whose picture sits at a non-centred crop origin inside a larger coded texture. The luma
@@ -492,6 +574,14 @@ class FakeSignaling final : public versus::receiver::ViewerSignalingPort {
     {
         if (callbacks_.onOffer) {
             callbacks_.onOffer("publisher-uuid", "session-1", sdp);
+        }
+    }
+
+    // A transient signalling error from the WebSocket thread marks the session Failed.
+    void deliverError(const std::string &reason)
+    {
+        if (callbacks_.onError) {
+            callbacks_.onError(reason);
         }
     }
 
@@ -844,12 +934,15 @@ class TestReceiverWorkerIntegration : public QObject {
     void opaqueFrameIsWideAsTheAnnouncedFrame();
     void firstFrameTimeoutNamesFailed();
     void sessionFailureReachesTheWorkerBeforeTheFirstFrameTimeout();
+    void transientSessionFailureDoesNotKillALiveOrReconnectingWorker();
     void trackCallbackGateSerialisesTeardownAndRejectsStaleCallbacks();
     void staleAnnouncementDoesNotOverrideDecodedGeometry();
     void decodedCropOriginIsAppliedToThePublishedFrame();
     void reconnectResetsThePreviousStreamsAnnouncementLayout();
+    void packedAlphaAnnouncementReappliesForHigherGenerationsAndReoffers();
     void setAudioAndBufferAreClamped();
     void openVideoPathOwnsAStartedSession();
+    void prepareVideoPathBuildsAMissingUnpacker();
     void stallWipesAndRestartsTheSession();
     void decodesEncodedOpusIntoTheAudioOutput();
     void muteProducesZeros();
@@ -883,12 +976,17 @@ class TestReceiverWorkerIntegration : public QObject {
     void oneAccessUnitPublishingTwoFramesCountsOnceAccepted();
     void audioBurstLossConcealsEveryGapButTheLast();
     void fatalSinkRefusalFailsTheWorker();
+    void rejectsAnInvalidDecodedTextureSlice();
+    void stagesOddFourTwoZeroVisibleDimensions();
+    void rejectsOddFourTwoZeroCropOrigins();
     void refusedGeometryFailsTheWorker();
     void openAudioPathKeepsTheNegotiatedVideoState();
     void audioClockSurvivesAnAudioPathReopen();
     void aSenderRestartReattachesTheNewAudioTrack();
     void openVideoPathUsesTheCardSbsDeclaration();
     void senderPacksSbsUnpacksAnUnannouncedPackedFrame();
+    void deviceEnablesVideoSupportWhereSupported();
+    void firstFrameTimeoutIncludesDecoderTakeError();
 };
 
 void TestReceiverWorkerIntegration::ownsOneDeviceWithMultithreadProtection()
@@ -1279,6 +1377,62 @@ void TestReceiverWorkerIntegration::sessionFailureReachesTheWorkerBeforeTheFirst
     worker.stop();
 }
 
+void TestReceiverWorkerIntegration::transientSessionFailureDoesNotKillALiveOrReconnectingWorker()
+{
+    // A transient signalling error marks the ViewerSession Failed without meaning the live media has
+    // stopped. Once a frame has been published, that must not fail or tear down the live card, and a
+    // reconnect attempt that hits the same error must not stop the reconnect budget at attempt 1.
+    ReceiverWorker worker;
+    std::string error;
+    QVERIFY2(worker.initialize(&error), error.c_str());
+    auto port = std::make_unique<FakeSignaling>();
+    FakeSignaling *signaling = port.get();
+    worker.setSignalingPort(std::move(port));
+    auto sink = std::make_unique<StubFrameSink>();
+    worker.setFrameSink(std::move(sink));
+    worker.setAccessUnitSource(std::make_unique<FakeAccessUnitSource>(1));
+    worker.setDecoderForTesting(
+        std::make_unique<ScriptedDecoder>(worker.device(), 320, 180, 1), 0, 0);
+
+    WorkerConfig config;
+    config.streamId = "session-failure-live";
+    config.senderName = "SpoutPut: session-failure-live";
+    QVERIFY2(worker.start(config, &error), error.c_str());
+    QVERIFY2(worker.openVideoPath(config, &error), error.c_str());
+    QVERIFY2(worker.pump(1000), "the first frame must publish");
+    QCOMPARE(worker.state(), WorkerState::Live);
+    QVERIFY(worker.session() != nullptr);
+
+    signaling->deliverError("transient signalling error");
+    QCOMPARE(worker.session()->state(), versus::receiver::ViewerState::Failed);
+    QVERIFY(!worker.pump(1500));
+    QCOMPARE(worker.state(), WorkerState::Live);
+
+    const std::int64_t firstAttemptMs = 1000 + ReceiverWorker::kVideoSilenceMs;
+    for (int attempt = 1; attempt <= ReceiverWorker::kReconnectAttempts; ++attempt) {
+        const std::int64_t nowMs =
+            firstAttemptMs +
+            static_cast<std::int64_t>(attempt - 1) * ReceiverWorker::kReconnectRetryMs;
+        QVERIFY(!worker.pump(nowMs));
+        QCOMPARE(worker.state(), WorkerState::Live);
+        QCOMPARE(worker.stats().viewerReconnectAttempts, static_cast<std::uint64_t>(attempt));
+        QVERIFY(worker.session() != nullptr);
+        signaling->deliverError("transient signalling error");
+        QCOMPARE(worker.session()->state(), versus::receiver::ViewerState::Failed);
+    }
+
+    // Only exhausting the whole reconnect budget fails the card, and it names the attempt count rather
+    // than the last transient signalling error.
+    QVERIFY(!worker.pump(firstAttemptMs +
+                         static_cast<std::int64_t>(ReceiverWorker::kReconnectAttempts) *
+                             ReceiverWorker::kReconnectRetryMs));
+    QCOMPARE(worker.state(), WorkerState::Failed);
+    QVERIFY2(worker.stateDetail().find("reconnect attempts") != std::string::npos,
+             worker.stateDetail().c_str());
+    worker.closeVideoPath();
+    worker.stop();
+}
+
 void TestReceiverWorkerIntegration::trackCallbackGateSerialisesTeardownAndRejectsStaleCallbacks()
 {
     // t1 H2: teardown must wait for an in-flight track callback and then refuse the stale callback.
@@ -1445,6 +1599,117 @@ void TestReceiverWorkerIntegration::reconnectResetsThePreviousStreamsAnnouncemen
     worker.stop();
 }
 
+void TestReceiverWorkerIntegration::packedAlphaAnnouncementReappliesForHigherGenerationsAndReoffers()
+{
+    ReceiverWorker worker;
+    std::string error;
+    QVERIFY2(worker.initialize(&error), error.c_str());
+    auto port = std::make_unique<FakeSignaling>();
+    FakeSignaling *portRaw = port.get();
+    worker.setSignalingPort(std::move(port));
+
+    WorkerConfig config;
+    config.streamId = "announcement-reapply";
+    config.senderName = "SpoutPutAnnounceReapply";
+    QVERIFY2(worker.start(config, &error), error.c_str());
+    QVERIFY2(worker.openVideoPath(config, &error), error.c_str());
+    const std::string firstOffer = makeLocalOffer(/*withAudio=*/false);
+    QVERIFY2(!firstOffer.empty(), "the local publisher could not produce an offer");
+    portRaw->deliverOffer(firstOffer);
+    QVERIFY(worker.session() != nullptr);
+    worker.session()->setDataChannelSenderForTesting([](std::string_view) { return true; });
+
+    PackedAlphaMeta first;
+    first.gen = 1;
+    first.carrier = "2w";
+    first.layout = "sbs-h";
+    first.packedW = 640;
+    first.packedH = 180;
+    first.displayW = 320;
+    first.displayH = 180;
+    QVERIFY(!worker.session()
+                 ->handleDataChannelMessage(versus::receiver::encodePackedAlphaSend(
+                     worker.session()->videoMid(), first))
+                 .empty());
+    QCOMPARE(worker.session()->alphaAnnouncementRevision(), std::uint64_t{1});
+    worker.applyPackedAlphaAnnouncement();
+    QVERIFY(worker.packedAlphaApplied());
+    QVERIFY(worker.packedAlpha());
+    QCOMPARE(worker.config().announcedPackedWidth, 640);
+    QCOMPARE(worker.config().announcedDisplayWidth, 320);
+
+    // A higher generation replaces the layout. The old one-shot flag would keep the first.
+    PackedAlphaMeta second = first;
+    second.gen = 2;
+    second.packedW = 1920;
+    second.packedH = 1080;
+    second.displayW = 960;
+    second.displayH = 1080;
+    QVERIFY(!worker.session()
+                 ->handleDataChannelMessage(versus::receiver::encodePackedAlphaSend(
+                     worker.session()->videoMid(), second))
+                 .empty());
+    QCOMPARE(worker.session()->alphaAnnouncementRevision(), std::uint64_t{2});
+    worker.applyPackedAlphaAnnouncement();
+    QVERIFY(worker.packedAlphaApplied());
+    QVERIFY(worker.packedAlpha());
+    QCOMPARE(worker.config().announcedPackedWidth, 1920);
+    QCOMPARE(worker.config().announcedPackedHeight, 1080);
+    QCOMPARE(worker.config().announcedDisplayWidth, 960);
+    QCOMPARE(worker.config().announcedDisplayHeight, 1080);
+
+    // A failed acknowledgement does not advance the revision: the metadata it stored must not apply.
+    PackedAlphaMeta unacknowledged = second;
+    unacknowledged.gen = 3;
+    unacknowledged.packedW = 1280;
+    unacknowledged.displayW = 640;
+    worker.session()->setDataChannelSenderForTesting([](std::string_view) { return false; });
+    QVERIFY(worker.session()
+                ->handleDataChannelMessage(versus::receiver::encodePackedAlphaSend(
+                    worker.session()->videoMid(), unacknowledged))
+                .empty());
+    QVERIFY2(worker.session()->alphaAcknowledged(),
+             "the previous generation's acknowledgement must still be in force");
+    QCOMPARE(worker.session()->alphaAnnouncementRevision(), std::uint64_t{2});
+    worker.applyPackedAlphaAnnouncement();
+    QCOMPARE(worker.config().announcedPackedWidth, 1920);
+    QCOMPARE(worker.config().announcedDisplayWidth, 960);
+
+    // A same-session re-offer drops the old peer's acknowledgement and the layout it announced.
+    const std::string secondOffer = makeLocalOffer(/*withAudio=*/false);
+    QVERIFY2(!secondOffer.empty(), "the local publisher could not produce a replacement offer");
+    portRaw->deliverOffer(secondOffer);
+    QVERIFY(!worker.session()->alphaAcknowledged());
+    QCOMPARE(worker.session()->alphaAnnouncementRevision(), std::uint64_t{2});
+    worker.applyPackedAlphaAnnouncement();
+    QVERIFY2(!worker.packedAlphaApplied(), "the old peer's layout must not survive a re-offer");
+    QVERIFY2(!worker.packedAlpha(), "an unannounced re-offer falls back to the card declaration");
+    QCOMPARE(worker.config().announcedPackedWidth, 0);
+    QCOMPARE(worker.config().announcedDisplayWidth, 0);
+
+    // The replacement peer restarts its generation at 1; its accepted announcement re-applies.
+    worker.session()->setDataChannelSenderForTesting([](std::string_view) { return true; });
+    PackedAlphaMeta reoffered = first;
+    reoffered.gen = 1;
+    reoffered.packedW = 800;
+    reoffered.packedH = 450;
+    reoffered.displayW = 400;
+    reoffered.displayH = 450;
+    QVERIFY(!worker.session()
+                 ->handleDataChannelMessage(versus::receiver::encodePackedAlphaSend(
+                     worker.session()->videoMid(), reoffered))
+                 .empty());
+    QCOMPARE(worker.session()->alphaAnnouncementRevision(), std::uint64_t{3});
+    worker.applyPackedAlphaAnnouncement();
+    QVERIFY(worker.packedAlphaApplied());
+    QVERIFY(worker.packedAlpha());
+    QCOMPARE(worker.config().announcedPackedWidth, 800);
+    QCOMPARE(worker.config().announcedPackedHeight, 450);
+    QCOMPARE(worker.config().announcedDisplayWidth, 400);
+    QCOMPARE(worker.config().announcedDisplayHeight, 450);
+    worker.stop();
+}
+
 void TestReceiverWorkerIntegration::spoutSinkPublishesMultipleFramesAndReopensOnChange()
 {
     // The real sink, not a stub: review 03#2 found submit() reopening the sender on every frame, so
@@ -1549,6 +1814,31 @@ void TestReceiverWorkerIntegration::openVideoPathOwnsAStartedSession()
 
     worker.closeVideoPath();
     QVERIFY(!worker.videoPathOpen());
+}
+
+void TestReceiverWorkerIntegration::prepareVideoPathBuildsAMissingUnpacker()
+{
+    // A decoder that exists while the unpacker is not ready is the state a failed unpacker init
+    // leaves behind. prepareVideoPath() must build the missing unpacker instead of returning early
+    // on the decoder alone.
+    ReceiverWorker worker;
+    worker.setDecoderForTesting(std::make_unique<LazyScriptedDecoder>(&worker, 320, 180), 0, 0);
+    auto sink = std::make_unique<StubFrameSink>();
+    StubFrameSink *sinkRaw = sink.get();
+    worker.setFrameSink(std::move(sink));
+    worker.setAccessUnitSource(std::make_unique<FakeAccessUnitSource>(1));
+
+    WorkerConfig config;
+    config.streamId = "lazy-unpacker";
+    config.packedAlpha = false;
+    std::string error;
+    QVERIFY2(worker.start(config, &error), error.c_str());
+    QVERIFY2(worker.pump(1000), worker.videoError().c_str());
+    QCOMPARE(worker.state(), WorkerState::Live);
+    QCOMPARE(sinkRaw->lastFrame.width, 320);
+    QCOMPARE(sinkRaw->lastFrame.height, 180);
+    QVERIFY(worker.videoPathReady());
+    worker.stop();
 }
 
 void TestReceiverWorkerIntegration::stallWipesAndRestartsTheSession()
@@ -2300,6 +2590,36 @@ void TestReceiverWorkerIntegration::audioQueueUsesTheOpusPacketDurationNotAFixed
     QVERIFY(packets[1].lost);
     QVERIFY(!packets[2].lost);
     QCOMPARE(packets[2].ptsMicroseconds, std::int64_t{100000});
+
+    // Hybrid SWB/FB: TOCs 0x60/0x68 (configs 12/13) and 0x70/0x78 (configs 14/15) are 10/20 ms
+    // alternately. Config 14/15 used to index past the two-entry duration table instead of wrapping.
+    struct HybridCase {
+        std::uint8_t toc;
+        std::uint32_t rtpSamples;
+        std::int64_t durationUs;
+    };
+    const HybridCase hybrids[] = {
+        {0x60, 480, 10000},
+        {0x68, 960, 20000},
+        {0x70, 480, 10000},
+        {0x78, 960, 20000},
+    };
+    for (const HybridCase &testCase : hybrids) {
+        ReceiverWorker hybridWorker;
+        const std::uint8_t hybridPayload[2] = {testCase.toc, 0xFF};
+        hybridWorker.pushAudioRtpForTesting(0, hybridPayload, sizeof hybridPayload);
+        hybridWorker.pushAudioRtpForTesting(testCase.rtpSamples, hybridPayload, sizeof hybridPayload);
+        hybridWorker.pushAudioRtpForTesting(2 * testCase.rtpSamples, hybridPayload,
+                                             sizeof hybridPayload);
+        const std::vector<WorkerAudioPacket> hybridPackets =
+            hybridWorker.drainAudioPacketsForTesting();
+        QCOMPARE(hybridPackets.size(), std::size_t{3});
+        for (const WorkerAudioPacket &packet : hybridPackets) {
+            QVERIFY2(!packet.lost, "a Hybrid packet produced a fake loss on a consecutive packet");
+        }
+        QCOMPARE(hybridPackets[1].ptsMicroseconds, testCase.durationUs);
+        QCOMPARE(hybridPackets[2].ptsMicroseconds, 2 * testCase.durationUs);
+    }
 }
 
 void TestReceiverWorkerIntegration::audioQueueKeepsTheClockMonotonicAcrossWrapAndReorder()
@@ -2641,6 +2961,91 @@ void TestReceiverWorkerIntegration::fatalSinkRefusalFailsTheWorker()
     }
 }
 
+void TestReceiverWorkerIntegration::rejectsAnInvalidDecodedTextureSlice()
+{
+    // An out-of-range array slice must fail the frame by name instead of falling through to the
+    // staging copy, where the dropped copy would publish stale staging memory as a frame.
+    ReceiverWorker worker;
+    std::string error;
+    QVERIFY2(worker.initialize(&error), error.c_str());
+    auto sink = std::make_unique<StubFrameSink>();
+    StubFrameSink *sinkRaw = sink.get();
+    worker.setFrameSink(std::move(sink));
+    auto decoder = std::make_unique<ScriptedDecoder>(worker.device(), 320, 180, 1);
+    decoder->setArraySlice(-1);
+    worker.setDecoderForTesting(std::move(decoder), 0, 0);
+    worker.setAccessUnitSource(std::make_unique<FakeAccessUnitSource>(1));
+
+    WorkerConfig config;
+    config.streamId = "invalid-slice";
+    config.packedAlpha = false;
+    QVERIFY2(worker.start(config, &error), error.c_str());
+    QVERIFY2(!worker.pump(1000), "an out-of-range slice must not publish");
+    QCOMPARE(worker.state(), WorkerState::Failed);
+    QVERIFY2(worker.videoError().find("slice") != std::string::npos, worker.videoError().c_str());
+    QVERIFY2(sinkRaw->operations.empty(), "no frame may reach the sink from an invalid slice");
+    worker.stop();
+}
+
+void TestReceiverWorkerIntegration::stagesOddFourTwoZeroVisibleDimensions()
+{
+    // Odd visible dimensions are legal for an opaque stream, but NV12/P010 staging textures require
+    // even dimensions. The staging copy has to round the resource up and copy a coverable rectangle.
+    ReceiverWorker worker;
+    std::string error;
+    QVERIFY2(worker.initialize(&error), error.c_str());
+    auto sink = std::make_unique<StubFrameSink>();
+    StubFrameSink *sinkRaw = sink.get();
+    worker.setFrameSink(std::move(sink));
+    worker.setDecoderForTesting(
+        std::make_unique<CroppedDecoder>(worker.device(), 16, 16, 2, 2, 7, 7), 0, 0);
+    worker.setAccessUnitSource(std::make_unique<FakeAccessUnitSource>(1));
+
+    WorkerConfig config;
+    config.streamId = "odd-staging";
+    config.packedAlpha = false;
+    QVERIFY2(worker.start(config, &error), error.c_str());
+    QVERIFY2(worker.pump(1000), worker.videoError().c_str());
+    QCOMPARE(worker.state(), WorkerState::Live);
+    QCOMPARE(sinkRaw->lastFrame.width, 7);
+    QCOMPARE(sinkRaw->lastFrame.height, 7);
+    QCOMPARE(worker.stagedSliceFrames(), std::uint64_t{1});
+
+    FixtureResult pixel;
+    readTextureTopLeft(worker.device(), sinkRaw->lastFrame.texture, pixel);
+    QVERIFY2(pixel.blue > 80,
+             qPrintable(QStringLiteral("published top-left blue %1 is the uncropped corner")
+                            .arg(int(pixel.blue))));
+    QCOMPARE(int(pixel.alpha), 255);
+    worker.stop();
+}
+
+void TestReceiverWorkerIntegration::rejectsOddFourTwoZeroCropOrigins()
+{
+    // A 4:2:0 chroma block spans two rows and columns, so an odd crop origin cannot be staged
+    // without resampling. It must fail by name instead of issuing an unaligned copy.
+    ReceiverWorker worker;
+    std::string error;
+    QVERIFY2(worker.initialize(&error), error.c_str());
+    auto sink = std::make_unique<StubFrameSink>();
+    StubFrameSink *sinkRaw = sink.get();
+    worker.setFrameSink(std::move(sink));
+    worker.setDecoderForTesting(
+        std::make_unique<CroppedDecoder>(worker.device(), 16, 16, 3, 3, 6, 6), 0, 0);
+    worker.setAccessUnitSource(std::make_unique<FakeAccessUnitSource>(1));
+
+    WorkerConfig config;
+    config.streamId = "odd-crop";
+    config.packedAlpha = false;
+    QVERIFY2(worker.start(config, &error), error.c_str());
+    QVERIFY(!worker.pump(1000));
+    QCOMPARE(worker.state(), WorkerState::Failed);
+    QVERIFY2(worker.videoError().find("chroma-aligned") != std::string::npos,
+             worker.videoError().c_str());
+    QVERIFY2(sinkRaw->operations.empty(), "an unaligned crop must not publish a frame");
+    worker.stop();
+}
+
 void TestReceiverWorkerIntegration::refusedGeometryFailsTheWorker()
 {
     // 03#11: a geometry refusal is terminal too, including when the decoder is live - the old worker
@@ -2896,6 +3301,66 @@ void TestReceiverWorkerIntegration::senderPacksSbsUnpacksAnUnannouncedPackedFram
     QVERIFY(!worker.pump(1000));
     QCOMPARE(worker.state(), WorkerState::Failed);
     QVERIFY2(worker.stateDetail().find("not 2W x H") != std::string::npos,
+             worker.stateDetail().c_str());
+    worker.stop();
+}
+
+void TestReceiverWorkerIntegration::deviceEnablesVideoSupportWhereSupported()
+{
+    ReceiverWorker worker;
+    std::string error;
+    QVERIFY2(worker.initialize(&error), error.c_str());
+    QVERIFY(worker.device() != nullptr);
+
+    const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
+    Microsoft::WRL::ComPtr<ID3D11Device> probe;
+    const bool hostSupportsVideo = SUCCEEDED(D3D11CreateDevice(
+        nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT, levels,
+        static_cast<UINT>(std::size(levels)), D3D11_SDK_VERSION, probe.GetAddressOf(), nullptr,
+        nullptr));
+    if (hostSupportsVideo) {
+        QVERIFY2((worker.device()->GetCreationFlags() & D3D11_CREATE_DEVICE_VIDEO_SUPPORT) != 0,
+                 "worker device must include D3D11_CREATE_DEVICE_VIDEO_SUPPORT when supported");
+    }
+}
+
+void TestReceiverWorkerIntegration::firstFrameTimeoutIncludesDecoderTakeError()
+{
+    class DecodeTakeFailDecoder final : public versus::receiver::VideoDecoder {
+      public:
+        bool init(ID3D11Device *, VideoCodec, int, int) override { return true; }
+        bool decode(const std::uint8_t *, std::size_t, std::int64_t) override { return true; }
+        std::optional<versus::receiver::DecodedFrame> take() override { return std::nullopt; }
+        DecoderBackend backend() const override { return DecoderBackend::Ffmpeg; }
+        std::string lastError() const override
+        {
+            return "avcodec_receive_frame failed (-542398533)";
+        }
+    };
+
+    ReceiverWorker worker;
+    std::string error;
+    QVERIFY2(worker.initialize(&error), error.c_str());
+    worker.setFrameSink(std::make_unique<StubFrameSink>());
+    worker.setDecoderForTesting(std::make_unique<DecodeTakeFailDecoder>(), 0, 0);
+    worker.setAccessUnitSource(std::make_unique<FakeAccessUnitSource>(1));
+
+    WorkerConfig config;
+    config.streamId = "decode-take-error";
+    QVERIFY2(worker.start(config, &error), error.c_str());
+    QVERIFY(!worker.pump(1000));
+    QCOMPARE(worker.state(), WorkerState::Starting);
+    QVERIFY2(worker.videoError().find("avcodec_receive_frame failed (-542398533)") !=
+                 std::string::npos,
+             worker.videoError().c_str());
+
+    QVERIFY(!worker.pump(1000 + ReceiverWorker::kFirstFrameTimeoutMs));
+    QCOMPARE(worker.state(), WorkerState::Failed);
+    QVERIFY2(worker.stateDetail().find("no first frame within") != std::string::npos,
+             worker.stateDetail().c_str());
+    QVERIFY2(worker.stateDetail().find("avcodec_receive_frame failed (-542398533)") !=
+                 std::string::npos,
              worker.stateDetail().c_str());
     worker.stop();
 }

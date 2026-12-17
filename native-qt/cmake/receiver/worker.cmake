@@ -57,7 +57,8 @@ add_executable(spout-put-receiver
     src/receiver/receiver_main.cpp
     src/receiver/receiver_worker.cpp
     include/versus/receiver/receiver_worker.h
-    ${_worker_signaling_source})
+    ${_worker_signaling_source}
+    ${CMAKE_CURRENT_SOURCE_DIR}/resources/app.rc)
 target_include_directories(spout-put-receiver PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${libdatachannel_SOURCE_DIR}/deps/json/include)

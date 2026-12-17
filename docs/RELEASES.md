@@ -18,6 +18,8 @@ Versioned files change per release, while these stable aliases are uploaded alon
 
 Spout Put release kits also ship the companion receiver helpers from the repository: [`receiver/sbs-alpha-unpack.shader`](../receiver/sbs-alpha-unpack.shader), [`receiver/obs/setup-spout-put.lua`](../receiver/obs/setup-spout-put.lua), [`receiver/obs/setup-receiver-spout.lua`](../receiver/obs/setup-receiver-spout.lua), and [`receiver/streamlabs-scene-helper.ps1`](../receiver/streamlabs-scene-helper.ps1), alongside the staged and signed `spout-put-receiver.exe` worker binary inside the app bundle. Release packaging requires the `receiver/obs/setup-receiver-spout.lua` OBS scene-setup script; a missing script fails packaging rather than shipping without it.
 
+The v0.3.0 release also ships the combined release kit `00-spout-put-0.3.0-release-kit.zip` linked from `README.md`: it bundles the Windows installer with the legacy [`sbs-alpha-unpack.shader`](../receiver/sbs-alpha-unpack.shader) and the OBS Lua setup scripts [`setup-spout-put.lua`](../receiver/obs/setup-spout-put.lua) and [`setup-receiver-spout.lua`](../receiver/obs/setup-receiver-spout.lua).
+
 ## Preferred one-command flow
 
 From the repository root (note that `release-and-publish.ps1` currently defaults `-Repo` to the upstream repository, so pass `-Repo <owner>/<repo>` explicitly when publishing to your fork):
@@ -31,7 +33,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\native-qt\qa\release-and-p
   -RoomAlphaPluginRepo $pluginRepo -RoomAlphaSpoutSenderPath $spoutSender
 ```
 
-Start from a configured Release build with `-DVERSUS_BUILD_TESTS=ON` and commit your intended source/version changes before packaging. The release manifest's source-status fields are scoped to `native-qt` (`statusScope: native-qt`): modified or untracked files elsewhere in the repository do not mark the package dirty, while `release-and-publish.ps1` refuses to release when `native-qt` has uncommitted or untracked files. Adjust `-BuildDir` and `$spoutSender` if you use a single-config Ninja build (`.\native-qt\build\bin\spout_test_sender.exe`).
+Start from a configured Release build with `-DVERSUS_BUILD_TESTS=ON` and commit your intended source/version changes before packaging. The release manifest's source-status fields are scoped to `native-qt` plus `receiver/obs/setup-receiver-spout.lua` (`statusScope: native-qt + receiver/obs/setup-receiver-spout.lua`; `snapshotScope` covers the same tracked and untracked non-ignored files at packaging time): modified or untracked files elsewhere in the repository (for example docs or local tooling) do not mark the package dirty, while `release-and-publish.ps1` refuses to release when `native-qt` or `receiver/obs/setup-receiver-spout.lua` has uncommitted or untracked files. Adjust `-BuildDir` and `$spoutSender` if you use a single-config Ninja build (`.\native-qt\build\bin\spout_test_sender.exe`).
 
 This runs:
 

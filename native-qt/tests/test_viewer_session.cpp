@@ -7,6 +7,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -289,6 +290,9 @@ class TestViewerSession : public QObject {
     void answersALocalOfferAsRecvOnly();
     void acknowledgesThePublisherAnnouncement();
     void enforcesMonotonicAnnouncementGenerations();
+    void aStaleAnnouncementCannotPoisonTheReplacementPeer();
+    void aClosedSessionIgnoresAnnouncements();
+    void announcementRevisionAdvancesOnAcceptedCommitsOnly();
     void acceptsLegacyAnnouncements();
     void theCapabilityHelloIsSentOncePerConnection();
     void anAnnouncementInTheVdoNinjaTokenIsStillAcknowledged();
@@ -597,7 +601,58 @@ void TestViewerSession::enforcesMonotonicAnnouncementGenerations()
     QCOMPARE(session.announcedDisplayWidth(), 1024);
 }
 
-void TestViewerSession::acceptsLegacyAnnouncements()
+void TestViewerSession::aStaleAnnouncementCannotPoisonTheReplacementPeer()
+{
+    FakeSignaling signaling;
+    std::vector<std::string> sent;
+    ViewerSession session(&signaling, config());
+    std::string error;
+    QVERIFY2(session.start(&error), error.c_str());
+    signaling.fireOffer("peer-uuid", "session-1", makeOfferSdp());
+    const std::string oldMid = session.videoMid();
+    QVERIFY(!oldMid.empty());
+
+    // The old data channel is still inside sendText(ack) when the replacement offer commits. The
+    // stale announcement must not write its generation or acknowledgement onto the new peer.
+    bool replaced = false;
+    session.setDataChannelSenderForTesting([&](std::string_view text) {
+        sent.emplace_back(std::string(text));
+        if (!replaced) {
+            replaced = true;
+            signaling.fireOffer("peer-uuid", "session-2", makeOfferSdp());
+        }
+        return true;
+    });
+
+    versus::receiver::PackedAlphaMeta stale;
+    stale.gen = 5;
+    stale.displayW = 1280;
+    stale.displayH = 720;
+    const std::string staleAck =
+        session.handleDataChannelMessage(versus::receiver::encodePackedAlphaSend(oldMid, stale));
+
+    QVERIFY2(replaced, "the sender hook never fired the replacement offer");
+    QVERIFY2(staleAck.empty(), "a stale announcement from the old peer committed on the new peer");
+    QCOMPARE(sent.size(), std::size_t(1));
+    QVERIFY2(!session.alphaAcknowledged(), "the new peer inherited the old peer's acknowledgement");
+    QCOMPARE(session.announcedDisplayWidth(), 0);
+
+    // The new peer may restart at generation 1; a poisoned generation counter would refuse it.
+    const std::string newMid = session.videoMid();
+    QVERIFY(!newMid.empty());
+    versus::receiver::PackedAlphaMeta fresh;
+    fresh.gen = 1;
+    fresh.displayW = 1920;
+    fresh.displayH = 1080;
+    const std::string freshAck =
+        session.handleDataChannelMessage(versus::receiver::encodePackedAlphaSend(newMid, fresh));
+    QCOMPARE(freshAck, versus::receiver::encodePackedAlphaAck(
+                           newMid, versus::receiver::kSpoutPutPackedAlphaToken, 1));
+    QVERIFY(session.alphaAcknowledged());
+    QCOMPARE(session.announcedDisplayWidth(), 1920);
+}
+
+void TestViewerSession::aClosedSessionIgnoresAnnouncements()
 {
     FakeSignaling signaling;
     std::vector<std::string> sent;
@@ -612,6 +667,101 @@ void TestViewerSession::acceptsLegacyAnnouncements()
     const std::string mid = session.videoMid();
     QVERIFY(!mid.empty());
 
+    session.stop();
+    QCOMPARE(session.state(), ViewerState::Closed);
+
+    versus::receiver::PackedAlphaMeta meta;
+    meta.gen = 1;
+    meta.displayW = 1280;
+    meta.displayH = 720;
+    QVERIFY2(session.handleDataChannelMessage(versus::receiver::encodePackedAlphaSend(mid, meta))
+                .empty(),
+             "a closed session acknowledged a publisher announcement");
+    QVERIFY(sent.empty());
+    QVERIFY(!session.alphaAcknowledged());
+    QCOMPARE(session.announcedDisplayWidth(), 0);
+}
+
+void TestViewerSession::announcementRevisionAdvancesOnAcceptedCommitsOnly()
+{
+    FakeSignaling signaling;
+    std::vector<std::string> sent;
+    bool failNextAck = false;
+    ViewerSession session(&signaling, config());
+    session.setDataChannelSenderForTesting([&](std::string_view text) {
+        sent.push_back(std::string(text));
+        return !failNextAck;
+    });
+    std::string error;
+    QVERIFY2(session.start(&error), error.c_str());
+    signaling.fireOffer("peer-uuid", "session-1", makeOfferSdp());
+    const std::string mid = session.videoMid();
+    QVERIFY(!mid.empty());
+    QCOMPARE(session.alphaAnnouncementRevision(), std::uint64_t(0));
+
+    versus::receiver::PackedAlphaMeta first;
+    first.gen = 1;
+    first.displayW = 1280;
+    first.displayH = 720;
+    QVERIFY(!session.handleDataChannelMessage(versus::receiver::encodePackedAlphaSend(mid, first))
+                 .empty());
+    QCOMPARE(session.alphaAnnouncementRevision(), std::uint64_t(1));
+
+    // Rejections (duplicate, downgrade, verification that fails) do not advance the revision.
+    versus::receiver::PackedAlphaMeta duplicate = first;
+    duplicate.displayW = 1440;
+    QVERIFY(session.handleDataChannelMessage(versus::receiver::encodePackedAlphaSend(mid, duplicate))
+                .empty());
+    QCOMPARE(session.alphaAnnouncementRevision(), std::uint64_t(1));
+
+    versus::receiver::PackedAlphaMeta failedAck = first;
+    failedAck.gen = 2;
+    failedAck.displayW = 1600;
+    failNextAck = true;
+    QVERIFY(session.handleDataChannelMessage(versus::receiver::encodePackedAlphaSend(mid, failedAck))
+                .empty());
+    QCOMPARE(session.alphaAnnouncementRevision(), std::uint64_t(1));
+
+    failNextAck = false;
+    versus::receiver::PackedAlphaMeta newer = first;
+    newer.gen = 2;
+    newer.displayW = 1920;
+    QVERIFY(!session.handleDataChannelMessage(versus::receiver::encodePackedAlphaSend(mid, newer))
+                 .empty());
+    QCOMPARE(session.alphaAnnouncementRevision(), std::uint64_t(2));
+    QCOMPARE(session.announcedDisplayWidth(), 1920);
+
+    // A same-session re-offer resets the peer and its generation, not the monotonic revision.
+    signaling.fireOffer("peer-uuid", "session-2", makeOfferSdp());
+    QVERIFY(!session.alphaAcknowledged());
+    QCOMPARE(session.alphaAnnouncementRevision(), std::uint64_t(2));
+    const std::string newMid = session.videoMid();
+    QVERIFY(!newMid.empty());
+    versus::receiver::PackedAlphaMeta reconnected = first;
+    reconnected.displayW = 1024;
+    QVERIFY(!session.handleDataChannelMessage(
+                 versus::receiver::encodePackedAlphaSend(newMid, reconnected))
+                 .empty());
+    QCOMPARE(session.alphaAnnouncementRevision(), std::uint64_t(3));
+    QCOMPARE(session.announcedDisplayWidth(), 1024);
+}
+
+void TestViewerSession::acceptsLegacyAnnouncements()
+{
+    FakeSignaling signaling;
+    std::vector<std::string> sent;
+    ViewerSession session(&signaling, config());
+    session.setDataChannelSenderForTesting([&sent](std::string_view text) {
+        sent.push_back(std::string(text));
+        return true;
+    });
+    std::string error;
+    QVERIFY2(session.start(&error), error.c_str());
+    signaling.fireOffer("peer-uuid", "session-1", makeOfferSdp());
+    const std::string mid = session.videoMid();
+    QVERIFY(!mid.empty());
+    QCOMPARE(session.alphaAnnouncementRevision(), std::uint64_t(0));
+
     const std::string bare = "{\"alpha_send\":\"packed-sbs-v1\",\"alpha_mid\":\"" + mid + "\"}";
     const std::string ack = session.handleDataChannelMessage(bare);
     QCOMPARE(ack, versus::receiver::encodePackedAlphaAck(
@@ -620,10 +770,12 @@ void TestViewerSession::acceptsLegacyAnnouncements()
              "a legacy announcement gets the original generation-less ack");
     QVERIFY(session.alphaAcknowledged());
     QCOMPARE(sent.size(), std::size_t(1));
+    QCOMPARE(session.alphaAnnouncementRevision(), std::uint64_t(1));
 
     // Legacy peers have no generation filter and may repeat their announcement.
     QCOMPARE(session.handleDataChannelMessage(bare), ack);
     QCOMPARE(sent.size(), std::size_t(2));
+    QCOMPARE(session.alphaAnnouncementRevision(), std::uint64_t(2));
 
     // Once a positive-generation peer is seen, a zero-generation downgrade is refused.
     versus::receiver::PackedAlphaMeta modern;
@@ -633,8 +785,10 @@ void TestViewerSession::acceptsLegacyAnnouncements()
         versus::receiver::encodePackedAlphaSend(mid, modern));
     QCOMPARE(modernAck, versus::receiver::encodePackedAlphaAck(
                             mid, versus::receiver::kSpoutPutPackedAlphaToken, 1));
+    QCOMPARE(session.alphaAnnouncementRevision(), std::uint64_t(3));
     QVERIFY(session.handleDataChannelMessage(bare).empty());
     QCOMPARE(sent.size(), std::size_t(3));
+    QCOMPARE(session.alphaAnnouncementRevision(), std::uint64_t(3));
     QVERIFY(session.alphaAcknowledged());
     QCOMPARE(session.announcedDisplayWidth(), 1280);
 }

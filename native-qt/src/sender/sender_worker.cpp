@@ -243,6 +243,8 @@ int runSenderWorker(int argc, char **argv)
     });
 
     if (!core->initialize()) {
+        // Detach before the scope unwinds: this callback captures stack locals declared after core.
+        core->onRuntimeEvent(nullptr);
         std::string reason = fatalReasonText();
         if (reason.empty()) {
             reason = "Failed to initialize sender runtime";
@@ -272,6 +274,10 @@ int runSenderWorker(int argc, char **argv)
     try {
         core->setSelectedWindow(startConfig.selectedSourceId);
         core->setVideoSourceMode(startConfig.videoSourceMode);
+        core->setCameraCaptureConfig(
+            startConfig.cameraCaptureWidth,
+            startConfig.cameraCaptureHeight,
+            startConfig.cameraCaptureFps);
         core->setVideoConfig(startConfig.encoderConfig);
         core->setAudioSourceMode(startConfig.audioSourceMode);
         core->setIncludeMicrophone(startConfig.includeMicrophone);

@@ -387,7 +387,7 @@ void PacerScheduler::run() {
     }
 }
 
-void PacerScheduler::drainRegistered() {
+void PacerScheduler::drainTick(std::chrono::steady_clock::time_point now) {
     // The whole per-tick body is inside the try, the snapshot included: building
     // the snapshot allocates (reserve, push_back) just as surely as drain sends, so
     // a bad_alloc from the registry copy would otherwise escape. `run()` wraps this
@@ -399,6 +399,7 @@ void PacerScheduler::drainRegistered() {
         // Snapshot under the registry mutex, drain outside it. See the class
         // comment in the header for why the split is load-bearing.
         std::vector<std::shared_ptr<SendPacer>> snapshot;
+        std::size_t start = 0;
         {
             const std::lock_guard<std::mutex> lock(mutex_);
             std::erase_if(pacers_, [](const std::weak_ptr<SendPacer> &registered) {
@@ -409,19 +410,34 @@ void PacerScheduler::drainRegistered() {
                 if (auto pacer = registered.lock())
                     snapshot.push_back(std::move(pacer));
             }
+            if (!snapshot.empty()) {
+                start = rotation_ % snapshot.size();
+                ++rotation_;
+            }
         }
 
-        const auto now = std::chrono::steady_clock::now();
-        for (const auto &pacer : snapshot) {
+        const auto count = snapshot.size();
+        for (std::size_t slot = 0; slot < count; ++slot) {
+            const auto &pacer = snapshot[(start + slot) % count];
             // One clock read for the whole tick, so every pacer is credited from
             // the same instant, and a slow drain cannot make a later pacer think
             // its interval was longer than it was.
+            //
+            // Multiple peers share this tick. Rotating `start` keeps the drain
+            // order fair without sleeping inside the tick: sub-millisecond waits
+            // quantize to Windows' 15.6 ms timer tick and stall all peers, while
+            // non-blocking `drainTick(now)` stays deterministic and lets `stop()`
+            // join promptly.
             pacer->drain(now);
         }
     } catch (...) {
         // Deliberately swallowed; see above. A missed release is repeated by the
         // next tick, and there is no frame above this one to report it to.
     }
+}
+
+void PacerScheduler::drainRegistered() {
+    drainTick(std::chrono::steady_clock::now());
 }
 
 }  // namespace versus::webrtc

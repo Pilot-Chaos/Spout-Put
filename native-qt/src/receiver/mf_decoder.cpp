@@ -1,10 +1,12 @@
 #include "versus/receiver/video_decoder.h"
 
 #include <d3d11.h>
+#include <codecapi.h>
 #include <mfapi.h>
 #include <mferror.h>
 #include <mfidl.h>
 #include <mftransform.h>
+#include <strmif.h>
 #include <wrl/client.h>
 
 #include <algorithm>
@@ -95,9 +97,10 @@ GUID subtypeFor(VideoCodec codec){
     return MFVideoFormat_H264;
 }
 
-// The first decoder MFT for this codec that advertises MF_SA_D3D11_AWARE. A software MFT is skipped
-// rather than used: the whole receive path is GPU-resident, so a CPU decoder would copy twice per
-// frame. `reason` names the outcome for the fallback to report.
+// The first decoder MFT for this codec that advertises MF_SA_D3D11_AWARE on its IMFActivate.
+// Built-in sync MFTs omit MF_SA_D3D11_AWARE prior to activation and decode into textures without
+// D3D11_BIND_SHADER_RESOURCE (forcing GPU staging copies), so keeping enumeration activation-free
+// preserves the zero-copy FFmpeg D3D11VA path while still honoring vendor MFTs that advertise it.
 ComPtr<IMFActivate> findD3d11AwareDecoder(VideoCodec codec, std::string *reason)
 {
     if (!mfRuntime().started()) {
@@ -211,6 +214,24 @@ class MfDecoder final : public VideoDecoder {
             return false;
         }
 
+        // Request low-latency decode so built-in MFTs (such as Microsoft's H.264 Decoder MFT)
+        // deliver live WebRTC frames immediately instead of holding an initial reorder buffer.
+        {
+            ComPtr<IMFAttributes> attributes;
+            if (SUCCEEDED(transform_->GetAttributes(&attributes)) && attributes) {
+                attributes->SetUINT32(MF_LOW_LATENCY, TRUE);
+            }
+            ComPtr<ICodecAPI> codecApi;
+            if (SUCCEEDED(transform_.As(&codecApi)) && codecApi) {
+                VARIANT lowLatency{};
+                VariantInit(&lowLatency);
+                lowLatency.vt = VT_BOOL;
+                lowLatency.boolVal = VARIANT_TRUE;
+                (void)codecApi->SetValue(&CODECAPI_AVLowLatencyMode, &lowLatency);
+                VariantClear(&lowLatency);
+            }
+        }
+
         ComPtr<IMFMediaType> input;
         if (FAILED(MFCreateMediaType(&input))) {
             lastError_ = "MFCreateMediaType failed for the compressed input type";
@@ -254,6 +275,8 @@ class MfDecoder final : public VideoDecoder {
     }
 
     std::size_t retainedInputs() const override { return pending_.size(); }
+
+    void refuseInputForTesting(int times) override { refusalsRemaining_ = times; }
 
     bool decode(const std::uint8_t *data, std::size_t size, std::int64_t ptsUs) override
     {
@@ -541,6 +564,10 @@ class MfDecoder final : public VideoDecoder {
     bool drainPending()
     {
         while (!pending_.empty()) {
+            if (refusalsRemaining_ > 0) {
+                --refusalsRemaining_;
+                return true;  // test seam: mirror MF_E_NOTACCEPTING
+            }
             const HRESULT hr = transform_->ProcessInput(0, pending_.front().Get(), 0);
             if (SUCCEEDED(hr)) {
                 pending_.pop_front();
@@ -560,6 +587,7 @@ class MfDecoder final : public VideoDecoder {
     ComPtr<IMFTransform> transform_;
     ComPtr<IMFDXGIDeviceManager> manager_;
     std::deque<ComPtr<IMFSample>> pending_;
+    int refusalsRemaining_ = 0;
     VideoCodec codec_ = VideoCodec::H264;
     std::string lastError_;
 };

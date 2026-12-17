@@ -53,6 +53,7 @@ extern "C" {
 #include <codecapi.h>
 #include <mferror.h>
 #include <d3d11.h>
+#include <d3d11_4.h>
 #include <dxgi1_2.h>
 #include <strmif.h>  // For ICodecAPI
 #include <wrl/client.h>
@@ -5626,6 +5627,11 @@ class VideoEncoder::Impl {
         if (FAILED(hr)) {
             spdlog::warn("[VideoEncoder] Failed to create D3D11 device for MFT hr=0x{:08x}", static_cast<unsigned>(hr));
             return false;
+        }
+
+        ComPtr<ID3D11Multithread> multithread;
+        if (SUCCEEDED(d3dDevice_.As(&multithread)) && multithread != nullptr) {
+            multithread->SetMultithreadProtected(TRUE);
         }
 
         hr = MFCreateDXGIDeviceManager(&dxgiResetToken_, dxgiDeviceManager_.ReleaseAndGetAddressOf());

@@ -85,6 +85,9 @@ bool isLoopbackHost(const std::string &rawHost)
     for (std::size_t i = 0; i <= host.size(); ++i) {
         const char c = i < host.size() ? host[i] : '.';
         if (c >= '0' && c <= '9') {
+            if (digits && value == 0) {
+                return false;  // Reject leading zeros; OS resolvers interpret them as octal.
+            }
             value = value * 10 + (c - '0');
             digits = true;
             if (value > 255) {
@@ -880,10 +883,10 @@ bool decodeSockJsFrame(const std::string &frame,
     return true;
 }
 
-SceneSetupResult testObsConnection(const ObsConnectionConfig &obsConfig,
-                                   ISceneTransport *transport,
-                                   std::chrono::milliseconds timeout,
-                                   bool allowLan)
+static SceneSetupResult testObsConnectionImpl(const ObsConnectionConfig &obsConfig,
+                                              ISceneTransport *transport,
+                                              std::chrono::milliseconds timeout,
+                                              bool allowLan)
 {
     SceneSetupResult result;
     const ResolvedObsEndpoint endpoint = resolveObsEndpoint(obsConfig, allowLan);
@@ -952,10 +955,32 @@ SceneSetupResult testObsConnection(const ObsConnectionConfig &obsConfig,
     return result;
 }
 
-SceneSetupResult runObsSceneSetup(const SceneSetupConfig &config,
-                                  const std::vector<SceneSetupTarget> &targets,
-                                  ISceneTransport *transport,
-                                  std::chrono::milliseconds timeout)
+SceneSetupResult testObsConnection(const ObsConnectionConfig &obsConfig,
+                                   ISceneTransport *transport,
+                                   std::chrono::milliseconds timeout,
+                                   bool allowLan)
+{
+    try {
+        return testObsConnectionImpl(obsConfig, transport, timeout, allowLan);
+    } catch (const std::exception &ex) {
+        if (transport) {
+            try {
+                transport->close();
+            } catch (...) {
+                // Best-effort close; the caller still gets the error below.
+                (void)0;
+            }
+        }
+        SceneSetupResult result;
+        result.error = "OBS WebSocket response could not be processed: " + std::string(ex.what());
+        return result;
+    }
+}
+
+static SceneSetupResult runObsSceneSetupImpl(const SceneSetupConfig &config,
+                                             const std::vector<SceneSetupTarget> &targets,
+                                             ISceneTransport *transport,
+                                             std::chrono::milliseconds timeout)
 {
     SceneSetupResult result;
     if (targets.empty()) {
@@ -1220,10 +1245,33 @@ SceneSetupResult runObsSceneSetup(const SceneSetupConfig &config,
     return result;
 }
 
-SceneSetupResult testStreamlabsConnection(const StreamlabsConnectionConfig &slConfig,
-                                          ISceneTransport *transport,
-                                          std::chrono::milliseconds timeout,
-                                          bool allowLan)
+SceneSetupResult runObsSceneSetup(const SceneSetupConfig &config,
+                                  const std::vector<SceneSetupTarget> &targets,
+                                  ISceneTransport *transport,
+                                  std::chrono::milliseconds timeout)
+{
+    try {
+        return runObsSceneSetupImpl(config, targets, transport, timeout);
+    } catch (const std::exception &ex) {
+        if (transport) {
+            try {
+                transport->close();
+            } catch (...) {
+                // Best-effort close; the caller still gets the error below.
+                (void)0;
+            }
+        }
+        SceneSetupResult result;
+        result.error = "OBS WebSocket response could not be processed: " + std::string(ex.what());
+        return result;
+    }
+}
+
+static SceneSetupResult testStreamlabsConnectionImpl(
+    const StreamlabsConnectionConfig &slConfig,
+    ISceneTransport *transport,
+    std::chrono::milliseconds timeout,
+    bool allowLan)
 {
     SceneSetupResult result;
     std::unique_ptr<RtcWebSocketTransport> owned;
@@ -1261,10 +1309,34 @@ SceneSetupResult testStreamlabsConnection(const StreamlabsConnectionConfig &slCo
     return result;
 }
 
-SceneSetupResult runStreamlabsSceneSetup(const SceneSetupConfig &config,
-                                         const std::vector<SceneSetupTarget> &targets,
-                                         ISceneTransport *transport,
-                                         std::chrono::milliseconds timeout)
+SceneSetupResult testStreamlabsConnection(const StreamlabsConnectionConfig &slConfig,
+                                          ISceneTransport *transport,
+                                          std::chrono::milliseconds timeout,
+                                          bool allowLan)
+{
+    try {
+        return testStreamlabsConnectionImpl(slConfig, transport, timeout, allowLan);
+    } catch (const std::exception &ex) {
+        if (transport) {
+            try {
+                transport->close();
+            } catch (...) {
+                // Best-effort close; the caller still gets the error below.
+                (void)0;
+            }
+        }
+        SceneSetupResult result;
+        result.error =
+            "Streamlabs response could not be processed: " + std::string(ex.what());
+        return result;
+    }
+}
+
+static SceneSetupResult runStreamlabsSceneSetupImpl(
+    const SceneSetupConfig &config,
+    const std::vector<SceneSetupTarget> &targets,
+    ISceneTransport *transport,
+    std::chrono::milliseconds timeout)
 {
     SceneSetupResult result;
     if (targets.empty()) {
@@ -1348,6 +1420,7 @@ SceneSetupResult runStreamlabsSceneSetup(const SceneSetupConfig &config,
         std::string type;
     };
     std::unordered_map<std::string, SlSourceInfo> allSources;
+    std::unordered_map<std::string, std::string> sourceTypeById;
     json sourcesResp;
     // Conflict and existing-source checks depend on this list; a failed read must abort instead
     // of planning against an empty source table (which would write settings to a non-Spout
@@ -1360,9 +1433,13 @@ SceneSetupResult runStreamlabsSceneSetup(const SceneSetupConfig &config,
         for (const auto &src : sourcesResp) {
             if (!src.is_object()) continue;
             const std::string name = src.value("name", "");
+            const std::string sourceId = src.value("sourceId", src.value("id", ""));
+            const std::string type = src.value("type", "");
             if (!name.empty()) {
-                allSources[name] = {src.value("sourceId", src.value("id", "")),
-                                    src.value("type", "")};
+                allSources[name] = {sourceId, type};
+            }
+            if (!sourceId.empty()) {
+                sourceTypeById[sourceId] = type;
             }
         }
     }
@@ -1389,14 +1466,23 @@ SceneSetupResult runStreamlabsSceneSetup(const SceneSetupConfig &config,
 
         const auto itemIt = sceneItems.find(inputName);
         if (itemIt != sceneItems.end()) {
-            const auto srcIt = allSources.find(inputName);
-            if (srcIt != allSources.end() && !srcIt->second.type.empty() &&
-                srcIt->second.type != kSpoutInputKind) {
-                result.warnings.push_back("Skipped '" + inputName + "': already exists as '" +
-                                          srcIt->second.type + "' (not a Spout source).");
+            sourceId = itemIt->second.sourceId;
+            if (sourceId.empty()) {
+                result.warnings.push_back("Skipped '" + inputName +
+                                          "': scene item has no sourceId.");
                 continue;
             }
-            sourceId = itemIt->second.sourceId;
+            const auto typeIt = sourceTypeById.find(sourceId);
+            if (typeIt != sourceTypeById.end() && !typeIt->second.empty() &&
+                typeIt->second != kSpoutInputKind) {
+                std::string warning = "Skipped '";
+                warning += inputName;
+                warning += "': already exists as '";
+                warning += typeIt->second;
+                warning += "' (not a Spout source).";
+                result.warnings.push_back(std::move(warning));
+                continue;
+            }
             sceneItemId = itemIt->second.sceneItemId;
             const std::string sourceResource = "Source[\"" + sourceId + "\"]";
             if (!session.rpc("updateSettings", sourceResource,
@@ -1407,12 +1493,24 @@ SceneSetupResult runStreamlabsSceneSetup(const SceneSetupConfig &config,
             }
             ++result.updated;
         } else if (const auto srcIt = allSources.find(inputName); srcIt != allSources.end()) {
-            if (!srcIt->second.type.empty() && srcIt->second.type != kSpoutInputKind) {
-                result.warnings.push_back("Skipped '" + inputName + "': already exists as '" +
-                                          srcIt->second.type + "' (not a Spout source).");
+            sourceId = srcIt->second.sourceId;
+            if (sourceId.empty()) {
+                result.warnings.push_back("Skipped '" + inputName +
+                                          "': existing source has no sourceId.");
                 continue;
             }
-            sourceId = srcIt->second.sourceId;
+            const auto typeIt = sourceTypeById.find(sourceId);
+            const std::string &sourceType =
+                typeIt != sourceTypeById.end() ? typeIt->second : srcIt->second.type;
+            if (!sourceType.empty() && sourceType != kSpoutInputKind) {
+                std::string warning = "Skipped '";
+                warning += inputName;
+                warning += "': already exists as '";
+                warning += sourceType;
+                warning += "' (not a Spout source).";
+                result.warnings.push_back(std::move(warning));
+                continue;
+            }
             const std::string sourceResource = "Source[\"" + sourceId + "\"]";
             if (!session.rpc("updateSettings", sourceResource,
                              json::array({json{{"spoutsenders", sender}}}), nullptr,
@@ -1554,6 +1652,29 @@ SceneSetupResult runStreamlabsSceneSetup(const SceneSetupConfig &config,
     summary << ".";
     result.summary = summary.str();
     return result;
+}
+
+SceneSetupResult runStreamlabsSceneSetup(const SceneSetupConfig &config,
+                                         const std::vector<SceneSetupTarget> &targets,
+                                         ISceneTransport *transport,
+                                         std::chrono::milliseconds timeout)
+{
+    try {
+        return runStreamlabsSceneSetupImpl(config, targets, transport, timeout);
+    } catch (const std::exception &ex) {
+        if (transport) {
+            try {
+                transport->close();
+            } catch (...) {
+                // Best-effort close; the caller still gets the error below.
+                (void)0;
+            }
+        }
+        SceneSetupResult result;
+        result.error =
+            "Streamlabs response could not be processed: " + std::string(ex.what());
+        return result;
+    }
 }
 
 SceneSetupResult testSceneConnection(const SceneSetupConfig &config,

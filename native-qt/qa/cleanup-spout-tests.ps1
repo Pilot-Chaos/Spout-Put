@@ -66,7 +66,9 @@ if ([string]::IsNullOrWhiteSpace($WorktreeRoot)) {
 if (-not (Test-Path -LiteralPath $WorktreeRoot -PathType Container)) {
     throw "WorktreeRoot is not a directory: $WorktreeRoot"
 }
-$WorktreeRoot = [System.IO.Path]::GetFullPath($WorktreeRoot).TrimEnd([char[]]@('\', '/'))
+# Resolve against PowerShell's current location; [System.IO.Path]::GetFullPath would use the .NET
+# process current directory, which cd/Set-Location does not update, broadening the kill scope.
+$WorktreeRoot = (Resolve-Path -LiteralPath $WorktreeRoot).Path.TrimEnd([char[]]@('\', '/'))
 
 function Test-ProcessUnderWorktree {
     param([string]$ExecutablePath)

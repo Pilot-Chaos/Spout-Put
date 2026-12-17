@@ -102,6 +102,8 @@ class TestCodecProbe : public QObject {
             QVERIFY(amf.explicitEncoderSelection);
             QCOMPARE(amf.preferredHardware, versus::video::HardwareEncoder::AMF);
             QCOMPARE(amf.preferInProcessMf, true);
+            QCOMPARE(amf.width, 640);
+            QCOMPARE(amf.height, 360);
             QVERIFY(versus::video::detail::requiresExternalFfmpeg(amf));
 
             const auto qsv =
@@ -114,6 +116,17 @@ class TestCodecProbe : public QObject {
         const auto nvencAv1 = codecProbeEncoderConfig(versus::video::VideoCodec::AV1,
                                                       versus::video::HardwareEncoder::NVENC);
         QVERIFY(!versus::video::detail::requiresExternalFfmpeg(nvencAv1));
+
+        for (const auto codec : {versus::video::VideoCodec::H264,
+                                 versus::video::VideoCodec::H265,
+                                 versus::video::VideoCodec::AV1}) {
+            const auto autoCfg = codecProbeAutoEncoderConfig(codec);
+            QVERIFY(!autoCfg.explicitEncoderSelection);
+            QCOMPARE(autoCfg.preferInProcessMf, true);
+            QCOMPARE(autoCfg.width, 640);
+            QCOMPARE(autoCfg.height, 360);
+            QVERIFY(!versus::video::detail::requiresExternalFfmpeg(autoCfg));
+        }
     }
 
     void settingsTabRendersTableAndEmitsCheckSignal()

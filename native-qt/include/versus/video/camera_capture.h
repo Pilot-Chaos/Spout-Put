@@ -24,6 +24,7 @@ class CameraCapture {
     bool startCapture(const std::string &deviceId, int width, int height, int fps);
     void stopCapture();
     bool isCapturing() const;
+    double activeFps() const;
     std::string lastError() const;
 
     void setFrameCallback(FrameCallback cb);

@@ -198,6 +198,7 @@ class TestDecoderSelection : public QObject {
     void autoInitFailureFallsBackToFfmpegOnce();
     void explicitBackendInitFailureDoesNotFallBack();
     void bothInitFailuresAreNamed();
+    void failedCardDoesNotReportAChosenBackend();
     void negativeDecodeSizeIsRejectedBeforeInit();
     void unknownDecodeSizeIsPassedThrough();
 
@@ -226,6 +227,8 @@ class TestDecoderSelection : public QObject {
     void mfTakeReleasesDeliveredSampleAndTexture();
     void mfReadVisibleSizeUsesMfVideoAreaAperture();
     void mfRetainsInputOnNotAcceptingAndRetriesOnTake();
+    void mfRefuseInputSeamRetainsAndRetriesOnTake();
+    void decodesUnconstrainedBaselineH264InHardware();
     void ffmpegRetainedInputQueueIsBounded();
     void mfRetainedInputQueueIsBounded();
 };
@@ -420,6 +423,34 @@ void TestDecoderSelection::bothInitFailuresAreNamed()
              reason.c_str());
     QVERIFY2(reason.find("FFmpeg fallback did not initialise") != std::string::npos,
              reason.c_str());
+}
+
+void TestDecoderSelection::failedCardDoesNotReportAChosenBackend()
+{
+    // Review t2 #24: a card that never initialises must not leave "Media Foundation" in `chosen`
+    // for the caller to report as the backend that was selected.
+    const versus::receiver::DecoderMaker maker =
+        [](ID3D11Device *, VideoCodec, DecoderBackend preferred, std::string *reason,
+           DecoderBackend *chosen) -> std::unique_ptr<VideoDecoder> {
+        const DecoderBackend actual =
+            preferred == DecoderBackend::Auto ? DecoderBackend::MediaFoundation : preferred;
+        if (chosen != nullptr) {
+            *chosen = actual;
+        }
+        if (reason != nullptr) {
+            *reason = "selected";
+        }
+        return std::make_unique<FakeInitDecoder>(actual, false);
+    };
+
+    std::string reason;
+    DecoderBackend chosen = DecoderBackend::Auto;
+    // The device pointer is never dereferenced: the injected maker replaces the real backends.
+    auto decoder = makeInitializedDecoder(reinterpret_cast<ID3D11Device *>(1), VideoCodec::H264, 640,
+                                          360, DecoderBackend::Auto, &reason, &chosen, maker);
+    QVERIFY(decoder == nullptr);
+    QCOMPARE(chosen, DecoderBackend::Auto);
+    QVERIFY(!reason.empty());
 }
 
 void TestDecoderSelection::negativeDecodeSizeIsRejectedBeforeInit()
@@ -1252,6 +1283,89 @@ void TestDecoderSelection::mfRetainsInputOnNotAcceptingAndRetriesOnTake()
     QVERIFY2(frame.has_value(), decoder->lastError().c_str());
     QCOMPARE(decoder->retainedInputs(), std::size_t{0});
     QCOMPARE(fake->processInputAcceptedCalls, 1);
+}
+
+void TestDecoderSelection::mfRefuseInputSeamRetainsAndRetriesOnTake()
+{
+    auto *fake = new FakeTransform();
+    Microsoft::WRL::ComPtr<FakeTransform> keepAlive(fake);
+    fake->deliverTexture = makeDecodeTexture();
+    QVERIFY(fake->deliverTexture != nullptr);
+
+    auto decoder = makeMfDecoderWithTransform(fake, VideoCodec::H264);
+    QVERIFY(decoder != nullptr);
+    decoder->refuseInputForTesting(2);
+    const std::uint8_t unit[] = {0x00, 0x00, 0x00, 0x01, 0x65};
+    QVERIFY2(decoder->decode(unit, sizeof(unit), 1000), decoder->lastError().c_str());
+    QVERIFY2(decoder->decode(unit, sizeof(unit), 2000), decoder->lastError().c_str());
+    QCOMPARE(decoder->retainedInputs(), std::size_t{2});
+    QCOMPARE(fake->processInputAcceptedCalls, 0);
+
+    const auto frame = decoder->take();
+    QVERIFY2(frame.has_value(), decoder->lastError().c_str());
+    QCOMPARE(decoder->retainedInputs(), std::size_t{0});
+    QCOMPARE(fake->processInputAcceptedCalls, 2);
+}
+
+void TestDecoderSelection::decodesUnconstrainedBaselineH264InHardware()
+{
+    const std::string ffmpeg = ffmpegExecutable();
+    if (ffmpeg.empty() || GetFileAttributesA(ffmpeg.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        QSKIP("the staged FFmpeg bundle is missing; run native-qt/tools/fetch-ffmpeg-lgpl.ps1");
+    }
+    Microsoft::WRL::ComPtr<ID3D11Device> device;
+    if (!createDevice(device)) {
+        QSKIP("no D3D11 hardware device on this machine");
+    }
+
+    std::vector<std::uint8_t> bytes =
+        encodeSample(ffmpeg, "libopenh264", "h264", 320, 180, 1, 1);
+    if (bytes.empty()) {
+        QSKIP("libopenh264 could not encode the 320x180 Baseline fixture");
+    }
+
+    // Strip constraint_set1_flag from the SPS NAL so FFmpeg classifies the stream as unconstrained
+    // H.264 Baseline (profile_idc=66, AV_PROFILE_H264_BASELINE), matching AMD's AMDh264Encoder MFT.
+    bool patchedSps = false;
+    for (std::size_t i = 0; i + 4 < bytes.size(); ++i) {
+        std::size_t scLen = 0;
+        if (bytes[i] == 0 && bytes[i + 1] == 0 && bytes[i + 2] == 1) {
+            scLen = 3;
+        } else if (i + 5 < bytes.size() && bytes[i] == 0 && bytes[i + 1] == 0 &&
+                   bytes[i + 2] == 0 && bytes[i + 3] == 1) {
+            scLen = 4;
+        }
+        if (scLen == 0) {
+            continue;
+        }
+        const std::size_t nal = i + scLen;
+        if (nal + 3 <= bytes.size() && (bytes[nal] & 0x1F) == 7) {
+            QCOMPARE(int(bytes[nal + 1]), 66);
+            bytes[nal + 2] &= static_cast<std::uint8_t>(~0x40u);
+            QVERIFY((bytes[nal + 2] & 0x40u) == 0);
+            patchedSps = true;
+            break;
+        }
+    }
+    QVERIFY2(patchedSps, "encoded H.264 fixture did not contain an SPS NAL");
+
+    auto decoder = makeFfmpegDecoder();
+    QVERIFY(decoder != nullptr);
+    QVERIFY2(decoder->init(device.Get(), VideoCodec::H264, 320, 180),
+             decoder->lastError().c_str());
+    QVERIFY2(decoder->decode(bytes.data(), bytes.size(), 0), decoder->lastError().c_str());
+
+    std::optional<DecodedFrame> frame;
+    for (int attempt = 0; attempt < 8 && !frame.has_value(); ++attempt) {
+        frame = decoder->take();
+    }
+    QVERIFY2(frame.has_value(),
+             qPrintable(QStringLiteral("unconstrained Baseline H.264 D3D11VA decode failed: %1")
+                            .arg(QString::fromStdString(decoder->lastError()))));
+    QVERIFY(frame->texture != nullptr);
+    QCOMPARE(frame->format, DXGI_FORMAT_NV12);
+    QCOMPARE(frame->visibleWidth, 320);
+    QCOMPARE(frame->visibleHeight, 180);
 }
 
 void TestDecoderSelection::ffmpegRetainedInputQueueIsBounded()

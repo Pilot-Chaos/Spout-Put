@@ -672,7 +672,7 @@ function Invoke-HelperCore {
         }
         $actions = New-Object System.Collections.ArrayList
         foreach ($sender in $senders) {
-            $action = [pscustomobject]@{ sender = [string]$sender; action = 'create'; sourceId = $null; reason = '' }
+            $action = [pscustomobject]@{ sender = [string]$sender; action = 'create'; sourceId = $null; reason = ''; nameCollision = $false }
             $inScene = @()
             $elsewhere = @()
             foreach ($sourceId in $senderOf.Keys) {
@@ -710,6 +710,7 @@ function Invoke-HelperCore {
                     # existing capture. Refuse to create a duplicate name and leave it untouched.
                     $action.action = 'skip'
                     $action.sourceId = $collisionId
+                    $action.nameCollision = $true
                     $action.reason = "a source named '$plannedName' already exists (source $collisionId) but is not pinned to this sender; refusing to create a duplicate name"
                     $state.Warnings.Add("'$sender' skipped: a source named '$plannedName' already exists (source $collisionId) and is not pinned to this sender. Rename or remove it in Streamlabs, or use another -Scene.") | Out-Null
                 } elseif ($elsewhere.Count -gt 0) {
@@ -747,7 +748,7 @@ function Invoke-HelperCore {
             }
             foreach ($action in $actions) {
                 $line = switch ($action.action) {
-                    'skip' { '  {0} -> already present ({1}); left untouched' -f $action.sender, $action.sourceId }
+                    'skip' { '  {0} -> skipped ({1}): {2}' -f $action.sender, $action.sourceId, $action.reason }
                     'reuse' { '  {0} -> would add existing source {1} to this scene' -f $action.sender, $action.sourceId }
                     default { '  {0} -> would create "Spout2 Capture" pinned to this sender' -f $action.sender }
                 }
@@ -776,7 +777,7 @@ function Invoke-HelperCore {
 
         foreach ($action in $actions) {
             if ($action.action -eq 'skip') {
-                & $Log 'info' ('  {0} -> already present ({1}); left untouched' -f $action.sender, $action.sourceId)
+                & $Log 'info' ('  {0} -> skipped ({1}): {2}' -f $action.sender, $action.sourceId, $action.reason)
                 continue
             }
             if ($action.action -eq 'reuse') {
@@ -826,7 +827,7 @@ function Invoke-HelperCore {
             }
         }
         $appliedCount = @($actions | Where-Object { $_.action -ne 'skip' }).Count
-        $totalCount = @($actions).Count
+        $totalCount = @($actions | Where-Object { -not $_.nameCollision }).Count
         & $Log 'info' ('Done. Applied {0} change(s); scene "{1}" now carries {2} requested pinned Spout2 Capture source(s).' -f $appliedCount, $state.SceneName, $totalCount)
         return $state
     } catch [HelperError] {
@@ -1258,6 +1259,7 @@ function Invoke-SelfTest {
             Assert-SelfTest ($keys -eq 'actions,errors,mode,scene') "json keys [$keys]; expected the plan shape {mode, scene, actions, errors}"
             Assert-SelfTest (@($json.actions).Count -eq 1) 'json actions did not carry the skip'
             Assert-SelfTest ($json.actions[0].sender -eq 'alpha' -and $json.actions[0].action -eq 'skip') 'json action mismatch'
+            Assert-SelfTest ((@($log) -join ' ') -match 'already captured in this scene') 'skip reason was not printed'
         }
     }) | Out-Null
 
@@ -1326,6 +1328,7 @@ function Invoke-SelfTest {
             $methods = @($state.Requests | ForEach-Object { $_.Method })
             Assert-SelfTest (@($methods | Where-Object { $_ -eq 'createScene' }).Count -eq 0) 'created a scene that already existed'
             Assert-SelfTest (@($methods | Where-Object { $_ -eq 'createAndAddSource' }).Count -eq 1) 'expected exactly one createAndAddSource'
+            Assert-SelfTest ((@($log) -join ' ') -match 'now carries 2 requested') 'existing skip or created source was not counted'
         }
     }) | Out-Null
 
@@ -1629,6 +1632,8 @@ function Invoke-SelfTest {
             Assert-Action $state 'alpha' 'skip'
             Assert-NoMutation $state
             Assert-SelfTest ((@($state.Warnings) -join ' ') -match 'already exists') 'name collision was not warned'
+            Assert-SelfTest ((@($log) -join ' ') -match 'not pinned to this sender') 'skip reason was not printed'
+            Assert-SelfTest ((@($log) -join ' ') -match 'now carries 0 requested') 'skipped name collision was counted as a requested source'
         }
     }) | Out-Null
 

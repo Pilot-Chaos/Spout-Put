@@ -10,6 +10,8 @@
 
 #include <QtTest/QtTest>
 
+#include <QCryptographicHash>
+#include <QHash>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QDir>
@@ -36,6 +38,98 @@ namespace {
 // Loopback ws URL that nothing listens on: the worker's signalling refusal is immediate, so these
 // cases never wait on a network that may or may not be reachable from a test machine.
 constexpr char kProbeLink[] = "https://vdo.ninja/?view=probe123&wss=ws://127.0.0.1:9";
+
+QByteArray requestHeader(const QByteArray &request, const QByteArray &name)
+{
+    for (const QByteArray &rawLine : request.split('\n')) {
+        const QByteArray line = rawLine.trimmed();
+        const int colon = line.indexOf(':');
+        if (colon <= 0) {
+            continue;
+        }
+        if (line.left(colon).trimmed().compare(name, Qt::CaseInsensitive) == 0) {
+            return line.mid(colon + 1).trimmed();
+        }
+    }
+    return {};
+}
+
+// A loopback signalling endpoint that answers the WebSocket upgrade and then holds the connection
+// open, the way a real vdo.ninja server waits for a publisher. A refused loopback port makes the
+// worker fail within a few hundred milliseconds, which triggers the headless exit(4) path while a
+// test is still driving the local control HTTP server.
+class HoldingSignalingServer {
+public:
+    HoldingSignalingServer()
+    {
+        QObject::connect(&server_, &QTcpServer::newConnection, &server_, [this]() {
+            while (QTcpSocket *socket = server_.nextPendingConnection()) {
+                pending_.insert(socket, Pending{});
+                QObject::connect(socket, &QTcpSocket::readyRead, socket,
+                                 [this, socket]() { onReadyRead(socket); });
+                QObject::connect(socket, &QTcpSocket::disconnected, socket,
+                                 [this, socket]() {
+                                     pending_.remove(socket);
+                                     socket->deleteLater();
+                                 });
+            }
+        });
+        server_.listen(QHostAddress::LocalHost, 0);
+    }
+
+    ~HoldingSignalingServer()
+    {
+        for (QTcpSocket *socket : pending_.keys()) {
+            QObject::disconnect(socket, nullptr, nullptr, nullptr);
+            socket->abort();
+        }
+    }
+
+    bool isListening() const { return server_.isListening(); }
+    quint16 port() const { return server_.serverPort(); }
+
+private:
+    struct Pending {
+        QByteArray buffer;
+        bool upgraded = false;
+    };
+
+    void onReadyRead(QTcpSocket *socket)
+    {
+        auto it = pending_.find(socket);
+        if (it == pending_.end()) {
+            return;
+        }
+        Pending &state = *it;
+        state.buffer += socket->readAll();
+        if (state.upgraded) {
+            state.buffer.clear();
+            return;
+        }
+        const int headerEnd = state.buffer.indexOf("\r\n\r\n");
+        if (headerEnd < 0) {
+            return;
+        }
+        const QByteArray key =
+            requestHeader(state.buffer.left(headerEnd), QByteArrayLiteral("Sec-WebSocket-Key"));
+        if (key.isEmpty()) {
+            socket->abort();
+            return;
+        }
+        const QByteArray accept = QCryptographicHash::hash(
+            key + QByteArrayLiteral("258EAFA5-E914-47DA-95CA-C5AB0DC85B11"),
+            QCryptographicHash::Sha1).toBase64();
+        socket->write("HTTP/1.1 101 Switching Protocols\r\n"
+                      "Upgrade: websocket\r\n"
+                      "Connection: Upgrade\r\n"
+                      "Sec-WebSocket-Accept: " + accept + "\r\n\r\n");
+        state.buffer.clear();
+        state.upgraded = true;
+    }
+
+    QTcpServer server_;
+    QHash<QTcpSocket *, Pending> pending_;
+};
 
 struct RunResult {
     int exitCode = -1;
@@ -153,9 +247,14 @@ void TestReceiveCli::headlessStartAndStopAreClean()
     const QString executable = executablePath();
     QVERIFY(!executable.isEmpty());
 
+    HoldingSignalingServer signaling;
+    QVERIFY2(signaling.isListening(), "could not bind a loopback signalling server");
+    const QString link = QStringLiteral("https://vdo.ninja/?view=probe123&wss=ws://127.0.0.1:%1")
+                             .arg(signaling.port());
+
     QProcess process;
     process.setProcessChannelMode(QProcess::SeparateChannels);
-    process.start(executable, {QStringLiteral("--receive"), QString::fromLatin1(kProbeLink),
+    process.start(executable, {QStringLiteral("--receive"), link,
                                QStringLiteral("--receive-label=Headless probe"),
                                QStringLiteral("--receive-buffer-ms=60")});
     QVERIFY(process.waitForStarted(30000));
@@ -422,11 +521,15 @@ void TestReceiveCli::headlessLocalControlDiagnosticsConform()
     QTemporaryDir dir;
     QVERIFY(dir.isValid());
     const QString discoveryPath = dir.filePath(QStringLiteral("control.json"));
+    HoldingSignalingServer signaling;
+    QVERIFY2(signaling.isListening(), "could not bind a loopback signalling server");
+    const QString link = QStringLiteral("https://vdo.ninja/?view=probe123&wss=ws://127.0.0.1:%1")
+                             .arg(signaling.port());
 
     QProcess process;
     process.setProcessChannelMode(QProcess::SeparateChannels);
     process.start(executable, {QStringLiteral("--receive"),
-                               QStringLiteral("https://vdo.ninja/?view=probe123&wss=ws://127.0.0.1:9"),
+                               link,
                                QStringLiteral("--local-control"),
                                QStringLiteral("--local-control-port=0"),
                                QStringLiteral("--local-control-token=probe-token"),
@@ -464,8 +567,7 @@ void TestReceiveCli::headlessLocalControlDiagnosticsConform()
     const QJsonArray receive = document.value("receive").toArray();
     QCOMPARE(receive.size(), 1);
     const QJsonObject card = receive.at(0).toObject();
-    QCOMPARE(card.value("redacted_url").toString(),
-             QString("https://vdo.ninja/?view=probe123&wss=ws://127.0.0.1:9"));
+    QCOMPARE(card.value("redacted_url").toString(), link);
     QVERIFY2(!card.value("log_path").toString().isEmpty(),
              "headless diagnostics must emit the supervisor's non-empty worker log_path");
     QVERIFY(card.contains("congestion"));

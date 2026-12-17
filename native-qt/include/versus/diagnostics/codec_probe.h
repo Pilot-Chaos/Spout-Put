@@ -60,6 +60,7 @@ struct CodecProbeOps {
 // The encoder configuration the hardware-encode probe builds for one vendor. Exposed so the
 // explicit-selection route it exercises (in-process MFT vs. the FFmpeg child) can be pinned
 // without a GPU; the probe itself calls this, so the test and the live probe cannot diverge.
+[[nodiscard]] video::EncoderConfig codecProbeAutoEncoderConfig(video::VideoCodec codec);
 [[nodiscard]] video::EncoderConfig codecProbeEncoderConfig(video::VideoCodec codec,
                                                           video::HardwareEncoder vendor);
 

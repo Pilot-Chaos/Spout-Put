@@ -912,6 +912,9 @@ void VersusApp::shutdown() {
     stopLive();
     stopCapture();
     waitForPendingPeerShutdowns();
+    if (pacerScheduler_) {
+        pacerScheduler_->stop();
+    }
     peerOperationExecutor_.stop();
 }
 
@@ -1129,9 +1132,15 @@ bool VersusApp::startCapture(VideoSourceMode mode, const std::string &sourceId) 
         }
     } else if (mode == VideoSourceMode::Camera) {
         video::EncoderConfig captureConfig;
+        int cameraCaptureWidth = 0;
+        int cameraCaptureHeight = 0;
+        int cameraCaptureFps = 0;
         {
             std::lock_guard<std::mutex> lock(videoSendMutex_);
             captureConfig = videoConfig_;
+            cameraCaptureWidth = cameraCaptureWidth_;
+            cameraCaptureHeight = cameraCaptureHeight_;
+            cameraCaptureFps = cameraCaptureFps_;
         }
         // Share the GPU packer's D3D11 device with Media Foundation camera
         // capture so NV12 webcam frames stay on the GPU (or upload via a single
@@ -1144,11 +1153,16 @@ bool VersusApp::startCapture(VideoSourceMode mode, const std::string &sourceId) 
                     !video::usesVp9AlphaTrack(cfg) &&
                     cfg.alphaBackgroundMode == video::AlphaBackgroundMode::None;
             });
-        if (!cameraCapture_.startCapture(
-                sourceId,
-                captureConfig.width > 0 ? captureConfig.width : 1920,
-                captureConfig.height > 0 ? captureConfig.height : 1080,
-                captureConfig.frameRate > 0 ? captureConfig.frameRate : 30)) {
+        const int reqCamW = cameraCaptureWidth > 0
+            ? cameraCaptureWidth
+            : (captureConfig.width > 0 ? captureConfig.width : 1920);
+        const int reqCamH = cameraCaptureHeight > 0
+            ? cameraCaptureHeight
+            : (captureConfig.height > 0 ? captureConfig.height : 1080);
+        const int reqCamFps = cameraCaptureFps > 0
+            ? cameraCaptureFps
+            : (captureConfig.frameRate > 0 ? captureConfig.frameRate : 30);
+        if (!cameraCapture_.startCapture(sourceId, reqCamW, reqCamH, reqCamFps)) {
             const std::string detail = cameraCapture_.lastError();
             spdlog::warn("[App] Camera capture failed: {}",
                          detail.empty() ? "unknown error" : detail);
@@ -1158,6 +1172,23 @@ bool VersusApp::startCapture(VideoSourceMode mode, const std::string &sourceId) 
                     : detail,
                 false);
             return false;
+        }
+        {
+            std::lock_guard<std::mutex> lock(videoSendMutex_);
+            const int targetFps = videoConfig_.frameRate > 0
+                ? videoConfig_.frameRate
+                : defaults::VideoFps;
+            const int camCap = activeCameraFpsCapLocked();
+            if (camCap > 0 && camCap < targetFps) {
+                spdlog::info(
+                    "[App] Capping encoded FPS from {} to {} to match camera capture rate ({:.2f} fps)",
+                    targetFps,
+                    camCap,
+                    cameraCapture_.activeFps());
+                videoConfig_.frameRate = camCap;
+                videoConfig_.gopSize = camCap;
+                publishVideoStateSnapshotLocked();
+            }
         }
     } else {
         return false;
@@ -1475,6 +1506,21 @@ void VersusApp::setSelectedWindow(const std::string &windowId) {
 void VersusApp::setVideoSourceMode(VideoSourceMode mode) {
     std::lock_guard<std::mutex> lock(lifecycleStateMutex_);
     videoSourceMode_ = mode;
+}
+
+void VersusApp::setCameraCaptureConfig(int width, int height, int fps) {
+    std::lock_guard<std::mutex> lock(videoSendMutex_);
+    cameraCaptureWidth_ = std::max(0, width);
+    cameraCaptureHeight_ = std::max(0, height);
+    cameraCaptureFps_ = std::max(0, fps);
+}
+
+int VersusApp::activeCameraFpsCapLocked() const {
+    const double negotiated = cameraCapture_.activeFps();
+    if (cameraCaptureFps_ <= 0 && negotiated < 5.0) {
+        return 0;
+    }
+    return video::effectiveCameraEncodeFps(0, cameraCaptureFps_, negotiated);
 }
 
 void VersusApp::setVideoConfig(const versus::video::EncoderConfig &config) {
@@ -2068,6 +2114,9 @@ StreamMetrics VersusApp::buildStreamMetricsSnapshot(
                     (recentDroppedFrameRate_ <= 0.0) ? instantDroppedFps
                                                      : (recentDroppedFrameRate_ * (1.0 - kSmoothing)) +
                                                            (instantDroppedFps * kSmoothing);
+                if (recentDroppedFrameRate_ < 1e-6) {
+                    recentDroppedFrameRate_ = 0.0;
+                }
                 recentMetricsLastMs_ = nowMs;
                 recentMetricsLastVideoBytes_ = videoBytes;
                 recentMetricsLastAudioBytes_ = audioBytes;
@@ -3002,11 +3051,13 @@ std::string VersusApp::buildDiagnosticsJson() const {
             activeTransportGeneration = peer->activeTransportGeneration;
             clientTransportGeneration = peer->clientTransportGeneration;
         }
+        webrtc::VideoTransportStats videoTransportStats;
         {
             webrtc::SelectedIcePath livePath = webrtc::SelectedIcePath::Unknown;
             std::lock_guard<std::recursive_mutex> clientLock(peer->clientOperationMutex);
             if (peer->client) {
                 livePath = peer->client->selectedIcePath();
+                videoTransportStats = peer->client->videoTransportStats();
             }
             std::lock_guard<std::mutex> lock(peer->diagnosticsMutex);
             if (livePath != webrtc::SelectedIcePath::Unknown) {
@@ -3079,8 +3130,15 @@ std::string VersusApp::buildDiagnosticsJson() const {
             {"disconnected_since_steady_ms", peer->disconnectedSinceMs.load(std::memory_order_relaxed)},
             {"transport_retired", transportRetired},
             {"stats_continuous", peer->statsContinuous.load(std::memory_order_relaxed)},
-            {"selected_ice_path", selectedIcePath}
+            {"selected_ice_path", selectedIcePath},
+            {"video_retransmissions", videoTransportStats.retransmitted}
         };
+        if (videoTransportStats.rttMs >= 0.0) {
+            item["transport"]["video_rtt_ms"] = videoTransportStats.rttMs;
+        }
+        if (videoTransportStats.lossPercent >= 0.0) {
+            item["transport"]["video_loss_percent"] = videoTransportStats.lossPercent;
+        }
         item["controls"] = {
             {"rejected_control_count", peer->rejectedControlCount.load(std::memory_order_relaxed)}
         };
@@ -4309,7 +4367,7 @@ void VersusApp::setupSignalingCallbacks() {
         // pacer on a chain with no packetizer -- so this layer cannot disagree
         // with the one place that decides.
         applySendPacingToPeerConfig(peerConfig, videoState.config);
-        if (!peer->client->initialize(peerConfig)) {
+        if (!peer->client->initialize(peerConfig, pacerScheduler_)) {
             spdlog::error("[WebRTC] Failed to initialize peer session {}:{}", uuid, resolvedSession);
             removePeerSession(peer, "peer-initialize-failed");
             return;
@@ -4744,6 +4802,18 @@ bool VersusApp::applyRuntimeVideoControl(int bitrateKbps,
     }
     if (fps > 0) {
         nextConfig.frameRate = std::clamp(fps, 10, 120);
+        if (activeVideoSourceMode_.load(std::memory_order_acquire) == VideoSourceMode::Camera) {
+            const int camCap = activeCameraFpsCapLocked();
+            if (camCap > 0 && nextConfig.frameRate > camCap) {
+                spdlog::info(
+                    "[App] Capping runtime FPS request from {} to {} to match camera capture rate ({:.2f} fps)",
+                    nextConfig.frameRate,
+                    camCap,
+                    cameraCapture_.activeFps());
+                nextConfig.frameRate = camCap;
+            }
+        }
+        nextConfig.gopSize = nextConfig.frameRate;
     }
 
     const bool bitrateChanged = nextConfig.bitrate != videoConfig_.bitrate;

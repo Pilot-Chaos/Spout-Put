@@ -124,6 +124,9 @@ class SendPacer final : public rtc::MediaHandler {
 // so a slow socket write does not block registration or other pacers. The
 // interval is a floor, not a promise.
 //
+// With more than one live pacer the tick rotates its starting position so no
+// peer is always drained last.
+//
 // No exception may escape the timer thread (`std::terminate`); `run()` wraps the
 // wait and the work. `start`/`stop` are idempotent and join; `stop` is safe
 // before `start`, and the destructor calls it. `add`/`remove`/`pacerCount` are
@@ -144,6 +147,11 @@ class PacerScheduler final {
     void start();
     void stop();
 
+    // One tick at `now`: snapshot live pacers, rotate the starting peer, and
+    // drain each with the same timestamp without blocking. The timer thread
+    // calls this every interval; public so a test can drive a tick without it.
+    void drainTick(std::chrono::steady_clock::time_point now);
+
     // Live non-expired registrations; expired entries are dropped by the tick.
     std::size_t pacerCount() const;
 
@@ -157,6 +165,8 @@ class PacerScheduler final {
     mutable std::mutex mutex_;
     std::condition_variable wakeup_;
     std::vector<std::weak_ptr<SendPacer>> pacers_;
+    // Next tick's starting snapshot index; guarded by mutex_.
+    std::size_t rotation_ = 0;
     std::thread thread_;
     // Guarded by mutex_; set by stop(), read by the timer thread.
     bool stopping_ = false;

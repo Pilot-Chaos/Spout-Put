@@ -117,6 +117,8 @@ class SendTab : public QScrollArea {
         int fps,
         int bitrate) const;
     versus::app::StartOptions buildStartOptionsFromUi() const;
+    sender::SenderStartConfig buildStartConfigFromUi() const;
+    int effectiveTargetFps() const;
     void setConfigControlsEnabled(bool enabled);
     void syncCodecUiState();
     void applyQualityPreset(int presetSlot);

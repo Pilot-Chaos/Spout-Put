@@ -18,6 +18,7 @@ class QPushButton;
 class QScrollArea;
 class QShowEvent;
 class QSpinBox;
+class QThread;
 class QVBoxLayout;
 
 namespace versus::receiver {
@@ -36,6 +37,7 @@ class ReceiveTab : public QWidget {
 
   public:
     explicit ReceiveTab(QWidget *parent = nullptr);
+    ~ReceiveTab() override;
 
     [[nodiscard]] int cardCount() const;
     void setCardCount(int count);
@@ -116,6 +118,9 @@ class ReceiveTab : public QWidget {
     receiver::SceneSetupConfig sceneSetupConfig_;
     std::vector<std::string> allowedVideoCodecs_;
     bool sceneSetupInFlight_ = false;
+    // Scene-setup worker. Joined in ~ReceiveTab() before static network teardown; cleared by the
+    // queued finished handler on the GUI thread.
+    QThread *sceneSetupWorker_ = nullptr;
     // Cards are built once and reused (the preset-bar reasoning): the vector only grows, while
     // configuredCount_ is what the user asked for and what cardCount() reports.
     int configuredCount_ = receiver::ReceiveSettings::kDefaultCardCount;

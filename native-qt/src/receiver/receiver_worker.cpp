@@ -285,7 +285,7 @@ std::int64_t opusPacketDurationUs(const std::uint8_t *data, std::size_t size)
         frameSamples = 48 * kMs[config % 4];
     } else if (config < 16) {  // Hybrid: 10 or 20 ms
         static constexpr int kMs[] = {10, 20};
-        frameSamples = 48 * kMs[config - 12];
+        frameSamples = 48 * kMs[(config - 12) % 2];
     } else {  // CELT-only: 2.5, 5, 10 or 20 ms
         static constexpr int kSamples[] = {120, 240, 480, 960};
         frameSamples = kSamples[(config - 16) % 4];
@@ -486,12 +486,24 @@ bool ReceiverWorker::initialize(std::string *error)
         return true;
     }
 
-    UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
     const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
-    const HRESULT created = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags,
-                                              levels, static_cast<UINT>(std::size(levels)),
-                                              D3D11_SDK_VERSION, device_.GetAddressOf(), nullptr,
-                                              context_.GetAddressOf());
+    auto createWithFlags = [&](UINT flags) {
+        return D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags, levels,
+                                 static_cast<UINT>(std::size(levels)), D3D11_SDK_VERSION,
+                                 device_.GetAddressOf(), nullptr, context_.GetAddressOf());
+    };
+    // VIDEO_SUPPORT is required by strict WDDM/AMD drivers for D3D11VA hardware decode and MF
+    // DXGI device manager sharing; fall back to BGRA_SUPPORT if a device refuses the video flag.
+    HRESULT created =
+        createWithFlags(D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT);
+    if (FAILED(created)) {
+        spdlog::warn("[Worker] D3D11CreateDevice with VIDEO_SUPPORT failed hr=0x{:08x}; "
+                     "retrying without VIDEO_SUPPORT",
+                     static_cast<unsigned>(created));
+        device_.Reset();
+        context_.Reset();
+        created = createWithFlags(D3D11_CREATE_DEVICE_BGRA_SUPPORT);
+    }
     if (FAILED(created)) {
         if (error != nullptr) {
             *error = "D3D11CreateDevice failed (hardware)";
@@ -580,7 +592,7 @@ void ReceiverWorker::setDecoderForTesting(std::unique_ptr<VideoDecoder> decoder,
                                           int packedHeight)
 {
     decoder_ = std::move(decoder);
-    // prepareVideoPath() returns early once the decoder and the geometry are in place, so the
+    // prepareVideoPath() returns early once the decoder and unpacker are in place, so the
     // unpacker it would have created has to be built here, on the worker's own device.
     if (device_ != nullptr && unpacker_ == nullptr) {
         unpacker_ = std::make_unique<SbsUnpacker>();
@@ -609,36 +621,38 @@ bool ReceiverWorker::prepareVideoPath(int packedWidth, int packedHeight)
         videoError_ = "no D3D11 device";
         return false;
     }
-    if (decoder_ != nullptr) {
-        // A decoder already exists: the size arguments are only the initial pool hint. A later
-        // announcement or a mid-stream resolution change changes the decoded visible size the
+    if (decoder_ != nullptr && unpackerReady_) {
+        // Decoder and unpacker are both ready: the size arguments are only the initial pool hint. A
+        // later announcement or a mid-stream resolution change changes the decoded visible size the
         // unpacker uses, not the decoder, so keep the decoder and its reference frames (a rebuild
         // here would lose them without asking the sender for a keyframe). A new session drops the
         // decoder in restartVideoSession()/closeVideoPath().
         return true;
     }
 
-    const VideoCodec codec = videoCodec();
-    DecoderBackend chosenBackend = DecoderBackend::Auto;
-    std::string decoderReason;
-    // Auto selects Media Foundation then FFmpeg, and also falls back to FFmpeg once when the
-    // selected backend's init() fails (review t1 H4). Zero dims mean "unknown" and are passed
-    // through: the announcement only exists once a publisher described itself, so the normal
-    // unannounced path has no size hint until the first frame decodes.
-    decoder_ = makeInitializedDecoder(device_.Get(), codec, packedWidth, packedHeight,
-                                      DecoderBackend::Auto, &decoderReason, &chosenBackend);
-    decoderBackend_ = chosenBackend;
     if (decoder_ == nullptr) {
-        videoError_ = std::string("no hardware decoder for ") + videoCodecName(codec) + ": " +
-                      decoderReason;
-        return false;
-    }
-    // One line per card start: which hardware decoder the selection actually chose, and why. The
-    // diagnostics JSON carries the same backend; this line is what proves it from the card log.
-    spdlog::info("[Decode] codec={} backend={} reason={}", videoCodecName(codec),
-                 decoderBackendName(chosenBackend), decoderReason);
-    if (pendingRefusalsForTesting_ > 0) {
-        decoder_->refuseInputForTesting(pendingRefusalsForTesting_);
+        const VideoCodec codec = videoCodec();
+        DecoderBackend chosenBackend = DecoderBackend::Auto;
+        std::string decoderReason;
+        // Auto selects Media Foundation then FFmpeg, and also falls back to FFmpeg once when the
+        // selected backend's init() fails (review t1 H4). Zero dims mean "unknown" and are passed
+        // through: the announcement only exists once a publisher described itself, so the normal
+        // unannounced path has no size hint until the first frame decodes.
+        decoder_ = makeInitializedDecoder(device_.Get(), codec, packedWidth, packedHeight,
+                                          DecoderBackend::Auto, &decoderReason, &chosenBackend);
+        decoderBackend_ = chosenBackend;
+        if (decoder_ == nullptr) {
+            videoError_ = std::string("no hardware decoder for ") + videoCodecName(codec) + ": " +
+                          decoderReason;
+            return false;
+        }
+        // One line per card start: which hardware decoder the selection actually chose, and why. The
+        // diagnostics JSON carries the same backend; this line is what proves it from the card log.
+        spdlog::info("[Decode] codec={} backend={} reason={}", videoCodecName(codec),
+                     decoderBackendName(chosenBackend), decoderReason);
+        if (pendingRefusalsForTesting_ > 0) {
+            decoder_->refuseInputForTesting(pendingRefusalsForTesting_);
+        }
     }
 
     if (!unpacker_) {
@@ -681,7 +695,7 @@ void ReceiverWorker::closeVideoPath()
     config_.announcedPackedHeight = 0;
     config_.announcedDisplayWidth = 0;
     config_.announcedDisplayHeight = 0;
-    announcementApplied_ = false;
+    lastAppliedAlphaRevision_ = 0;
     decoder_.reset();
     unpacker_.reset();
     unpackerReady_ = false;
@@ -692,6 +706,7 @@ void ReceiverWorker::closeVideoPath()
     preparedPackedWidth_ = 0;
     preparedPackedHeight_ = 0;
     fatalVideoError_ = false;
+    decodeErrorLogged_ = false;
     videoPathOpen_ = false;
     lastVideoFrameMs_ = -1;
     stallStarted_ = false;
@@ -764,7 +779,7 @@ bool ReceiverWorker::openVideoPath(const WorkerConfig &config, std::string *erro
                     config_.alphaLift);
     // A new session has not acknowledged anything yet; adopting an old announcement would apply a
     // layout the publisher never described for this stream.
-    announcementApplied_ = false;
+    lastAppliedAlphaRevision_ = 0;
 
     // The sender is created lazily at the first frame's geometry: SpoutDX fixes a sender's format at
     // open time, and the display size only arrives with the decoded frame (or the announcement).
@@ -916,6 +931,7 @@ bool ReceiverWorker::restartVideoSession(std::string *error)
     preparedPackedHeight_ = 0;
     videoError_.clear();
     fatalVideoError_ = false;
+    decodeErrorLogged_ = false;
     // The replacement stream starts from the card's own declaration, not from the dead stream's
     // acknowledged announcement or its geometry (review t1 M1).
     config_.packedAlpha = cardSendsSbs_;
@@ -923,13 +939,14 @@ bool ReceiverWorker::restartVideoSession(std::string *error)
     config_.announcedPackedHeight = 0;
     config_.announcedDisplayWidth = 0;
     config_.announcedDisplayHeight = 0;
-    announcementApplied_ = false;
+    lastAppliedAlphaRevision_ = 0;
 
     session_ = std::make_shared<ViewerSession>(signaling_.get(), viewerConfigFrom(config_));
     wireSessionCallbacks();
     if (!session_->start(error)) {
-        session_.reset();
         callbackGate_->closeAndWait();
+        session_->stop();
+        session_.reset();
         return false;
     }
     return true;
@@ -994,11 +1011,24 @@ bool ReceiverWorker::stageDecodedSlice(const DecodedFrame &frame, int sourceX, i
         return false;
     }
     const DXGI_FORMAT format = frame.format;
-    if (staged_ == nullptr || stagedFormat_ != format || stagedWidth_ != width ||
-        stagedHeight_ != height) {
+    const bool fourTwoZero = format == DXGI_FORMAT_NV12 || format == DXGI_FORMAT_P010;
+    if (fourTwoZero && (((sourceX & 1) != 0) || ((sourceY & 1) != 0))) {
+        // A 4:2:0 chroma block spans two rows and two columns, so an odd crop origin cannot be copied
+        // without resampling. Refuse it by name instead of issuing an unaligned copy.
+        videoError_ = "the decoder's 4:2:0 crop origin " + std::to_string(sourceX) + "," +
+                      std::to_string(sourceY) + " is not chroma-aligned";
+        fatalVideoError_ = true;
+        return false;
+    }
+    // NV12 and P010 require an even width and height. Stage an odd visible picture at the next even
+    // size; the unpacker reads only the visible rectangle.
+    const int stagedWidth = fourTwoZero ? ((width + 1) & ~1) : width;
+    const int stagedHeight = fourTwoZero ? ((height + 1) & ~1) : height;
+    if (staged_ == nullptr || stagedFormat_ != format || stagedWidth_ != stagedWidth ||
+        stagedHeight_ != stagedHeight) {
         D3D11_TEXTURE2D_DESC description{};
-        description.Width = static_cast<UINT>(width);
-        description.Height = static_cast<UINT>(height);
+        description.Width = static_cast<UINT>(stagedWidth);
+        description.Height = static_cast<UINT>(stagedHeight);
         description.MipLevels = 1;
         description.ArraySize = 1;  // one plane pair, not the decoder's array
         description.Format = format;
@@ -1012,15 +1042,18 @@ bool ReceiverWorker::stageDecodedSlice(const DecodedFrame &frame, int sourceX, i
         }
         staged_ = std::move(staged);
         stagedFormat_ = format;
-        stagedWidth_ = width;
-        stagedHeight_ = height;
+        stagedWidth_ = stagedWidth;
+        stagedHeight_ = stagedHeight;
     }
     // Copy just the visible picture rectangle, starting at the decoder's crop origin. The unpacker
     // pins a TEXTURE2DARRAY view to the decoded slice itself; this copy exists to apply a non-centred
-    // conformance crop and to give non-SRV decoder textures a viewable 2D texture.
+    // conformance crop and to give non-SRV decoder textures a viewable 2D texture. A 4:2:0 copy
+    // rounds the rectangle up to cover the even destination while staying inside the decoded texture.
+    const int copyWidth = fourTwoZero ? std::min(stagedWidth, frame.width - sourceX) : width;
+    const int copyHeight = fourTwoZero ? std::min(stagedHeight, frame.height - sourceY) : height;
     const D3D11_BOX sourceBox{static_cast<UINT>(sourceX), static_cast<UINT>(sourceY), 0,
-                              static_cast<UINT>(sourceX + width),
-                              static_cast<UINT>(sourceY + height), 1};
+                              static_cast<UINT>(sourceX + copyWidth),
+                              static_cast<UINT>(sourceY + copyHeight), 1};
     context_->CopySubresourceRegion(staged_.Get(), 0, 0, 0, 0, frame.texture,
                                     static_cast<UINT>(frame.arraySlice), &sourceBox);
     return true;
@@ -1116,14 +1149,20 @@ bool ReceiverWorker::publishFrame(const DecodedFrame &frame, std::int64_t ptsMic
 
     D3D11_TEXTURE2D_DESC sourceDesc{};
     frame.texture->GetDesc(&sourceDesc);
+    if (frame.arraySlice < 0 ||
+        static_cast<UINT>(frame.arraySlice) >= sourceDesc.ArraySize) {
+        // Falling through to the staging copy would issue an out-of-range CopySubresourceRegion and
+        // then publish whatever stale memory the staging texture held.
+        videoError_ = "the decoder reported texture slice " + std::to_string(frame.arraySlice) +
+                      " outside a " + std::to_string(sourceDesc.ArraySize) + "-slice texture";
+        fatalVideoError_ = true;
+        return false;
+    }
     // A picture that starts at a non-zero crop origin has to be shifted before the unpacker reads
-    // from (0,0); a texture without SHADER_RESOURCE bind (or an out-of-range slice) has to be copied
-    // for the TEXTURE2DARRAY view.
+    // from (0,0); a texture without SHADER_RESOURCE bind has to be copied for the TEXTURE2DARRAY view.
     const bool hasCropOrigin = cropLeft > 0 || cropTop > 0;
     const bool directSlice = !hasCropOrigin &&
-                             (sourceDesc.BindFlags & D3D11_BIND_SHADER_RESOURCE) != 0 &&
-                             frame.arraySlice >= 0 &&
-                             static_cast<UINT>(frame.arraySlice) < sourceDesc.ArraySize;
+                             (sourceDesc.BindFlags & D3D11_BIND_SHADER_RESOURCE) != 0;
 
     ID3D11Texture2D *inputTexture = frame.texture;
     UINT inputSlice = static_cast<UINT>(frame.arraySlice);
@@ -1229,6 +1268,10 @@ int ReceiverWorker::deliverAccessUnitFrames(const WorkerAccessUnit &unit)
     if (!accepted) {
         lastDecodeMs_ = static_cast<double>(decodeUs) / 1000.0;
         videoError_ = "the decoder rejected the access unit: " + decoder_->lastError();
+        if (!decodeErrorLogged_) {
+            spdlog::warn("[Decode] {}", videoError_);
+            decodeErrorLogged_ = true;
+        }
         return 0;
     }
     // One accepted access unit; the drain below may publish more than one frame from it.
@@ -1243,6 +1286,14 @@ int ReceiverWorker::deliverAccessUnitFrames(const WorkerAccessUnit &unit)
                         std::chrono::steady_clock::now() - takeStart)
                         .count();
         if (!frame.has_value()) {
+            const std::string takeError = decoder_->lastError();
+            if (!takeError.empty()) {
+                videoError_ = "the decoder failed to produce a frame: " + takeError;
+                if (!decodeErrorLogged_) {
+                    spdlog::warn("[Decode] {}", videoError_);
+                    decodeErrorLogged_ = true;
+                }
+            }
             break;
         }
         if (frame->texture == nullptr) {
@@ -1254,6 +1305,10 @@ int ReceiverWorker::deliverAccessUnitFrames(const WorkerAccessUnit &unit)
             return publishedCount;
         }
         ++publishedCount;
+    }
+    if (publishedCount > 0) {
+        videoError_.clear();
+        decodeErrorLogged_ = false;
     }
     lastDecodeMs_ = static_cast<double>(decodeUs) / 1000.0;
     return publishedCount;
@@ -1285,6 +1340,7 @@ bool ReceiverWorker::start(const WorkerConfig &config, std::string *error)
     ringIndex_ = 0;
     videoError_.clear();
     fatalVideoError_ = false;
+    decodeErrorLogged_ = false;
     setState(WorkerState::Starting, "waiting for the first frame");
     return true;
 }
@@ -1740,7 +1796,25 @@ int ReceiverWorker::recommendedPumpWaitMs(std::int64_t nowMs) const
 
 void ReceiverWorker::applyPackedAlphaAnnouncement()
 {
-    if (announcementApplied_ || session_ == nullptr || !session_->alphaAcknowledged()) {
+    if (session_ == nullptr) {
+        return;
+    }
+    if (!session_->alphaAcknowledged()) {
+        // A same-session re-offer replaces the peer and clears its acknowledgement. The layout the
+        // old peer announced must not describe the replacement stream; a new accepted announcement
+        // carries a newer session revision and will be applied on a later tick.
+        if (lastAppliedAlphaRevision_ != 0) {
+            config_.packedAlpha = cardSendsSbs_;
+            config_.announcedPackedWidth = 0;
+            config_.announcedPackedHeight = 0;
+            config_.announcedDisplayWidth = 0;
+            config_.announcedDisplayHeight = 0;
+            lastAppliedAlphaRevision_ = 0;
+        }
+        return;
+    }
+    const std::uint64_t revision = session_->alphaAnnouncementRevision();
+    if (revision == 0 || revision == lastAppliedAlphaRevision_) {
         return;
     }
     const PackedAlphaLayout layout = packedAlphaLayoutFrom(session_->alphaMeta());
@@ -1749,7 +1823,7 @@ void ReceiverWorker::applyPackedAlphaAnnouncement()
     config_.announcedPackedHeight = layout.packedHeight;
     config_.announcedDisplayWidth = layout.displayWidth;
     config_.announcedDisplayHeight = layout.displayHeight;
-    announcementApplied_ = true;
+    lastAppliedAlphaRevision_ = revision;
 }
 
 bool ReceiverWorker::pump(std::int64_t nowMs)
@@ -1771,14 +1845,18 @@ bool ReceiverWorker::pump(std::int64_t nowMs)
     // that explain a click are the decoder's conceal/FEC counts and the sink's underruns. Cheap to
     // log, and the card log is the only place a field report can show them.
     if (audioPathOpen_ && audioOutput_ != nullptr && nowMs - lastAudioLogMs_ >= 2000) {
-        lastAudioLogMs_ = nowMs;
-        spdlog::info("[Audio] frames={} fec={} concealed={} underruns={} rms={:.3f}",
-                     audioFramesSubmitted_, audioFecDecodes_, audioConcealedFrames_,
-                     audioOutput_->underruns(), audioOutput_->levelRms());
+        const std::uint64_t underruns = audioOutput_->underruns();
+        if (audioFramesSubmitted_ > 0 || audioFecDecodes_ > 0 ||
+            audioConcealedFrames_ > 0 || underruns > 0) {
+            lastAudioLogMs_ = nowMs;
+            spdlog::info("[Audio] frames={} fec={} concealed={} underruns={} rms={:.3f}",
+                         audioFramesSubmitted_, audioFecDecodes_, audioConcealedFrames_,
+                         underruns, audioOutput_->levelRms());
+        }
     }
-    // The publisher's packed-sbs-v1 acknowledgement is adopted once per session, before the next
-    // frame decides a layout: an unacknowledged stream keeps the card's declaration instead of
-    // guessing SBS.
+    // The publisher's packed-sbs-v1 announcement is adopted whenever its session revision changes,
+    // before the next frame decides a layout: an unacknowledged stream keeps the card's declaration
+    // instead of guessing SBS, and a same-session re-offer drops the old peer's layout.
     applyPackedAlphaAnnouncement();
 
     std::shared_ptr<WorkerAccessUnitSource> source;
@@ -1823,16 +1901,23 @@ bool ReceiverWorker::pump(std::int64_t nowMs)
 
     // A rejected offer (no supported codec, a PeerConnection/setRemoteDescription failure, a refused
     // codec answer) is a named session failure; surface its own reason now instead of waiting out the
-    // first-frame timeout and reporting an anonymous "no first frame" (t2 M3).
-    if (session_ != nullptr && session_->state() == ViewerState::Failed) {
+    // first-frame timeout and reporting an anonymous "no first frame" (t2 M3). Once a frame has been
+    // published the card is live media: a transient signalling error must not tear it down, and the
+    // stall/reconnect path owns recovering a dead stream.
+    if (!firstFrameSeen_ && session_ != nullptr && session_->state() == ViewerState::Failed) {
         const std::string detail = session_->lastError();
         setState(WorkerState::Failed, detail.empty() ? "the viewer session failed" : detail);
         return false;
     }
 
     if (!firstFrameSeen_ && nowMs - startedAtMs_ >= kFirstFrameTimeoutMs) {
-        setState(WorkerState::Failed,
-                 "no first frame within " + std::to_string(kFirstFrameTimeoutMs) + " ms");
+        std::string detail =
+            "no first frame within " + std::to_string(kFirstFrameTimeoutMs) + " ms";
+        if (!videoError_.empty()) {
+            detail += " (" + videoError_ + ")";
+        }
+        spdlog::error("[Decode] {}", detail);
+        setState(WorkerState::Failed, std::move(detail));
     }
     serviceVideoStall(nowMs);
     return false;

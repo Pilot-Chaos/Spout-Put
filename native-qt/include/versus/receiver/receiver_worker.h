@@ -263,8 +263,8 @@ class ReceiverWorker {
     ReceiverWorker(const ReceiverWorker &) = delete;
     ReceiverWorker &operator=(const ReceiverWorker &) = delete;
 
-    // Creates the device (BGRA_SUPPORT, hardware where available) and the ring. Safe to call twice;
-    // the second call returns the existing result.
+    // Creates the device (BGRA_SUPPORT | VIDEO_SUPPORT, hardware where available) and the ring. Safe
+    // to call twice; the second call returns the existing result.
     bool initialize(std::string *error);
     void shutdown();
 
@@ -352,12 +352,13 @@ class ReceiverWorker {
     [[nodiscard]] double unpackAlphaGain() const { return unpackGain_.load(); }
     [[nodiscard]] double unpackAlphaLift() const { return unpackLift_.load(); }
 
-    // Reads the session's packed-sbs-v1 acknowledgement once per session and adopts the negotiated
-    // layout: config().packedAlpha and the announced geometry come from alphaMeta(), never from a
-    // hardcoded default. Called from pump(); a session that never acknowledges leaves the layout at
-    // the card's declaration (opaque unless the operator declared SBS).
+    // Adopts the session's acknowledged packed-sbs-v1 layout whenever ViewerSession's monotonic
+    // announcement revision changes: config().packedAlpha and the announced geometry come from
+    // alphaMeta(), never from a hardcoded default. Called from pump(); a session that never
+    // acknowledges leaves the layout at the card's declaration (opaque unless the operator declared
+    // SBS), and an unacknowledged update never replaces the last applied one.
     void applyPackedAlphaAnnouncement();
-    [[nodiscard]] bool packedAlphaApplied() const { return announcementApplied_; }
+    [[nodiscard]] bool packedAlphaApplied() const { return lastAppliedAlphaRevision_ != 0; }
     // True once an audio track has been attached from the session (or handed over directly).
     [[nodiscard]] bool audioTrackAttached() const;
     // The buffer actually in force: the live pipeline's value once a track arrived, otherwise the
@@ -504,6 +505,7 @@ class ReceiverWorker {
     int codedHeight_ = 0;
     std::string videoError_;
     bool fatalVideoError_ = false;
+    bool decodeErrorLogged_ = false;
 
     // Task 10c audio state. The output is created by openAudioPath() unless a test injected one; the
     // source is replaced by attachAudioTrack() unless a test injected one.
@@ -524,9 +526,11 @@ class ReceiverWorker {
     // stream's announcement state) can restore the per-stream layout instead of carrying the dead
     // stream's geometry into the replacement (review t1 M1).
     bool cardSendsSbs_ = false;
-    // The packed-sbs-v1 acknowledgement is adopted once per session; later meta is a hint, and
-    // decoded frames are authoritative for size anyway.
-    bool announcementApplied_ = false;
+    // Revision of the last ViewerSession announcement adopted into config(). A new session/stream
+    // resets it; a same-session re-offer clears the acknowledged layout outright because the session
+    // dropped the old peer's acknowledgement, while its monotonic revision keeps advancing so the
+    // replacement peer's accepted announcement still differs from the reset value.
+    std::uint64_t lastAppliedAlphaRevision_ = 0;
     // The next packet must also attempt in-band FEC recovery for the frame PLC just concealed. Atomic
     // because attachAudioTrack()/closeAudioPath() reset it from the session thread while pumpAudio()
     // reads it on the pump thread (review t1 L7). awaitingFecPtsUs_ is the media time of the gap.

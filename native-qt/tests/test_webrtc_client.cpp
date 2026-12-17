@@ -145,6 +145,10 @@ class WebRtcClientTestAccess {
     static void pauseSendPacing(WebRtcClient &client) {
         client.pauseSendPacingForTesting();
     }
+
+    static std::shared_ptr<PacerScheduler> pacerScheduler(const WebRtcClient &client) {
+        return client.pacerSchedulerForTesting();
+    }
 };
 
 }  // namespace versus::webrtc
@@ -1027,6 +1031,7 @@ class TestWebRtcClient : public QObject {
     void testMultiOpusAnswerSelectsSixChannelAudio_data();
     void testMultiOpusAnswerSelectsSixChannelAudio();
     void testSenderReportClockIgnoresEncoderDelay();
+    void testReceiverReportParsesVideoLossRttAndExpiry();
     void testWhipRepairNegotiationAndRtx();
     void testWhipRepairBoundsAndMalformedFeedback();
     void testWhipPacerBackpressureAndShutdown();
@@ -1036,6 +1041,7 @@ class TestWebRtcClient : public QObject {
     void testSendPacingInsertsAPacerAtTheEndOfTheVideoChain();
     void testSendPacingLeavesAudioUnpaced();
     void testSendPacingIsStickyAcrossTransportGenerations();
+    void testSharedPacerSchedulerIsAdoptedAndLocalFallbackIsDistinct();
     void testQueuedPacketIsNotSentInlineWhileEnabled();
     void testMidStreamDisableReleasesTheQueue();
     void testPacingOffIsTheCurrentBehaviour();
@@ -1672,6 +1678,84 @@ void TestWebRtcClient::testSenderReportClockIgnoresEncoderDelay() {
     }
 }
 
+void TestWebRtcClient::testReceiverReportParsesVideoLossRttAndExpiry() {
+    using namespace versus::webrtc;
+    int64_t nowMs = 1000;
+    ReceiverFeedback feedback([&nowMs] { return nowMs; });
+
+    auto report = rtc::make_message(8 + 24, rtc::Message::Control);
+    auto *p = reinterpret_cast<uint8_t *>(report->data());
+    std::fill(p, p + 32, uint8_t{0});
+    p[0] = 0x81;  // V=2, RC=1
+    p[1] = 201;   // Receiver Report
+    p[3] = 7;     // (8 + 24) / 4 - 1
+    const auto put32 = [p](size_t at, uint32_t value) {
+        p[at] = static_cast<uint8_t>(value >> 24);
+        p[at + 1] = static_cast<uint8_t>(value >> 16);
+        p[at + 2] = static_cast<uint8_t>(value >> 8);
+        p[at + 3] = static_cast<uint8_t>(value);
+    };
+    put32(8, 1234);  // report block SSRC
+    p[12] = 64;      // fraction lost: 64/256 = 25%
+    const uint32_t lastSr = 0x00100000;
+    const uint32_t delaySinceLastSr = 0x00000200;
+    put32(24, lastSr);
+    put32(28, delaySinceLastSr);
+    const uint32_t arrival = lastSr + delaySinceLastSr + 6554;  // 100.006 ms
+
+    feedback.received(p + 8, arrival);
+    auto stats = feedback.videoStats();
+    QVERIFY(stats.lossPercent > 24.999 && stats.lossPercent < 25.001);
+    QVERIFY(stats.rttMs > 99.999 && stats.rttMs < 100.01);
+    QCOMPARE(stats.retransmitted, uint64_t{0});
+
+    feedback.videoRetransmitted();
+    feedback.videoRetransmitted();
+    QCOMPARE(feedback.videoStats().retransmitted, uint64_t{2});
+
+    // Current for 10 s, then the video metrics expire; the retransmission count
+    // is a lifetime figure and stays.
+    nowMs += 10001;
+    const auto expired = feedback.videoStats();
+    QCOMPARE(expired.lossPercent, -1.0);
+    QCOMPARE(expired.rttMs, -1.0);
+    QCOMPARE(expired.retransmitted, uint64_t{2});
+
+    // LSR == 0: the receiver has not seen our SR, so loss is still reported but
+    // there is no round trip to compute.
+    put32(24, 0);
+    feedback.received(p + 8, arrival);
+    stats = feedback.videoStats();
+    QVERIFY(stats.lossPercent > 24.999 && stats.lossPercent < 25.001);
+    QCOMPARE(stats.rttMs, -1.0);
+
+    // An elapsed of 10 s or more is stale, not a measurement.
+    put32(24, lastSr);
+    feedback.received(p + 8, lastSr + delaySinceLastSr + 10u * 65536u);
+    QCOMPARE(feedback.videoStats().rttMs, -1.0);
+
+    // CaptureSrReporter only forwards the report block for the primary video
+    // chain; audio/alpha reports increment the report count without touching the
+    // video metrics.
+    const auto clock = std::make_shared<MediaClock>();
+    auto audioFeedback = std::make_shared<ReceiverFeedback>([&nowMs] { return nowMs; });
+    auto audioConfig = std::make_shared<rtc::RtpPacketizationConfig>(1234, "audio", 111, 48000);
+    CaptureSrReporter audioReporter(audioConfig, clock, audioFeedback);
+    rtc::message_vector messages{report};
+    audioReporter.incoming(messages, {});
+    QCOMPARE(audioFeedback->status().reports, uint64_t{1});
+    QCOMPARE(audioFeedback->videoStats().lossPercent, -1.0);
+
+    auto videoFeedback = std::make_shared<ReceiverFeedback>([&nowMs] { return nowMs; });
+    auto videoConfig = std::make_shared<rtc::RtpPacketizationConfig>(1234, "video", 96, 90000);
+    CaptureSrReporter videoReporter(videoConfig, clock, videoFeedback, true);
+    messages = {report};
+    videoReporter.incoming(messages, {});
+    QCOMPARE(videoFeedback->status().reports, uint64_t{1});
+    QVERIFY(videoFeedback->videoStats().lossPercent > 24.999 &&
+            videoFeedback->videoStats().lossPercent < 25.001);
+}
+
 namespace {
 rtc::message_ptr recoveryPacket(uint16_t seq, size_t bytes = 20) {
     auto packet = rtc::make_message(bytes);
@@ -1965,6 +2049,39 @@ void TestWebRtcClient::testSendPacingIsStickyAcrossTransportGenerations() {
              "The rebuilt video chain does not end in exactly one pacer");
 
     client.shutdown();
+}
+
+void TestWebRtcClient::testSharedPacerSchedulerIsAdoptedAndLocalFallbackIsDistinct() {
+    using namespace versus::webrtc;
+    using Access = WebRtcClientTestAccess;
+    auto sharedScheduler = std::make_shared<PacerScheduler>();
+    WebRtcClient first;
+    WebRtcClient second;
+    QVERIFY(first.initialize(pacingPeerConfig(true), sharedScheduler));
+    QVERIFY(second.initialize(pacingPeerConfig(true), sharedScheduler));
+    QVERIFY(first.ensureMediaTracks(true, false, false).changed);
+    QVERIFY(second.ensureMediaTracks(true, false, false).changed);
+    QVERIFY(Access::pacerScheduler(first) == sharedScheduler);
+    QVERIFY(Access::pacerScheduler(second) == sharedScheduler);
+    first.shutdown();
+    second.shutdown();
+    sharedScheduler->stop();
+
+    WebRtcClient localFirst;
+    WebRtcClient localSecond;
+    QVERIFY(localFirst.initialize(pacingPeerConfig(true)));
+    QVERIFY(localSecond.initialize(pacingPeerConfig(true)));
+    QVERIFY(localFirst.ensureMediaTracks(true, false, false).changed);
+    QVERIFY(localSecond.ensureMediaTracks(true, false, false).changed);
+    const auto a = Access::pacerScheduler(localFirst);
+    const auto b = Access::pacerScheduler(localSecond);
+    QVERIFY(a);
+    QVERIFY(b);
+    QVERIFY(a != b);
+    QVERIFY(a != sharedScheduler);
+    QVERIFY(b != sharedScheduler);
+    localFirst.shutdown();
+    localSecond.shutdown();
 }
 
 void TestWebRtcClient::testQueuedPacketIsNotSentInlineWhileEnabled() {

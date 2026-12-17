@@ -149,18 +149,25 @@ std::unique_ptr<VideoDecoder> makeInitializedDecoder(ID3D11Device *device, Video
                                 DecoderBackend *ch) { return makeDecoder(dev, c, p, r, ch); });
 
     std::string selectionReason;
-    auto decoder = build(device, codec, preferred, &selectionReason, chosen);
+    // Held locally so a card that never initialises does not leave a backend name behind for the
+    // caller to report as if it had been chosen (review t2 #24).
+    DecoderBackend primaryChosen = DecoderBackend::Auto;
+    auto decoder = build(device, codec, preferred, &selectionReason, &primaryChosen);
     if (!decoder) {
         setReason(selectionReason);
         return nullptr;
     }
     if (decoder->init(device, codec, width, height)) {
+        if (chosen != nullptr) {
+            *chosen = primaryChosen == DecoderBackend::Auto ? decoder->backend() : primaryChosen;
+        }
         setReason(selectionReason);
         return decoder;
     }
 
     const std::string primaryError = decoder->lastError();
-    const DecoderBackend primary = chosen != nullptr ? *chosen : decoder->backend();
+    const DecoderBackend primary =
+        primaryChosen != DecoderBackend::Auto ? primaryChosen : decoder->backend();
     if (preferred != DecoderBackend::Auto || primary != DecoderBackend::MediaFoundation) {
         setReason("the " + std::string(decoderBackendName(primary)) +
                   " decoder did not initialise: " + primaryError);

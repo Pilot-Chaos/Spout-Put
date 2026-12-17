@@ -6,7 +6,7 @@
 ; General
 Name "Spout Put"
 !ifndef VERSION
-!define VERSION "0.2.65"
+!error "Pass /DVERSION=X.Y.Z to makensis; the installer version must match the packaged build."
 !endif
 !ifndef BUILD_BIN_DIR
 !define BUILD_BIN_DIR "build\bin"
@@ -50,11 +50,16 @@ Function EnsureSpoutPutClosed
     ; Avoid "Error opening file for writing" when Qt DLLs are still locked.
     nsExec::ExecToLog 'taskkill /F /T /IM spout-put.exe'
     Pop $0
+    ; The receiver worker can outlive the publisher and lock its own executable on upgrade/uninstall.
+    nsExec::ExecToLog 'taskkill /F /T /IM spout-put-receiver.exe'
+    Pop $0
 FunctionEnd
 
 Function un.EnsureSpoutPutClosed
     ; Uninstaller needs its own function namespace in NSIS.
     nsExec::ExecToLog 'taskkill /F /T /IM spout-put.exe'
+    Pop $0
+    nsExec::ExecToLog 'taskkill /F /T /IM spout-put-receiver.exe'
     Pop $0
 FunctionEnd
 
@@ -66,24 +71,30 @@ done:
 FunctionEnd
 
 Function AddFirewallRules
-    DetailPrint "Adding Windows Firewall rule for Spout Put WebRTC..."
-    ; Replace stale rules so upgrades keep the installed executable path current.
+    DetailPrint "Adding Windows Firewall rules for Spout Put WebRTC..."
+    ; Replace stale rules so upgrades keep the installed executable paths current.
     nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="${FIREWALL_RULE_UDP}"'
     Pop $0
     nsExec::ExecToLog 'netsh advfirewall firewall add rule name="${FIREWALL_RULE_UDP}" dir=in action=allow program="$INSTDIR\spout-put.exe" protocol=UDP enable=yes profile=any'
     Pop $0
-    StrCmp $0 "0" firewall_added
+    StrCmp $0 "0" 0 firewall_add_failed
+    nsExec::ExecToLog 'netsh advfirewall firewall add rule name="${FIREWALL_RULE_UDP}" dir=in action=allow program="$INSTDIR\spout-put-receiver.exe" protocol=UDP enable=yes profile=any'
+    Pop $0
+    StrCmp $0 "0" firewall_added firewall_add_failed
+firewall_add_failed:
     DetailPrint "WARNING: Windows Firewall rule could not be added (netsh result: $0)."
-    MessageBox MB_ICONEXCLAMATION|MB_OK "Spout Put was copied, but Windows Firewall could not be configured (result: $0). Direct viewer connections may be blocked. Allow inbound UDP for $INSTDIR\spout-put.exe in Windows Firewall, or ask your administrator if policy manages these rules." /SD IDOK
+    MessageBox MB_ICONEXCLAMATION|MB_OK "Spout Put was copied, but Windows Firewall could not be configured (result: $0). Direct viewer connections may be blocked. Allow inbound UDP for $INSTDIR\spout-put.exe and $INSTDIR\spout-put-receiver.exe in Windows Firewall, or ask your administrator if policy manages these rules." /SD IDOK
     Goto firewall_done
 firewall_added:
-    DetailPrint "Windows Firewall rule added for $INSTDIR\spout-put.exe."
+    DetailPrint "Windows Firewall rules added for $INSTDIR\spout-put.exe and $INSTDIR\spout-put-receiver.exe."
 firewall_done:
 FunctionEnd
 
 Function un.RemoveFirewallRules
-    DetailPrint "Removing Windows Firewall rule for Spout Put WebRTC..."
+    DetailPrint "Removing Windows Firewall rules for Spout Put WebRTC..."
     nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="${FIREWALL_RULE_UDP}" program="$INSTDIR\spout-put.exe"'
+    Pop $0
+    nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="${FIREWALL_RULE_UDP}" program="$INSTDIR\spout-put-receiver.exe"'
     Pop $0
     StrCmp $0 "0" firewall_removed
     DetailPrint "Windows Firewall rule was absent or could not be removed (netsh result: $0)."
@@ -149,7 +160,7 @@ Section "Install"
     ; (obs-scripts\setup-receiver-spout.lua); build-release.ps1 stages the same file into the zip
     ; and portable payload, so the installer must ship it too.
     SetOutPath "$INSTDIR\obs-scripts"
-    File /nonfatal "${BUILD_BIN_DIR}\obs-scripts\setup-receiver-spout.lua"
+    File "${BUILD_BIN_DIR}\obs-scripts\setup-receiver-spout.lua"
 
     ; Create shortcuts
     SetOutPath "$INSTDIR"

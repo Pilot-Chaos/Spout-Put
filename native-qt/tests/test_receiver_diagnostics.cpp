@@ -75,6 +75,7 @@ class TestReceiverDiagnostics : public QObject {
     void supportBundleStripsCarriageReturns();
     void wideTextConvertsToUtf8WithoutTruncation();
     void supportBundleAddsBoundedLogTails();
+    void supportBundleOmitsMissingLogErrorForStoppedWorkers();
     void utf8PathRoundTripsNonAsciiText();
 };
 
@@ -442,6 +443,34 @@ void TestReceiverDiagnostics::appSurvivesAPriorMediaFoundationCycle()
         QCOMPARE(document["schema"].get<std::string>(), std::string("spout-put-diagnostics-v1"));
         QCOMPARE(document["receive"].size(), std::size_t{1});
     }
+}
+void TestReceiverDiagnostics::supportBundleOmitsMissingLogErrorForStoppedWorkers()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString stoppedCardPath = QDir(dir.path()).filePath(QStringLiteral("card-0-stopped.log"));
+    const QString liveMissingPath = QDir(dir.path()).filePath(QStringLiteral("card-1-live.log"));
+    const QString stoppedSenderPath =
+        QDir(dir.path()).filePath(QStringLiteral("sender-0-stopped.log"));
+
+    QByteArray diagnostics = R"({"schema":"spout-put-diagnostics-v1","receive":[)";
+    diagnostics += R"({"card":0,"state":"stopped","log_path":")" + stoppedCardPath.toUtf8() + R"("},)";
+    diagnostics += R"({"card":1,"state":"live","log_path":")" + liveMissingPath.toUtf8() + R"("}],)";
+    diagnostics += R"("senders":[{"slot":0,"state":"stopped","log_path":")" +
+                   stoppedSenderPath.toUtf8() + R"("}]})";
+
+    const QJsonObject object = parseObject(buildSupportBundle(diagnostics, QString(), 500));
+    const QJsonObject logs = object.value("logs").toObject();
+    const QJsonArray receivers = logs.value("receivers").toArray();
+    QCOMPARE(receivers.size(), 2);
+    QVERIFY(!receivers.at(0).toObject().contains("error"));
+    QCOMPARE(receivers.at(0).toObject().value("lines").toArray().size(), 0);
+    QVERIFY(receivers.at(1).toObject().contains("error"));
+
+    const QJsonArray senders = logs.value("senders").toArray();
+    QCOMPARE(senders.size(), 1);
+    QVERIFY(!senders.at(0).toObject().contains("error"));
+    QCOMPARE(senders.at(0).toObject().value("lines").toArray().size(), 0);
 }
 QTEST_GUILESS_MAIN(TestReceiverDiagnostics)
 #include "test_receiver_diagnostics.moc"
