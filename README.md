@@ -158,7 +158,7 @@ ctest --test-dir native-qt/build --output-on-failure
 
 ### Project & Release Metadata
 
-* **Supported & tested versions:** Windows 10/11 64-bit *(v0.3 pre-release `0.2.95` validated on Windows 11 Pro N Build `26200`)*; OBS Studio `31+` for H.264/AV1 and `33+` for HEVC *(tested on OBS `33.0.1`)*, and Streamlabs Desktop (`1.22.5`).
+* **Supported & tested versions:** Windows 10/11 64-bit *(v0.3.0 validated on Windows 11 Pro N Build `26200` and Build `26300`)*; OBS Studio `31+` for H.264/AV1 and `33+` for HEVC *(tested on OBS `33.0.1`)*, and Streamlabs Desktop (`1.22.5`).
 * **Release cadence:** Tagged releases are published as-ready after packaged Windows E2E and soak validation (see [docs/RELEASES.md](docs/RELEASES.md)).
 * **Logs & bug reports:**
   * Runtime logs: `%LOCALAPPDATA%\SpoutPut\logs\spout-put-debug.log` (**Help → Open Log Folder**; keeps 4 rolled logs).
