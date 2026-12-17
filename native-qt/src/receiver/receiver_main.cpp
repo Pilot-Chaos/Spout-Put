@@ -269,6 +269,7 @@ int main(int argc, char **argv)
                 // The card's explicit declaration, not a guess: a 0.2.82 publisher packs SBS without
                 // the packed-sbs-v1 announcement, and an unannounced stream otherwise stays opaque.
                 config.packedAlpha = command->senderPacksSbs;
+                config.allowedVideoCodecs = command->allowedVideoCodecs;
                 config.testTone = testTone;
 
                 if (config.streamId.empty()) {

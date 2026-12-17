@@ -98,6 +98,24 @@ QByteArray buildSupportBundle(const QByteArray &diagnosticsJson, const QString &
         receivers.append(entry);
     }
     logs.insert(QStringLiteral("receivers"), receivers);
+
+    QJsonArray senders;
+    const QJsonArray sendList = root.value(QStringLiteral("senders")).toArray();
+    for (const QJsonValue value : sendList) {
+        const QJsonObject sender = value.toObject();
+        QJsonObject entry;
+        entry.insert(QStringLiteral("slot"), sender.value(QStringLiteral("slot")).toInt(-1));
+        const QString logPath = sender.value(QStringLiteral("log_path")).toString();
+        entry.insert(QStringLiteral("path"), logPath);
+        QString error;
+        entry.insert(QStringLiteral("lines"), readTail(logPath, bound, &error));
+        if (!error.isEmpty()) {
+            entry.insert(QStringLiteral("error"), error);
+        }
+        senders.append(entry);
+    }
+    logs.insert(QStringLiteral("senders"), senders);
+
     root.insert(QStringLiteral("logs"), logs);
     return QJsonDocument(root).toJson(QJsonDocument::Indented);
 }

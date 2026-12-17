@@ -783,6 +783,7 @@ void ReceiverSupervisor::startProcess(int card)
     start.alphaGain = target.config.alphaGain;
     start.alphaLift = target.config.alphaLift;
     start.senderPacksSbs = target.config.senderPacksSbs;
+    start.allowedVideoCodecs = target.config.allowedVideoCodecs;
     writeCommand(card, start);
 
     // The card's audio and buffer settings are part of starting the stream, not a later adjustment:

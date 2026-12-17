@@ -190,6 +190,10 @@ struct WorkerConfig {
     int announcedPackedHeight = 0;
     int announcedDisplayWidth = 0;
     int announcedDisplayHeight = 0;
+
+    // Optional hardware-decode allowlist (e.g. {"H264", "H265", "AV1"}). Empty probes live
+    // hardware decoders before starting ViewerSession.
+    std::vector<std::string> allowedVideoCodecs;
 };
 
 class ReceiverWorker {

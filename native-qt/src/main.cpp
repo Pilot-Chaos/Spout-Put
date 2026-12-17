@@ -1,4 +1,7 @@
 #include <QApplication>
+#include "versus/diagnostics/codec_probe.h"
+#include "versus/sender/sender_worker.h"
+#include "versus/ui/source_enumerator.h"
 
 #include <QFileInfo>
 
@@ -13,6 +16,7 @@
 #include <QIcon>
 #include <QScreen>
 #include <QSettings>
+#include <QThread>
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QLockFile>
@@ -558,6 +562,15 @@ int runHeadlessReceive(int argc, char **argv, const std::string &urlText, const 
 
 }  // namespace
 int main(int argc, char *argv[]) {
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if (arg == "--sender-worker") {
+            return versus::sender::runSenderWorker(argc, argv);
+        }
+        if (arg == "--codec-probe") {
+            return versus::diag::runCodecProbeCli(argc, argv);
+        }
+    }
     // Check for --headless mode
     bool headless = false;
     bool temporarySettings = false;
@@ -1182,28 +1195,62 @@ int main(int argc, char *argv[]) {
     });
 
     QPointer<versus::ui::MainWindow> guiWindow;
+    auto invokeOnGui = [&guiWindow, headless](auto &&fn, auto fallback) {
+        if (headless || !guiWindow) {
+            return fallback();
+        }
+        using Ret = decltype(fn());
+        if (QThread::currentThread() == guiWindow->thread()) {
+            return fn();
+        }
+        Ret out{};
+        QMetaObject::invokeMethod(
+            guiWindow.data(),
+            [&out, &fn]() { out = fn(); },
+            Qt::BlockingQueuedConnection);
+        return out;
+    };
     std::unique_ptr<versus::control::LocalControlServer> localControlServer;
     if (localControlEnabled) {
         localControlServer = std::make_unique<versus::control::LocalControlServer>();
-        localControlServer->setDiagnosticsProvider([&core]() {
-            return QByteArray::fromStdString(core.buildDiagnosticsJson());
+        localControlServer->setDiagnosticsProvider([&core, &guiWindow, &invokeOnGui]() {
+            return invokeOnGui(
+                [&guiWindow]() { return guiWindow->buildCombinedDiagnosticsJson(); },
+                [&core]() { return QByteArray::fromStdString(core.buildDiagnosticsJson()); });
         });
-        localControlServer->setWindowSourcesProvider([&core]() {
-            return sourceListToJson(core.listWindows());
+        localControlServer->setWindowSourcesProvider([&core, &guiWindow, &invokeOnGui]() {
+            return invokeOnGui(
+                [&guiWindow]() {
+                    return sourceListToJson(guiWindow->sourceEnumerator()->listWindows());
+                },
+                [&core]() { return sourceListToJson(core.listWindows()); });
         });
-        localControlServer->setCameraSourcesProvider([&core]() {
-            return sourceListToJson(core.listCameras());
+        localControlServer->setCameraSourcesProvider([&core, &guiWindow, &invokeOnGui]() {
+            return invokeOnGui(
+                [&guiWindow]() {
+                    return sourceListToJson(guiWindow->sourceEnumerator()->listCameras());
+                },
+                [&core]() { return sourceListToJson(core.listCameras()); });
         });
-        localControlServer->setSpoutSourcesProvider([&core]() {
-            return sourceListToJson(core.listSpoutSenders());
+        localControlServer->setSpoutSourcesProvider([&core, &guiWindow, &invokeOnGui]() {
+            return invokeOnGui(
+                [&guiWindow]() {
+                    return sourceListToJson(guiWindow->sourceEnumerator()->listSpoutSenders());
+                },
+                [&core]() { return sourceListToJson(core.listSpoutSenders()); });
         });
-        localControlServer->setAudioInputSourcesProvider([&core]() {
-            return audioInputListToJson(core.listAudioInputDevices());
+        localControlServer->setAudioInputSourcesProvider([&core, &guiWindow, &invokeOnGui]() {
+            return invokeOnGui(
+                [&guiWindow]() {
+                    return audioInputListToJson(
+                        guiWindow->sourceEnumerator()->listAudioInputDevices());
+                },
+                [&core]() { return audioInputListToJson(core.listAudioInputDevices()); });
         });
         localControlServer->setStopCallback([&core, &guiWindow, headless]() {
             QMetaObject::invokeMethod(qApp, [&core, &guiWindow, headless]() {
                 if (!headless && guiWindow) {
-                    guiWindow->requestStop();
+                    guiWindow->stopAllSenders();
                     return;
                 }
                 core.stopLive();
@@ -1221,8 +1268,13 @@ int main(int argc, char *argv[]) {
                 QApplication::quit();
             }, Qt::QueuedConnection);
         });
-        localControlServer->setRefreshPeerTransportsCallback([&core]() {
-            return core.refreshPeerTransportsForLocalControl();
+        localControlServer->setRefreshPeerTransportsCallback([&core, &guiWindow, &invokeOnGui]() {
+            return invokeOnGui(
+                [&guiWindow]() {
+                    guiWindow->refreshPeerTransportsAll();
+                    return guiWindow->senderTabCount();
+                },
+                [&core]() { return core.refreshPeerTransportsForLocalControl(); });
         });
 
         versus::control::LocalControlServerConfig controlConfig;
@@ -1634,7 +1686,7 @@ int main(int argc, char *argv[]) {
     // Normal GUI mode
     versus::ui::MainWindow::RuntimeOptions runtimeOptions;
     runtimeOptions.persistedSettingsEnabled = !temporarySettings;
-    versus::ui::MainWindow window(&core, runtimeOptions);
+    versus::ui::MainWindow window(nullptr, runtimeOptions);
     guiWindow = &window;
     // Keep first launch usable on small screens and at high display scaling.
     // The content already scrolls; maximize rather than shrink its controls.

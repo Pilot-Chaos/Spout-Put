@@ -1642,6 +1642,7 @@ bool VersusApp::goLive(const StartOptions &options) {
     }
 
     maxViewers_.store(std::max(0, options.maxViewers), std::memory_order_relaxed);
+    autoCodecFallbackEnabled_.store(options.autoCodecFallback, std::memory_order_relaxed);
     remoteControlEnabled_.store(options.remoteControlEnabled, std::memory_order_relaxed);
     if (options.output.protocol != output::Protocol::VdoNinja) {
         const auto error = output::validateConfig(options.output);
@@ -3065,7 +3066,7 @@ std::string VersusApp::buildDiagnosticsJson() const {
             {"requested_video_bitrate_kbps", peer->requestedVideoBitrateKbps.load(std::memory_order_relaxed)},
             {"requested_audio_bitrate_kbps", peer->requestedAudioBitrateKbps.load(std::memory_order_relaxed)},
             {"renegotiation_queued", peer->renegotiationQueued.load(std::memory_order_relaxed)},
-            {"codec_fallback_attempted", peer->codecFallbackAttempted.load(std::memory_order_relaxed)},
+            {"codec_fallback_attempted", peer->codecFallbackSteps.load(std::memory_order_relaxed) > 0},
             {"alpha_allowed", peer->alphaAllowed.load(std::memory_order_relaxed)},
             {"last_primary_transport_pts", peer->lastPrimaryPtsSent.load(std::memory_order_relaxed)},
             {"last_video_wire_pts_reserved",
@@ -11515,13 +11516,53 @@ int VersusApp::renegotiatePeersForH264CodecFallback(const char *reason) {
     return sentOffers;
 }
 
-bool VersusApp::fallbackToH264AfterRejectedVideoAnswer(const std::shared_ptr<PeerSession> &peer,
-                                                       const char *source) {
+std::optional<video::VideoCodec> nextFallbackCodec(
+    video::VideoCodec current,
+    int packedWidth,
+    int packedHeight,
+    bool hevcAvailable) {
+    const bool fitsH264 = packedWidth <= 4096 && packedHeight <= 4096;
+    switch (current) {
+        case video::VideoCodec::AV1:
+            if (hevcAvailable) {
+                return video::VideoCodec::H265;
+            }
+            return fitsH264 ? std::optional<video::VideoCodec>(video::VideoCodec::H264)
+                            : std::nullopt;
+        case video::VideoCodec::H265:
+            return fitsH264 ? std::optional<video::VideoCodec>(video::VideoCodec::H264)
+                            : std::nullopt;
+        case video::VideoCodec::H264:
+        case video::VideoCodec::VP9:
+        case video::VideoCodec::VP8:
+        default:
+            return std::nullopt;
+    }
+}
+
+bool VersusApp::fallbackCodecAfterRejectedVideoAnswer(const std::shared_ptr<PeerSession> &peer,
+                                                      const char *source) {
     if (!peer || !peer->client) {
         return false;
     }
-    if (peer->codecFallbackAttempted.exchange(true, std::memory_order_relaxed)) {
-        spdlog::warn("[App] Remote answer rejected video for {}:{} source={} after codec fallback was already attempted",
+    if (!autoCodecFallbackEnabled_.load(std::memory_order_relaxed)) {
+        const auto currentCodec = videoStateSnapshot().config.codec;
+        if (peer->codecFallbackSteps.exchange(2, std::memory_order_relaxed) == 0) {
+            emitRuntimeEvent(
+                std::string("Viewer rejected ") + videoCodecName(currentCodec) +
+                    " video; automatic codec fallback is disabled for this sender.",
+                false);
+            spdlog::warn("[App] Remote answer rejected {} video for {}:{} source={} with auto codec fallback disabled",
+                         videoCodecName(currentCodec),
+                         peer->uuid,
+                         peer->session,
+                         source ? source : "unknown");
+        }
+        return false;
+    }
+    const int step = peer->codecFallbackSteps.fetch_add(1, std::memory_order_relaxed);
+    if (step >= 2) {
+        spdlog::warn("[App] Remote answer rejected video for {}:{} source={} after codec fallback ladder was exhausted",
                      peer->uuid,
                      peer->session,
                      source ? source : "unknown");
@@ -11529,68 +11570,120 @@ bool VersusApp::fallbackToH264AfterRejectedVideoAnswer(const std::shared_ptr<Pee
     }
 
     video::VideoCodec previousCodec = video::VideoCodec::H264;
+    video::VideoCodec targetCodec = video::VideoCodec::H264;
     std::string fallbackEncoderName;
+    std::string refusalNotice;
     {
         std::lock_guard<std::mutex> lock(videoSendMutex_);
         previousCodec = videoConfig_.codec;
-        if (previousCodec == video::VideoCodec::H264) {
+        if (previousCodec != video::VideoCodec::AV1 &&
+            previousCodec != video::VideoCodec::H265) {
             return false;
         }
 
-        const video::EncoderConfig previousConfig = videoConfig_;
-        video::EncoderConfig fallbackConfig = videoConfig_;
-        fallbackConfig.codec = video::VideoCodec::H264;
-        fallbackConfig.enableAlpha = false;
-        fallbackConfig.forceFfmpegNvenc = false;
+        const int baseW = activeHqWidth_ > 0 ? activeHqWidth_ : std::max(2, videoConfig_.width & ~1);
+        const int baseH = activeHqHeight_ > 0 ? activeHqHeight_ : std::max(2, videoConfig_.height & ~1);
+        const int packedW = packedFrameWidth(videoConfig_, baseW);
+        const int packedH = packedFrameHeight(videoConfig_, baseH);
 
-        videoEncoder_.shutdown();
-        clearAlphaEncodeQueues();
-        {
-            std::lock_guard<std::mutex> alphaLock(alphaEncoderMutex_);
-            videoEncoderAlpha_.shutdown();
-        }
-        clearAlphaEncodeQueues();
-        shutdownLqEncoderLocked();
-        if (!videoEncoder_.initialize(primaryEncoderConfigForActiveSource(fallbackConfig))) {
-            spdlog::error("[App] Remote rejected {} video but H.264 fallback initialization failed",
-                          videoCodecName(previousCodec));
-            if (videoEncoder_.initialize(primaryEncoderConfigForActiveSource(previousConfig))) {
-                videoConfig_ = previousConfig;
-                updateRoomQualityDecisionForCodecLocked();
-                activeHqWidth_ = std::max(2, previousConfig.width & ~1);
-                activeHqHeight_ = std::max(2, previousConfig.height & ~1);
-                publishVideoStateSnapshotLocked();
-            } else {
-                spdlog::error("[App] Failed to restore {} encoder after rejected-video fallback failure",
-                              videoCodecName(previousCodec));
+        const auto firstCandidate = nextFallbackCodec(previousCodec, packedW, packedH, true);
+        if (!firstCandidate.has_value()) {
+            refusalNotice = std::string("Viewer rejected ") + videoCodecName(previousCodec) +
+                ", and H.264 cannot encode packed frame " + std::to_string(packedW) + "x" +
+                std::to_string(packedH) + " (> 4096 px); lower resolution or disable alpha packing.";
+            spdlog::warn("[App] {}", refusalNotice);
+        } else {
+            const video::EncoderConfig previousConfig = videoConfig_;
+            videoEncoder_.shutdown();
+            clearAlphaEncodeQueues();
+            {
+                std::lock_guard<std::mutex> alphaLock(alphaEncoderMutex_);
+                videoEncoderAlpha_.shutdown();
             }
-            return false;
-        }
+            clearAlphaEncodeQueues();
+            shutdownLqEncoderLocked();
 
-        videoConfig_ = fallbackConfig;
-        updateRoomQualityDecisionForCodecLocked();
-        activeHqWidth_ = std::max(2, fallbackConfig.width & ~1);
-        activeHqHeight_ = std::max(2, fallbackConfig.height & ~1);
-        hqAspectLocked_ = false;
-        softwareExternalEncodeFailCount_ = 0;
-        softwareExternalFailWindowStartMs_ = 0;
-        softwareOverloadSamples_.store(0, std::memory_order_relaxed);
-        pendingGlobalKeyframe_.store(true, std::memory_order_relaxed);
-        lastKeyframeSendMs_.store(0, std::memory_order_relaxed);
-        fallbackEncoderName = videoEncoder_.activeEncoderName();
-        publishVideoStateSnapshotLocked();
+            auto tryInitCodec = [&](video::VideoCodec codecCandidate) -> bool {
+                video::EncoderConfig candidateConfig = previousConfig;
+                candidateConfig.codec = codecCandidate;
+                candidateConfig.enableAlpha = false;
+                candidateConfig.forceFfmpegNvenc = false;
+                if (!videoEncoder_.initialize(primaryEncoderConfigForActiveSource(candidateConfig))) {
+                    return false;
+                }
+                videoConfig_ = candidateConfig;
+                return true;
+            };
+
+            bool initialized = tryInitCodec(*firstCandidate);
+            targetCodec = *firstCandidate;
+            if (!initialized && previousCodec == video::VideoCodec::AV1 &&
+                *firstCandidate == video::VideoCodec::H265) {
+                const auto secondCandidate = nextFallbackCodec(previousCodec, packedW, packedH, false);
+                if (secondCandidate.has_value()) {
+                    initialized = tryInitCodec(*secondCandidate);
+                    targetCodec = *secondCandidate;
+                    if (initialized) {
+                        // Skipped HEVC because local HEVC encoder init failed; consume second step.
+                        peer->codecFallbackSteps.store(2, std::memory_order_relaxed);
+                    }
+                } else {
+                    refusalNotice =
+                        "Viewer rejected AV1, HEVC encoder failed, and H.264 cannot encode packed frame " +
+                        std::to_string(packedW) + "x" + std::to_string(packedH) +
+                        " (> 4096 px); lower resolution or disable alpha packing.";
+                }
+            }
+
+            if (!initialized) {
+                spdlog::error("[App] Remote rejected {} video but {} fallback initialization failed",
+                              videoCodecName(previousCodec),
+                              videoCodecName(targetCodec));
+                if (videoEncoder_.initialize(primaryEncoderConfigForActiveSource(previousConfig))) {
+                    videoConfig_ = previousConfig;
+                    updateRoomQualityDecisionForCodecLocked();
+                    activeHqWidth_ = std::max(2, previousConfig.width & ~1);
+                    activeHqHeight_ = std::max(2, previousConfig.height & ~1);
+                    publishVideoStateSnapshotLocked();
+                } else {
+                    spdlog::error("[App] Failed to restore {} encoder after rejected-video fallback failure",
+                                  videoCodecName(previousCodec));
+                }
+            } else {
+                updateRoomQualityDecisionForCodecLocked();
+                activeHqWidth_ = std::max(2, videoConfig_.width & ~1);
+                activeHqHeight_ = std::max(2, videoConfig_.height & ~1);
+                hqAspectLocked_ = false;
+                softwareExternalEncodeFailCount_ = 0;
+                softwareExternalFailWindowStartMs_ = 0;
+                softwareOverloadSamples_.store(0, std::memory_order_relaxed);
+                pendingGlobalKeyframe_.store(true, std::memory_order_relaxed);
+                lastKeyframeSendMs_.store(0, std::memory_order_relaxed);
+                fallbackEncoderName = videoEncoder_.activeEncoderName();
+                publishVideoStateSnapshotLocked();
+            }
+        }
+    }
+
+    if (!refusalNotice.empty()) {
+        emitRuntimeEvent(refusalNotice, false);
+        return false;
+    }
+    if (fallbackEncoderName.empty() && videoStateSnapshot().config.codec != targetCodec) {
+        return false;
     }
     syncRoomQualityDecision();
 
     emitRuntimeEvent(
         std::string("Viewer rejected ") + videoCodecName(previousCodec) +
-            " video; switched to H.264 fallback.",
+            " video; switched to " + videoCodecName(targetCodec) + " fallback.",
         false);
-    spdlog::warn("[App] Remote answer rejected {} video for {}:{} source={}; switched to H.264 fallback ({})",
+    spdlog::warn("[App] Remote answer rejected {} video for {}:{} source={}; switched to {} fallback ({})",
                  videoCodecName(previousCodec),
                  peer->uuid,
                  peer->session,
                  source ? source : "unknown",
+                 videoCodecName(targetCodec),
                  fallbackEncoderName);
 
     std::vector<std::shared_ptr<PeerSession>> peersToRenegotiate;
@@ -11604,6 +11697,14 @@ bool VersusApp::fallbackToH264AfterRejectedVideoAnswer(const std::shared_ptr<Pee
         }
     }
 
+    const auto wireCodec = toPeerVideoCodec(targetCodec);
+    const char *peerReason = targetCodec == video::VideoCodec::H265
+        ? "video-codec-fallback-h265"
+        : "video-codec-fallback-h264";
+    const char *globalReason = targetCodec == video::VideoCodec::H265
+        ? "global-video-codec-fallback-h265"
+        : "global-video-codec-fallback-h264";
+
     bool sentTriggerPeerOffer = false;
     for (const auto &session : peersToRenegotiate) {
         if (!session || !session->client) {
@@ -11611,11 +11712,9 @@ bool VersusApp::fallbackToH264AfterRejectedVideoAnswer(const std::shared_ptr<Pee
         }
         {
             std::lock_guard<std::recursive_mutex> clientLock(session->clientOperationMutex);
-            session->client->setVideoCodec(webrtc::PeerConfig::VideoCodec::H264, false);
+            session->client->setVideoCodec(wireCodec, false);
         }
-        const char *reason = session.get() == peer.get()
-            ? "video-codec-fallback-h264"
-            : "global-video-codec-fallback-h264";
+        const char *reason = session.get() == peer.get() ? peerReason : globalReason;
         if (sendPeerOffer(session, reason, true) && session.get() == peer.get()) {
             sentTriggerPeerOffer = true;
         }
@@ -11680,9 +11779,12 @@ void VersusApp::applyPeerAnswer(const std::shared_ptr<PeerSession> &peer,
                  peer->session,
                  source ? source : "unknown");
 
+    const auto activeCodec = videoStateSnapshot().config.codec;
+    const bool codecEligibleForFallback =
+        activeCodec == video::VideoCodec::AV1 || activeCodec == video::VideoCodec::H265;
     const bool codecFallbackQueued = sdpAnswerRejectsVideoMLine(sdp) &&
-        videoStateSnapshot().config.codec != video::VideoCodec::H264 &&
-        fallbackToH264AfterRejectedVideoAnswer(peer, source);
+        codecEligibleForFallback &&
+        fallbackCodecAfterRejectedVideoAnswer(peer, source);
 
     bool applied = codecFallbackQueued;
     if (!codecFallbackQueued) {

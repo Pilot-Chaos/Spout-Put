@@ -672,6 +672,23 @@ ViewerConfig viewerConfigFrom(const WorkerConfig &config)
     viewer.salt = config.salt;
     viewer.wss = config.wss;
     viewer.passwordDisabled = config.passwordDisabled;
+    if (!config.allowedVideoCodecs.empty()) {
+        viewer.allowedVideoCodecs = config.allowedVideoCodecs;
+    } else {
+        std::vector<std::string> probed;
+        auto checkCodec = [&](VideoCodec codec, const char *name) {
+            const DecoderCapabilities caps = probeDecoders(codec);
+            if (caps.mfAvailable || caps.ffmpegAvailable) {
+                probed.emplace_back(name);
+            }
+        };
+        checkCodec(VideoCodec::H264, "H264");
+        checkCodec(VideoCodec::H265, "H265");
+        checkCodec(VideoCodec::AV1, "AV1");
+        if (!probed.empty()) {
+            viewer.allowedVideoCodecs = std::move(probed);
+        }
+    }
     return viewer;
 }
 

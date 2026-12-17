@@ -109,7 +109,8 @@ class MainWindowTestAccess {
     }
 
     static QWidget *advancedPanel(MainWindow &window) {
-        return window.advancedSection_ ? window.advancedSection_->contentWidget() : nullptr;
+        auto *tab = window.primarySendTab();
+        return (tab && tab->advancedSection_) ? tab->advancedSection_->contentWidget() : nullptr;
     }
 
     static void applyQualityPreset(MainWindow &window, int slot) {
@@ -135,7 +136,8 @@ class MainWindowTestAccess {
     }
 
     static QString goingLiveText(MainWindow &window) {
-        return window.goingLiveAsLabel_ ? window.goingLiveAsLabel_->text() : QString();
+        auto *tab = window.primarySendTab();
+        return (tab && tab->goingLiveAsLabel_) ? tab->goingLiveAsLabel_->text() : QString();
     }
 
     static void expandAllSections(MainWindow &window) {
@@ -147,11 +149,13 @@ class MainWindowTestAccess {
     }
 
     static QComboBox *alphaPackingSelect(MainWindow &window) {
-        return window.alphaPackingSelect_;
+        auto *tab = window.primarySendTab();
+        return tab ? tab->alphaPackingSelect_ : nullptr;
     }
 
     static QCheckBox *packedBitrateAutoScaleCheck(MainWindow &window) {
-        return window.packedBitrateAutoScaleCheck_;
+        auto *tab = window.primarySendTab();
+        return tab ? tab->packedBitrateAutoScaleCheck_ : nullptr;
     }
 
     static int selectedBitrateKbps(const MainWindow &window) {
@@ -165,7 +169,9 @@ class MainWindowTestAccess {
     }
 
     static void setLive(MainWindow &window, bool live) {
-        window.isLive_ = live;
+        if (auto *tab = window.primarySendTab()) {
+            tab->isLive_ = live;
+        }
         window.refreshMuteButtons();
         window.refreshLiveTweaks();
     }
@@ -178,25 +184,27 @@ class MainWindowTestAccess {
 
     static void selectOutputProtocol(MainWindow &window, const QString &protocol)
     {
-        if (window.outputSelect_ == nullptr) {
+        auto *tab = window.primarySendTab();
+        if (tab == nullptr || tab->outputSelect_ == nullptr) {
             return;
         }
-        const int index = window.outputSelect_->findData(protocol);
+        const int index = tab->outputSelect_->findData(protocol);
         if (index >= 0) {
-            window.outputSelect_->setCurrentIndex(index);
+            tab->outputSelect_->setCurrentIndex(index);
         }
     }
 
     static bool resolutionPresetEnabled(const MainWindow &window, const QString &preset)
     {
-        if (window.resolutionSelect_ == nullptr) {
+        auto *tab = window.primarySendTab();
+        if (tab == nullptr || tab->resolutionSelect_ == nullptr) {
             return false;
         }
-        auto *model = qobject_cast<QStandardItemModel *>(window.resolutionSelect_->model());
+        auto *model = qobject_cast<QStandardItemModel *>(tab->resolutionSelect_->model());
         if (model == nullptr) {
             return false;
         }
-        const int index = window.resolutionSelect_->findData(preset);
+        const int index = tab->resolutionSelect_->findData(preset);
         return index >= 0 && model->item(index) != nullptr && model->item(index)->isEnabled();
     }
 
@@ -205,9 +213,10 @@ class MainWindowTestAccess {
     }
 
     static QString selectedResolutionPreset(const MainWindow &window) {
-        return window.resolutionSelect_ == nullptr
+        auto *tab = window.primarySendTab();
+        return (tab == nullptr || tab->resolutionSelect_ == nullptr)
                    ? QString()
-                   : window.resolutionSelect_->currentData().toString();
+                   : tab->resolutionSelect_->currentData().toString();
     }
 
     static void applyConnectionPreset(MainWindow &window, int slot) {
@@ -219,7 +228,8 @@ class MainWindowTestAccess {
     }
 
     static int activeConnectionSlot(const MainWindow &window) {
-        return window.activeConnectionSlot_;
+        auto *tab = window.primarySendTab();
+        return tab ? tab->activeConnectionSlot_ : -1;
     }
 
     static QString activeDiagnosticsJsonPath(const MainWindow &window) {
@@ -244,7 +254,8 @@ class MainWindowTestAccess {
                 if (custom >= 0) combo->setCurrentIndex(custom);
                 QCoreApplication::processEvents();
             }
-            return window.customBitrateSpin_;
+            auto *tab = window.primarySendTab();
+            return tab ? tab->customBitrateSpin_ : nullptr;
         }
         return window.findChild<QSpinBox *>(objectName);
     }

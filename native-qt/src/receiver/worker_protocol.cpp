@@ -178,6 +178,9 @@ std::string encodeWorkerCommand(const WorkerCommand &command)
             // The card's explicit layout declaration for a publisher that packs SBS without the
             // packed-sbs-v1 announcement (0.2.82). Always sent, so the worker's config is the card's.
             object["sender_packs_sbs"] = command.senderPacksSbs;
+            if (!command.allowedVideoCodecs.empty()) {
+                object["allowed_video_codecs"] = command.allowedVideoCodecs;
+            }
             break;
         case WorkerCommandKind::Stop:
             object["cmd"] = "stop";
@@ -287,6 +290,21 @@ std::optional<WorkerCommand> decodeWorkerCommand(std::string_view line)
         // The layout declaration is Start-only: it decides the initial unpack, and a later
         // packed-sbs-v1 acknowledgement still overrides it from the announcement.
         decoded.senderPacksSbs = boolField(object, "sender_packs_sbs", false);
+        if (object.contains("allowed_video_codecs")) {
+            const auto &codecs = object.at("allowed_video_codecs");
+            if (!codecs.is_array()) {
+                return std::nullopt;
+            }
+            for (const auto &entry : codecs) {
+                if (!entry.is_string()) {
+                    return std::nullopt;
+                }
+                const std::string val = entry.get<std::string>();
+                if (!val.empty()) {
+                    decoded.allowedVideoCodecs.push_back(val);
+                }
+            }
+        }
         return decoded;
     }
     if (command == "stop") {

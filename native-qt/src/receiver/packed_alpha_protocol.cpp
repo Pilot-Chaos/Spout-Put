@@ -219,6 +219,13 @@ std::optional<PackedAlphaMessage> parsePackedAlpha(std::string_view text, std::s
             // layout, and the optional detail was never required.
             parsed.meta = PackedAlphaMeta{};
         }
+        // Upstream (e.g. Game Capture 0.2.68) emits bare `{"alpha_send":"packed-sbs-v1","alpha_mid":"..."}`
+        // without `alpha_meta`. Unless an explicit carrier/layout was supplied (such as "1w"/"opaque"),
+        // treat an accepted v1 Send announcement as SBS half-width horizontal ("sbs-h" / "2w").
+        if (parsed.meta.layout.empty() && parsed.meta.carrier.empty()) {
+            parsed.meta.layout = "sbs-h";
+            parsed.meta.carrier = "2w";
+        }
     }
     return parsed;
 }

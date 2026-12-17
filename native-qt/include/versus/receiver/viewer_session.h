@@ -57,6 +57,15 @@ enum class ViewerCodec {
 // stream carries none of the three codecs the receiver decodes.
 [[nodiscard]] ViewerCodec viewerCodecFromSdp(std::string_view sdp);
 
+// True when `allowedVideoCodecs` is empty OR `codec` is named in the allowlist
+// (e.g. "H264", "H265"/"HEVC", "AV1", case-insensitive).
+[[nodiscard]] bool isViewerCodecAllowed(ViewerCodec codec,
+                                        const std::vector<std::string> &allowedVideoCodecs);
+
+// Rewrites every `m=video <port> ...` media line's port token to `0` so the publisher sees a
+// standards-compliant video rejection in the SDP answer.
+[[nodiscard]] std::string rejectVideoMLineInSdp(const std::string &sdp);
+
 // The reorder pipeline's codec for a viewer codec. AV1 has no libdatachannel depacketizer, so the
 // worker drives Av1Depacketizer with its own reorder and this returns nullopt for it.
 [[nodiscard]] std::optional<ReceiveCodec> receiveCodecFor(ViewerCodec codec);
@@ -93,6 +102,9 @@ struct ViewerConfig {
     // ICE servers for the answer's gathering, exactly as the link's query parameters named them
     // (`stun:` / `turn:` URIs). Empty means the app default: one public STUN server.
     std::vector<std::string> iceServers;
+    // Hardware-decode codec allowlist ("H264", "H265", "AV1"). Empty means accept any offered
+    // codec among H.264/HEVC/AV1 (backwards-compatible test/legacy behavior).
+    std::vector<std::string> allowedVideoCodecs;
 };
 
 // The signalling the session needs, and nothing more. Callbacks arrive on the signalling thread, so

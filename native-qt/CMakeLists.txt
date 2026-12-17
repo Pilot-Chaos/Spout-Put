@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(game-capture-native-qt VERSION 0.2.81 LANGUAGES CXX)
+project(game-capture-native-qt VERSION 0.2.95 LANGUAGES CXX)
 
 # CMake 4 removed compatibility modes older than 3.5. Opus 1.4 still
 # declares a 3.1 minimum, so give bundled dependencies the modern floor
@@ -186,7 +186,11 @@ set(VERSUS_SOURCES
     src/app/dual_stream_policy.cpp
     src/control/local_control_server.cpp
     src/diagnostics/crash_reporter.cpp
+    src/diagnostics/codec_probe.cpp
+    src/sender/sender_worker.cpp
+    src/sender/sender_supervisor.cpp
     src/ui/main_window.cpp
+    src/ui/send_tab.cpp
     src/ui/update_checker.cpp
     src/ui/window_list_widget.cpp
     src/ui/stats_panel.cpp
@@ -219,6 +223,11 @@ set(VERSUS_HEADERS
     include/versus/control/local_control_server.h
     include/versus/diagnostics/crash_reporter.h
     include/versus/ui/main_window.h
+    include/versus/ui/send_tab.h
+    include/versus/ui/source_enumerator.h
+    include/versus/sender/sender_worker.h
+    include/versus/sender/sender_supervisor.h
+    include/versus/diagnostics/codec_probe.h
     include/versus/ui/update_checker.h
     include/versus/ui/window_list_widget.h
     include/versus/ui/stats_panel.h
@@ -442,10 +451,18 @@ add_library(versus-receiver STATIC
 set_target_properties(versus-receiver PROPERTIES AUTOMOC ON)
 target_link_libraries(versus-receiver PUBLIC versus-receiver-protocol Qt6::Core)
 
+add_library(versus-sender-protocol STATIC
+    src/sender/sender_worker_protocol.cpp
+    include/versus/sender/sender_worker_protocol.h)
+target_include_directories(versus-sender-protocol PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${libdatachannel_SOURCE_DIR}/deps/json/include)
+target_link_libraries(versus-sender-protocol PUBLIC datachannel-static spdlog::spdlog Qt6::Gui)
+
 # The headless --receive path in main.cpp drives ReceiverSupervisor, so the app links the
 # receiver library instead of owning a second process manager.
 if(TARGET game-capture)
-    target_link_libraries(game-capture PRIVATE versus-receiver)
+    target_link_libraries(game-capture PRIVATE versus-receiver versus-sender-protocol)
 endif()
 
 # Testing
@@ -499,7 +516,11 @@ if(VERSUS_BUILD_TESTS)
         src/control/local_control_server.cpp
         src/diagnostics/crash_reporter.cpp
         src/diagnostics/support_bundle.cpp
+        src/diagnostics/codec_probe.cpp
         src/ui/main_window.cpp
+        src/ui/send_tab.cpp
+        src/sender/sender_worker.cpp
+        src/sender/sender_supervisor.cpp
         src/ui/update_checker.cpp
         src/ui/window_list_widget.cpp
         src/ui/stats_panel.cpp
@@ -532,7 +553,7 @@ if(VERSUS_BUILD_TESTS)
     # The receive UI owns a ReceiverSupervisor (ReceiveTab), so the UI library links the same runtime
     # the app links: one supervisor implementation, no second process manager.
     if(TARGET versus-receiver)
-        target_link_libraries(versus-lib PUBLIC versus-receiver)
+        target_link_libraries(versus-lib PUBLIC versus-receiver versus-sender-protocol)
     endif()
     target_link_libraries(versus-lib PUBLIC
         Threads::Threads
@@ -866,6 +887,41 @@ if(VERSUS_BUILD_TESTS)
     add_test(NAME MainWindowTest COMMAND test_main_window)
     versus_set_qt_test_environment(MainWindowTest)
 
+    # Sender: multistream worker protocol, supervisor, UI, codec probe, and hardware fallback ladder.
+    add_executable(fake_sender_worker tests/fake_sender_worker.cpp)
+    target_link_libraries(fake_sender_worker PRIVATE versus-sender-protocol)
+
+    add_executable(test_sender_worker_protocol tests/test_sender_worker_protocol.cpp)
+    set_target_properties(test_sender_worker_protocol PROPERTIES AUTOMOC ON)
+    target_link_libraries(test_sender_worker_protocol PRIVATE versus-lib Qt6::Test)
+    add_test(NAME SenderWorkerProtocolTest COMMAND test_sender_worker_protocol)
+    versus_set_qt_test_environment(SenderWorkerProtocolTest)
+
+    add_executable(test_sender_supervisor tests/test_sender_supervisor.cpp)
+    set_target_properties(test_sender_supervisor PROPERTIES AUTOMOC ON)
+    target_link_libraries(test_sender_supervisor PRIVATE versus-lib Qt6::Test)
+    add_dependencies(test_sender_supervisor fake_sender_worker)
+    add_test(NAME SenderSupervisorTest COMMAND test_sender_supervisor)
+    versus_set_qt_test_environment(SenderSupervisorTest)
+
+    add_executable(test_multistream_send_ui tests/test_multistream_send_ui.cpp)
+    set_target_properties(test_multistream_send_ui PROPERTIES AUTOMOC ON)
+    target_link_libraries(test_multistream_send_ui PRIVATE versus-lib Qt6::Test)
+    add_test(NAME MultistreamSendUiTest COMMAND test_multistream_send_ui)
+    versus_set_qt_test_environment(MultistreamSendUiTest)
+
+    add_executable(test_codec_probe tests/test_codec_probe.cpp)
+    set_target_properties(test_codec_probe PROPERTIES AUTOMOC ON)
+    target_link_libraries(test_codec_probe PRIVATE versus-lib Qt6::Test)
+    add_test(NAME CodecProbeTest COMMAND test_codec_probe)
+    versus_set_qt_test_environment(CodecProbeTest)
+
+    add_executable(test_codec_fallback_ladder tests/test_codec_fallback_ladder.cpp)
+    set_target_properties(test_codec_fallback_ladder PROPERTIES AUTOMOC ON)
+    target_link_libraries(test_codec_fallback_ladder PRIVATE versus-lib versus-receiver-viewer Qt6::Test)
+    add_test(NAME CodecFallbackLadderTest COMMAND test_codec_fallback_ladder)
+    versus_set_qt_test_environment(CodecFallbackLadderTest)
+
     # Test: LocalControlServer
     add_executable(test_local_control_server tests/test_local_control_server.cpp)
     set_target_properties(test_local_control_server PROPERTIES AUTOMOC ON)
@@ -1007,6 +1063,17 @@ file(GLOB _versus_component_fragments CONFIGURE_DEPENDS
 foreach(_versus_component_fragment IN LISTS _versus_component_fragments)
     include("${_versus_component_fragment}")
 endforeach()
+
+if(TARGET versus-receiver-decoder)
+    if(TARGET game-capture)
+        target_compile_definitions(game-capture PRIVATE VERSUS_HAVE_RECEIVER_DECODER=1)
+        target_link_libraries(game-capture PRIVATE versus-receiver-decoder)
+    endif()
+    if(TARGET versus-lib)
+        target_compile_definitions(versus-lib PUBLIC VERSUS_HAVE_RECEIVER_DECODER=1)
+        target_link_libraries(versus-lib PUBLIC versus-receiver-decoder)
+    endif()
+endif()
 
 # The worker is a second process, not a library: spout-put.exe spawns spout-put-receiver.exe
 # from its own directory and test_receive_cli drives `spout-put.exe --receive`. Building either

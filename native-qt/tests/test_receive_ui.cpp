@@ -94,10 +94,11 @@ void TestReceiveUi::mainWindowHasTabsAroundTheSendPage()
     MainWindow window(nullptr);
     auto *tabs = window.findChild<QTabWidget *>(QStringLiteral("mainTabs"));
     QVERIFY2(tabs != nullptr, "the main window has no mainTabs widget");
-    QCOMPARE(tabs->count(), 3);
+    QCOMPARE(tabs->count(), 4);
     QCOMPARE(tabs->tabText(0), QStringLiteral("Send"));
-    QCOMPARE(tabs->tabText(1), QStringLiteral("Receive"));
-    QCOMPARE(tabs->tabText(2), QStringLiteral("Settings"));
+    QCOMPARE(tabs->tabText(1), QStringLiteral("+ New sender"));
+    QCOMPARE(tabs->tabText(2), QStringLiteral("Receive"));
+    QCOMPARE(tabs->tabText(3), QStringLiteral("Settings"));
     QVERIFY2(window.findChild<QWidget *>(QStringLiteral("mainScrollArea")) != nullptr,
              "the Send page lost its scroll area");
     QVERIFY2(window.findChild<ReceiveTab *>() != nullptr, "no ReceiveTab on the tab widget");

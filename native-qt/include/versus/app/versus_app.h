@@ -221,7 +221,17 @@ struct StartOptions {
     bool remoteControlEnabled = false;
     std::string remoteControlToken;
     webrtc::IceMode iceMode = webrtc::IceMode::All;
+    bool autoCodecFallback = true;
 };
+
+// Pure hardware-codec fallback ladder for rejected SDP video offers:
+// AV1 -> HEVC -> H.264 (respecting H.264's 4096 px axis limit).
+// VP9 and VP8 are legacy formats and are never part of the fallback path.
+[[nodiscard]] std::optional<video::VideoCodec> nextFallbackCodec(
+    video::VideoCodec current,
+    int packedWidth,
+    int packedHeight,
+    bool hevcAvailable);
 
 // Base classes are constructed before any data member, which is the whole point of this one: Media
 // Foundation and COM have to be up before a capture or encoder member asks them for a device. Several
@@ -556,7 +566,7 @@ class VersusApp : public ProcessMediaRuntime {
                          const char *source,
                          const std::string &expectedWireSession = {});
     int renegotiatePeersForH264CodecFallback(const char *reason);
-    bool fallbackToH264AfterRejectedVideoAnswer(const std::shared_ptr<PeerSession> &peer, const char *source);
+    bool fallbackCodecAfterRejectedVideoAnswer(const std::shared_ptr<PeerSession> &peer, const char *source);
     void applyPeerMediaPlan(const std::shared_ptr<PeerSession> &peer, const char *reason);
     RoomQualityDecision syncRoomQualityDecision();
     RoomQualityDecision commitRoomQualityDecisionLocked(
@@ -741,6 +751,7 @@ class VersusApp : public ProcessMediaRuntime {
     std::atomic<int> lastSentWidth_{0};
     std::atomic<int> lastSentHeight_{0};
     std::atomic<int> maxViewers_{10};
+    std::atomic<bool> autoCodecFallbackEnabled_{true};
     std::atomic<bool> remoteControlEnabled_{false};
     std::atomic<int64_t> lastPacketLossWarningMs_{0};
     std::atomic<int64_t> lastAlphaWarningMs_{0};
@@ -896,7 +907,7 @@ class VersusApp : public ProcessMediaRuntime {
         std::atomic<int> requestedVideoBitrateKbps{-1};
         std::atomic<int> requestedAudioBitrateKbps{-1};
         std::atomic<bool> renegotiationQueued{false};
-        std::atomic<bool> codecFallbackAttempted{false};
+        std::atomic<int> codecFallbackSteps{0};
         std::atomic<int64_t> lastStateChangeMs{0};
         std::atomic<int> offerCount{0};
         std::atomic<int> recoveryOfferCount{0};

@@ -454,6 +454,90 @@ ViewerCodec viewerCodecFromSdp(std::string_view sdp)
     return ViewerCodec::None;
 }
 
+bool isViewerCodecAllowed(ViewerCodec codec, const std::vector<std::string> &allowedVideoCodecs)
+{
+    if (codec == ViewerCodec::None) {
+        return false;
+    }
+    if (allowedVideoCodecs.empty()) {
+        return true;
+    }
+    auto canonical = [](std::string_view token) -> std::string {
+        std::string lower;
+        lower.reserve(token.size());
+        for (unsigned char ch : token) {
+            if (ch == '.') {
+                continue;
+            }
+            lower.push_back(static_cast<char>(std::tolower(ch)));
+        }
+        if (lower == "hevc" || lower == "h265") {
+            return "H265";
+        }
+        if (lower == "h264" || lower == "avc") {
+            return "H264";
+        }
+        if (lower == "av1") {
+            return "AV1";
+        }
+        return {};
+    };
+    std::string target;
+    switch (codec) {
+        case ViewerCodec::H264: target = "H264"; break;
+        case ViewerCodec::H265: target = "H265"; break;
+        case ViewerCodec::AV1: target = "AV1"; break;
+        case ViewerCodec::None: return false;
+    }
+    for (const auto &item : allowedVideoCodecs) {
+        if (canonical(item) == target) {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::string rejectVideoMLineInSdp(const std::string &sdp)
+{
+    std::string out;
+    out.reserve(sdp.size());
+    std::size_t pos = 0;
+    while (pos <= sdp.size()) {
+        const std::size_t nl = sdp.find('\n', pos);
+        std::string_view line(sdp.data() + pos,
+                              nl == std::string::npos ? sdp.size() - pos : nl - pos);
+        const bool hasCr = !line.empty() && line.back() == '\r';
+        if (hasCr) {
+            line.remove_suffix(1);
+        }
+        if (line.starts_with("m=video ")) {
+            const std::size_t firstSpace = line.find(' ');
+            const std::size_t secondSpace =
+                firstSpace != std::string_view::npos ? line.find(' ', firstSpace + 1) : std::string_view::npos;
+            if (secondSpace != std::string_view::npos) {
+                out.append("m=video 0");
+                out.append(line.substr(secondSpace));
+            } else {
+                out.append("m=video 0");
+            }
+        } else {
+            out.append(line);
+        }
+        if (hasCr) {
+            out.push_back('\r');
+        }
+        if (nl == std::string::npos) {
+            break;
+        }
+        out.push_back('\n');
+        pos = nl + 1;
+        if (pos == sdp.size()) {
+            break;
+        }
+    }
+    return out;
+}
+
 ViewerTrackKind viewerTrackKind(std::string_view mediaType)
 {
     const std::string lowered = lowerCopy(mediaType);
@@ -775,11 +859,69 @@ struct ViewerSession::Impl : std::enable_shared_from_this<ViewerSession::Impl> {
         // its own section instead of a hardcoded 0 (review 02#11).
         const std::vector<std::string> mids = offerMids(sdp);
         const std::string videoMidValue = findVideoMid(sdp).value_or(std::string());
+        std::vector<std::string> allowedCodecsCopy;
         {
             std::lock_guard<std::mutex> lock(mutex);
             if (state == ViewerState::Closed) {
                 return;
             }
+            allowedCodecsCopy = config.allowedVideoCodecs;
+        }
+        if (!isViewerCodecAllowed(offered, allowedCodecsCopy)) {
+            rtc::Configuration rejectCfg;
+            if (config.iceServers.empty()) {
+                rejectCfg.iceServers.emplace_back("stun:stun.l.google.com:19302");
+            } else {
+                for (const std::string &uri : config.iceServers) {
+                    rejectCfg.iceServers.emplace_back(uri);
+                }
+            }
+            rejectCfg.disableAutoNegotiation = true;
+            std::string answerSdp;
+            std::shared_ptr<rtc::PeerConnection> tempPeer;
+            try {
+                tempPeer = std::make_shared<rtc::PeerConnection>(rejectCfg);
+                ++g_livePeers;
+                tempPeer->setRemoteDescription(rtc::Description(sdp, rtc::Description::Type::Offer));
+                tempPeer->setLocalDescription(rtc::Description::Type::Answer);
+                if (const auto local = tempPeer->localDescription()) {
+                    answerSdp = rejectVideoMLineInSdp(withoutUnsupportedAudioPayloads(std::string(*local)));
+                }
+            } catch (const std::exception &) {
+                answerSdp = rejectVideoMLineInSdp(sdp);
+            }
+            if (tempPeer) {
+                try {
+                    tempPeer->close();
+                } catch (const std::exception &) {
+                }
+                --g_livePeers;
+            }
+            if (answerSdp.empty()) {
+                answerSdp = rejectVideoMLineInSdp(sdp);
+            }
+            bool sent = false;
+            {
+                std::lock_guard<std::mutex> callLock(signalingCallMutex);
+                ViewerSignalingPort *port = nullptr;
+                {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    if (state == ViewerState::Closed) {
+                        return;
+                    }
+                    state = ViewerState::WaitingOffer;
+                    port = signaling;
+                }
+                sent = port != nullptr && port->sendAnswer(uuid, session, answerSdp);
+            }
+            if (!sent) {
+                std::lock_guard<std::mutex> lock(mutex);
+                if (state != ViewerState::Closed) {
+                    state = ViewerState::Failed;
+                    error = "could not send codec-rejection SDP answer to publisher";
+                }
+            }
+            return;
         }
 
         rtc::Configuration configuration;

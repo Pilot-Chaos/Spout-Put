@@ -2,6 +2,7 @@
 
 #include <QWidget>
 
+#include "versus/diagnostics/codec_probe.h"
 #include "versus/receiver/scene_setup_client.h"
 
 class QCheckBox;
@@ -10,6 +11,7 @@ class QLabel;
 class QLineEdit;
 class QPushButton;
 class QSpinBox;
+class QTableWidget;
 
 namespace versus::ui {
 
@@ -24,6 +26,8 @@ class SettingsTab : public QWidget {
     [[nodiscard]] receiver::SceneSetupConfig config() const;
     void applyConfig(const receiver::SceneSetupConfig &config);
     void showLuaCopyFeedback(const QString &message);
+    void applyCodecCompatibilityReport(const diag::CodecCompatibilityReport &report);
+    void setCodecProbeRunning(bool running);
 
     // Resolves the bundled static setup-receiver-spout.lua script directory if present.
     [[nodiscard]] static QString resolveLuaScriptPath();
@@ -31,6 +35,7 @@ class SettingsTab : public QWidget {
   signals:
     void settingsChanged(const versus::receiver::SceneSetupConfig &config);
     void copyLuaNamesRequested();
+    void codecProbeRequested();
 
   private:
     void syncCardEnabledStates();
@@ -70,7 +75,14 @@ class SettingsTab : public QWidget {
     QPushButton *luaOpenFolderButton_ = nullptr;
     QLabel *luaFeedbackLabel_ = nullptr;
 
+    // Hardware Codec Compatibility card
+    QGroupBox *codecCompatGroup_ = nullptr;
+    QLabel *codecCompatSummary_ = nullptr;
+    QTableWidget *codecCompatTable_ = nullptr;
+    QPushButton *codecCompatRunButton_ = nullptr;
+
     bool testInFlight_ = false;
+    bool codecProbeRunning_ = false;
 };
 
 }  // namespace versus::ui

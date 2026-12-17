@@ -4,6 +4,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 // Worker protocol for the receiver process: JSON lines over the child's stdin and stdout.
 //
@@ -63,6 +64,10 @@ struct WorkerCommand {
     // at all; this flag is the operator saying so. Absent decodes false, which keeps today's opaque
     // behaviour for a supervisor that does not send it.
     bool senderPacksSbs = false;
+
+    // Start: optional hardware-decode allowlist (e.g. {"H264", "H265", "AV1"}). Empty keeps live
+    // hardware decoder probing in the worker.
+    std::vector<std::string> allowedVideoCodecs;
 
     // SetBuffer: the effective jitter buffer in milliseconds.
     int bufferMs = 0;

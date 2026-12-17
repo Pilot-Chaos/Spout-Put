@@ -82,6 +82,7 @@ class ReceiveTab : public QWidget {
 
     // Automatic scene setup (OBS / Streamlabs) and low-trust Lua sender-name export.
     void setSceneSetupConfig(const receiver::SceneSetupConfig &config);
+    void setAllowedVideoCodecs(std::vector<std::string> codecs);
     [[nodiscard]] QString formattedLuaSenderNames() const;
     int copyLuaSenderNamesToClipboard();
 
@@ -108,6 +109,7 @@ class ReceiveTab : public QWidget {
     QPushButton *sceneSetupAllButton_ = nullptr;
     QLabel *warningLabel_ = nullptr;
     receiver::SceneSetupConfig sceneSetupConfig_;
+    std::vector<std::string> allowedVideoCodecs_;
     bool sceneSetupInFlight_ = false;
     // Cards are built once and reused (the preset-bar reasoning): the vector only grows, while
     // configuredCount_ is what the user asked for and what cardCount() reports.

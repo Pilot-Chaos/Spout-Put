@@ -392,6 +392,7 @@ void ReceiveTab::ensureSupervisorCards() {
         config.alphaGain = settings.alphaGain;
         config.alphaLift = settings.alphaLift;
         config.senderPacksSbs = settings.senderPacksSbs;
+        config.allowedVideoCodecs = allowedVideoCodecs_;
         // A refused addCard is not fatal here: the card stays at rest and activateCard() reports it.
         const int slot = supervisor_->addCard(config);
         if (slot >= 0) {
@@ -451,6 +452,7 @@ bool ReceiveTab::activateCard(int index) {
     config.alphaGain = settings.alphaGain;
     config.alphaLift = settings.alphaLift;
     config.senderPacksSbs = settings.senderPacksSbs;
+    config.allowedVideoCodecs = allowedVideoCodecs_;
 
     // One supervisor card per UI card: reuse the slot if this card index already has one, updating
     // its config in place when the link changed so editing a card never leaks ghost slots into
@@ -600,6 +602,11 @@ void ReceiveTab::setSceneSetupConfig(const receiver::SceneSetupConfig &config)
         }
     }
     updateSceneSetupUi();
+}
+
+void ReceiveTab::setAllowedVideoCodecs(std::vector<std::string> codecs)
+{
+    allowedVideoCodecs_ = std::move(codecs);
 }
 
 QString ReceiveTab::formattedLuaSenderNames() const

@@ -83,6 +83,7 @@ class TestPackedAlphaProtocol : public QObject {
     void findVideoMidReadsFirstVideoSection();
     void findVideoMidRejectsNoVideo();
     void findVideoMidMatchesTheMediaTypeTokenExactly();
+    void bareTokenDefaultsToSbsHAndTwoWidthLayout();
 };
 
 void TestPackedAlphaProtocol::sendTokenExactValue()
@@ -531,6 +532,26 @@ void TestPackedAlphaProtocol::findVideoMidMatchesTheMediaTypeTokenExactly()
     const auto mid = findVideoMid(sdp);
     QVERIFY2(mid.has_value(), "the real m=video section must still be found");
     QCOMPARE(QString::fromStdString(*mid), QStringLiteral("video"));
+}
+
+void TestPackedAlphaProtocol::bareTokenDefaultsToSbsHAndTwoWidthLayout()
+{
+    // Upstream 0.2.68 sends {"alpha_send":"packed-sbs-v1","alpha_mid":"0"} with no alpha_meta.
+    const auto bareUpstream =
+        parsePackedAlpha(R"({"alpha_send":"packed-sbs-v1","alpha_mid":"0"})", "0");
+    QVERIFY(bareUpstream.has_value());
+    QCOMPARE(bareUpstream->kind, PackedAlphaKind::Send);
+    QCOMPARE(QString::fromStdString(bareUpstream->token), QStringLiteral("packed-sbs-v1"));
+    QCOMPARE(QString::fromStdString(bareUpstream->meta.layout), QStringLiteral("sbs-h"));
+    QCOMPARE(QString::fromStdString(bareUpstream->meta.carrier), QStringLiteral("2w"));
+
+    // Explicit non-SBS metadata must remain untouched.
+    const auto explicitOpaque = parsePackedAlpha(
+        R"({"alpha_send":"packed-sbs-v1","alpha_mid":"0","alpha_meta":{"v":1,"carrier":"1w","layout":"opaque"}})",
+        "0");
+    QVERIFY(explicitOpaque.has_value());
+    QCOMPARE(QString::fromStdString(explicitOpaque->meta.carrier), QStringLiteral("1w"));
+    QCOMPARE(QString::fromStdString(explicitOpaque->meta.layout), QStringLiteral("opaque"));
 }
 
 QTEST_MAIN(TestPackedAlphaProtocol)

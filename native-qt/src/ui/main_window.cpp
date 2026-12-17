@@ -1,1094 +1,406 @@
 #include "versus/ui/main_window.h"
 
-#include "versus/video/encoder_output_config.h"
-#include "versus/video/encoder_selection.h"
-
-#include "versus/ui/collapsible_section.h"
-#include "versus/ui/preset_store.h"
+#include "versus/diagnostics/parent_log_path.h"
+#include "versus/receiver/receive_settings.h"
+#include "versus/receiver/receiver_diagnostics.h"
+#include "versus/receiver/receiver_log.h"
 #include "versus/receiver/receiver_supervisor.h"
+#include "versus/receiver/support_bundle.h"
+#include "versus/ui/receive_card.h"
 #include "versus/ui/receive_tab.h"
 #include "versus/ui/settings_tab.h"
-
-#include "versus/receiver/receive_settings.h"
-#include "versus/ui/share_link.h"
+#include "versus/ui/source_enumerator.h"
 #include "versus/ui/update_checker.h"
-#include "versus/webrtc/pacing_policy.h"
 
-#include <QAbstractItemView>
-#include <QAccessible>
+#include <QAction>
 #include <QApplication>
 #include <QClipboard>
-#include <QColorDialog>
+#include <QCloseEvent>
 #include <QCoreApplication>
-#include <QCryptographicHash>
 #include <QDateTime>
 #include <QDesktopServices>
 #include <QDir>
-#include <QCursor>
-#include <QElapsedTimer>
 #include <QEvent>
-#include <QEventLoop>
 #include <QFile>
+#include <QFileDialog>
 #include <QFileInfo>
-#include <QFormLayout>
-#include <QFontDatabase>
-#include <QFrame>
 #include <QGuiApplication>
-#include <QGridLayout>
 #include <QHBoxLayout>
 #include <QHelpEvent>
-#include <QIcon>
-#include <QToolTip>
-#include <QImage>
-#include <QInputDialog>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QKeySequence>
+#include <QLabel>
+#include <QMenu>
 #include <QMenuBar>
-#include <QMetaObject>
 #include <QMessageBox>
 #include <QPainter>
-#include <QPointer>
+#include <QPixmap>
 #include <QProcess>
-#include <QRegularExpression>
-#include <QSettings>
-#include <QToolTip>
+#include <QPushButton>
+#include <QSaveFile>
+#include <QScreen>
 #include <QScrollArea>
 #include <QScrollBar>
+#include <QSettings>
 #include <QShortcut>
-#include <QSaveFile>
 #include <QSignalBlocker>
-#include <QSpinBox>
-#include <QSplitter>
-#include <QStandardItemModel>
 #include <QStandardPaths>
 #include <QStyle>
-#include <QStringList>
-#include <QUrlQuery>
+#include <QTabBar>
+#include <QTabWidget>
+#include <QTimer>
+#include <QToolTip>
+#include <QToolButton>
 #include <QUrl>
 #include <QVBoxLayout>
-#include <QWheelEvent>
-#include <QtConcurrent/QtConcurrentRun>
 
+#include <chrono>
 #include <spdlog/spdlog.h>
 
-#include <algorithm>
-#include <cmath>
-#include <exception>
-
-#ifdef _WIN32
+#if defined(_WIN32)
 #include <windows.h>
-#include <wincrypt.h>
-#include <tlhelp32.h>
+#include <shellapi.h>
 #endif
-
-namespace versus::ui {
 
 #ifndef APP_VERSION
 #define APP_VERSION "dev"
 #endif
 
-// Dark theme colors
-static const QString COLOR_BG = "#0b1016";
-static const QString COLOR_INPUT = "#101b27";
-static const QString COLOR_ACCENT = "#00c2ff";
-static const QString COLOR_ACCENT_HOVER = "#3dd8ff";
-static const QString COLOR_ACCENT_TEXT = "#06131a";
-static const QString COLOR_TEXT = "#eaf4ff";
-static const QString COLOR_TEXT_DIM = "#89a2ba";
-static const QString COLOR_RED = "#ff4d5a";
-static const QString COLOR_YELLOW = "#f0b84d";
-static const QString APP_WINDOW_TITLE = "Spout Put - Powered by VDO.Ninja";
-static const QString APP_BRAND = "Spout Put";
-static const QString APP_TRAY_IDLE = "Spout Put - Idle";
-static const QString APP_TRAY_LIVE = "Spout Put - LIVE";
-static const QString APP_VERSION_TEXT = QStringLiteral(APP_VERSION);
+namespace versus::ui {
 
-static QString canonicalResolution(const QString &text) {
-    static const QRegularExpression pattern(QStringLiteral("^\\s*([0-9]{1,4})\\s*[xX\\x{00d7}]\\s*([0-9]{1,4})\\s*$"));
-    const auto match = pattern.match(text);
-    if (!match.hasMatch()) return {};
-    const int width = match.captured(1).toInt(), height = match.captured(2).toInt();
-    if (width < 160 || width > 3840 || height < 90 || height > 2160 || width % 2 || height % 2) return {};
-    return QString::number(width) + 'x' + QString::number(height);
+namespace {
+
+const QString COLOR_BG = QStringLiteral("#0b1016");
+const QString COLOR_INPUT = QStringLiteral("#101b27");
+const QString COLOR_ACCENT = QStringLiteral("#00c2ff");
+const QString COLOR_ACCENT_HOVER = QStringLiteral("#3dd8ff");
+const QString COLOR_ACCENT_TEXT = QStringLiteral("#06131a");
+const QString COLOR_TEXT = QStringLiteral("#eaf4ff");
+const QString COLOR_TEXT_DIM = QStringLiteral("#89a2ba");
+const QString COLOR_RED = QStringLiteral("#ff4d5a");
+const QString COLOR_YELLOW = QStringLiteral("#f0b84d");
+
+const QString APP_BRAND = QStringLiteral("Spout Put");
+const QString APP_TRAY_IDLE = QStringLiteral("Spout Put - Idle");
+const QString APP_TRAY_LIVE = QStringLiteral("Spout Put - LIVE");
+const QString APP_VERSION_TEXT = QStringLiteral(APP_VERSION);
+
+qint64 steadyNowMs()
+{
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
 }
 
-// Output URLs can contain credentials too. protectBytes() lives in preset_store so the
-// presets use exactly the same Windows-user protection as the output profiles.
-
-// The seven fixed send resolutions, in the order the combo adds them. A saved size that is not one of
-// them (an older profile could hold 3440x1440) has no item to restore, so it falls back rather than
-// being forced into the text field: the combo is preset-only.
-static const QStringList &sendResolutionPresets() {
-    static const QStringList presets = {
-        QStringLiteral("3840x2160"), QStringLiteral("2560x1440"), QStringLiteral("1920x1080"),
-        QStringLiteral("1280x720"),  QStringLiteral("960x540"),  QStringLiteral("1080x1920"),
-        QStringLiteral("720x1280")};
-    return presets;
+QIcon makeBrandTrayFallbackIcon()
+{
+    QPixmap pix(32, 32);
+    pix.fill(Qt::transparent);
+    QPainter painter(&pix);
+    painter.setRenderHint(QPainter::Antialiasing, true);
+    painter.setBrush(QColor(QStringLiteral("#0f2233")));
+    painter.setPen(QPen(QColor(QStringLiteral("#00c2ff")), 2.0));
+    painter.drawRoundedRect(2, 2, 28, 28, 6, 6);
+    painter.setPen(QColor(QStringLiteral("#eaf4ff")));
+    QFont font = painter.font();
+    font.setBold(true);
+    font.setPointSize(11);
+    painter.setFont(font);
+    painter.drawText(pix.rect(), Qt::AlignCenter, QStringLiteral("SP"));
+    return QIcon(pix);
 }
 
-static QString resolutionPresetFor(const QString &text) {
-    return sendResolutionPresets().contains(text) ? text : QString();
+QIcon makeTrayLiveIcon(const QIcon &baseIcon, bool live)
+{
+    if (!live) {
+        return baseIcon;
+    }
+    QPixmap pix = baseIcon.pixmap(32, 32);
+    if (pix.isNull()) {
+        pix = makeBrandTrayFallbackIcon().pixmap(32, 32);
+    }
+    QPainter painter(&pix);
+    painter.setRenderHint(QPainter::Antialiasing, true);
+    painter.setBrush(QColor(QStringLiteral("#ff4d5a")));
+    painter.setPen(QPen(QColor(QStringLiteral("#06131a")), 1.5));
+    painter.drawEllipse(pix.width() - 12, 2, 10, 10);
+    return QIcon(pix);
 }
 
-static void setFormRowVisible(QFormLayout *form, QWidget *field, bool visible) {
-    if (!form || !field) return;
-    for (int row = 0; row < form->rowCount(); ++row) {
-        auto *item = form->itemAt(row, QFormLayout::FieldRole);
-        if (!item) item = form->itemAt(row, QFormLayout::SpanningRole);
-        auto *widget = item ? item->widget() : nullptr;
-        if (widget && (widget == field || widget->isAncestorOf(field))) {
-            form->setRowVisible(row, visible);
-            return;
-        }
-    }
+bool isTestExecutable()
+{
+    const QString exeName = QFileInfo(QCoreApplication::applicationFilePath()).fileName();
+    return exeName.startsWith(QStringLiteral("test_"), Qt::CaseInsensitive) ||
+           exeName.startsWith(QStringLiteral("fake_"), Qt::CaseInsensitive);
 }
 
-QString percentText(double value) {
-    if (value < 0.0) {
-        return QStringLiteral("-");
-    }
-    return QString("%1%").arg(std::clamp(value, 0.0, 100.0), 0, 'f', 0);
+QString normalizeFirewallAppPath(const QString &path)
+{
+    QString native = QDir::toNativeSeparators(QFileInfo(path).absoluteFilePath());
+    return native.toLower();
 }
 
-QString systemResourceColor(double cpuPercent, double memoryPercent) {
-    const double highestUsage = std::max(cpuPercent, memoryPercent);
-    if (highestUsage >= 90.0) {
-        return COLOR_RED;
-    }
-    if (highestUsage >= 75.0) {
-        return COLOR_YELLOW;
-    }
-    return COLOR_TEXT_DIM;
-}
-
-versus::video::VideoCodec codecFromUiValue(const QString &value) {
-    if (value == "h265") {
-        return versus::video::VideoCodec::H265;
-    }
-    if (value == "av1") {
-        return versus::video::VideoCodec::AV1;
-    }
-    if (value == "vp9") {
-        return versus::video::VideoCodec::VP9;
-    }
-    if (value == "vp8") {
-        return versus::video::VideoCodec::VP8;
-    }
-    return versus::video::VideoCodec::H264;
-}
-
-bool codecUsesExternalFfmpeg(versus::video::VideoCodec codec) {
-    return codec != versus::video::VideoCodec::H264;
-}
-
-bool codecSupportsAlphaWorkflow(versus::video::VideoCodec codec) {
-    return codec == versus::video::VideoCodec::H264 ||
-           codec == versus::video::VideoCodec::AV1 ||
-           codec == versus::video::VideoCodec::VP9;
-}
-
-QString codecTooltipFor(versus::video::VideoCodec codec) {
-    if (codec == versus::video::VideoCodec::H265) {
-        return "H.265 encodes with NVENC, AMF, QuickSync or software libkvazaar, but OBS Studio's Browser Source "
-               "only accepts H.265 from OBS 33.0 onwards (CEF 150). Before that the viewer rejects the video and "
-               "Spout Put falls back to H.264 automatically.";
-    }
-    if (codec == versus::video::VideoCodec::AV1) {
-        return "AV1 publish is experimental. Hardware AV1 encoding on AMD requires VCN 4.0 (RX 7000) or newer; "
-               "VCN 3.x (RX 6000) can decode but not encode AV1. Spout Put will try the selected encoder "
-               "preference and fall back to H.264 if startup or encode stability fails. Alpha-preserving AV1 "
-               "paths vary by viewer; the current OBS VDO.Ninja transparency workflow uses VP9 instead.";
-    }
-    if (codec == versus::video::VideoCodec::VP9) {
-        return "VP9 publish is experimental and software-heavy. Spout Put will fall back to H.264 if startup or "
-               "encode stability fails. Transparency in OBS requires the VDO.Ninja OBS plugin native receiver; "
-               "browser viewers stay standard color video.";
-    }
-    if (codec == versus::video::VideoCodec::H264) {
-        return "H.264 supports hardware encoding. With alpha workflow enabled, Spout Put sends H.264 color plus a "
-               "separate CPU-encoded VP9 alpha mask for the OBS native receiver.";
-    }
-    return QString();
-}
-
-QString alphaWorkflowTextFor(versus::video::VideoCodec codec) {
-    if (codec == versus::video::VideoCodec::H264) {
-        return "Enable OBS alpha workflow (H.264 + VP9 mask)";
-    }
-    if (codec == versus::video::VideoCodec::VP9) {
-        return "Enable OBS alpha workflow (preview)";
-    }
-    if (codec == versus::video::VideoCodec::AV1) {
-        return "Enable alpha-preserving encode (experimental)";
-    }
-    return "Enable alpha workflow (experimental)";
-}
-
-QString alphaWorkflowTooltipFor(versus::video::VideoCodec codec) {
-    if (codec == versus::video::VideoCodec::H264) {
-        return "Requires the VDO.Ninja OBS plugin with Native Receiver enabled. Color uses the selected H.264 encoder "
-               "and transparency uses a separate CPU-encoded VP9 alpha mask, so bundled FFmpeg/libvpx is still required.";
-    }
-    if (codec == versus::video::VideoCodec::VP9) {
-        return "Requires the VDO.Ninja OBS plugin with Native Receiver enabled. Browser Sources and normal browser "
-               "viewers do not composite this alpha track. VP9 alpha uses software libvpx in realtime mode with the "
-               "fastest cpu-used setting; lower resolution/FPS if CPU load is high.";
-    }
-    if (codec == versus::video::VideoCodec::AV1) {
-        return "AV1 alpha is experimental and viewer support varies. For the current OBS VDO.Ninja transparency "
-               "workflow, use VP9 with alpha enabled.";
-    }
-    return "Alpha workflow is only available with codecs that preserve alpha data.";
-}
-
-versus::video::AlphaBackgroundMode alphaBackgroundModeFromUiValue(const QString &value) {
-    if (value == "chroma") {
-        return versus::video::AlphaBackgroundMode::Chroma;
-    }
-    if (value == "opaque") {
-        return versus::video::AlphaBackgroundMode::Opaque;
-    }
-    return versus::video::AlphaBackgroundMode::None;
-}
-
-versus::video::AlphaPacking alphaPackingFromUiValue(const QString &value) {
-    if (value == "side-by-side-horizontal") {
-        return versus::video::AlphaPacking::SideBySideHorizontal;
-    }
-    return versus::video::AlphaPacking::None;
-}
-
-// Packing is global, not per-peer: one encoded frame is fanned out to every HQ
-// viewer, so a viewer that does not unpack it sees the alpha mask beside the
-// colour. That is inherent to packing rather than a defect, so it is stated
-// here instead of being left to be discovered.
-QString alphaPackingTooltipFor(bool alphaWorkflowChecked) {
-    QString tooltip =
-        "Packs colour and alpha into one frame of double width (2x width, so a 1920x1080 source encodes as "
-        "3840x1080), which carries transparency through any codec an ordinary browser can decode. The packed "
-        "image is what every viewer of the stream receives until the receiver unpacks it with the OBS shader "
-        "filter, so viewers that do not unpack it see the mask beside the colour.";
-    if (alphaWorkflowChecked) {
-        tooltip +=
-            " The alpha workflow checkbox is also on, and the two are mutually exclusive: packed mode carries "
-            "alpha as pixels in the frame itself and does not use the dual-track VP9 alpha workflow, so one of "
-            "the two must be cleared.";
-    }
-    return tooltip;
-}
-
-QString packedModeAlphaWorkflowTooltip() {
-    return "Disabled while Alpha Packing is on: packed mode carries alpha as pixels in the frame itself and does "
-           "not use the dual-track alpha workflow.";
-}
-
-QString packedModeAlphaBackgroundTooltip() {
-    return "Disabled while Alpha Packing is on: packed mode carries alpha as pixels in the frame itself, so there "
-           "is no separate background compositing step.";
-}
-
-QString packedModeBackgroundColorTooltip() {
-    return "Disabled while Alpha Packing is on: packed mode carries alpha as pixels in the frame itself, so no "
-           "background colour is composited.";
-}
-
-QString alphaBackgroundColorTooltip() {
-    return "Choose the solid background color used for chroma or opaque alpha background mode.";
-}
-
-QString packedBitrateAutoScaleTooltip() {
-    return "Packing encodes roughly twice the pixels, so 1.5x restores comparable per-pixel quality. It stays off "
-           "by default because the risk is asymmetric: overshooting a capped upload link degrades everything "
-           "sharing that link as congestion and packet loss, while undershooting only softens the avatar. The "
-           "effective bitrate is written to the log and reported in diagnostics whenever this is on.";
-}
-
-QString sendPacingTooltip() {
-    return "Delays outgoing video slightly so each frame's packets are spread over time instead of leaving in "
-           "one burst. That smooths the spikes that show up as jitter on long-haul links. It does not reduce "
-           "the bitrate or the quality setting, and audio is never affected.";
-}
-
-// The operator-facing half of the latency bound. The honest claim is deliberately
-// smaller than "smooths bursts": at the default the queue releases anything larger
-// than the bound unpaced, so a keyframe burst is not smoothed at all, and raising
-// the bound is what buys that at the cost of holding every packet longer.
-QString sendPacingQueueTooltip() {
-    const int defaultMs = static_cast<int>(versus::webrtc::kSendPacingMaxQueueSeconds * 1000.0);
-    return QString(
-               "How long the pacer may hold video while spreading a burst, as a delay at the configured "
-               "bitrate. %1 ms is the default and changes nothing for existing sessions: it smooths jitter "
-               "shorter than that and releases anything larger immediately and unpaced, so a keyframe burst "
-               "still leaves in one go. Raising it smooths those bursts too, and costs their transmission "
-               "time as added latency for every packet -- roughly 160 ms for a 300 kB keyframe at 15 Mbps. "
-               "Lower values add less delay and smooth less. Audio is never affected.")
-        .arg(defaultMs);
-}
-
-QString sendPacingUnsupportedTooltip() {
-    return "VP9 is never paced: it has no packetizer chain to attach the pacer to, so this setting does nothing "
-           "while VP9 is selected. Your choice is kept and takes effect on a codec that supports pacing, such "
-           "as H.264.";
-}
-
-QString colorToHex(const QColor &color) {
-    return color.isValid()
-        ? color.name(QColor::HexRgb).toUpper()
-        : QStringLiteral("#00FF00");
-}
-
-double relativeLuminance(const QColor &color) {
-    const auto linearChannel = [](double channel) {
-        return channel <= 0.04045
-            ? channel / 12.92
-            : std::pow((channel + 0.055) / 1.055, 2.4);
-    };
-    return 0.2126 * linearChannel(color.redF()) +
-           0.7152 * linearChannel(color.greenF()) +
-           0.0722 * linearChannel(color.blueF());
-}
-
-double contrastRatio(const QColor &first, const QColor &second) {
-    const double firstLuminance = relativeLuminance(first);
-    const double secondLuminance = relativeLuminance(second);
-    const double lighter = std::max(firstLuminance, secondLuminance);
-    const double darker = std::min(firstLuminance, secondLuminance);
-    return (lighter + 0.05) / (darker + 0.05);
-}
-
-QString readableTextColor(const QColor &background) {
-    const QColor darkText(COLOR_ACCENT_TEXT);
-    const QColor lightText(COLOR_TEXT);
-    return contrastRatio(background, darkText) >= contrastRatio(background, lightText)
-        ? COLOR_ACCENT_TEXT
-        : COLOR_TEXT;
-}
-
-versus::webrtc::IceMode MainWindow::iceModeFromUiValue(const QString &value) {
-    if (value == "all") {
-        return versus::webrtc::IceMode::All;
-    }
-    if (value == "host-only") {
-        return versus::webrtc::IceMode::HostOnly;
-    }
-    if (value == "relay") {
-        return versus::webrtc::IceMode::Relay;
-    }
-    if (value == "stun-only") {
-        return versus::webrtc::IceMode::StunOnly;
-    }
-    return versus::webrtc::IceMode::All;
-}
-
-versus::app::AudioSourceMode audioSourceModeFromUiValue(const QString &value) {
-    if (value == "default-output") {
-        return versus::app::AudioSourceMode::DefaultOutput;
-    }
-    if (value == "communications-output") {
-        return versus::app::AudioSourceMode::CommunicationsOutput;
-    }
-    if (value == "default-microphone") {
-        return versus::app::AudioSourceMode::DefaultMicrophone;
-    }
-    if (value == "none") {
-        return versus::app::AudioSourceMode::None;
-    }
-    return versus::app::AudioSourceMode::SelectedWindow;
-}
-
-versus::app::VideoSourceMode videoSourceModeFromUiValue(const QString &value) {
-    if (value == "camera") {
-        return versus::app::VideoSourceMode::Camera;
-    }
-    if (value == "spout") {
-        return versus::app::VideoSourceMode::Spout;
-    }
-    return versus::app::VideoSourceMode::Window;
-}
-
-// Settings factory moved to preset_store::uiSettings() so presets and window state share
-// one QSettings (and one redirectable default format for tests).
-
-class ComboWheelGuard final : public QObject {
-  public:
-    explicit ComboWheelGuard(QObject *parent) : QObject(parent) {}
-
-  protected:
-    bool eventFilter(QObject *watched, QEvent *event) override {
-        if (event->type() != QEvent::Wheel) {
-            return QObject::eventFilter(watched, event);
-        }
-
-        auto *combo = qobject_cast<QComboBox *>(watched);
-        if (!combo) {
-            return QObject::eventFilter(watched, event);
-        }
-
-        if (combo->view() && combo->view()->isVisible()) {
-            return QObject::eventFilter(watched, event);
-        }
-
-        event->ignore();
-        return true;
-    }
-};
-
-class SpinWheelGuard final : public QObject {
-  public:
-    explicit SpinWheelGuard(QObject *parent) : QObject(parent) {}
-
-  protected:
-    bool eventFilter(QObject *watched, QEvent *event) override {
-        if (event->type() != QEvent::Wheel) {
-            return QObject::eventFilter(watched, event);
-        }
-
-        auto *spin = qobject_cast<QSpinBox *>(watched);
-        if (!spin || spin->hasFocus()) {
-            return QObject::eventFilter(watched, event);
-        }
-
-        event->ignore();
-        return true;
-    }
-};
-
-void restoreComboByData(QComboBox *combo, const QVariant &data) {
-    if (!combo || !data.isValid()) {
-        return;
-    }
-    const int index = combo->findData(data);
-    if (index >= 0) {
-        combo->setCurrentIndex(index);
-    }
-}
-
-void installComboWheelGuard(QComboBox *combo) {
-    if (!combo) {
-        return;
-    }
-    combo->setFocusPolicy(Qt::StrongFocus);
-    combo->installEventFilter(new ComboWheelGuard(combo));
-}
-
-void installSpinWheelGuard(QSpinBox *spin) {
-    if (!spin) {
-        return;
-    }
-    spin->setFocusPolicy(Qt::StrongFocus);
-    spin->installEventFilter(new SpinWheelGuard(spin));
-}
-
-void setSensitiveFieldVisible(QLineEdit *input, QPushButton *toggle, bool visible, const QString &label) {
-    if (!input || !toggle) {
-        return;
-    }
-
-    input->setEchoMode(visible ? QLineEdit::Normal : QLineEdit::Password);
-    toggle->setText(visible ? "Hide" : "Show");
-    toggle->setToolTip(QString("%1 %2").arg(visible ? "Hide" : "Show", label));
-}
-
-void setSensitiveRevealEnabled(QLineEdit *input, QPushButton *toggle, bool enabled, const QString &label) {
-    if (!input || !toggle) {
-        return;
-    }
-
-    toggle->setEnabled(enabled);
-    if (!enabled && toggle->isChecked()) {
-        QSignalBlocker blocker(toggle);
-        toggle->setChecked(false);
-        setSensitiveFieldVisible(input, toggle, false, label);
-    }
-}
-
-QWidget *wrapSensitiveLineEdit(QLineEdit *input,
-                               QPushButton **toggleOut,
-                               const QString &label,
-                               QWidget *parent) {
-    if (!input) {
-        return nullptr;
-    }
-
-    input->setEchoMode(QLineEdit::Password);
-
-    auto *wrapper = new QWidget(parent);
-    auto *layout = new QHBoxLayout(wrapper);
-    layout->setContentsMargins(0, 0, 0, 0);
-    layout->setSpacing(6);
-    layout->addWidget(input, 1);
-
-    auto *toggle = new QPushButton("Show", wrapper);
-    toggle->setCheckable(true);
-    toggle->setFixedWidth(58);
-    toggle->setStyleSheet("QPushButton { padding: 6px; } QPushButton:focus { padding: 5px; }");
-    toggle->setCursor(Qt::PointingHandCursor);
-    toggle->setToolTip(QString("Show %1").arg(label));
-    QObject::connect(toggle, &QPushButton::toggled, input, [input, toggle, label](bool checked) {
-        setSensitiveFieldVisible(input, toggle, checked, label);
+bool hasInboundFirewallRuleForApp()
+{
+#if defined(_WIN32)
+    const QString appPath = normalizeFirewallAppPath(QCoreApplication::applicationFilePath());
+    QProcess proc;
+    proc.setCreateProcessArgumentsModifier([](QProcess::CreateProcessArguments *args) {
+        args->flags |= CREATE_NO_WINDOW;
     });
-
-    layout->addWidget(toggle);
-    if (toggleOut) {
-        *toggleOut = toggle;
+    proc.start(QStringLiteral("netsh"),
+               {QStringLiteral("advfirewall"),
+                QStringLiteral("firewall"),
+                QStringLiteral("show"),
+                QStringLiteral("rule"),
+                QStringLiteral("name=all"),
+                QStringLiteral("dir=in")});
+    if (!proc.waitForFinished(1500)) {
+        proc.kill();
+        return true;
     }
-    return wrapper;
-}
-
-QString audioDeviceLabel(const versus::audio::AudioDeviceInfo &device) {
-    QString label = QString::fromStdString(device.name.empty() ? std::string("Microphone/input device") : device.name);
-    if (device.isDefault) {
-        label += " (Default)";
+    const QString output = QString::fromLocal8Bit(proc.readAllStandardOutput()).toLower();
+    if (output.isEmpty()) {
+        return true;
     }
-    if (device.sampleRate > 0 && device.channels > 0) {
-        label += QString(" - %1 kHz, %2 ch")
-            .arg(device.sampleRate / 1000.0, 0, 'f', device.sampleRate % 1000 == 0 ? 0 : 1)
-            .arg(device.channels);
-        if (device.bitsPerSample > 0) {
-            label += QString(", %1-bit").arg(device.validBitsPerSample > 0
-                ? device.validBitsPerSample
-                : device.bitsPerSample);
-        }
+    if (output.contains(appPath)) {
+        return true;
     }
-    return label;
-}
-
-QIcon makeTrayLiveIcon(const QIcon &baseIcon, bool live) {
-    if (baseIcon.isNull() || !live) {
-        return baseIcon;
-    }
-
-    const QSize iconSize(32, 32);
-    QPixmap pixmap = baseIcon.pixmap(iconSize);
-    if (pixmap.isNull()) {
-        return baseIcon;
-    }
-
-    QPainter painter(&pixmap);
-    painter.setRenderHint(QPainter::Antialiasing, true);
-
-    const int diameter = std::max(8, iconSize.width() / 3);
-    const int margin = 2;
-    const QRect dotRect(iconSize.width() - diameter - margin, margin, diameter, diameter);
-
-    painter.setPen(QPen(QColor("#ffffff"), 1));
-    painter.setBrush(QColor("#ff3b30"));
-    painter.drawEllipse(dotRect);
-    painter.end();
-
-    return QIcon(pixmap);
-}
-
-QIcon makeBrandTrayFallbackIcon() {
-    const QSize iconSize(64, 64);
-    QPixmap pixmap(iconSize);
-    pixmap.fill(Qt::transparent);
-
-    QPainter painter(&pixmap);
-    painter.setRenderHint(QPainter::Antialiasing, true);
-    painter.setPen(Qt::NoPen);
-    painter.setBrush(QColor("#ff2f5d"));
-    painter.drawRoundedRect(QRectF(2.0, 2.0, 60.0, 60.0), 14.0, 14.0);
-
-    QFont markFont("Bahnschrift SemiBold", 34);
-    if (!QFontDatabase().families().contains(markFont.family())) {
-        markFont = QFont("Segoe UI", 32, QFont::Bold);
-    }
-    painter.setFont(markFont);
-    painter.setPen(Qt::white);
-    painter.drawText(pixmap.rect(), Qt::AlignCenter, "N");
-    painter.end();
-
-    return QIcon(pixmap);
-}
-
-QString defaultLogFolderPath() {
-    QString localAppData = qEnvironmentVariable("LOCALAPPDATA");
-    if (localAppData.isEmpty()) {
-        localAppData = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
-    } else {
-        localAppData = QDir(localAppData).filePath("SpoutPut/logs");
-    }
-    if (localAppData.isEmpty()) {
-        localAppData = QDir::currentPath();
-    }
-    QDir().mkpath(localAppData);
-    return QDir(localAppData).absolutePath();
-}
-
-#ifdef _WIN32
-struct FirewallRuleState {
-    bool present = false;
-    bool programMatchesCurrentExe = false;
-    QString programPath;
-    QString details;
-};
-
-QString normalizedAbsolutePath(const QString &path) {
-    const QFileInfo info(path);
-    const QString resolved = info.canonicalFilePath().isEmpty()
-        ? info.absoluteFilePath()
-        : info.canonicalFilePath();
-    return QDir::toNativeSeparators(resolved).toLower();
-}
-
-bool currentExecutableLooksInstalled(const QString &exePath) {
-    const QString normalizedExe = normalizedAbsolutePath(exePath);
-    const QStringList roots = {
-        qEnvironmentVariable("ProgramFiles"),
-        qEnvironmentVariable("ProgramFiles(x86)")
-    };
-
-    for (const QString &root : roots) {
-        if (root.isEmpty()) {
-            continue;
-        }
-        const QString installedRoot = normalizedAbsolutePath(QDir(root).filePath("Spout Put"));
-        if (!installedRoot.isEmpty() && normalizedExe.startsWith(installedRoot + "\\")) {
-            return true;
-        }
+    const QString exeName = QFileInfo(appPath).fileName().toLower();
+    if (!exeName.isEmpty() && output.contains(exeName)) {
+        return true;
     }
     return false;
-}
-
-bool envFlagEnabled(const char *name) {
-    const QString value = qEnvironmentVariable(name).trimmed().toLower();
-    return value == "1" || value == "true" || value == "yes" || value == "on";
-}
-
-bool suppressFirewallWarningUi(const QString &exePath) {
-    if (envFlagEnabled("GAME_CAPTURE_SUPPRESS_FIREWALL_WARNING")) {
-        return true;
-    }
-    return QFileInfo(exePath).baseName().startsWith("test_", Qt::CaseInsensitive);
-}
-
-FirewallRuleState queryFirewallRuleForCurrentExe() {
-    FirewallRuleState state;
-    const QString currentExe = normalizedAbsolutePath(QCoreApplication::applicationFilePath());
-
-    QProcess netsh;
-    netsh.start(
-        "netsh",
-        QStringList{
-            "advfirewall",
-            "firewall",
-            "show",
-            "rule",
-            "name=Spout Put WebRTC UDP",
-            "verbose"
-        });
-    if (!netsh.waitForFinished(2500)) {
-        netsh.kill();
-        netsh.waitForFinished(500);
-        state.details = "netsh timed out";
-        return state;
-    }
-
-    const QString output = QString::fromLocal8Bit(netsh.readAllStandardOutput()) +
-                           QString::fromLocal8Bit(netsh.readAllStandardError());
-    state.details = output.trimmed();
-    state.present = netsh.exitStatus() == QProcess::NormalExit && netsh.exitCode() == 0 &&
-                    output.contains("Rule Name:", Qt::CaseInsensitive);
-
-    const QStringList lines = output.split('\n');
-    for (QString line : lines) {
-        line = line.trimmed();
-        if (!line.startsWith("Program:", Qt::CaseInsensitive)) {
-            continue;
-        }
-        const int separator = line.indexOf(':');
-        if (separator >= 0) {
-            state.programPath = line.mid(separator + 1).trimmed();
-            state.programMatchesCurrentExe = normalizedAbsolutePath(state.programPath) == currentExe;
-        }
-        break;
-    }
-
-    return state;
-}
+#else
+    return true;
 #endif
-
-MainWindow::ParsedStreamTarget MainWindow::parseStreamTargetInput(const QString &input) {
-    ParsedStreamTarget parsed;
-    const QString trimmed = input.trimmed();
-    if (trimmed.isEmpty()) {
-        return parsed;
-    }
-
-    const bool looksLikeUrl = trimmed.startsWith("http://", Qt::CaseInsensitive) ||
-                              trimmed.startsWith("https://", Qt::CaseInsensitive) ||
-                              trimmed.contains("vdo.ninja/", Qt::CaseInsensitive);
-    if (!looksLikeUrl) {
-        parsed.streamId = trimmed;
-        parsed.valid = true;
-        return parsed;
-    }
-
-    QUrl url(trimmed);
-    if (!url.isValid()) {
-        return parsed;
-    }
-
-    parsed.isUrl = true;
-    // Match the browser's URLSearchParams: raw '+' means a space, while
-    // percent-encoded values must be decoded exactly once before signaling.
-    QUrlQuery query(url.query(QUrl::FullyEncoded).replace('+', QStringLiteral("%20")));
-    parsed.streamId = query.queryItemValue("push", QUrl::FullyDecoded).trimmed();
-    if (parsed.streamId.isEmpty()) {
-        parsed.streamId = query.queryItemValue("view", QUrl::FullyDecoded).trimmed();
-    }
-    if (parsed.streamId.isEmpty()) {
-        parsed.streamId = query.queryItemValue("streamid", QUrl::FullyDecoded).trimmed();
-    }
-    parsed.room = query.queryItemValue("room", QUrl::FullyDecoded).trimmed();
-    parsed.password = query.queryItemValue("password", QUrl::FullyDecoded).trimmed();
-    parsed.valid = !parsed.streamId.isEmpty();
-    return parsed;
 }
 
-QString MainWindow::sanitizeStreamTargetForUi(const QString &input) {
-    const QString trimmed = input.trimmed();
-    if (trimmed.isEmpty()) {
-        return {};
-    }
-
-    // A pasted VDO.Ninja URL is a target, not an id: keep it whole so the parser can read its
-    // push/view parameter. Everything else is the id the wire will carry (e39c868).
-    const bool looksLikeUrl = trimmed.startsWith("http://", Qt::CaseInsensitive) ||
-                              trimmed.startsWith("https://", Qt::CaseInsensitive) ||
-                              trimmed.contains("vdo.ninja/", Qt::CaseInsensitive);
-    if (looksLikeUrl) {
-        return trimmed;
-    }
-    return share::sanitizeStreamId(trimmed);
+QString openSlotsSettingsKey()
+{
+    return QStringLiteral("senders/openSlots");
 }
 
-void MainWindow::normalizeStreamIdInput() {
-    if (!streamIdInput_) {
-        return;
-    }
-    const QString normalized = sanitizeStreamTargetForUi(streamIdInput_->text());
-    if (streamIdInput_->text() != normalized) {
-        streamIdInput_->setText(normalized);
-    }
+}  // namespace
+
+MainWindow::ParsedStreamTarget MainWindow::parseStreamTargetInput(const QString &input)
+{
+    return SendTab::parseStreamTargetInput(input);
 }
 
-MainWindow::MainWindow(versus::app::VersusApp *core, QWidget *parent)
-    : MainWindow(core, RuntimeOptions{}, parent) {}
+QString MainWindow::sanitizeStreamTargetForUi(const QString &input)
+{
+    return SendTab::sanitizeStreamTargetForUi(input);
+}
 
-MainWindow::MainWindow(
-    versus::app::VersusApp *core,
-    const RuntimeOptions &runtimeOptions,
-    QWidget *parent)
-    : QMainWindow(parent)
-    , core_(core)
-    , runtimeOptions_(runtimeOptions) {
-    setWindowTitle(APP_WINDOW_TITLE);
+webrtc::IceMode MainWindow::iceModeFromUiValue(const QString &value)
+{
+    return SendTab::iceModeFromUiValue(value);
+}
 
-    setupMenuBar();
-    applyDarkTheme();
-    setupUI();
-    // Confine long hover text to a readable box. The filter is installed once
-    // per window and removed in the destructor; Qt's default single-line
-    // tooltip runs off-screen for the longer descriptions.
-    qApp->installEventFilter(this);
-    if (runtimeOptions_.persistedSettingsEnabled) {
-        loadPersistedSettings();
-        connectPersistedSettingSignals();
+bool MainWindow::micFeedsPrimarySource(const QString &audioSourceMode, bool includeMicrophone)
+{
+    return SendTab::micFeedsPrimarySource(audioSourceMode, includeMicrophone);
+}
+
+MainWindow::MainWindow(app::VersusApp *testCore, QWidget *parent)
+    : MainWindow(testCore, RuntimeOptions{}, parent)
+{
+}
+
+MainWindow::MainWindow(app::VersusApp *testCore,
+                       const RuntimeOptions &options,
+                       QWidget *parent)
+    : QMainWindow(parent),
+      testCore_(testCore),
+      runtimeOptions_(options),
+      sources_(std::make_unique<SourceEnumerator>())
+{
+    if (testCore_ == nullptr) {
+        senderSupervisor_ = std::make_unique<sender::SenderSupervisor>(
+            QCoreApplication::applicationFilePath(),
+            QStringList{QStringLiteral("--sender-worker")},
+            this);
+        connect(senderSupervisor_.get(), &sender::SenderSupervisor::slotStateChanged, this,
+                &MainWindow::onSenderSlotStateChanged);
+        connect(senderSupervisor_.get(), &sender::SenderSupervisor::slotStatsUpdated, this,
+                &MainWindow::onSenderSlotStatsUpdated);
+        connect(senderSupervisor_.get(), &sender::SenderSupervisor::slotRuntimeEvent, this,
+                &MainWindow::onSenderSlotRuntimeEvent);
     }
-    if (runtimeOptions_.systemIntegrationsEnabled) {
-        setupTrayIcon();
-        QTimer::singleShot(0, this, &MainWindow::showFirewallWarningIfNeeded);
+
+    setWindowTitle(QStringLiteral("Spout Put - Powered by VDO.Ninja"));
+    setMinimumSize(760, 520);
+    resize(980, 720);
+    if (qApp) {
+        qApp->installEventFilter(this);
     }
 
-    // Stats timer (update every second when live)
-    statsTimer_ = new QTimer(this);
-    statsTimer_->setInterval(1000);
-    connect(statsTimer_, &QTimer::timeout, this, &MainWindow::onStatsTimer);
-
-    // Periodic diagnostics JSON snapshot timer (matches the headless 5 s cadence while live)
     diagnosticsTimer_ = new QTimer(this);
     diagnosticsTimer_->setInterval(5000);
     connect(diagnosticsTimer_, &QTimer::timeout, this, [this]() {
-        if (recordDiagnosticsJson_ && isLive_ && !stopInProgress_) {
-            writeDiagnosticsJsonSnapshot("gui-periodic");
+        if (recordDiagnosticsJson_ && anySenderLiveOrTransitioning()) {
+            if (senderSupervisor_) {
+                for (SendTab *tab : senderTabs_) {
+                    if (tab && tab->isLiveOrTransitioning()) {
+                        senderSupervisor_->requestDiagnostics(tab->slot());
+                    }
+                }
+            }
+            writeDiagnosticsJsonSnapshot("periodic");
         }
     });
 
-    // Preview timer for selected window thumbnail
-    previewTimer_ = new QTimer(this);
-    previewTimer_->setInterval(1500);
-    connect(previewTimer_, &QTimer::timeout, this, &MainWindow::refreshSelectedWindowPreview);
-    previewTimer_->start();
+    applyDarkTheme();
+    setupMenuBar();
+    setupUI();
+    setupKeyboardShortcuts();
 
-    stopWatchdogTimer_ = new QTimer(this);
-    stopWatchdogTimer_->setSingleShot(true);
-    stopWatchdogTimer_->setInterval(12000);
-    connect(stopWatchdogTimer_, &QTimer::timeout, this, [this]() {
-        const bool stopPending = stopFuture_.isValid() && !stopFuture_.isFinished();
-        if (!stopPending) {
-            return;
+    if (runtimeOptions_.systemIntegrationsEnabled) {
+        setupTrayIcon();
+        showFirewallWarningIfNeeded();
+    }
+
+    loadPersistedWindowSettings();
+    initializeCodecCompatibility();
+    updateSenderTabVisuals();
+    updateSenderStatusStrip();
+    updateGpuLoadWarningBanner();
+    updateMinimumWindowWidth();
+    updateActionStates();
+    updateTrayLiveIndicator();
+}
+
+MainWindow::~MainWindow()
+{
+    if (qApp) {
+        qApp->removeEventFilter(this);
+    }
+    if (codecProbeProcess_) {
+        codecProbeProcess_->disconnect(this);
+        if (codecProbeProcess_->state() != QProcess::NotRunning) {
+            codecProbeProcess_->kill();
+            codecProbeProcess_->waitForFinished(1000);
         }
-        forceQuitEnabled_ = true;
-        updateStatus("Stop is taking longer than expected. Choose Quit to force close the app.", "error");
-        updateGoLiveButton();
-    });
-
-    // Initial window list
-    refreshWindowList();
-    refreshSelectedWindowPreview();
-
-    if (core_) {
-        core_->onRuntimeEvent([this](const std::string &message, bool fatal) {
-            const QString status = QString::fromStdString(message);
-            QMetaObject::invokeMethod(this, [this, status, fatal]() {
-                if (status.isEmpty()) {
-                    return;
-                }
-
-                const QString lower = status.toLower();
-                const bool reconnectingMsg = lower.contains("attempting to reconnect") ||
-                                             lower.contains("still reconnecting");
-                const bool reconnectedMsg = lower.contains("reconnected to signaling server");
-                const bool disconnectedMsg = lower.contains("connection dropped");
-                const bool remoteHangupMsg = lower.contains("remote vdo.ninja hangup");
-
-                QString statusClass = "ready";
-                if (fatal && remoteHangupMsg) {
-                    statusClass = "idle";
-                } else if (fatal) {
-                    statusClass = "error";
-                } else if (reconnectingMsg || disconnectedMsg) {
-                    statusClass = "connecting";
-                } else if (isLive_) {
-                    statusClass = "live";
-                }
-                updateStatus(status, statusClass);
-
-                // Shell notification balloons can play a Windows sound even
-                // when the app never calls a sound API. Keep capture silent.
-                if (trayIcon_) trayIcon_->setToolTip(APP_BRAND + " - " + status.left(100));
-
-                if (!fatal) {
-                    return;
-                }
-
-                reconnectNoticeActive_ = false;
-
-                if (core_ && isLive_) {
-                    if (diagnosticsTimer_) {
-                        diagnosticsTimer_->stop();
-                    }
-                    if (recordDiagnosticsJson_) {
-                        writeDiagnosticsJsonSnapshot("runtime-fatal");
-                    }
-                    // Route through the asynchronous stop path: calling stopLive()/
-                    // stopCapture() here joins worker threads on the GUI thread, and
-                    // runs concurrently with a user-initiated stop otherwise.
-                    requestStop();
-                } else if (recordDiagnosticsJson_) {
-                    writeDiagnosticsJsonSnapshot("runtime-fatal");
-                }
-                isLive_ = false;
-                refreshMuteButtons();
-                refreshLiveTweaks();
-                if (statsTimer_) {
-                    statsTimer_->stop();
-                }
-                if (previewTimer_) {
-                    previewTimer_->start();
-                }
-
-                shareLabel_->clear();
-                if (copyShareLinkButton_) {
-                    copyShareLinkButton_->setEnabled(false);
-                }
-                if (openShareLinkButton_) {
-                    openShareLinkButton_->setEnabled(false);
-                }
-                if (statsPanel_) {
-                    statsPanel_->setVisible(false);
-                    statsPanel_->clear();
-                }
-                resetOperatorHealthUi();
-                if (encoderStatusLabel_) {
-                    encoderStatusLabel_->setText("Active Encoder: (not streaming)");
-                    encoderStatusLabel_->setStyleSheet(QString("color: %1; font-size: 11px;").arg(COLOR_TEXT_DIM));
-                }
-
-                if (trayIcon_) {
-                    updateTrayLiveIndicator(false);
-                }
-                if (copyShareLinkAction_) {
-                    copyShareLinkAction_->setEnabled(false);
-                }
-                if (copyShareLinkTrayAction_) {
-                    copyShareLinkTrayAction_->setEnabled(false);
-                }
-                if (openShareLinkAction_) {
-                    openShareLinkAction_->setEnabled(false);
-                }
-                if (openShareLinkTrayAction_) {
-                    openShareLinkTrayAction_->setEnabled(false);
-                }
-
-                if (windowListWidget_) {
-                    windowListWidget_->setAutoRefreshEnabled(true);
-                }
-                setConfigControlsEnabled(true);
-                refreshSelectedWindowPreview();
-                updateGoLiveButton();
-            }, Qt::QueuedConnection);
-        });
+        codecProbeProcess_->deleteLater();
+        codecProbeProcess_ = nullptr;
+    }
+    if (diagnosticsTimer_) {
+        diagnosticsTimer_->stop();
+    }
+    if (senderSupervisor_) {
+        senderSupervisor_->stopAll();
+    }
+    if (receiveTab_) {
+        receiveTab_->deactivateAll();
     }
 }
 
-void MainWindow::showFirewallWarningIfNeeded() {
-#ifndef _WIN32
-    return;
-#else
-    const QString currentExe = QCoreApplication::applicationFilePath();
-    if (suppressFirewallWarningUi(currentExe)) {
+void MainWindow::showFirewallWarningIfNeeded()
+{
+    if (!runtimeOptions_.systemIntegrationsEnabled || !runtimeOptions_.persistedSettingsEnabled ||
+        isTestExecutable()) {
         return;
     }
-
-    const FirewallRuleState firewall = queryFirewallRuleForCurrentExe();
-    if (firewall.present && firewall.programMatchesCurrentExe) {
-        return;
-    }
-
     QSettings settings = presets::uiSettings();
-    const QString dismissedPath = settings.value("network/firewallWarningDismissedForPath").toString();
-    if (normalizedAbsolutePath(dismissedPath) == normalizedAbsolutePath(currentExe)) {
+    if (settings.value(QStringLiteral("ui/firewallPromptShown"), false).toBool()) {
         return;
     }
-
-    const bool installedPath = currentExecutableLooksInstalled(currentExe);
-    const QString issue = firewall.present
-        ? QString("The existing Windows Firewall rule points to:\n%1").arg(firewall.programPath)
-        : QString("Windows Firewall does not have the Spout Put WebRTC UDP rule.");
-    const QString guidance = installedPath
-        ? "Re-run the Spout Put setup installer or add an inbound UDP allow rule for this executable."
-        : "Portable and ZIP copies cannot add this rule automatically. Use the Spout Put setup installer or add an inbound UDP allow rule for this executable.";
-
-    spdlog::warn("[UI] Windows Firewall rule is missing or does not match current executable: exe='{}' rulePresent={} ruleProgram='{}'",
-                 currentExe.toStdString(),
-                 firewall.present,
-                 firewall.programPath.toStdString());
-
-    settings.setValue("network/firewallWarningDismissedForPath", currentExe);
-    QMessageBox::warning(
+    if (hasInboundFirewallRuleForApp()) {
+        return;
+    }
+    settings.setValue(QStringLiteral("ui/firewallPromptShown"), true);
+    QMessageBox::information(
         this,
-        "Windows Firewall May Block Direct Connections",
-        QString("%1\n\n%2\n\nWithout this rule, WebRTC may fall back to relay servers or fail to connect directly.")
-            .arg(issue, guidance));
-#endif
+        QStringLiteral("Windows Firewall Notice"),
+        QStringLiteral("If Windows Defender Firewall prompts when going live, allow Spout Put "
+                       "on Private networks so peer WebRTC connections can negotiate."));
 }
 
-QString MainWindow::diagnosticsLogFolderPath() const {
+QString MainWindow::diagnosticsLogFolderPath() const
+{
     if (!runtimeOptions_.diagnosticsLogFolderOverride.isEmpty()) {
         QDir().mkpath(runtimeOptions_.diagnosticsLogFolderOverride);
-        return QDir(runtimeOptions_.diagnosticsLogFolderOverride).absolutePath();
+        return runtimeOptions_.diagnosticsLogFolderOverride;
     }
-    return defaultLogFolderPath();
+    const QString dir = QString::fromStdString(versus::diagnostics::parentLogDirectory());
+    QDir().mkpath(dir);
+    return dir;
 }
 
-QString MainWindow::startDiagnosticsJsonSessionPath() {
+QString MainWindow::startDiagnosticsJsonSessionPath()
+{
     const QString folder = diagnosticsLogFolderPath();
     const QString stamp =
-        QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd-HHmmss-zzz"));
-    const QDir dir(folder);
-    QString candidate = dir.filePath(QStringLiteral("spout-put-diagnostics-%1.json").arg(stamp));
-    while (QFileInfo::exists(candidate)) {
-        candidate = dir.filePath(QStringLiteral("spout-put-diagnostics-%1-%2.json")
-                                     .arg(stamp)
-                                     .arg(++diagnosticsSessionSeq_));
-    }
-    activeDiagnosticsJsonPath_ = candidate;
+        QDateTime::currentDateTimeUtc().toString(QStringLiteral("yyyyMMdd-HHmmss-zzz"));
+    activeDiagnosticsJsonPath_ =
+        QDir(folder).filePath(QStringLiteral("spout-put-diagnostics-%1.json").arg(stamp));
     return activeDiagnosticsJsonPath_;
 }
 
-bool MainWindow::writeDiagnosticsJsonSnapshot(const char *reason, bool startNewSession) {
-    if (!core_ || !recordDiagnosticsJson_) {
+bool MainWindow::writeDiagnosticsJsonSnapshot(const char *reason, bool startNewSession)
+{
+    if (!recordDiagnosticsJson_ && !startNewSession) {
         return false;
     }
     if (startNewSession || activeDiagnosticsJsonPath_.isEmpty()) {
         startDiagnosticsJsonSessionPath();
     }
-    const std::string path = activeDiagnosticsJsonPath_.toStdString();
-    const bool ok = core_->writeDiagnosticsJson(path);
-    if (ok) {
-        spdlog::info("[Diagnostics] Recorded diagnostics JSON reason={} path={}",
-                     reason ? reason : "unspecified",
-                     path);
-    } else {
+    const QByteArray payload = buildCombinedDiagnosticsJson();
+    QSaveFile out(activeDiagnosticsJsonPath_);
+    if (!out.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
         spdlog::warn("[Diagnostics] Failed to record diagnostics JSON reason={} path={}",
                      reason ? reason : "unspecified",
-                     path);
+                     activeDiagnosticsJsonPath_.toStdString());
+        return false;
     }
-    return ok;
+    out.write(payload);
+    if (!out.commit()) {
+        spdlog::warn("[Diagnostics] Failed to record diagnostics JSON reason={} path={}",
+                     reason ? reason : "unspecified",
+                     activeDiagnosticsJsonPath_.toStdString());
+        return false;
+    }
+    spdlog::info("[Diagnostics] Recorded diagnostics JSON reason={} path={}",
+                 reason ? reason : "unspecified",
+                 activeDiagnosticsJsonPath_.toStdString());
+    return true;
 }
 
-void MainWindow::onRecordDiagnosticsJsonToggled(bool checked) {
-    recordDiagnosticsJson_ = checked;
+void MainWindow::onRecordDiagnosticsJsonToggled(bool checked)
+{
     if (checked) {
-        writeDiagnosticsJsonSnapshot("menu-enabled", /*startNewSession=*/true);
-        if (isLive_ && !stopInProgress_ && diagnosticsTimer_) {
+        recordDiagnosticsJson_ = true;
+        writeDiagnosticsJsonSnapshot("menu-enable", /*startNewSession=*/true);
+        if (anySenderLiveOrTransitioning() && diagnosticsTimer_) {
             diagnosticsTimer_->start();
         }
-    } else {
-        if (diagnosticsTimer_) {
-            diagnosticsTimer_->stop();
-        }
-        if (isLive_ && !activeDiagnosticsJsonPath_.isEmpty() && core_) {
-            const std::string path = activeDiagnosticsJsonPath_.toStdString();
-            if (core_->writeDiagnosticsJson(path)) {
-                spdlog::info("[Diagnostics] Recorded diagnostics JSON reason=menu-disabled path={}",
-                             path);
-            } else {
-                spdlog::warn("[Diagnostics] Failed to record diagnostics JSON reason=menu-disabled path={}",
-                             path);
-            }
-        }
-        activeDiagnosticsJsonPath_.clear();
+        return;
     }
-}
 
-MainWindow::~MainWindow() {
+    if (anySenderLiveOrTransitioning() && !activeDiagnosticsJsonPath_.isEmpty()) {
+        writeDiagnosticsJsonSnapshot("menu-disabled", /*startNewSession=*/false);
+    }
+    recordDiagnosticsJson_ = false;
+    activeDiagnosticsJsonPath_.clear();
     if (diagnosticsTimer_) {
         diagnosticsTimer_->stop();
     }
-    if (qApp) {
-        qApp->removeEventFilter(this);
-    }
-    if (core_) {
-        core_->onRuntimeEvent(nullptr);
-        core_->setReceiverDiagnosticsProvider(nullptr);
-    }
-    if (!forceQuitRequested_ && startFuture_.isValid()) {
-        startFuture_.waitForFinished();
-    }
-    if (!forceQuitRequested_ && stopFuture_.isValid()) {
-        stopFuture_.waitForFinished();
-    }
-    if (!forceQuitRequested_ && recordDiagnosticsJson_ && !activeDiagnosticsJsonPath_.isEmpty() && core_) {
-        writeDiagnosticsJsonSnapshot("gui-exit");
-    }
 }
 
-bool MainWindow::eventFilter(QObject *watched, QEvent *event) {
+bool MainWindow::eventFilter(QObject *watched, QEvent *event)
+{
     if (event->type() == QEvent::ToolTip) {
         auto *help = static_cast<QHelpEvent *>(event);
         auto *widget = qobject_cast<QWidget *>(watched);
         if (help && widget) {
             const QString tip = widget->toolTip();
-            // Short tooltips fit the default; rich text is left to its author.
             if (tip.size() > 90 && !tip.contains(QLatin1Char('<'))) {
-                const QString wrapped = QStringLiteral(
-                    "<div style=\"width: 420px; white-space: pre-wrap;\">%1</div>")
-                    .arg(tip.toHtmlEscaped());
+                const QString wrapped =
+                    QStringLiteral("<div style=\"width: 420px; white-space: pre-wrap;\">%1</div>")
+                        .arg(tip.toHtmlEscaped());
                 QToolTip::showText(help->globalPos(), wrapped, widget, widget->rect());
                 return true;
             }
@@ -1097,1962 +409,543 @@ bool MainWindow::eventFilter(QObject *watched, QEvent *event) {
     return QMainWindow::eventFilter(watched, event);
 }
 
-bool MainWindow::hasPendingAsyncOperation() const {
-    const bool startPending = startFuture_.isValid() && !startFuture_.isFinished();
-    const bool stopPending = stopFuture_.isValid() && !stopFuture_.isFinished();
-    return startPending || stopPending;
-}
-
-void MainWindow::maybeQuitAfterPendingOperations() {
-    if (!quitRequested_ || !quitAfterPendingOps_ || hasPendingAsyncOperation()) {
-        return;
+void MainWindow::requestQuit()
+{
+    saveWindowGeometry();
+    if (recordDiagnosticsJson_ && !activeDiagnosticsJsonPath_.isEmpty()) {
+        writeDiagnosticsJsonSnapshot("quit", /*startNewSession=*/false);
     }
-
-    quitAfterPendingOps_ = false;
-    QMetaObject::invokeMethod(qApp, []() { QApplication::quit(); }, Qt::QueuedConnection);
-}
-
-void MainWindow::requestQuit() {
-    quitRequested_ = true;
-    // A quit through the menu, the tray or local control never reaches closeEvent, so the receive
-    // workers are stopped here - through the supervisor, which owns the clear-frame path.
+    if (diagnosticsTimer_) {
+        diagnosticsTimer_->stop();
+    }
+    stopAllSenders();
     stopReceiveWorkers();
-    if (hasPendingAsyncOperation()) {
-        if (forceQuitEnabled_ || quitAfterPendingOps_) {
-            forceQuitRequested_ = true;
-            qApp->setProperty("force_exit_without_shutdown", true);
-            qApp->quit();
-            return;
-        }
-        quitAfterPendingOps_ = true;
-        updateStatus("Waiting for the current stream operation to finish. Choose Quit again to force close.", "connecting");
-        return;
-    }
-
-    quitAfterPendingOps_ = false;
-    qApp->quit();
+    allowWindowClose_ = true;
+    QApplication::quit();
 }
 
-void MainWindow::requestStop() {
-    if (!core_) {
+void MainWindow::requestStop()
+{
+    if (liveOrTransitioningSenderCount() > 1) {
+        stopAllSenders();
         return;
     }
-
-    const bool startPending = startFuture_.isValid() && !startFuture_.isFinished();
-    if (startInProgress_ || startPending) {
-        stopAfterPendingStart_ = true;
-        updateStatus("Stop requested; waiting for startup to finish...", "connecting");
-        return;
+    if (SendTab *tab = activeOrLastSendTab()) {
+        tab->requestStop();
     }
-
-    const bool stopPending = stopFuture_.isValid() && !stopFuture_.isFinished();
-    if (stopInProgress_ || stopPending || !isLive_) {
-        return;
-    }
-    onGoLiveClicked();
 }
 
-void MainWindow::loadPersistedSettings() {
-    if (!runtimeOptions_.persistedSettingsEnabled) {
-        return;
+void MainWindow::stopAllSenders()
+{
+    if (senderSupervisor_) {
+        senderSupervisor_->stopAll();
     }
-
-    loadingPersistedSettings_ = true;
-
-    QSettings settings = presets::uiSettings();
-    preferredWindowAudioSource_ =
-        settings.value("audio/windowSource", "selected-window").toString();
-    const QByteArray geometry = settings.value("window/geometry").toByteArray();
-    if (!geometry.isEmpty()) {
-        restoreGeometry(geometry);
-    }
-
-    if (streamIdInput_) {
-        streamIdInput_->setText(
-            sanitizeStreamTargetForUi(settings.value("stream/target").toString()));
-    }
-    if (roomInput_) {
-        roomInput_->setText(settings.value("stream/room").toString());
-    }
-    if (passwordInput_) {
-        passwordInput_->setText(settings.value("stream/password").toString());
-    }
-    if (labelInput_) {
-        labelInput_->setText(settings.value("stream/label").toString());
-    }
-
-    if (customBitrateSpin_) {
-        customBitrateSpin_->setValue(settings.value("video/customBitrateKbps", versus::defaults::VideoBitrateKbps).toInt());
-    }
-    if (viewerLimitSpin_) {
-        viewerLimitSpin_->setValue(settings.value("stream/maxViewers", 10).toInt());
-    }
-    roomModeLqPreference_ =
-        settings.value("stream/roomModeLqEnabled", true).toBool();
-    if (remoteControlTokenInput_) {
-        remoteControlTokenInput_->setText(settings.value("control/token").toString());
-    }
-    if (ffmpegPathInput_) {
-        ffmpegPathInput_->setText(settings.value("video/ffmpegPath").toString());
-    }
-    if (ffmpegOptionsInput_) {
-        ffmpegOptionsInput_->setText(settings.value("video/ffmpegOptions").toString());
-    }
-    if (includeMicrophoneCheck_) {
-        includeMicrophoneCheck_->setChecked(settings.value("audio/includeMicrophone", false).toBool());
-    }
-    if (primaryAudioGainSpin_) {
-        primaryAudioGainSpin_->setValue(settings.value("audio/primaryGainPercent", 100).toInt());
-    }
-    if (microphoneAudioGainSpin_) {
-        microphoneAudioGainSpin_->setValue(settings.value("audio/microphoneGainPercent", 100).toInt());
-    }
-    if (audioLimiterCheck_) {
-        audioLimiterCheck_->setChecked(settings.value("audio/limiterEnabled", true).toBool());
-    }
-    if (audioBitrateSpin_) {
-        bool valid = false;
-        const int bitrate = settings.value("audio/bitrateKbps", versus::defaults::AudioBitrateKbps).toInt(&valid);
-        audioBitrateSpin_->setValue(valid && bitrate >= 6 && bitrate <= 510 ? bitrate : versus::defaults::AudioBitrateKbps);
-    }
-    restoreComboByData(audioChannelsSelect_, settings.value("audio/channels", 2));
-    restoreComboByData(audioCodecSelect_, settings.value("audio/codec", "opus"));
-    if (audioRedCheck_) audioRedCheck_->setChecked(settings.value("audio/red", true).toBool());
-    if (audioEncodingToggle_) audioEncodingToggle_->setChecked(false);
-    updateAudioEncodingControls();
-
-    // Presets only. A profile written by an older build may hold a custom size (3440x1440, say);
-    // it is not restored as text because the combo cannot represent it any more - it falls back to
-    // 1920x1080 and that fallback is persisted, so the next load starts from something real.
-    const auto savedResolution = canonicalResolution(
-        settings.value("video/resolution", "1920x1080").toString());
-    const QString restoredPreset = resolutionPresetFor(savedResolution);
-    const bool resolutionFellBack = restoredPreset.isEmpty();
-    if (resolutionSelect_) {
-        restoreComboByData(resolutionSelect_, resolutionFellBack ? QStringLiteral("1920x1080")
-                                                       : restoredPreset);
-        if (resolutionFellBack) {
-            settings.setValue("video/resolution", QStringLiteral("1920x1080"));
+    for (SendTab *tab : senderTabs_) {
+        if (tab && tab->isLiveOrTransitioning()) {
+            tab->requestStop();
         }
     }
-    restoreComboByData(fpsSelect_, settings.value("video/fps", versus::defaults::VideoFps));
-    restoreComboByData(
-        cameraResolutionSelect_,
-        settings.value("camera/resolution", "1920x1080"));
-    restoreComboByData(cameraFpsSelect_, settings.value("camera/fps", 30));
-    restoreComboByData(bitrateSelect_, settings.value("video/bitratePresetKbps", versus::defaults::VideoBitrateKbps));
-    const bool hasStoredIceMode = settings.contains("network/iceMode");
-    const QString storedIceMode = settings.value("network/iceMode", "all").toString();
-    restoreComboByData(iceModeSelect_, storedIceMode);
-    const QString storedIceModeStatus = !hasStoredIceMode
-        ? QString("missing")
-        : ((iceModeSelect_ && iceModeSelect_->findData(storedIceMode) >= 0)
-            ? storedIceMode
-            : QString("invalid"));
-    spdlog::info(
-        "[UI] ICE setting loaded source={} active={}",
-        storedIceModeStatus.toStdString(),
-        iceModeSelect_ ? iceModeSelect_->currentData().toString().toStdString() : "all");
-    restoreComboByData(encoderSelect_, settings.value("video/encoderMode", "auto"));
-    restoreComboByData(codecSelect_, settings.value("video/codec", "av1"));
-    restoreComboByData(sourceModeSelect_, settings.value("video/sourceMode", "window"));
-    if (cameraOptionsPanel_ && sourceModeSelect_) {
-        cameraOptionsPanel_->setVisible(
-            sourceModeSelect_->currentData().toString() == "camera");
-    }
-    restoreComboByData(audioSourceSelect_, settings.value("audio/source", "selected-window"));
-    if (sourceModeSelect_ && audioSourceSelect_) {
-        const QString sourceMode = sourceModeSelect_->currentData().toString();
-        const QString audioMode = audioSourceSelect_->currentData().toString();
-        if (sourceMode == "spout" && audioMode == "selected-window") {
-            restoreComboByData(audioSourceSelect_, QString("none"));
-        } else if (sourceMode == "camera" && audioMode == "selected-window") {
-            restoreComboByData(audioSourceSelect_, QString("none"));
-        }
-        previousSourceMode_ = sourceMode;
-        if (sourceMode == "window") {
-            preferredWindowAudioSource_ =
-                audioSourceSelect_->currentData().toString();
-        }
-    }
-    const bool microphoneSelected = includeMicrophoneCheck_->isChecked() || audioSourceSelect_->currentData().toString() == "default-microphone";
-    refreshMicrophoneDevices(microphoneSelected ? settings.value("audio/microphoneDeviceId", "").toString() : QString("none"));
-    microphoneMuteButton_->setChecked(settings.value("audio/microphoneMuted", false).toBool());
-    microphoneMuteButton_->setEnabled(microphoneDeviceSelect_->currentData().toString() != "none");
-    if (primaryMuteButton_) {
-        primaryMuteButton_->setChecked(settings.value("audio/primaryMuted", false).toBool());
-    }
-
-    if (remoteControlCheck_) {
-        remoteControlCheck_->setChecked(settings.value("control/enabled", false).toBool());
-    }
-    if (alphaWorkflowCheck_) {
-        alphaWorkflowCheck_->setChecked(settings.value("video/alphaWorkflow", false).toBool());
-    }
-    if (alphaBackgroundModeSelect_) {
-        restoreComboByData(alphaBackgroundModeSelect_, settings.value("video/alphaBackgroundMode", "none"));
-    }
-    if (alphaPackingSelect_) {
-        restoreComboByData(alphaPackingSelect_, settings.value("video/alphaPacking", "side-by-side-horizontal"));
-    }
-    if (packedBitrateAutoScaleCheck_) {
-        packedBitrateAutoScaleCheck_->setChecked(
-            settings.value("video/packedBitrateAutoScale", false).toBool());
-    }
-    if (packedAlphaShoulderClampCheck_) {
-        const bool clampEnabled =
-            settings.value("video/packedAlphaShoulderClamp", false).toBool();
-        packedAlphaShoulderClampCheck_->setChecked(clampEnabled);
-        if (core_) {
-            core_->setPackedAlphaShoulderClampEnabled(clampEnabled);
-        }
-    }
-    sendPacingPreference_ = settings.value("video/sendPacing", false).toBool();
-    sendPacingQueueMsPreference_ = settings
-        .value("video/sendPacingQueueMs",
-               static_cast<int>(versus::webrtc::kSendPacingMaxQueueSeconds * 1000.0))
-        .toInt();
-    if (sendPacingQueueSpin_) {
-        // A stored value outside the spin box's range would otherwise be clamped
-        // silently on the way in and then saved back as the clamped figure, losing
-        // the operator's setting without ever saying so.
-        sendPacingQueueSpin_->setValue(sendPacingQueueMsPreference_);
-        sendPacingQueueMsPreference_ = sendPacingQueueSpin_->value();
-    }
-    if (core_) {
-        // A saved on is in force from the first frame, and the intent is pushed
-        // even while the selected codec cannot pace: switching to one that can
-        // then needs no second trip through the UI. The bound goes first, so the
-        // enable below pushes it rather than the default.
-        core_->setSendPacingMaxQueueMs(sendPacingQueueMsPreference_);
-        core_->setSendPacingEnabled(sendPacingPreference_);
-    }
-    alphaBackgroundColor_ = QColor(settings.value("video/alphaBackgroundColor", "#00FF00").toString());
-    if (!alphaBackgroundColor_.isValid()) {
-        alphaBackgroundColor_ = QColor(0, 255, 0);
-    }
-    updateAlphaBackgroundColorButton();
-    updateResolutionGating();
-
-    minimizeToTrayOnClose_ = settings.value("ui/minimizeToTrayOnClose", true).toBool();
-    if (minimizeToTrayOnCloseAction_) {
-        minimizeToTrayOnCloseAction_->setChecked(minimizeToTrayOnClose_);
-    }
-    // Recording diagnostics JSON is session-only (review of 85466ad): a stale value a previous build
-    // may have written is ignored, so every launch starts with the toggle off and no file written.
-    recordDiagnosticsJson_ = false;
-    if (recordDiagnosticsJsonAction_) {
-        recordDiagnosticsJsonAction_->setChecked(false);
-    }
-
-    onBitratePresetChanged(bitrateSelect_ ? bitrateSelect_->currentIndex() : 0);
-    outputProfiles_.clear();
-    const auto profiles = QJsonDocument::fromJson(presets::protectBytes(
-        QByteArray::fromBase64(settings.value("output/profilesEncrypted").toByteArray()), true)).object();
-    for (const auto &name : {QString("whip"), QString("srt"), QString("rtmp"), QString("rtsp"), QString("rtsp-udp"), QString("udp"), QString("rist")}) {
-        const auto stored = profiles.value(name).toObject();
-        output::Config config; config.protocol = output::parseProtocol(name.toStdString());
-        config.url = stored.value("url").toString().toStdString();
-        config.bearerToken = stored.value("token").toString().toStdString();
-        config.streamKey = stored.value("key").toString().toStdString();
-        config.streamId = stored.value("streamId").toString().toStdString();
-        config.passphrase = stored.value("passphrase").toString().toStdString();
-        config.latencyMs = stored.value("latencyMs").toInt(200);
-        config.aacBitrateKbps = stored.value("aacBitrateKbps").toInt(versus::defaults::AudioBitrateKbps);
-        outputProfiles_.insert(name, config);
-    }
-    previousOutput_ = "vdo";
-    { QSignalBlocker block(outputSelect_); restoreComboByData(outputSelect_, settings.value("output/protocol", "vdo")); }
-    switchOutputProtocol();
-    activeConnectionSlot_ = settings.value("ui/activeConnectionPreset", -1).toInt();
-    activeQualityOverride_ = settings.value("ui/activeQualityOverride", -1).toInt();
-    syncCodecUiState();
-    ensureQualityDefaults();
-    refreshConnectionPresetBar();
-    refreshQualityPresetChips();
-    updatePresetProvenance();
-    updateShareLinkState();
-    loadingPersistedSettings_ = false;
-    resetOperatorHealthUi();
-    refreshMuteButtons();
-    refreshLiveTweaks();
+    updateSenderTabVisuals();
+    updateSenderStatusStrip();
+    updateActionStates();
+    updateTrayLiveIndicator();
 }
 
-void MainWindow::savePersistedSettings() {
-    if (!runtimeOptions_.persistedSettingsEnabled || loadingPersistedSettings_ || switchingOutput_) {
-        return;
+void MainWindow::loadPersistedWindowSettings()
+{
+    if (runtimeOptions_.persistedSettingsEnabled) {
+        QSettings settings = presets::uiSettings();
+        const QByteArray geometry = settings.value(QStringLiteral("window/geometry")).toByteArray();
+        if (!geometry.isEmpty()) {
+            restoreGeometry(geometry);
+        }
+        minimizeToTrayOnClose_ =
+            settings.value(QStringLiteral("ui/minimizeToTrayOnClose"), false).toBool();
+        if (minimizeToTrayOnCloseAction_ && minimizeToTrayOnCloseAction_->isEnabled()) {
+            const QSignalBlocker blocker(minimizeToTrayOnCloseAction_);
+            minimizeToTrayOnCloseAction_->setChecked(minimizeToTrayOnClose_);
+        }
     }
 
-    QSettings settings = presets::uiSettings();
-    settings.setValue("ui/activeConnectionPreset", activeConnectionSlot_);
-    settings.setValue("ui/activeQualityOverride", activeQualityOverride_);
-    settings.setValue("window/geometry", saveGeometry());
-    settings.setValue(
-        "stream/target",
-        streamIdInput_ ? sanitizeStreamTargetForUi(streamIdInput_->text()) : QString());
-    settings.setValue("stream/room", roomInput_ ? roomInput_->text().trimmed() : QString());
-    settings.setValue("stream/password", passwordInput_ ? passwordInput_->text() : QString());
-    settings.setValue("stream/label", labelInput_ ? labelInput_->text() : QString());
-    settings.setValue("stream/maxViewers", viewerLimitSpin_ ? viewerLimitSpin_->value() : 10);
-    settings.setValue("stream/roomModeLqEnabled", roomModeLqPreference_);
-    settings.setValue("ui/minimizeToTrayOnClose", minimizeToTrayOnClose_);
-    const auto resolution = canonicalResolution(resolutionSelect_ ? resolutionSelect_->currentText() : QString("1280x720"));
-    // Do not replace the last valid setting while a custom value is incomplete.
-    if (!resolution.isEmpty()) settings.setValue("video/resolution", resolution);
-    settings.setValue("video/fps", fpsSelect_ ? fpsSelect_->currentData().toInt() : versus::defaults::VideoFps);
-    settings.setValue("camera/resolution", cameraResolutionSelect_ ? cameraResolutionSelect_->currentData().toString() : QString("1920x1080"));
-    settings.setValue("camera/fps", cameraFpsSelect_ ? cameraFpsSelect_->currentData().toInt() : 30);
-    settings.setValue("video/bitratePresetKbps", bitrateSelect_ ? bitrateSelect_->currentData().toInt() : versus::defaults::VideoBitrateKbps);
-    settings.setValue("video/customBitrateKbps", customBitrateSpin_ ? customBitrateSpin_->value() : versus::defaults::VideoBitrateKbps);
-    settings.setValue("video/sourceMode", sourceModeSelect_ ? sourceModeSelect_->currentData().toString() : QString("window"));
-    settings.setValue("video/encoderMode", encoderSelect_ ? encoderSelect_->currentData().toString() : QString("auto"));
-    settings.setValue("video/codec", codecSelect_ ? codecSelect_->currentData().toString() : QString("h264"));
-    settings.setValue("video/alphaWorkflow", alphaWorkflowCheck_ ? alphaWorkflowCheck_->isChecked() : false);
-    settings.setValue("video/alphaBackgroundMode", alphaBackgroundModeSelect_ ? alphaBackgroundModeSelect_->currentData().toString() : QString("none"));
-    settings.setValue("video/alphaPacking", alphaPackingSelect_ ? alphaPackingSelect_->currentData().toString() : QString("none"));
-    settings.setValue("video/packedBitrateAutoScale", packedBitrateAutoScaleCheck_ ? packedBitrateAutoScaleCheck_->isChecked() : false);
-    settings.setValue("video/packedAlphaShoulderClamp", packedAlphaShoulderClampCheck_ ? packedAlphaShoulderClampCheck_->isChecked() : false);
-    // The stored intent, not the checkbox: on a codec that cannot pace the
-    // checkbox reads off, and writing that would silently discard the choice.
-    settings.setValue("video/sendPacing", sendPacingPreference_);
-    settings.setValue("video/sendPacingQueueMs", sendPacingQueueMsPreference_);
-    settings.setValue("video/alphaBackgroundColor", colorToHex(alphaBackgroundColor_));
-    settings.setValue("video/ffmpegPath", ffmpegPathInput_ ? ffmpegPathInput_->text().trimmed() : QString());
-    settings.setValue("video/ffmpegOptions", ffmpegOptionsInput_ ? ffmpegOptionsInput_->text() : QString());
-    settings.setValue("network/iceMode", iceModeSelect_ ? iceModeSelect_->currentData().toString() : QString("all"));
-    settings.setValue("audio/source", audioSourceSelect_ ? audioSourceSelect_->currentData().toString() : QString("selected-window"));
-    settings.setValue("audio/windowSource", preferredWindowAudioSource_);
-    settings.setValue("audio/microphoneMuted", microphoneMuteButton_ && microphoneMuteButton_->isChecked());
-    settings.setValue("audio/primaryMuted", primaryMuteButton_ && primaryMuteButton_->isChecked());
-    settings.setValue("audio/includeMicrophone", includeMicrophoneCheck_ ? includeMicrophoneCheck_->isChecked() : false);
-    settings.setValue("audio/microphoneDeviceId", microphoneDeviceSelect_ ? microphoneDeviceSelect_->currentData().toString() : QString());
-    settings.setValue("audio/primaryGainPercent", primaryAudioGainSpin_ ? primaryAudioGainSpin_->value() : 100);
-    settings.setValue("audio/microphoneGainPercent", microphoneAudioGainSpin_ ? microphoneAudioGainSpin_->value() : 100);
-    settings.setValue("audio/limiterEnabled", audioLimiterCheck_ ? audioLimiterCheck_->isChecked() : true);
-    settings.setValue("audio/bitrateKbps", audioBitrateSpin_ ? audioBitrateSpin_->value() : versus::defaults::AudioBitrateKbps);
-    settings.setValue("audio/channels", audioChannelsSelect_ ? audioChannelsSelect_->currentData().toInt() : 2);
-    settings.setValue("audio/codec", audioCodecSelect_ ? audioCodecSelect_->currentData().toString() : "opus");
-    settings.setValue("audio/red", audioRedCheck_ && audioRedCheck_->isChecked());
-    settings.setValue("control/enabled", remoteControlCheck_ ? remoteControlCheck_->isChecked() : false);
-    settings.setValue("control/token", remoteControlTokenInput_ ? remoteControlTokenInput_->text().trimmed() : QString());
-    if (outputSelect_) {
-        const auto name = outputSelect_->currentData().toString();
-        if (name != "vdo") outputProfiles_.insert(name, outputConfigFromUi());
-        QJsonObject profiles;
-        for (auto it = outputProfiles_.cbegin(); it != outputProfiles_.cend(); ++it) {
-            const auto &config = it.value();
-            profiles.insert(it.key(), QJsonObject{
-                {"url", QString::fromStdString(config.url)}, {"token", QString::fromStdString(config.bearerToken)},
-                {"key", QString::fromStdString(config.streamKey)}, {"streamId", QString::fromStdString(config.streamId)},
-                {"passphrase", QString::fromStdString(config.passphrase)}, {"latencyMs", config.latencyMs},
-                {"aacBitrateKbps", config.aacBitrateKbps}});
-        }
-        const auto encrypted = presets::protectBytes(QJsonDocument(profiles).toJson(QJsonDocument::Compact), false);
-        if (!encrypted.isEmpty()) {
-            settings.setValue("output/profilesEncrypted", encrypted.toBase64());
-            settings.setValue("output/protocol", name);
+    for (SendTab *tab : senderTabs_) {
+        if (tab) {
+            tab->loadPersistedSettings();
         }
     }
-    settings.sync();
+
+    if (receiveTab_ != nullptr) {
+        suppressReceiveSave_ = true;
+        if (runtimeOptions_.persistedSettingsEnabled) {
+            receiveTab_->loadFromSettings(receiveSettings_);
+        } else {
+            receiveTab_->setCardCount(receiver::ReceiveSettings::kDefaultCardCount);
+            receiveTab_->setGlobalBufferMs(receiver::ReceiveSettings::kDefaultGlobalBufferMs);
+        }
+        suppressReceiveSave_ = false;
+        if (runtimeOptions_.persistedSettingsEnabled && runtimeOptions_.systemIntegrationsEnabled) {
+            receiveTab_->applyAutoStart();
+        }
+    }
+
+    if (settingsTab_ != nullptr) {
+        if (runtimeOptions_.persistedSettingsEnabled) {
+            const receiver::SceneSetupConfig loadedScene = sceneSetupSettings_.load();
+            settingsTab_->applyConfig(loadedScene);
+            if (receiveTab_) {
+                receiveTab_->setSceneSetupConfig(loadedScene);
+            }
+        } else if (receiveTab_) {
+            receiveTab_->setSceneSetupConfig(settingsTab_->config());
+        }
+    }
 }
 
-bool MainWindow::resetPersistedSettingsToDefaults() {
-    if (!runtimeOptions_.persistedSettingsEnabled ||
-        !configControlsEnabled_ ||
-        isLive_ ||
-        startInProgress_ ||
-        stopInProgress_) {
-        return false;
+void MainWindow::saveReceiveSettings()
+{
+    if (!runtimeOptions_.persistedSettingsEnabled || suppressReceiveSave_ || receiveTab_ == nullptr) {
+        return;
     }
+    receiveTab_->saveToSettings(&receiveSettings_);
+}
 
-    QSettings settings = presets::uiSettings();
-    settings.clear();
-    settings.sync();
-    if (settings.status() != QSettings::NoError) {
-        return false;
+void MainWindow::saveSceneSetupSettings()
+{
+    if (!runtimeOptions_.persistedSettingsEnabled || settingsTab_ == nullptr) {
+        return;
     }
+    sceneSetupSettings_.save(settingsTab_->config());
+}
 
-    // The receive side resets only here, after the guards and after the store was cleared. Doing it in
-    // onResetToDefaults() meant a Reset refused while Send was live still wiped the saved cards and
-    // reloaded the tab. Stopping the workers first matters too: a cleared card set hides live senders
-    // with no UI left to stop them.
+void MainWindow::stopReceiveWorkers()
+{
     if (receiveTab_ != nullptr) {
         receiveTab_->deactivateAll();
     }
-    receiveSettings_.clear();
-    sceneSetupSettings_.clear();
+}
+
+bool MainWindow::resetPersistedSettingsToDefaults()
+{
+    if (anySenderLiveOrTransitioning()) {
+        return false;
+    }
+
+    if (diagnosticsTimer_) {
+        diagnosticsTimer_->stop();
+    }
+    recordDiagnosticsJson_ = false;
+    activeDiagnosticsJsonPath_.clear();
+    if (recordDiagnosticsJsonAction_) {
+        const QSignalBlocker blocker(recordDiagnosticsJsonAction_);
+        recordDiagnosticsJsonAction_->setChecked(false);
+    }
+
+    stopReceiveWorkers();
+
+    if (runtimeOptions_.persistedSettingsEnabled) {
+        receiveSettings_.clear();
+        sceneSetupSettings_.clear();
+        QSettings settings = presets::uiSettings();
+        settings.clear();
+        settings.sync();
+    }
+
+    minimizeToTrayOnClose_ = false;
+    if (minimizeToTrayOnCloseAction_ && minimizeToTrayOnCloseAction_->isEnabled()) {
+        const QSignalBlocker blocker(minimizeToTrayOnCloseAction_);
+        minimizeToTrayOnCloseAction_->setChecked(false);
+    }
+
+    // Close extra sender tabs back down to primary slot 0 and reset its controls.
+    QVector<int> extraSlots;
+    for (SendTab *tab : senderTabs_) {
+        if (tab && tab->slot() > 0) {
+            extraSlots.push_back(tab->slot());
+        }
+    }
+    for (int extraSlot : extraSlots) {
+        closeSenderTab(extraSlot, /*promptIfLive=*/false);
+    }
+    if (SendTab *primary = primarySendTab()) {
+        primary->resetUiAfterSettingsCleared();
+    }
+    persistOpenSenderSlots();
+
     if (receiveTab_ != nullptr) {
+        suppressReceiveSave_ = true;
+        receiveTab_->setCardCount(receiver::ReceiveSettings::kDefaultCardCount);
+        receiveTab_->setGlobalBufferMs(receiver::ReceiveSettings::kDefaultGlobalBufferMs);
         receiveTab_->loadFromSettings(receiveSettings_);
         receiveTab_->setSceneSetupConfig(receiver::SceneSetupConfig{});
+        suppressReceiveSave_ = false;
     }
     if (settingsTab_ != nullptr) {
         settingsTab_->applyConfig(receiver::SceneSetupConfig{});
     }
-    loadPersistedSettings();
-    if (roomSection_) roomSection_->setOpen(true);
-    if (audioSection_) audioSection_->setOpen(false);
-    if (encodingSection_) encodingSection_->setOpen(true);
-    if (advancedSection_) advancedSection_->setOpen(false);
-    selectedWindowId_.clear();
-    if (windowListWidget_) {
-        windowListWidget_->clearSelection();
-        windowListWidget_->requestThumbnailRefresh();
-    }
-    resize(980, 720);
-    refreshWindowList();
-    refreshSelectedWindowPreview();
-    updateGoLiveButton();
-    savePersistedSettings();
-    updateStatus("Settings reset to defaults. Select a source to continue.", "ready");
+
+    updateSenderTabVisuals();
+    updateSenderStatusStrip();
+    updateGpuLoadWarningBanner();
+    updateMinimumWindowWidth();
+    updateActionStates();
+    resize(std::max(980, minimumWidth()), 720);
     return true;
 }
 
-void MainWindow::onResetToDefaults() {
-    if (!runtimeOptions_.persistedSettingsEnabled) {
+void MainWindow::onResetToDefaults()
+{
+    if (anySenderLiveOrTransitioning()) {
         QMessageBox::information(
             this,
-            "Reset Unavailable",
-            "Persistent settings are disabled for this session.");
+            QStringLiteral("Stop All Streams First"),
+            QStringLiteral("Stop all live sender streams before resetting settings to defaults."));
         return;
     }
 
-    const auto answer = QMessageBox::question(
+    const auto reply = QMessageBox::question(
         this,
-        "Reset Spout Put to Defaults?",
-        "This clears saved stream details, presets, room and password values, video, audio, remote-control settings, "
-        "and the saved window layout.\n\n"
-        "It does not uninstall Spout Put, change Windows Firewall rules, or delete logs.",
+        QStringLiteral("Reset Settings to Defaults?"),
+        QStringLiteral("Clear all saved sender tabs, stream IDs, passwords, presets, Receive cards, "
+                       "and window settings back to their defaults?"),
         QMessageBox::Reset | QMessageBox::Cancel,
         QMessageBox::Cancel);
-    if (answer != QMessageBox::Reset) {
+    if (reply != QMessageBox::Reset) {
         return;
     }
 
     if (!resetPersistedSettingsToDefaults()) {
-        QMessageBox::warning(
-            this,
-            "Reset Failed",
-            "Spout Put could not reset its saved settings. Stop streaming and try again.");
+        return;
     }
+
+    QMessageBox::information(
+        this,
+        QStringLiteral("Settings Reset"),
+        QStringLiteral("All persisted Spout Put settings have been reset to defaults."));
 }
 
-void MainWindow::connectPersistedSettingSignals() {
-    auto saveNow = [this]() {
-        savePersistedSettings();
-        if (!loadingPersistedSettings_) {
-            updatePresetProvenance();
-            updateShareLinkState();
+void MainWindow::setupMenuBar()
+{
+    auto *fileMenu = menuBar()->addMenu(QStringLiteral("&File"));
+    goLiveMenuAction_ = fileMenu->addAction(QStringLiteral("Go Live"));
+    goLiveMenuAction_->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_G));
+    connect(goLiveMenuAction_, &QAction::triggered, this, [this]() {
+        if (SendTab *tab = activeOrLastSendTab()) {
+            tab->triggerGoLiveOrStop();
         }
-        if (!isLive_) resetOperatorHealthUi();
-    };
-    for (auto *field : {outputUrlInput_, outputSecretInput_, outputStreamIdInput_})
-        connect(field, &QLineEdit::textChanged, this, saveNow);
-    for (auto *field : {outputLatencySpin_, aacBitrateSpin_})
-        connect(field, QOverload<int>::of(&QSpinBox::valueChanged), this, saveNow);
-
-    if (streamIdInput_) {
-        connect(streamIdInput_, &QLineEdit::textChanged, this, saveNow);
-        connect(streamIdInput_, &QLineEdit::editingFinished, this, [this]() {
-            normalizeStreamIdInput();
-        });
-    }
-    if (roomInput_) {
-        connect(roomInput_, &QLineEdit::textChanged, this, saveNow);
-    }
-    if (passwordInput_) {
-        connect(passwordInput_, &QLineEdit::textChanged, this, saveNow);
-    }
-    if (labelInput_) {
-        connect(labelInput_, &QLineEdit::textChanged, this, saveNow);
-    }
-
-    if (resolutionSelect_) {
-        connect(resolutionSelect_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, saveNow);
-        connect(resolutionSelect_, &QComboBox::editTextChanged, this, saveNow);
-    }
-    if (fpsSelect_) {
-        connect(fpsSelect_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, saveNow);
-    }
-    if (cameraResolutionSelect_) {
-        connect(cameraResolutionSelect_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, saveNow);
-    }
-    if (cameraFpsSelect_) {
-        connect(cameraFpsSelect_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, saveNow);
-    }
-    if (bitrateSelect_) {
-        connect(bitrateSelect_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, saveNow);
-    }
-    if (sourceModeSelect_) {
-        connect(sourceModeSelect_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, saveNow);
-    }
-    if (customBitrateSpin_) {
-        connect(customBitrateSpin_, QOverload<int>::of(&QSpinBox::valueChanged), this, saveNow);
-    }
-    if (viewerLimitSpin_) {
-        connect(viewerLimitSpin_, QOverload<int>::of(&QSpinBox::valueChanged), this, saveNow);
-    }
-    if (roomModeLqCheck_) {
-        connect(roomModeLqCheck_, &QCheckBox::toggled, this, [this, saveNow](bool checked) {
-            roomModeLqPreference_ = checked;
-            saveNow();
-        });
-    }
-    if (iceModeSelect_) {
-        connect(iceModeSelect_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, saveNow);
-    }
-    if (audioSourceSelect_) {
-        connect(
-            audioSourceSelect_,
-            QOverload<int>::of(&QComboBox::currentIndexChanged),
-            this,
-            [this, saveNow](int) {
-                if (sourceModeSelect_ &&
-                    sourceModeSelect_->currentData().toString() == "window") {
-                    preferredWindowAudioSource_ =
-                        audioSourceSelect_->currentData().toString();
-                }
-                saveNow();
-            });
-    }
-    if (includeMicrophoneCheck_) {
-        connect(includeMicrophoneCheck_, &QCheckBox::toggled, this, [this, saveNow](bool) {
-            saveNow();
-            refreshMuteButtons();
-        });
-    }
-    if (microphoneDeviceSelect_) {
-        connect(microphoneDeviceSelect_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, saveNow);
-    }
-    if (primaryAudioGainSpin_) {
-        connect(primaryAudioGainSpin_, QOverload<int>::of(&QSpinBox::valueChanged), this, saveNow);
-    }
-    if (microphoneAudioGainSpin_) {
-        connect(microphoneAudioGainSpin_, QOverload<int>::of(&QSpinBox::valueChanged), this, saveNow);
-    }
-    if (audioLimiterCheck_) {
-        connect(audioLimiterCheck_, &QCheckBox::toggled, this, saveNow);
-    }
-    if (audioBitrateSpin_) {
-        connect(audioBitrateSpin_, QOverload<int>::of(&QSpinBox::valueChanged), this, saveNow);
-    }
-    if (audioChannelsSelect_) {
-        connect(audioChannelsSelect_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, saveNow);
-    }
-    connect(audioCodecSelect_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, saveNow);
-    connect(audioRedCheck_, &QCheckBox::toggled, this, saveNow);
-    if (remoteControlCheck_) {
-        connect(remoteControlCheck_, &QCheckBox::toggled, this, saveNow);
-    }
-    if (remoteControlTokenInput_) {
-        connect(remoteControlTokenInput_, &QLineEdit::textChanged, this, saveNow);
-    }
-    if (encoderSelect_) {
-        connect(encoderSelect_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, saveNow);
-    }
-    if (codecSelect_) {
-        connect(codecSelect_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, saveNow);
-    }
-    if (alphaWorkflowCheck_) {
-        connect(alphaWorkflowCheck_, &QCheckBox::toggled, this, saveNow);
-    }
-    if (alphaBackgroundModeSelect_) {
-        connect(alphaBackgroundModeSelect_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, saveNow);
-    }
-    if (alphaPackingSelect_) {
-        connect(alphaPackingSelect_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, saveNow);
-    }
-    if (packedBitrateAutoScaleCheck_) {
-        connect(packedBitrateAutoScaleCheck_, &QCheckBox::toggled, this, saveNow);
-    }
-    if (packedAlphaShoulderClampCheck_) {
-        // Save only. The core update is connected unconditionally in setupUI so
-        // the checkbox stays live when persisted settings are disabled; pushing
-        // from here as well would apply the same value twice.
-        connect(packedAlphaShoulderClampCheck_, &QCheckBox::toggled, this, saveNow);
-    }
-    if (sendPacingCheck_) {
-        connect(sendPacingCheck_, &QCheckBox::toggled, this, [this, saveNow](bool checked) {
-            // Only the operator ever toggles this: the codec sync blocks its
-            // signals, so `checked` here is always a real request.
-            sendPacingPreference_ = checked;
-            if (core_) {
-                core_->setSendPacingEnabled(checked);
-            }
-            saveNow();
-        });
-    }
-    if (sendPacingQueueSpin_) {
-        connect(sendPacingQueueSpin_, QOverload<int>::of(&QSpinBox::valueChanged), this,
-                [this, saveNow](int queueMs) {
-                    sendPacingQueueMsPreference_ = queueMs;
-                    if (core_) {
-                        // Pushed on its own rather than through the toggle: the bound
-                        // is settable while pacing runs, which is the whole point of
-                        // making it an operator setting.
-                        core_->setSendPacingMaxQueueMs(queueMs);
-                    }
-                    saveNow();
-                });
-    }
-    if (ffmpegPathInput_) {
-        connect(ffmpegPathInput_, &QLineEdit::textChanged, this, saveNow);
-    }
-    if (ffmpegOptionsInput_) {
-        connect(ffmpegOptionsInput_, &QLineEdit::textChanged, this, saveNow);
-    }
-    if (minimizeToTrayOnCloseAction_) {
-        connect(minimizeToTrayOnCloseAction_, &QAction::toggled, this, saveNow);
-    }
-}
-
-void MainWindow::setupMenuBar() {
-    auto *fileMenu = menuBar()->addMenu("&File");
-    goLiveMenuAction_ = fileMenu->addAction("Go Live");
-    goLiveMenuAction_->setEnabled(false);
-    connect(goLiveMenuAction_, &QAction::triggered, this, &MainWindow::onGoLiveClicked);
-
-    copyShareLinkAction_ = fileMenu->addAction("Copy Share Link");
-    copyShareLinkAction_->setEnabled(false);
-    connect(copyShareLinkAction_, &QAction::triggered, this, [this]() {
-        if (!confirmShareWhileLive()) {
-            return;
-        }
-        const QString shareLink = candidateShareLink();
-        if (shareLink.isEmpty()) {
-            return;
-        }
-        QGuiApplication::clipboard()->setText(shareLink);
-        lastCopiedShareLink_ = shareLink;
-        updateShareLinkState();
-        updateStatus("Share link copied to clipboard", "ready");
     });
 
-    openShareLinkAction_ = fileMenu->addAction("Open Share Link");
-    openShareLinkAction_->setEnabled(false);
+    stopAllSendersMenuAction_ = fileMenu->addAction(QStringLiteral("&Stop All Senders"));
+    stopAllSendersMenuAction_->setObjectName(QStringLiteral("stopAllSendersAction"));
+    connect(stopAllSendersMenuAction_, &QAction::triggered, this, &MainWindow::stopAllSenders);
+
+    copyShareLinkAction_ = fileMenu->addAction(QStringLiteral("Copy Share Link"));
+    connect(copyShareLinkAction_, &QAction::triggered, this, [this]() {
+        if (SendTab *tab = activeOrLastSendTab()) {
+            tab->copyShareLink();
+        }
+    });
+
+    openShareLinkAction_ = fileMenu->addAction(QStringLiteral("Open Share Link"));
     connect(openShareLinkAction_, &QAction::triggered, this, [this]() {
-        if (!confirmShareWhileLive()) {
+        if (SendTab *tab = activeOrLastSendTab()) {
+            if (!tab->confirmShareWhileLive()) {
+                return;
+            }
+            const QString link = tab->candidateShareLink();
+            if (!link.isEmpty()) {
+                QDesktopServices::openUrl(QUrl(link));
+            }
+        }
+    });
+
+    auto *exportBundleAction = fileMenu->addAction(QStringLiteral("&Export Support Bundle..."));
+    connect(exportBundleAction, &QAction::triggered, this, [this]() {
+        const QString defaultName = QStringLiteral("spout-put-support-%1.json")
+                                        .arg(QDateTime::currentDateTimeUtc().toString(
+                                            QStringLiteral("yyyyMMdd-HHmmss")));
+        const QString path = QFileDialog::getSaveFileName(
+            this, QStringLiteral("Export Support Bundle"), defaultName,
+            QStringLiteral("JSON (*.json)"));
+        if (path.isEmpty()) {
             return;
         }
-        openClipboardCollabLink();
+        const QString parentLog = QString::fromStdString(versus::diagnostics::parentLogFilePath());
+        const QByteArray bundle =
+            versus::diagnostics::buildSupportBundle(buildCombinedDiagnosticsJson(), parentLog, 500);
+        QSaveFile file(path);
+        if (file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            file.write(bundle);
+            file.commit();
+        }
     });
 
     fileMenu->addSeparator();
-    resetDefaultsAction_ = fileMenu->addAction("&Reset to Defaults...");
-    resetDefaultsAction_->setObjectName("resetDefaultsAction");
-    resetDefaultsAction_->setEnabled(runtimeOptions_.persistedSettingsEnabled);
-    resetDefaultsAction_->setStatusTip(
-        runtimeOptions_.persistedSettingsEnabled
-            ? QStringLiteral("Clear saved settings and restore factory defaults")
-            : QStringLiteral("Persistent settings are disabled for this session"));
+    resetDefaultsAction_ = fileMenu->addAction(QStringLiteral("&Reset to Defaults..."));
+    resetDefaultsAction_->setObjectName(QStringLiteral("resetDefaultsAction"));
     connect(resetDefaultsAction_, &QAction::triggered, this, &MainWindow::onResetToDefaults);
 
     fileMenu->addSeparator();
-    auto *quitAction = fileMenu->addAction("Quit");
-    connect(quitAction, &QAction::triggered, this, [this]() {
-        requestQuit();
-    });
+    auto *quitAction = fileMenu->addAction(QStringLiteral("Quit"));
+    quitAction->setShortcut(QKeySequence::Quit);
+    connect(quitAction, &QAction::triggered, this, &MainWindow::requestQuit);
 
-    auto *viewMenu = menuBar()->addMenu("&View");
-    auto *refreshAction = viewMenu->addAction("Refresh Windows");
+    auto *viewMenu = menuBar()->addMenu(QStringLiteral("&View"));
+    auto *refreshAction = viewMenu->addAction(QStringLiteral("Refresh Windows"));
+    refreshAction->setShortcut(QKeySequence::Refresh);
     connect(refreshAction, &QAction::triggered, this, [this]() {
-        onRefreshWindows();
+        for (SendTab *tab : senderTabs_) {
+            if (tab) {
+                tab->refreshWindowsAndSources();
+            }
+        }
     });
 
-    minimizeToTrayOnCloseAction_ = viewMenu->addAction("Minimize To Tray On Close");
+    minimizeToTrayOnCloseAction_ = viewMenu->addAction(QStringLiteral("Minimize To Tray On Close"));
     minimizeToTrayOnCloseAction_->setCheckable(true);
-    minimizeToTrayOnCloseAction_->setChecked(minimizeToTrayOnClose_);
     connect(minimizeToTrayOnCloseAction_, &QAction::toggled, this, [this](bool checked) {
         minimizeToTrayOnClose_ = checked;
+        if (runtimeOptions_.persistedSettingsEnabled) {
+            presets::uiSettings().setValue(QStringLiteral("ui/minimizeToTrayOnClose"), checked);
+        }
     });
 
-    auto *helpMenu = menuBar()->addMenu("&Help");
-    auto *aboutAction = helpMenu->addAction("About Spout Put");
+    auto *helpMenu = menuBar()->addMenu(QStringLiteral("&Help"));
+    auto *aboutAction = helpMenu->addAction(QStringLiteral("About Spout Put"));
     connect(aboutAction, &QAction::triggered, this, [this]() {
         QMessageBox::about(
             this,
-            "About Spout Put",
-            QString("%1\nVersion %2\nPowered by VDO.Ninja\nBased on Game Capture by Steve Seguin, AGPL-3.0")
+            QStringLiteral("About %1").arg(APP_BRAND),
+            QStringLiteral("%1 %2\n\nGPU-accelerated low-latency window, Spout2, and camera "
+                           "streaming over WebRTC / SRT / RTMP / WHIP.")
                 .arg(APP_BRAND, APP_VERSION_TEXT));
     });
-    helpMenu->addSeparator();
-    recordDiagnosticsJsonAction_ = helpMenu->addAction("Record Diagnostics JSON to Log Folder");
-    recordDiagnosticsJsonAction_->setObjectName("recordDiagnosticsJsonAction");
+
+    recordDiagnosticsJsonAction_ =
+        helpMenu->addAction(QStringLiteral("Record Diagnostics JSON to Log Folder"));
+    recordDiagnosticsJsonAction_->setObjectName(QStringLiteral("recordDiagnosticsJsonAction"));
     recordDiagnosticsJsonAction_->setCheckable(true);
     recordDiagnosticsJsonAction_->setChecked(recordDiagnosticsJson_);
-    recordDiagnosticsJsonAction_->setStatusTip(
-        "Periodically save diagnostics JSON snapshots into the log folder while live and on stop/exit (this session only)");
+    recordDiagnosticsJsonAction_->setStatusTip(QStringLiteral(
+        "Session-only: writes live combined diagnostics JSON snapshots into the log folder."));
     connect(recordDiagnosticsJsonAction_, &QAction::toggled, this,
             &MainWindow::onRecordDiagnosticsJsonToggled);
-    auto *openLogsAction = helpMenu->addAction("Open Log Folder");
+
+    auto *openLogsAction = helpMenu->addAction(QStringLiteral("Open Log Folder"));
     connect(openLogsAction, &QAction::triggered, this, [this]() {
         QDesktopServices::openUrl(QUrl::fromLocalFile(diagnosticsLogFolderPath()));
     });
-    helpMenu->addSeparator();
-    auto *openVdoAction = helpMenu->addAction("Open VDO.Ninja");
+
+    auto *openVdoAction = helpMenu->addAction(QStringLiteral("Open VDO.Ninja"));
     connect(openVdoAction, &QAction::triggered, this, []() {
-        QDesktopServices::openUrl(QUrl("https://vdo.ninja/"));
+        QDesktopServices::openUrl(QUrl(QStringLiteral("https://vdo.ninja/")));
     });
 }
 
-void MainWindow::setupUI() {
-    auto *content = new QWidget(this);
-    auto *layout = new QVBoxLayout(content);
-    layout->setSpacing(12);
-    layout->setContentsMargins(16, 16, 16, 16);
+void MainWindow::setupUI()
+{
+    auto *central = new QWidget(this);
+    auto *outerLayout = new QVBoxLayout(central);
+    outerLayout->setContentsMargins(0, 0, 0, 0);
+    outerLayout->setSpacing(0);
 
-    auto *sourceTitle = new QLabel("Source", this);
-    sourceTitle->setObjectName("sourceSectionTitle");
-    sourceTitle->setStyleSheet(
-        QString("color: %1; font-size: 18px; font-weight: 700;").arg(COLOR_TEXT));
-    layout->addWidget(sourceTitle);
+    // Persistent cross-tab status strip (visible from Send, Receive, and Settings).
+    senderStatusStrip_ = new QWidget(central);
+    senderStatusStrip_->setObjectName(QStringLiteral("senderStatusStrip"));
+    senderStatusStrip_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+    senderStatusStrip_->setMinimumWidth(0);
+    senderStatusStrip_->setFixedHeight(32);
+    senderStatusStrip_->setStyleSheet(QStringLiteral(
+        "QWidget#senderStatusStrip { background: #0f1a26; border-bottom: 1px solid #172432; }"));
+    senderStatusLayout_ = new QHBoxLayout(senderStatusStrip_);
+    senderStatusLayout_->setContentsMargins(10, 4, 10, 4);
+    senderStatusLayout_->setSpacing(6);
+    outerLayout->addWidget(senderStatusStrip_);
 
-    auto *sourceLayout = new QHBoxLayout();
-    auto *sourceLabel = new QLabel("Type", this);
-    sourceLabel->setStyleSheet(QString("color: %1; font-weight: 600;").arg(COLOR_TEXT_DIM));
-    sourceModeSelect_ = new QComboBox(this);
-    sourceModeSelect_->setObjectName("sourceModeSelect");
-    sourceModeSelect_->setAccessibleName("Video source type");
-    sourceModeSelect_->addItem("Window", QVariant("window"));
-    sourceModeSelect_->addItem("Camera / Webcam", QVariant("camera"));
-    sourceModeSelect_->addItem("Spout2 (avatar apps)", QVariant("spout"));
-    sourceModeSelect_->setToolTip(
-        "Window captures visible app/game windows. Camera / Webcam captures a Windows video input device. "
-        "Spout2 is for local avatar/alpha senders such as VTube Studio, Warudo, VSeeFace, and VNyan. "
-        "Start or enable Spout output in that app first. For transparency, use VP9 with OBS alpha workflow. "
-        "If Spout frames are black, run both apps on the same GPU.");
-    installComboWheelGuard(sourceModeSelect_);
-    sourceLabel->setBuddy(sourceModeSelect_);
-    connect(sourceModeSelect_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int) {
-        const QString sourceMode = sourceModeSelect_
-            ? sourceModeSelect_->currentData().toString()
-            : QStringLiteral("window");
-        if (cameraOptionsPanel_) {
-            cameraOptionsPanel_->setVisible(sourceMode == "camera");
+    // Soft non-blocking GPU load warning banner shown above 4 open sender tabs.
+    gpuLoadWarningBanner_ = new QLabel(
+        QStringLiteral("Running more than 4 simultaneous streams increases GPU encoder and D3D11 load."),
+        central);
+    gpuLoadWarningBanner_->setObjectName(QStringLiteral("gpuLoadWarningBanner"));
+    gpuLoadWarningBanner_->setWordWrap(true);
+    gpuLoadWarningBanner_->setStyleSheet(QStringLiteral(
+        "QLabel#gpuLoadWarningBanner { background: #261f10; color: #f0b84d; "
+        "border-bottom: 1px solid #594418; padding: 6px 12px; font-weight: 600; }"));
+    gpuLoadWarningBanner_->setVisible(false);
+    outerLayout->addWidget(gpuLoadWarningBanner_);
+
+    mainTabs_ = new QTabWidget(central);
+    mainTabs_->setObjectName(QStringLiteral("mainTabs"));
+    mainTabs_->setMovable(false);
+    mainTabs_->setTabsClosable(false);
+    mainTabs_->setUsesScrollButtons(true);
+    if (QTabBar *bar = mainTabs_->tabBar()) {
+        bar->setUsesScrollButtons(true);
+        bar->setExpanding(false);
+    }
+
+    // Build initial sender tabs (slot 0 guaranteed if persisted list is empty).
+    QVector<int> initialSlots = loadPersistedOpenSenderSlots();
+    if (initialSlots.isEmpty()) {
+        initialSlots.push_back(0);
+    }
+    for (int slot : initialSlots) {
+        if (senderTabs_.size() >= kMaxSenderTabs) {
+            break;
         }
-        if (audioSourceSelect_) {
-            QString audioMode = audioSourceSelect_->currentData().toString();
-            if (!loadingPersistedSettings_) {
-                if (previousSourceMode_ == "window" && sourceMode != "window") {
-                    preferredWindowAudioSource_ = audioMode;
-                } else if (previousSourceMode_ != "window" && sourceMode == "window") {
-                    const int preferredIndex =
-                        audioSourceSelect_->findData(preferredWindowAudioSource_);
-                    if (preferredIndex >= 0) {
-                        audioSourceSelect_->setCurrentIndex(preferredIndex);
-                        audioMode = audioSourceSelect_->currentData().toString();
-                    }
+        if (sendTabForSlot(slot) != nullptr) {
+            continue;
+        }
+        SendTab *tab = createSendTabForSlot(slot, /*loadSettings=*/false);
+        senderTabs_.push_back(tab);
+        mainTabs_->addTab(tab, QStringLiteral("Send"));
+    }
+
+    // Add "+ New sender" placeholder tab (hidden once senderTabs_.size() reaches kMaxSenderTabs).
+    newSenderPlaceholder_ = new QWidget(mainTabs_);
+    newSenderPlaceholder_->setObjectName(QStringLiteral("newSenderPlaceholder"));
+    if (senderTabs_.size() < kMaxSenderTabs) {
+        mainTabs_->addTab(newSenderPlaceholder_, QStringLiteral("+ New sender"));
+    }
+
+    receiveTab_ = new ReceiveTab(mainTabs_);
+    receiveTab_->setWorkerExecutable(
+        QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("spout-put-receiver.exe")));
+    connect(receiveTab_, &ReceiveTab::settingsEdited, this, [this](int) { saveReceiveSettings(); });
+    connect(receiveTab_, &ReceiveTab::sceneSetupConfigChanged, this,
+            [this](const receiver::SceneSetupConfig &cfg) {
+                if (settingsTab_) {
+                    settingsTab_->applyConfig(cfg);
                 }
-            }
-            if (sourceMode == "spout" && audioMode == "selected-window") {
-                const int noAudioIndex = audioSourceSelect_->findData("none");
-                if (noAudioIndex >= 0) {
-                    audioSourceSelect_->setCurrentIndex(noAudioIndex);
+                if (receiveTab_) {
+                    receiveTab_->setSceneSetupConfig(cfg);
                 }
-            } else if (sourceMode == "camera" &&
-                       (audioMode == "selected-window" || audioMode == "none")) {
-                const int microphoneIndex = audioSourceSelect_->findData("none");
-                if (microphoneIndex >= 0) {
-                    audioSourceSelect_->setCurrentIndex(microphoneIndex);
-                }
-            }
-        }
-        previousSourceMode_ = sourceMode;
-        selectedWindowId_.clear();
-        if (windowListWidget_) {
-            windowListWidget_->clearSelection();
-            windowListWidget_->requestThumbnailRefresh();
-        }
-        updateStatus(
-            sourceMode == "spout"
-                ? "Select a Spout2 sender"
-                : (sourceMode == "camera"
-                    ? "Select a camera"
-                    : "Select a window to capture"),
-            "idle");
-        refreshWindowList();
-        refreshSelectedWindowPreview();
-        updateGoLiveButton();
-        savePersistedSettings();
-    });
-    sourceLayout->addWidget(sourceLabel);
-    sourceLayout->addWidget(sourceModeSelect_, 1);
-    layout->addLayout(sourceLayout);
-
-    cameraOptionsPanel_ = new QWidget(this);
-    cameraOptionsPanel_->setObjectName("cameraOptionsPanel");
-    auto *cameraOptionsLayout = new QHBoxLayout(cameraOptionsPanel_);
-    cameraOptionsLayout->setContentsMargins(0, 0, 0, 0);
-    cameraOptionsLayout->setSpacing(8);
-
-    auto *cameraResolutionLabel = new QLabel("Camera Resolution", this);
-    cameraResolutionLabel->setStyleSheet(
-        QString("color: %1; font-weight: 600;").arg(COLOR_TEXT_DIM));
-    cameraResolutionSelect_ = new QComboBox(this);
-    cameraResolutionSelect_->setObjectName("cameraResolutionSelect");
-    cameraResolutionSelect_->setAccessibleName("Camera resolution");
-    cameraResolutionSelect_->addItem("1920x1080", QVariant("1920x1080"));
-    cameraResolutionSelect_->addItem("1280x720", QVariant("1280x720"));
-    cameraResolutionSelect_->addItem("960x540", QVariant("960x540"));
-    cameraResolutionSelect_->addItem("640x480", QVariant("640x480"));
-    cameraResolutionSelect_->setToolTip(
-        "Requested camera capture resolution. If the camera does not offer this exact mode, Spout Put uses the closest supported mode.");
-    installComboWheelGuard(cameraResolutionSelect_);
-    cameraResolutionLabel->setBuddy(cameraResolutionSelect_);
-
-    auto *cameraFpsLabel = new QLabel("Frame Rate", this);
-    cameraFpsLabel->setStyleSheet(
-        QString("color: %1; font-weight: 600;").arg(COLOR_TEXT_DIM));
-    cameraFpsSelect_ = new QComboBox(this);
-    cameraFpsSelect_->setObjectName("cameraFpsSelect");
-    cameraFpsSelect_->setAccessibleName("Camera frame rate");
-    cameraFpsSelect_->addItem("60 fps", QVariant(60));
-    cameraFpsSelect_->addItem("30 fps", QVariant(30));
-    cameraFpsSelect_->addItem("24 fps", QVariant(24));
-    cameraFpsSelect_->setCurrentIndex(1);
-    cameraFpsSelect_->setToolTip(
-        "Requested camera frame rate. If the camera does not offer this exact rate, Spout Put uses the closest supported rate.");
-    installComboWheelGuard(cameraFpsSelect_);
-    cameraFpsLabel->setBuddy(cameraFpsSelect_);
-
-    cameraOptionsLayout->addWidget(cameraResolutionLabel);
-    cameraOptionsLayout->addWidget(cameraResolutionSelect_, 1);
-    cameraOptionsLayout->addWidget(cameraFpsLabel);
-    cameraOptionsLayout->addWidget(cameraFpsSelect_, 1);
-    cameraOptionsPanel_->setVisible(false);
-    layout->addWidget(cameraOptionsPanel_);
-
-    auto *microphoneLayout = new QHBoxLayout();
-    auto *microphoneLabel = new QLabel("Microphone / Input", this);
-    microphoneLabel->setStyleSheet(QString("color: %1; font-weight: 600;").arg(COLOR_TEXT_DIM));
-    microphoneDeviceSelect_ = new QComboBox(this);
-    microphoneDeviceSelect_->setObjectName("microphoneDeviceSelect");
-    microphoneDeviceSelect_->setAccessibleName("Microphone or input device");
-    microphoneDeviceSelect_->setToolTip(
-        "No microphone is captured by default. Select an input to add it to your audio; mute it live from the Mute column beside the audio levels.");
-    refreshMicrophoneDevices();
-    installComboWheelGuard(microphoneDeviceSelect_);
-    microphoneLabel->setBuddy(microphoneDeviceSelect_);
-    microphoneLayout->addWidget(microphoneLabel);
-    microphoneLayout->addWidget(microphoneDeviceSelect_, 1);
-    microphoneMuteButton_ = new QPushButton("Mute", this);
-    microphoneMuteButton_->setObjectName("microphoneMuteButton");
-    microphoneMuteButton_->setAccessibleName("Mute microphone");
-    microphoneMuteButton_->setCheckable(true);
-    microphoneMuteButton_->setEnabled(false);
-    microphoneMuteButton_->setFixedWidth(78);
-    microphoneMuteButton_->setToolTip("Mute or unmute only the microphone while live. Game/app audio continues.");
-    // Added to the audio meter grid below, not this row: the live mute belongs
-    // beside the level it controls.
-    connect(microphoneMuteButton_, &QPushButton::toggled, this, [this](bool muted) {
-        if (core_) core_->setMicrophoneMuted(muted);
-        savePersistedSettings();
-        refreshMuteButtons();
-    });
-    primaryMuteButton_ = new QPushButton("Mute", this);
-    primaryMuteButton_->setObjectName("primaryMuteButton");
-    primaryMuteButton_->setAccessibleName("Mute primary audio");
-    primaryMuteButton_->setCheckable(true);
-    primaryMuteButton_->setFixedWidth(78);
-    primaryMuteButton_->setToolTip(
-        "Mute or unmute only the game/app audio while live. The microphone continues.");
-    primaryMuteButton_->hide();
-    connect(primaryMuteButton_, &QPushButton::toggled, this, [this](bool muted) {
-        if (core_) core_->setPrimaryAudioMuted(muted);
-        savePersistedSettings();
-        refreshMuteButtons();
-    });
-    layout->addLayout(microphoneLayout);
-
-    auto *captureSplitter = new QSplitter(Qt::Horizontal, this);
-    captureSplitter->setChildrenCollapsible(false);
-
-    // Window list widget
-    windowListWidget_ = new WindowListWidget(this);
-    windowListWidget_->setMinimumWidth(300);
-    connect(windowListWidget_, &WindowListWidget::windowSelected, this, &MainWindow::onWindowSelected);
-    connect(windowListWidget_, &WindowListWidget::refreshRequested, this, &MainWindow::onRefreshWindows);
-    connect(windowListWidget_, &WindowListWidget::autoRefreshRequested, this, &MainWindow::onAutoRefreshWindows);
-    captureSplitter->addWidget(windowListWidget_);
-
-    // Selected window preview
-    auto *previewFrame = new QFrame(this);
-    previewFrame->setObjectName("previewFrame");
-    previewFrame->setMinimumWidth(280);
-    auto *previewLayout = new QVBoxLayout(previewFrame);
-    previewLayout->setContentsMargins(8, 8, 8, 8);
-    previewLayout->setSpacing(4);
-    auto *previewTitle = new QLabel("Selected Source Preview", this);
-    previewTitle->setStyleSheet(QString("color: %1; font-weight: bold;").arg(COLOR_TEXT_DIM));
-    previewLayout->addWidget(previewTitle);
-
-    previewLabel_ = new QLabel("Select a window to see live preview", this);
-    previewLabel_->setObjectName("selectedPreview");
-    previewLabel_->setAccessibleName("Selected source preview");
-    previewLabel_->setAlignment(Qt::AlignCenter);
-    previewLabel_->setMinimumHeight(150);
-    previewLabel_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
-    previewLabel_->setStyleSheet("background-color: #0a141e; border: 1px solid #263443; border-radius: 6px;");
-    previewLayout->addWidget(previewLabel_);
-    captureSplitter->addWidget(previewFrame);
-
-    captureSplitter->setStretchFactor(0, 5);
-    captureSplitter->setStretchFactor(1, 4);
-    captureSplitter->setSizes({540, 420});
-    layout->addWidget(captureSplitter);
-
-    // Separator
-    auto *sep1 = new QFrame(this);
-    sep1->setFrameShape(QFrame::HLine);
-    sep1->setStyleSheet("background-color: #333;");
-    layout->addWidget(sep1);
-
-    auto *heroTitle = new QLabel("Presets", this);
-    heroTitle->setObjectName("presetsTitle");
-    heroTitle->setStyleSheet(QString("color: %1; font-size: 18px; font-weight: 700;").arg(COLOR_TEXT));
-    layout->addWidget(heroTitle);
-
-    auto *heroSubTitle = heroSubtitle_ = new QLabel("Right click on an existing preset to rename/overwrite", this);
-    heroSubtitle_->setObjectName("presetsHint");
-    heroSubTitle->setStyleSheet(QString("color: %1;").arg(COLOR_TEXT_DIM));
-    heroSubTitle->setWordWrap(true);
-    layout->addWidget(heroSubTitle);
-
-    // Connection presets sit directly under the live heading, above the identity fields
-    // they restore.
-    buildConnectionPresetBar(layout);
-
-    // Basic settings form
-    vdoTargetPanel_ = new QWidget(this);
-    auto *vdoTargetLayout = new QVBoxLayout(vdoTargetPanel_);
-    vdoTargetLayout->setContentsMargins(0, 0, 0, 0);
-    auto *basicForm = new QFormLayout();
-    basicForm->setSpacing(8);
-
-    streamIdInput_ = new QLineEdit(this);
-    streamIdInput_->setObjectName("streamIdInput");
-    streamIdInput_->setAccessibleName("Stream ID or VDO.Ninja URL");
-    streamIdInput_->setPlaceholderText("Stream ID or VDO.Ninja URL (push/view)");
-    streamIdInput_->setToolTip(
-        "Stream IDs use letters, numbers, and underscores (other characters normalize to '_'), "
-        "or paste a VDO.Ninja push/view URL.");
-    basicForm->addRow("Stream / URL", streamIdInput_);
-
-    passwordInput_ = new QLineEdit(this);
-    passwordInput_->setObjectName("passwordInput");
-    passwordInput_->setAccessibleName("Stream password");
-    passwordInput_->setPlaceholderText("Password (leave blank for default, 'false' to disable)");
-    if (auto *passwordRow = wrapSensitiveLineEdit(passwordInput_, &passwordRevealButton_, "password", this)) {
-        if (passwordRevealButton_) {
-            passwordRevealButton_->setObjectName("passwordRevealButton");
-        }
-        basicForm->addRow("Password", passwordRow);
-    } else {
-        basicForm->addRow("Password", passwordInput_);
-    }
-    vdoTargetLayout->addLayout(basicForm);
-
-    auto *urlHint = new QLabel("Tip: paste a full VDO URL and Spout Put auto-uses stream/room/password.", this);
-    urlHint->setStyleSheet(QString("color: %1; font-size: 11px;").arg(COLOR_TEXT_DIM));
-    urlHint->setWordWrap(true);
-    vdoTargetLayout->addWidget(urlHint);
-    layout->addWidget(vdoTargetPanel_);
-    outputSummaryLabel_ = new QLabel(this);
-    outputSummaryLabel_->setObjectName("outputSummaryLabel");
-    outputSummaryLabel_->setTextFormat(Qt::PlainText);
-    outputSummaryLabel_->setWordWrap(true);
-    outputSummaryLabel_->hide();
-    layout->addWidget(outputSummaryLabel_);
-
-    auto *roomContent = new QWidget(this);
-    roomForm_ = new QFormLayout(roomContent);
-    roomForm_->setSpacing(8);
-    roomSection_ = new CollapsibleSection(QStringLiteral("room"), QStringLiteral("Room settings"),
-                                          roomContent, true, this);
-    layout->addWidget(roomSection_);
-
-    auto *audioContent = new QWidget(this);
-    audioForm_ = new QFormLayout(audioContent);
-    audioForm_->setSpacing(8);
-    audioSection_ = new CollapsibleSection(QStringLiteral("audio"), QStringLiteral("Audio"),
-                                           audioContent, false, this);
-    layout->addWidget(audioSection_);
-
-    auto *encodingContent = new QWidget(this);
-    encodingForm_ = new QFormLayout(encodingContent);
-    encodingForm_->setSpacing(8);
-    encodingSection_ = new CollapsibleSection(QStringLiteral("encoding"),
-                                              QStringLiteral("Encoding"), encodingContent, true,
-                                              this);
-    layout->addWidget(encodingSection_);
-    buildQualityChipRow(encodingContent, encodingForm_);
-
-    auto *advancedContent = new QWidget(this);
-    auto *advancedForm = advancedForm_ = new QFormLayout(advancedContent);
-    advancedForm->setSpacing(8);
-    advancedSection_ = new CollapsibleSection(QStringLiteral("advanced"),
-                                              QStringLiteral("Advanced"), advancedContent, false,
-                                              this);
-    layout->addWidget(advancedSection_);
-
-    // Live Tweaks: the controls that keep working during a stream. The section
-    // itself is exempt from setConfigControlsEnabled(), because the whole point
-    // is that these settings stay reachable after Go Live.
-    auto *liveTweaksContent = new QWidget(this);
-    liveTweaksForm_ = new QFormLayout(liveTweaksContent);
-    liveTweaksForm_->setSpacing(8);
-    liveTweaksForm_->setFieldGrowthPolicy(QFormLayout::FieldsStayAtSizeHint);
-    liveTweaksSection_ = new CollapsibleSection(QStringLiteral("liveTweaks"),
-                                                QStringLiteral("Live Tweaks"), liveTweaksContent,
-                                                true, this);
-    layout->addWidget(liveTweaksSection_);
-    outputSelect_ = new QComboBox(this);
-    outputSelect_->setObjectName("outputSelect");
-    outputSelect_->setAccessibleName("Output destination");
-    outputSelect_->addItem("VDO.Ninja (default)", "vdo");
-    outputSelect_->addItem("WHIP", "whip");
-    outputSelect_->addItem("SRT (caller)", "srt");
-    outputSelect_->addItem("RTMP / RTMPS", "rtmp");
-    outputSelect_->addItem("RTSP / VRChat (TCP)", "rtsp");
-    outputSelect_->addItem("RTSP (UDP)", "rtsp-udp");
-    outputSelect_->addItem("UDP / MPEG-TS (LAN)", "udp");
-    outputSelect_->addItem("RIST", "rist");
-    installComboWheelGuard(outputSelect_);
-    advancedForm->addRow("Output", outputSelect_);
-    outputPanel_ = new QWidget(this);
-    outputPanel_->setObjectName("outputPanel");
-    outputForm_ = new QFormLayout(outputPanel_);
-    outputForm_->setContentsMargins(12, 0, 0, 0);
-    outputUrlInput_ = new QLineEdit(this);
-    outputUrlInput_->setObjectName("outputUrlInput");
-    outputUrlInput_->setAccessibleName("Output URL");
-    outputForm_->addRow("Server URL", outputUrlInput_);
-    outputSecretInput_ = new QLineEdit(this);
-    outputSecretInput_->setObjectName("outputSecretInput");
-    outputSecretInput_->setAccessibleName("Output credential");
-    outputSecretLabel_ = new QLabel("Bearer token", this);
-    auto *outputSecretRow = wrapSensitiveLineEdit(outputSecretInput_, &outputSecretRevealButton_, "output credential", this);
-    outputForm_->addRow(outputSecretLabel_, outputSecretRow ? outputSecretRow : outputSecretInput_);
-    outputStreamIdInput_ = new QLineEdit(this);
-    outputStreamIdInput_->setObjectName("outputStreamIdInput");
-    outputStreamIdInput_->setPlaceholderText("Optional, supplied by the receiver");
-    outputForm_->addRow("Stream ID", outputStreamIdInput_);
-    outputLatencySpin_ = new QSpinBox(this);
-    outputLatencySpin_->setObjectName("outputLatencySpin");
-    outputLatencySpin_->setRange(20, 8000); outputLatencySpin_->setValue(200); outputLatencySpin_->setSuffix(" ms");
-    installSpinWheelGuard(outputLatencySpin_);
-    outputForm_->addRow("SRT latency", outputLatencySpin_);
-    outputHelp_ = new QLabel(this); outputHelp_->setWordWrap(true);
-    outputForm_->addRow(outputHelp_);
-    advancedForm->addRow(outputPanel_);
-    outputPanel_->hide();
-
-    roomInput_ = new QLineEdit(this);
-    roomInput_->setObjectName("roomInput");
-    roomInput_->setPlaceholderText("Room ID (optional)");
-    roomInput_->setToolTip(
-        "Room mode can route non-scene viewers to a lower-quality tier for bandwidth compatibility. Use the room-quality toggle below to disable that behavior.");
-    roomForm_->addRow("Room", roomInput_);
-
-    labelInput_ = new QLineEdit(this);
-    labelInput_->setObjectName("streamLabelInput");
-    labelInput_->setPlaceholderText("Stream label (optional)");
-    roomForm_->addRow("Label", labelInput_);
-
-    // The warning sits above the combo and only appears while the packed geometry rules a preset
-    // out, so the reason a resolution is greyed out is visible without opening a tooltip.
-    resolutionGatingLabel_ = new QLabel(this);
-    resolutionGatingLabel_->setObjectName("resolutionGatingLabel");
-    resolutionGatingLabel_->setText(
-        QStringLiteral("H.264 cannot pack 1440p/4K — switch to HEVC or AV1 for higher resolutions."));
-    resolutionGatingLabel_->setWordWrap(true);
-    resolutionGatingLabel_->setStyleSheet(
-        QStringLiteral("QLabel { color: #ffcc33; font-weight: 600; }"));
-    resolutionGatingLabel_->setVisible(false);
-    encodingForm_->addRow(resolutionGatingLabel_);
-
-    resolutionSelect_ = new QComboBox(this);
-    resolutionSelect_->setObjectName("resolutionSelect");
-    resolutionSelect_->setAccessibleName("Stream resolution");
-    // Presets only: a typed resolution cannot be checked against the packed-geometry limit before it
-    // reaches the encoder, and the encoder's own refusal names neither the size nor the cause.
-    resolutionSelect_->setEditable(false);
-    resolutionSelect_->setInsertPolicy(QComboBox::NoInsert);
-    resolutionSelect_->setToolTip("Fixed stream resolutions. Higher resolutions need more encoder capacity, and H.264 cannot encode a packed frame wider or taller than 4096 pixels.");
-    resolutionSelect_->addItem("3840x2160", QVariant("3840x2160"));
-    resolutionSelect_->addItem("2560x1440", QVariant("2560x1440"));
-    resolutionSelect_->addItem("1920x1080", QVariant("1920x1080"));
-    resolutionSelect_->addItem("1280x720", QVariant("1280x720"));
-    resolutionSelect_->addItem("960x540", QVariant("960x540"));
-    resolutionSelect_->addItem("1080x1920", QVariant("1080x1920"));
-    resolutionSelect_->addItem("720x1280", QVariant("720x1280"));
-    resolutionSelect_->setCurrentIndex(resolutionSelect_->findData("1920x1080"));
-    installComboWheelGuard(resolutionSelect_);
-    encodingForm_->addRow("Resolution", resolutionSelect_);
-
-    fpsSelect_ = new QComboBox(this);
-    fpsSelect_->setObjectName("fpsSelect");
-    fpsSelect_->addItem("60", QVariant(60));
-    fpsSelect_->addItem("30", QVariant(30));
-    fpsSelect_->setCurrentIndex(fpsSelect_->findData(versus::defaults::VideoFps));
-    installComboWheelGuard(fpsSelect_);
-    encodingForm_->addRow("FPS", fpsSelect_);
-
-    bitrateSelect_ = new QComboBox(this);
-    bitrateSelect_->setObjectName("bitrateSelect");
-    bitrateSelect_->addItem("Ultra (20000 kbps)", QVariant(20000));
-    bitrateSelect_->addItem("High (12000 kbps)", QVariant(12000));
-    bitrateSelect_->addItem("Medium (6000 kbps)", QVariant(6000));
-    bitrateSelect_->addItem("Standard (4000 kbps)", QVariant(4000));
-    bitrateSelect_->addItem("Low (3000 kbps)", QVariant(3000));
-    bitrateSelect_->addItem("Economy (2500 kbps)", QVariant(2500));
-    bitrateSelect_->addItem("Custom", QVariant(-1));
-    bitrateSelect_->setCurrentIndex(bitrateSelect_->findData(versus::defaults::VideoBitrateKbps));
-    installComboWheelGuard(bitrateSelect_);
-    connect(bitrateSelect_, QOverload<int>::of(&QComboBox::currentIndexChanged),
-            this, &MainWindow::onBitratePresetChanged);
-    encodingForm_->addRow("Bitrate", bitrateSelect_);
-
-    customBitrateSpin_ = new QSpinBox(this);
-    customBitrateSpin_->setObjectName("customBitrateSpin");
-    customBitrateSpin_->setRange(500, 50000);
-    customBitrateSpin_->setValue(versus::defaults::VideoBitrateKbps);
-    customBitrateSpin_->setSuffix(" kbps");
-    customBitrateSpin_->setEnabled(false);
-    installSpinWheelGuard(customBitrateSpin_);
-    encodingForm_->addRow("Custom", customBitrateSpin_);
-    // The custom value is only meaningful when the preset is Custom; hiding it is
-    // the same rule onBitratePresetChanged() applies when the preset changes.
-    setFormRowVisible(encodingForm_, customBitrateSpin_, false);
-
-    viewerLimitSpin_ = new QSpinBox(this);
-    viewerLimitSpin_->setObjectName("viewerLimitSpin");
-    viewerLimitSpin_->setRange(1, 50);
-    viewerLimitSpin_->setValue(10);
-    viewerLimitSpin_->setSuffix(" viewers");
-    installSpinWheelGuard(viewerLimitSpin_);
-    roomForm_->addRow("Max Viewers", viewerLimitSpin_);
-
-    auto *roomQualityField = new QWidget(this);
-    auto *roomQualityLayout = new QVBoxLayout(roomQualityField);
-    roomQualityLayout->setContentsMargins(0, 0, 0, 0);
-    roomQualityLayout->setSpacing(2);
-
-    roomModeLqCheck_ = new QCheckBox(
-        "Use 640x360 for room guests/directors/viewers",
-        roomQualityField);
-    roomModeLqCheck_->setObjectName("roomModeLqCheck");
-    roomModeLqCheck_->setChecked(true);
-    roomModeLqCheck_->setToolTip(
-        "Enabled: non-scene room peers use the low-quality 640x360 tier. Disabled: room peers stay on the full-resolution HQ path.");
-    roomQualityLayout->addWidget(roomModeLqCheck_);
-
-    roomModeLqAvailabilityLabel_ = new QLabel(
-        "Room Quality is unavailable with this codec. Select H.264 to use it.",
-        roomQualityField);
-    roomModeLqAvailabilityLabel_->setObjectName("roomModeLqAvailabilityLabel");
-    roomModeLqAvailabilityLabel_->setWordWrap(true);
-    roomModeLqAvailabilityLabel_->setContentsMargins(0, 0, 0, 0);
-    roomModeLqAvailabilityLabel_->setStyleSheet(
-        QString("color: %1; font-size: 11px;").arg(COLOR_TEXT_DIM));
-    roomModeLqAvailabilityLabel_->setAccessibleName(
-        "Room Quality unavailable. H.264 is required.");
-    roomModeLqAvailabilityLabel_->setAccessibleDescription(
-        "Your saved Room Quality preference will be restored when H.264 is selected.");
-    roomModeLqAvailabilityLabel_->setBuddy(roomModeLqCheck_);
-    roomModeLqAvailabilityLabel_->hide();
-    roomQualityLayout->addWidget(roomModeLqAvailabilityLabel_);
-
-    roomForm_->addRow("Room Quality", roomQualityField);
-
-    iceModeSelect_ = new QComboBox(this);
-    iceModeSelect_->setObjectName("iceModeSelect");
-    iceModeSelect_->addItem("Auto with TURN fallback (Recommended)", QVariant("all"));
-    iceModeSelect_->addItem("Direct STUN", QVariant("stun-only"));
-    iceModeSelect_->addItem("Relay Only", QVariant("relay"));
-    iceModeSelect_->addItem("Host Only (LAN)", QVariant("host-only"));
-    iceModeSelect_->setToolTip(
-        "Auto allows host, STUN/direct, and TURN relay candidates. ICE selects the working path automatically.");
-    installComboWheelGuard(iceModeSelect_);
-    roomForm_->addRow("ICE Mode", iceModeSelect_);
-
-    audioSourceSelect_ = new QComboBox(this);
-    audioSourceSelect_->setObjectName("audioSourceSelect");
-    audioSourceSelect_->addItem("Selected window/app audio", QVariant("selected-window"));
-    audioSourceSelect_->addItem("Default output mix", QVariant("default-output"));
-    audioSourceSelect_->addItem("Communications output (VOIP)", QVariant("communications-output"));
-    audioSourceSelect_->addItem("Selected microphone/input", QVariant("default-microphone"));
-    audioSourceSelect_->addItem("No audio", QVariant("none"));
-    audioSourceSelect_->setToolTip(
-        "Use Communications output for VOIP-style games, or Selected microphone/input for the device chosen above.");
-    installComboWheelGuard(audioSourceSelect_);
-    audioForm_->addRow("Audio Source", audioSourceSelect_);
-
-    audioEncodingToggle_ = new QCheckBox("Audio encoding", this);
-    audioEncodingToggle_->setObjectName("audioEncodingToggle");
-    audioEncodingToggle_->setToolTip("Expand optional codec, bitrate and channel settings.");
-    audioForm_->addRow(audioEncodingToggle_);
-    audioEncodingPanel_ = new QWidget(this);
-    audioEncodingPanel_->setObjectName("audioEncodingPanel");
-    auto *audioEncodingForm = audioEncodingForm_ = new QFormLayout(audioEncodingPanel_);
-    audioEncodingForm->setContentsMargins(12, 0, 0, 0);
-    audioForm_->addRow(audioEncodingPanel_);
-    audioEncodingPanel_->hide();
-    connect(audioEncodingToggle_, &QCheckBox::toggled, audioEncodingPanel_, &QWidget::setVisible);
-    audioCodecSelect_ = new QComboBox(this);
-    audioCodecSelect_->setObjectName("audioCodecSelect");
-    audioCodecSelect_->addItem("Opus (48 kHz)", "opus");
-    audioCodecSelect_->addItem("PCM (experimental)", "pcm");
-    installComboWheelGuard(audioCodecSelect_);
-    audioEncodingForm->addRow("Codec", audioCodecSelect_);
-    audioEncodingNote_ = new QLabel(this);
-    audioEncodingNote_->setWordWrap(true);
-    audioEncodingForm->addRow(audioEncodingNote_);
-
-    audioBitrateSpin_ = new QSpinBox(this);
-    audioBitrateSpin_->setObjectName("audioBitrateSpin");
-    audioBitrateSpin_->setRange(6, 510);
-    audioBitrateSpin_->setValue(versus::defaults::AudioBitrateKbps);
-    audioBitrateSpin_->setSuffix(" kbps");
-    audioBitrateSpin_->setToolTip(
-        "Total Opus bitrate for all channels, excluding network overhead. Lower values save bandwidth; "
-        "higher values preserve more detail. Applies to all viewers on the next stream.");
-    installSpinWheelGuard(audioBitrateSpin_);
-    audioEncodingForm->addRow("Opus bitrate", audioBitrateSpin_);
-    aacBitrateSpin_ = new QSpinBox(this);
-    aacBitrateSpin_->setObjectName("aacBitrateSpin");
-    aacBitrateSpin_->setRange(32, 320); aacBitrateSpin_->setValue(versus::defaults::AudioBitrateKbps); aacBitrateSpin_->setSuffix(" kbps");
-    installSpinWheelGuard(aacBitrateSpin_);
-    audioEncodingForm->addRow("AAC bitrate", aacBitrateSpin_);
-    audioEncodingForm->setRowVisible(aacBitrateSpin_, false);
-
-    audioChannelsSelect_ = new QComboBox(this);
-    audioChannelsSelect_->setObjectName("audioChannelsSelect");
-    audioChannelsSelect_->addItem("Stereo (2 channels)", 2);
-    audioChannelsSelect_->addItem("Mono (1 channel)", 1);
-    audioChannelsSelect_->addItem("6 channels (experimental)", 6);
-    audioChannelsSelect_->setToolTip(
-        "Stereo preserves left/right separation. Mono combines both channels. "
-        "Six-channel mode preserves the first six device channels; missing channels are silent. "
-        "Over WebRTC a compatible viewer receives six channels and a concurrent stereo fallback is "
-        "also sent; AAC outputs carry one six-channel track and the receiver downmixes. "
-        "Changes apply on the next stream.");
-    installComboWheelGuard(audioChannelsSelect_);
-    audioEncodingForm->addRow("Channels", audioChannelsSelect_);
-    audioRedCheck_ = new QCheckBox("Packet-loss protection (RED, experimental)", this);
-    audioRedCheck_->setObjectName("audioRedCheck");
-    audioRedCheck_->setToolTip("Repeats the previous Opus packet when it fits. Roughly doubles audio bandwidth. "
-        "Receivers that do not select RED use plain Opus. Does not protect against clipping or capture glitches.");
-    audioEncodingForm->addRow(audioRedCheck_);
-    connect(audioCodecSelect_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, &MainWindow::updateAudioEncodingControls);
-    connect(audioChannelsSelect_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, &MainWindow::updateAudioEncodingControls);
-    connect(audioBitrateSpin_, QOverload<int>::of(&QSpinBox::valueChanged), this, &MainWindow::updateAudioEncodingControls);
-    updateAudioEncodingControls();
-
-    includeMicrophoneCheck_ = new QCheckBox("Also add microphone/input", this);
-    includeMicrophoneCheck_->setObjectName("includeMicrophoneCheck");
-    includeMicrophoneCheck_->setChecked(false);
-    includeMicrophoneCheck_->setToolTip(
-        "Mixes the selected microphone/input into the selected audio source so game/app audio and the on-screen player's mic are sent together.");
-    includeMicrophoneCheck_->hide();
-    connect(microphoneDeviceSelect_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this]() {
-        const bool enabled = microphoneDeviceSelect_->currentData().toString() != "none";
-        includeMicrophoneCheck_->setChecked(enabled);
-        if (!enabled && audioSourceSelect_->currentData().toString() == "default-microphone")
-            audioSourceSelect_->setCurrentIndex(audioSourceSelect_->findData("none"));
-        microphoneMuteButton_->setEnabled(enabled);
-        refreshMuteButtons();
-        refreshSelectedWindowPreview();
-        savePersistedSettings();
-    });
-    connect(audioSourceSelect_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this]() {
-        if (audioSourceSelect_->currentData().toString() == "default-microphone" &&
-            microphoneDeviceSelect_->currentData().toString() == "none")
-            microphoneDeviceSelect_->setCurrentIndex(microphoneDeviceSelect_->findData(QString()));
-        refreshMuteButtons();
-    });
-
-    primaryAudioGainSpin_ = new QSpinBox(this);
-    primaryAudioGainSpin_->setObjectName("primaryAudioGainSpin");
-    primaryAudioGainSpin_->setRange(0, 200);
-    primaryAudioGainSpin_->setValue(100);
-    primaryAudioGainSpin_->setSuffix("%");
-    primaryAudioGainSpin_->setToolTip("Applies gain to the selected game/app audio before mixing.");
-    installSpinWheelGuard(primaryAudioGainSpin_);
-    audioForm_->addRow("Game Audio Gain", primaryAudioGainSpin_);
-
-    microphoneAudioGainSpin_ = new QSpinBox(this);
-    microphoneAudioGainSpin_->setObjectName("microphoneAudioGainSpin");
-    microphoneAudioGainSpin_->setRange(0, 200);
-    microphoneAudioGainSpin_->setValue(100);
-    microphoneAudioGainSpin_->setSuffix("%");
-    microphoneAudioGainSpin_->setToolTip("Applies gain to the added microphone/input before mixing.");
-    installSpinWheelGuard(microphoneAudioGainSpin_);
-    audioForm_->addRow("Mic Gain", microphoneAudioGainSpin_);
-
-    audioLimiterCheck_ = new QCheckBox("Limit mixed output", this);
-    audioLimiterCheck_->setObjectName("audioLimiterCheck");
-    audioLimiterCheck_->setChecked(true);
-    audioLimiterCheck_->setToolTip("Soft-limits combined game/app and microphone audio before Opus encoding.");
-    audioForm_->addRow("Audio Limiter", audioLimiterCheck_);
-
-    remoteControlCheck_ = new QCheckBox("Enable director control via data channel", this);
-    remoteControlCheck_->setObjectName("remoteControlCheck");
-    remoteControlCheck_->setChecked(false);
-    remoteControlCheck_->setToolTip(
-        "Allows a trusted VDO.Ninja director to request bitrate or resolution changes over the data channel while you are live.");
-    advancedForm->addRow("Remote Control", remoteControlCheck_);
-
-    remoteControlTokenInput_ = new QLineEdit(this);
-    remoteControlTokenInput_->setObjectName("remoteControlTokenInput");
-    remoteControlTokenInput_->setPlaceholderText("Optional token (defaults to password or stream ID)");
-    remoteControlTokenInput_->setEnabled(false);
-    if (auto *remoteTokenRow = wrapSensitiveLineEdit(remoteControlTokenInput_, &remoteControlTokenRevealButton_, "control token", this)) {
-        if (remoteControlTokenRevealButton_) {
-            remoteControlTokenRevealButton_->setObjectName("remoteControlTokenRevealButton");
-            remoteControlTokenRevealButton_->setEnabled(false);
-        }
-        advancedForm->addRow("Control Token", remoteTokenRow);
-    } else {
-        advancedForm->addRow("Control Token", remoteControlTokenInput_);
-    }
-
-    connect(remoteControlCheck_, &QCheckBox::toggled, this, [this](bool checked) {
-        if (remoteControlTokenInput_) {
-            remoteControlTokenInput_->setEnabled(checked);
-        }
-        setSensitiveRevealEnabled(remoteControlTokenInput_, remoteControlTokenRevealButton_, checked, "control token");
-    });
-
-    encoderSelect_ = new QComboBox(this);
-    encoderSelect_->setObjectName("encoderSelect");
-    encoderSelect_->addItem("Auto (Hardware, then Software)", QVariant("auto"));
-    encoderSelect_->addItem("NVIDIA NVENC", QVariant("nvenc"));
-    encoderSelect_->addItem("FFmpeg NVENC (Advanced)", QVariant("ffmpeg_nvenc"));
-    encoderSelect_->addItem("Intel Quick Sync", QVariant("qsv"));
-    encoderSelect_->addItem("AMD AMF", QVariant("amf"));
-    encoderSelect_->addItem("Software", QVariant("software"));
-    installComboWheelGuard(encoderSelect_);
-    encodingForm_->addRow("Encoder", encoderSelect_);
-
-    codecSelect_ = new QComboBox(this);
-    codecSelect_->setObjectName("codecSelect");
-    codecSelect_->addItem("AV1 (experimental, auto fallback)", QVariant("av1"));
-    codecSelect_->addItem("H.264 (compatibility)", QVariant("h264"));
-    codecSelect_->addItem("VP9 (legacy, keep off)", QVariant("vp9"));
-    // HEVC encodes here, but a receiver whose WebRTC stack has no H.265 support
-    // rejects the offer and the app falls back to H.264. That is a receiver
-    // property, not a build property, so the label states the requirement rather
-    // than claiming the codec is broken.
-    codecSelect_->addItem("HEVC (experimental; needs an H.265 viewer)", QVariant("h265"));
-    installComboWheelGuard(codecSelect_);
-    encodingForm_->addRow("Video Codec", codecSelect_);
-
-    // Measured against OBS 32.2.2 (CEF 127) and 33.0.0-rc3 (CEF 150): older OBS
-    // rejects the H.265 offer outright (m=video 0) and the app then falls back to
-    // H.264; 33.0 receives and decodes it with no flags. Say so where the codec is
-    // chosen instead of leaving the operator to discover it from the log.
-    codecNote_ = new QLabel(
-        "OBS Studio's Browser Source cannot receive H.265 before OBS 33.0. On older OBS the viewer rejects it "
-        "and Spout Put falls back to H.264 automatically.",
-        this);
-    codecNote_->setObjectName("codecNote");
-    codecNote_->setWordWrap(true);
-    codecNote_->setContentsMargins(0, 0, 0, 0);
-    codecNote_->setStyleSheet(QString("color: %1; font-size: 11px;").arg(COLOR_TEXT_DIM));
-    codecNote_->hide();
-    encodingForm_->addRow(codecNote_);
-
-    alphaWorkflowCheck_ = new QCheckBox("Enable alpha workflow (experimental)", this);
-    alphaWorkflowCheck_->setObjectName("alphaWorkflowCheck");
-    alphaWorkflowCheck_->setChecked(false);
-    alphaWorkflowCheck_->setEnabled(false);
-    encodingForm_->addRow("Alpha", alphaWorkflowCheck_);
-
-    alphaPackingSelect_ = new QComboBox(this);
-    alphaPackingSelect_->setObjectName("alphaPackingSelect");
-    alphaPackingSelect_->addItem("Off", QVariant("none"));
-    alphaPackingSelect_->addItem(
-        "Side-by-side horizontal (2x width, unpack at receiver)",
-        QVariant("side-by-side-horizontal"));
-    alphaPackingSelect_->setToolTip(alphaPackingTooltipFor(false));
-    installComboWheelGuard(alphaPackingSelect_);
-    encodingForm_->addRow("Alpha Packing", alphaPackingSelect_);
-
-    packedBitrateAutoScaleCheck_ = new QCheckBox("Auto-scale bitrate for packed mode (1.5x)", this);
-    packedBitrateAutoScaleCheck_->setObjectName("packedBitrateAutoScaleCheck");
-    packedBitrateAutoScaleCheck_->setChecked(false);
-    packedBitrateAutoScaleCheck_->setEnabled(false);
-    packedBitrateAutoScaleCheck_->setToolTip(packedBitrateAutoScaleTooltip());
-    encodingForm_->addRow("Packed Bitrate", packedBitrateAutoScaleCheck_);
-
-    packedAlphaShoulderClampCheck_ = new QCheckBox(
-        "Repair packed mask shoulder dimming (single particle layer)", this);
-    packedAlphaShoulderClampCheck_->setObjectName("packedAlphaShoulderClampCheck");
-    packedAlphaShoulderClampCheck_->setChecked(false);
-    packedAlphaShoulderClampCheck_->setEnabled(false);
-    // Honest about the limit rather than the pitch: the remap restores full
-    // opacity for exactly one translucent particle layer. Stacked layers still
-    // erode, and the lift is global, so legitimate translucent alpha >= 188 is
-    // forced opaque and genuinely see-through content brightens.
-    packedAlphaShoulderClampCheck_->setToolTip(
-        "Restores full opacity for ONE translucent particle layer drawn over an opaque avatar by "
-        "remapping packed alpha mask values [0, 188] -> [0, 255]. Stacked translucent layers still "
-        "erode, and every legitimate alpha of 188 or more is forced fully opaque, so genuinely "
-        "translucent content (glasses, fabric) brightens. Opt-in and off by default; takes effect "
-        "live while packing is on.");
-    liveTweaksForm_->addRow("Mask Shoulder", packedAlphaShoulderClampCheck_);
-    // The core push is wired here, not from connectPersistedSettingSignals: with
-    // persisted settings disabled that connection is never made, and the box then
-    // renders enabled while doing nothing. This lambda is the only thing that
-    // pushes the toggle; the persisted handler only saves it.
-    connect(packedAlphaShoulderClampCheck_, &QCheckBox::toggled, this, [this](bool checked) {
-        if (core_) {
-            core_->setPackedAlphaShoulderClampEnabled(checked);
-        }
-    });
-
-
-    alphaBackgroundModeSelect_ = new QComboBox(this);
-    alphaBackgroundModeSelect_->setObjectName("alphaBackgroundModeSelect");
-    alphaBackgroundModeSelect_->addItem("No background fill", QVariant("none"));
-    alphaBackgroundModeSelect_->addItem("Chroma background", QVariant("chroma"));
-    alphaBackgroundModeSelect_->addItem("Opaque background", QVariant("opaque"));
-    alphaBackgroundModeSelect_->setToolTip(
-        "Composites transparent BGRA/Spout2 pixels over a solid color before encoding. "
-        "Use chroma background with H.264/NVENC when true VP9 alpha is too CPU-heavy.");
-    installComboWheelGuard(alphaBackgroundModeSelect_);
-    encodingForm_->addRow("Alpha Background", alphaBackgroundModeSelect_);
-
-    alphaBackgroundColorButton_ = new QPushButton(this);
-    alphaBackgroundColorButton_->setObjectName("alphaBackgroundColorButton");
-    alphaBackgroundColorButton_->setToolTip(alphaBackgroundColorTooltip());
-    alphaBackgroundColorButton_->setMinimumHeight(34);
-    updateAlphaBackgroundColorButton();
-    updateResolutionGating();
-    connect(alphaBackgroundColorButton_, &QPushButton::clicked, this, &MainWindow::chooseAlphaBackgroundColor);
-    encodingForm_->addRow("Background Color", alphaBackgroundColorButton_);
-
-    ffmpegPathInput_ = new QLineEdit(this);
-    ffmpegPathInput_->setObjectName("ffmpegPathInput");
-    ffmpegPathInput_->setPlaceholderText("Optional ffmpeg path (auto-discovered if empty)");
-    ffmpegPathInput_->setEnabled(false);
-    encodingForm_->addRow("FFmpeg Path", ffmpegPathInput_);
-
-    ffmpegStatusLabel_ = new QLabel(this);
-    ffmpegStatusLabel_->setObjectName("ffmpegStatusLabel");
-    ffmpegStatusLabel_->setTextFormat(Qt::PlainText);
-    ffmpegStatusLabel_->setWordWrap(true);
-    ffmpegStatusLabel_->setStyleSheet(QString("color: %1; font-size: 11px;").arg(COLOR_TEXT_DIM));
-    encodingForm_->addRow("FFmpeg Status", ffmpegStatusLabel_);
-
-    ffmpegOptionsInput_ = new QLineEdit(this);
-    ffmpegOptionsInput_->setObjectName("ffmpegOptionsInput");
-    ffmpegOptionsInput_->setPlaceholderText("Optional FFmpeg options (for example: -threads 6 or -preset p4)");
-    ffmpegOptionsInput_->setToolTip(
-        "Advanced FFmpeg output options are preserved where safe. During dual-track transparency, Spout Put "
-        "enforces the VP9 codec, zero encoder lag, and an all-keyframe GOP; conflicting options are ignored and logged.");
-    ffmpegOptionsInput_->setEnabled(false);
-    encodingForm_->addRow("FFmpeg Options", ffmpegOptionsInput_);
-
-    connect(encoderSelect_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int) {
-        syncCodecUiState();
-    });
-    connect(codecSelect_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int) {
-        syncCodecUiState();
-    });
-    connect(alphaBackgroundModeSelect_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int) {
-        syncCodecUiState();
-    });
-    connect(alphaPackingSelect_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int) {
-        syncCodecUiState();
-    });
-    connect(packedBitrateAutoScaleCheck_, &QCheckBox::toggled, this, [this](bool) {
-        syncCodecUiState();
-    });
-    connect(alphaWorkflowCheck_, &QCheckBox::toggled, this, [this](bool) {
-        syncCodecUiState();
-    });
-    connect(ffmpegPathInput_, &QLineEdit::textChanged, this, [this]() {
-        refreshFfmpegStatus();
-    });
-    connect(outputSelect_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, &MainWindow::switchOutputProtocol);
-    connect(outputUrlInput_, &QLineEdit::textChanged, this, &MainWindow::updateOutputControls);
-    syncCodecUiState();
-    updateOutputControls();
-
-    encoderStatusLabel_ = new QLabel("Active Encoder: (not streaming)", this);
-    encoderStatusLabel_->setObjectName("encoderStatusLabel");
-    encoderStatusLabel_->setStyleSheet(QString("color: %1; font-size: 11px;").arg(COLOR_TEXT_DIM));
-    layout->addWidget(encoderStatusLabel_);
-
-    // Live Tweaks is exempt from the live config lock; the controls here are the
-    // ones an operator may need to change while streaming. The send buffer length
-    // sits with the toggle it belongs to.
-    sendPacingCheck_ = new QCheckBox("Smooth bursts on long-haul links", this);
-    sendPacingCheck_->setObjectName("sendPacingCheck");
-    sendPacingCheck_->setChecked(false);
-    sendPacingCheck_->setToolTip(sendPacingTooltip());
-    liveTweaksForm_->addRow("Pace outgoing", sendPacingCheck_);
-    sendPacingQueueSpin_ = new QSpinBox(this);
-    sendPacingQueueSpin_->setObjectName("sendPacingQueueSpin");
-    sendPacingQueueSpin_->setRange(
-        5, static_cast<int>(versus::webrtc::kSendPacingMaxQueueSeconds * 1000.0) * 10);
-    sendPacingQueueSpin_->setValue(
-        static_cast<int>(versus::webrtc::kSendPacingMaxQueueSeconds * 1000.0));
-    sendPacingQueueSpin_->setSuffix(" ms");
-    sendPacingQueueSpin_->setMaximumWidth(140);
-    sendPacingQueueSpin_->setToolTip(sendPacingQueueTooltip());
-    sendPacingQueueSpin_->setAccessibleName("Send buffer length");
-    installSpinWheelGuard(sendPacingQueueSpin_);
-    liveTweaksForm_->addRow("Send buffer length", sendPacingQueueSpin_);
-
-    liveBitrateCurrentLabel_ = new QLabel("-", this);
-    liveBitrateCurrentLabel_->setObjectName("liveBitrateCurrentLabel");
-    liveBitrateCurrentLabel_->setStyleSheet(
-        QString("color: %1; font-weight: 600;").arg(COLOR_TEXT));
-    liveTweaksForm_->addRow("Current Bitrate", liveBitrateCurrentLabel_);
-
-    liveBitrateSpin_ = new QSpinBox(this);
-    liveBitrateSpin_->setObjectName("liveBitrateSpin");
-    liveBitrateSpin_->setRange(500, 50000);
-    liveBitrateSpin_->setSuffix(" kbps");
-    liveBitrateSpin_->setMaximumWidth(120);
-    liveBitrateSpin_->setEnabled(false);
-    liveBitrateSpin_->setToolTip(
-        "Applies a new bitrate to the running encoder. The in-process Media Foundation "
-        "encoder takes it immediately; the external FFmpeg child has no live bitrate control "
-        "and may ignore it.");
-    installSpinWheelGuard(liveBitrateSpin_);
-
-    liveBitrateApplyButton_ = new QPushButton("Apply", this);
-    liveBitrateApplyButton_->setObjectName("liveBitrateApplyButton");
-    liveBitrateApplyButton_->setFixedWidth(72);
-    liveBitrateApplyButton_->setEnabled(false);
-    liveBitrateApplyButton_->setToolTip("Apply the entered bitrate to the running encoder.");
-    auto *liveBitrateRow = new QHBoxLayout();
-    liveBitrateRow->setContentsMargins(0, 0, 0, 0);
-    liveBitrateRow->addWidget(liveBitrateSpin_);
-    liveBitrateRow->addWidget(liveBitrateApplyButton_);
-    liveBitrateRow->addStretch(1);
-    liveTweaksForm_->addRow("Set Bitrate", liveBitrateRow);
-    connect(liveBitrateApplyButton_, &QPushButton::clicked, this, [this]() {
-        applyLiveBitrate(liveBitrateSpin_ ? liveBitrateSpin_->value() : 0);
-    });
-    goLiveWidget_ = new QWidget(this);
-    goLiveWidget_->setObjectName("goLiveSection");
-    auto *goLiveAreaLayout = new QVBoxLayout(goLiveWidget_);
-    goLiveAreaLayout->setContentsMargins(0, 0, 0, 0);
-    goLiveAreaLayout->setSpacing(6);
-    goingLiveAsLabel_ = new QLabel(goLiveWidget_);
-    goingLiveAsLabel_->setObjectName("goingLiveAsLabel");
-    goingLiveAsLabel_->setAlignment(Qt::AlignCenter);
-    goingLiveAsLabel_->setWordWrap(true);
-    goingLiveAsLabel_->setStyleSheet(QString("color: %1;").arg(COLOR_TEXT_DIM));
-    goLiveAreaLayout->addWidget(goingLiveAsLabel_);
-
-    // GO LIVE button
-    auto *buttonLayout = new QHBoxLayout();
-    // The Go Live button is centered against the full content width, with the
-    // link buttons right-aligned. A left balance widget as wide as the right
-    // button group makes the two stretches around Go Live equal.
-    auto *leftBalance = new QWidget(this);
-    leftBalance->setObjectName("goLiveLeftBalance");
-    leftBalance->setFixedWidth(0);
-    buttonLayout->addWidget(leftBalance);
-    buttonLayout->addStretch(1);
-
-    goLiveButton_ = new QPushButton("GO LIVE", this);
-    goLiveButton_->setObjectName("goLiveButton");
-    goLiveButton_->setAccessibleName("Go live");
-    goLiveButton_->setFixedSize(200, 50);
-    goLiveButton_->setEnabled(false);
-    updateGoLiveButton();
-    connect(goLiveButton_, &QPushButton::clicked, this, &MainWindow::onGoLiveClicked);
-    buttonLayout->addWidget(goLiveButton_);
-
-    buttonLayout->addStretch(1);
-    goLiveAreaLayout->addLayout(buttonLayout);
-
-    // Status label
-    statusLabel_ = new QLabel("Select a window to capture", this);
-    statusLabel_->setTextFormat(Qt::PlainText);
-    statusLabel_->setObjectName("statusLabel");
-    statusLabel_->setAlignment(Qt::AlignCenter);
-    statusLabel_->setWordWrap(true);
-    statusLabel_->setStyleSheet(QString("color: %1;").arg(COLOR_TEXT_DIM));
-
-    // Operator-facing connection health
-    auto *healthLayout = new QGridLayout();
-    healthLayout->setHorizontalSpacing(12);
-    healthLayout->setVerticalSpacing(4);
-    auto *healthTitle = new QLabel("Connection Health", this);
-    healthTitle->setStyleSheet(QString("color: %1; font-weight: 600;").arg(COLOR_TEXT));
-    healthLayout->addWidget(healthTitle, 0, 0, 1, 2);
-
-    connectionHealthLabel_ = new QLabel("ICE: - | Selected path: - | Peers: 0", this);
-    connectionHealthLabel_->setObjectName("connectionHealthLabel");
-    connectionHealthLabel_->setStyleSheet(QString("color: %1;").arg(COLOR_TEXT_DIM));
-    connectionHealthLabel_->setWordWrap(true);
-    healthLayout->addWidget(connectionHealthLabel_, 1, 0, 1, 2);
-
-    connectionMediaLabel_ = new QLabel("Codec: - | FPS: - | Resolution: - | Bitrate: -", this);
-    connectionMediaLabel_->setObjectName("connectionMediaLabel");
-    connectionMediaLabel_->setStyleSheet(QString("color: %1;").arg(COLOR_TEXT_DIM));
-    connectionMediaLabel_->setWordWrap(true);
-    healthLayout->addWidget(connectionMediaLabel_, 2, 0, 1, 2);
-
-    systemResourceLabel_ = new QLabel("System: CPU - | RAM -", this);
-    systemResourceLabel_->setObjectName("systemResourceLabel");
-    systemResourceLabel_->setStyleSheet(QString("color: %1;").arg(COLOR_TEXT_DIM));
-    systemResourceLabel_->setWordWrap(true);
-    healthLayout->addWidget(systemResourceLabel_, 3, 0, 1, 2);
-
-    connectionIssueLabel_ = new QLabel("Drops/encode/video/audio send: 0/0/0/0 | Last disconnect: none", this);
-    connectionIssueLabel_->setObjectName("connectionIssueLabel");
-    connectionIssueLabel_->setStyleSheet(QString("color: %1;").arg(COLOR_TEXT_DIM));
-    connectionIssueLabel_->setWordWrap(true);
-    healthLayout->addWidget(connectionIssueLabel_, 4, 0, 1, 2);
-
-    // Audio source meters
-    auto *audioGrid = new QGridLayout();
-    audioGrid->setHorizontalSpacing(10);
-    audioGrid->setVerticalSpacing(5);
-    auto *audioTitle = new QLabel("Audio Sources", this);
-    audioTitle->setStyleSheet(QString("color: %1; font-weight: 600;").arg(COLOR_TEXT));
-    audioGrid->addWidget(audioTitle, 0, 0, 1, 3);
-
-    muteHeaderLabel_ = new QLabel("Mute", this);
-    muteHeaderLabel_->setObjectName("audioMuteHeader");
-    muteHeaderLabel_->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
-    muteHeaderLabel_->setStyleSheet(
-        QString("color: %1; font-weight: 600;").arg(COLOR_TEXT_DIM));
-    muteHeaderLabel_->hide();
-    audioGrid->addWidget(muteHeaderLabel_, 0, 3);
-
-    auto makeAudioMeter = [this](const QString &objectName) {
-        auto *meter = new QProgressBar(this);
-        meter->setObjectName(objectName);
-        const QString accessibleName = objectName == "audioMeter"
-            ? QStringLiteral("Mixed output audio level")
-            : (objectName == "primaryAudioMeter"
-                ? QStringLiteral("Primary audio source level")
-                : QStringLiteral("Microphone audio level"));
-        meter->setAccessibleName(accessibleName);
-        meter->setAccessibleDescription("Audio level from 0 to 100 percent.");
-        meter->setRange(0, 100);
-        meter->setValue(0);
-        meter->setTextVisible(false);
-        meter->setFixedHeight(10);
-        meter->setStyleSheet(QString(
-            "QProgressBar { border: 1px solid #2f4254; border-radius: 4px; background: #0d1620; }"
-            "QProgressBar::chunk { background-color: %1; border-radius: 3px; }").arg(COLOR_ACCENT));
-        return meter;
-    };
-
-    auto makeLevelLabel = [this](const QString &objectName) {
-        auto *label = new QLabel("-inf dB", this);
-        label->setObjectName(objectName);
-        const QString accessibleName = objectName == "audioLevelLabel"
-            ? QStringLiteral("Mixed output decibel level")
-            : (objectName == "primaryAudioLevelLabel"
-                ? QStringLiteral("Primary audio decibel level")
-                : QStringLiteral("Microphone decibel level"));
-        label->setAccessibleName(accessibleName);
-        label->setStyleSheet(QString("color: %1;").arg(COLOR_TEXT_DIM));
-        label->setMinimumWidth(70);
-        label->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
-        return label;
-    };
-
-    auto *mixedAudioLabel = new QLabel("Mixed output", this);
-    mixedAudioLabel->setObjectName("mixedAudioSourceLabel");
-    mixedAudioLabel->setStyleSheet(QString("color: %1;").arg(COLOR_TEXT_DIM));
-    audioGrid->addWidget(mixedAudioLabel, 1, 0);
-
-    audioMeter_ = makeAudioMeter("audioMeter");
-    audioGrid->addWidget(audioMeter_, 1, 1);
-
-    audioLevelLabel_ = makeLevelLabel("audioLevelLabel");
-    audioGrid->addWidget(audioLevelLabel_, 1, 2);
-
-    primaryAudioSourceLabel_ = new QLabel("Primary: -", this);
-    primaryAudioSourceLabel_->setObjectName("primaryAudioSourceLabel");
-    primaryAudioSourceLabel_->setStyleSheet(QString("color: %1;").arg(COLOR_TEXT_DIM));
-    audioGrid->addWidget(primaryAudioSourceLabel_, 2, 0);
-
-    primaryAudioMeter_ = makeAudioMeter("primaryAudioMeter");
-    audioGrid->addWidget(primaryAudioMeter_, 2, 1);
-
-    primaryAudioLevelLabel_ = makeLevelLabel("primaryAudioLevelLabel");
-    audioGrid->addWidget(primaryAudioLevelLabel_, 2, 2);
-    audioGrid->addWidget(primaryMuteButton_, 2, 3);
-
-    microphoneAudioSourceLabel_ = new QLabel("Mic/input: Off", this);
-    microphoneAudioSourceLabel_->setObjectName("microphoneAudioSourceLabel");
-    microphoneAudioSourceLabel_->setStyleSheet(QString("color: %1;").arg(COLOR_TEXT_DIM));
-    audioGrid->addWidget(microphoneAudioSourceLabel_, 3, 0);
-
-    microphoneAudioMeter_ = makeAudioMeter("microphoneAudioMeter");
-    audioGrid->addWidget(microphoneAudioMeter_, 3, 1);
-
-    microphoneAudioLevelLabel_ = makeLevelLabel("microphoneAudioLevelLabel");
-    audioGrid->addWidget(microphoneAudioLevelLabel_, 3, 2);
-    audioGrid->addWidget(microphoneMuteButton_, 3, 3);
-
-    audioGrid->setColumnStretch(1, 1);
-    audioSourcesWidget_ = new QWidget(this);
-    audioSourcesWidget_->setObjectName("audioSourcesSection");
-    auto *audioSourcesLayout = new QVBoxLayout(audioSourcesWidget_);
-    audioSourcesLayout->setContentsMargins(0, 0, 0, 0);
-    audioSourcesLayout->addLayout(audioGrid);
-
-    // Share link
-    shareLabel_ = new QLabel("", this);
-    shareLabel_->setObjectName("shareLinkLabel");
-    shareLabel_->setAlignment(Qt::AlignCenter);
-    shareLabel_->setTextInteractionFlags(Qt::TextBrowserInteraction);
-    shareLabel_->setWordWrap(true);
-    shareLabel_->setOpenExternalLinks(true);
-    shareLabel_->setCursor(Qt::PointingHandCursor);
-    shareSection_ = new QWidget(this);
-    shareSection_->setObjectName("shareLinkSection");
-    auto *shareSectionLayout = new QVBoxLayout(shareSection_);
-    shareSectionLayout->setContentsMargins(0, 0, 0, 0);
-    shareSectionLayout->setSpacing(4);
-    shareSectionLayout->addWidget(shareLabel_);
-
-    auto *shareActionsLayout = new QHBoxLayout();
-    shareActionsLayout->addStretch();
-
-    copyShareLinkButton_ = new QPushButton("Copy Link", this);
-    copyShareLinkButton_->setObjectName("shareCopyButton");
-    copyShareLinkButton_->setAccessibleDescription(
-        "Copies the viewer link for the current stream/room; available before going live.");
-    copyShareLinkButton_->setToolTip("Copies the viewer link for the current stream/room. Works before going live.");
-    copyShareLinkButton_->setEnabled(false);
-    connect(copyShareLinkButton_, &QPushButton::clicked, this, [this]() {
-        if (copyShareLinkAction_) {
-            copyShareLinkAction_->trigger();
-        }
-    });
-    buttonLayout->addWidget(copyShareLinkButton_);
-
-    openShareLinkButton_ = new QPushButton("Open Link", this);
-    openShareLinkButton_->setObjectName("shareOpenButton");
-    openShareLinkButton_->setAccessibleDescription(
-        "Opens a new sender link using room and password from the clipboard.");
-    openShareLinkButton_->setToolTip("Opens a new VDO.Ninja sender link using the room and password copied from a collaborator.");
-    openShareLinkButton_->setEnabled(false);
-    connect(openShareLinkButton_, &QPushButton::clicked, this, [this]() {
-        if (openShareLinkAction_) {
-            openShareLinkAction_->trigger();
-        }
-    });
-    buttonLayout->addWidget(openShareLinkButton_);
-    leftBalance->setFixedWidth(copyShareLinkButton_->sizeHint().width() +
-                               openShareLinkButton_->sizeHint().width() + 12);
-
-    shareStaleWarning_ = new QLabel(this);
-    shareStaleWarning_->setObjectName("shareStaleWarning");
-    shareStaleWarning_->setAlignment(Qt::AlignCenter);
-    shareStaleWarning_->setWordWrap(true);
-    shareStaleWarning_->setStyleSheet(QString("color: %1;").arg(COLOR_YELLOW));
-    shareStaleWarning_->hide();
-    shareSectionLayout->addWidget(shareStaleWarning_);
-
-    shareLinkNotice_ = new QLabel(this);
-    shareLinkNotice_->setObjectName("shareLinkNotice");
-    shareLinkNotice_->setAlignment(Qt::AlignCenter);
-    shareLinkNotice_->setWordWrap(true);
-    shareLinkNotice_->setStyleSheet(QString("color: %1;").arg(COLOR_TEXT_DIM));
-    shareLinkNotice_->hide();
-    shareSectionLayout->addWidget(shareLinkNotice_);
-
-    layout->addWidget(goLiveWidget_);
-    layout->addWidget(shareSection_);
-
-    shareLiveHint_ = new QLabel(
-        QStringLiteral("Link hidden while live. Copy it from the File menu or tray "
-                       "(confirmation required)."),
-        this);
-    shareLiveHint_->setObjectName("shareLiveHint");
-    shareLiveHint_->setAlignment(Qt::AlignCenter);
-    shareLiveHint_->setWordWrap(true);
-    shareLiveHint_->setStyleSheet(QString("color: %1; font-style: italic;").arg(COLOR_TEXT_DIM));
-    shareLiveHint_->hide();
-    layout->addWidget(shareLiveHint_);
-
-    layout->addWidget(statusLabel_);
-    layout->addWidget(audioSourcesWidget_);
-    layout->addLayout(healthLayout);
-
-    // Stats panel (hidden initially)
-    statsPanel_ = new StatsPanel(this);
-    statsPanel_->setVisible(false);
-    layout->addWidget(statsPanel_);
-    resetOperatorHealthUi();
-
-    auto *footerLayout = new QHBoxLayout();
-    auto *updateLabel = new QLabel(tr("Update check unavailable"), this);
-    updateLabel->setObjectName("updateStatusLabel");
-    updateLabel->setTextFormat(Qt::PlainText);
-    updateLabel->setStyleSheet(QString("color: %1; font-size: 11px;").arg(COLOR_TEXT_DIM));
-    footerLayout->addWidget(updateLabel);
-    auto *releasesLink = new QLabel(this);
-    releasesLink->setObjectName("releasesLink");
-    releasesLink->setText(QString("<a href=\"%1\" style=\"color: %2;\">%3</a>")
-                              .arg(QString::fromLatin1(ReleasesUrl), COLOR_ACCENT, tr("Releases")));
-    releasesLink->setStyleSheet("font-size: 11px;");
-    releasesLink->setTextInteractionFlags(Qt::LinksAccessibleByMouse | Qt::LinksAccessibleByKeyboard);
-    releasesLink->setVisible(false);
-    connect(releasesLink, &QLabel::linkActivated, this, [] {
-        QDesktopServices::openUrl(QUrl(QString::fromLatin1(ReleasesUrl)));
-    });
-    footerLayout->addWidget(releasesLink);
-    footerLayout->addStretch();
-    auto *versionLabel = new QLabel(QString("Version %1").arg(APP_VERSION_TEXT), this);
-    versionLabel->setObjectName("versionLabel");
-    versionLabel->setStyleSheet(QString("color: %1; font-size: 11px;").arg(COLOR_TEXT_DIM));
-    footerLayout->addWidget(versionLabel);
-    layout->addLayout(footerLayout);
-
-    if (runtimeOptions_.systemIntegrationsEnabled) {
-        const QString cachePath = QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation)
-                                  + "/SpoutPut/update-check.ini";
-        auto *checker = new UpdateChecker(APP_VERSION_TEXT, cachePath, this);
-        const auto refreshUpdateStatus = [checker, updateLabel, releasesLink] {
-            const auto &result = checker->result();
-            switch (result.status) {
-            case UpdateStatus::UpToDate:
-                updateLabel->setText(tr("You\u2019re up to date"));
-                break;
-            case UpdateStatus::Available:
-                updateLabel->setText(tr("New version available: v%1").arg(result.version));
-                break;
-            case UpdateStatus::Checking:
-                updateLabel->setText(tr("Checking for updates\u2026"));
-                break;
-            case UpdateStatus::Unavailable:
-                updateLabel->setText(tr("Update check unavailable"));
-                break;
-            }
-            releasesLink->setVisible(result.status == UpdateStatus::Available);
-        };
-        connect(checker, &UpdateChecker::statusChanged, this, refreshUpdateStatus);
-        refreshUpdateStatus();
-    }
-
-    layout->addStretch();
-
-    auto *scrollArea = new QScrollArea(this);
-    scrollArea->setObjectName("mainScrollArea");
-    scrollArea->setWidgetResizable(true);
-    scrollArea->setFrameShape(QFrame::NoFrame);
-    scrollArea->setWidget(content);
-    // Send and Receive live in one window. The Send page keeps every object name it had (the tests
-    // find widgets by name), so the tab widget is the only structural change here.
-    auto *tabs = new QTabWidget(this);
-    tabs->setObjectName(QStringLiteral("mainTabs"));
-    tabs->addTab(scrollArea, QStringLiteral("Send"));
-    receiveTab_ = new ReceiveTab(tabs);
-    // receivePage is the object name ReceiveTab sets on itself; overwriting it here would break the
-    // name the UI tests look for.
-    // --temporary-settings owns no persisted state: the saved cards are not loaded and none
-    // starts on its saved preference.
-    if (runtimeOptions_.persistedSettingsEnabled) {
-        receiveTab_->loadFromSettings(receiveSettings_);
-    }
-    connect(receiveTab_, &ReceiveTab::settingsEdited, this,
-            [this](int) { saveReceiveSettings(); });
-    if (runtimeOptions_.persistedSettingsEnabled) {
-        receiveTab_->applyAutoStart();
-    }
-    // The gate falls out of the selected codec and packing, not out of persisted settings: it has to
-    // work under --temporary-settings too, where connectPersistedSettingSignals never runs.
-    if (codecSelect_ != nullptr) {
-        connect(codecSelect_, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
-                [this](int) { updateResolutionGating(); });
-    }
-    if (alphaPackingSelect_ != nullptr) {
-        connect(alphaPackingSelect_, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
-                [this](int) { updateResolutionGating(); });
-    }
-    // The GUI's diagnostics carry receive[] from the tab's supervisor, so a report bundles the worker
-    // entries and their log tails.
-    if (core_ != nullptr) {
-        core_->setReceiverDiagnosticsProvider([this]() {
-            nlohmann::json cards = nlohmann::json::array();
-            auto *supervisor = receiveTab_ != nullptr ? receiveTab_->supervisor() : nullptr;
-            if (supervisor != nullptr) {
-                cards = supervisor->receiveDiagnostics();
-            }
-            return cards;
-        });
-    }
-    tabs->addTab(receiveTab_, QStringLiteral("Receive"));
-    settingsTab_ = new SettingsTab(tabs);
-    if (runtimeOptions_.persistedSettingsEnabled) {
-        const receiver::SceneSetupConfig loadedSceneConfig = sceneSetupSettings_.load();
-        settingsTab_->applyConfig(loadedSceneConfig);
-        receiveTab_->setSceneSetupConfig(loadedSceneConfig);
-    } else {
-        receiveTab_->setSceneSetupConfig(settingsTab_->config());
-    }
+                saveSceneSetupSettings();
+            });
+    mainTabs_->addTab(receiveTab_, QStringLiteral("Receive"));
+
+    settingsTab_ = new SettingsTab(mainTabs_);
     connect(settingsTab_, &SettingsTab::settingsChanged, this,
             [this](const receiver::SceneSetupConfig &cfg) {
                 receiver::SceneSetupConfig merged = cfg;
-                if (receiveTab_ != nullptr) {
-                    // Preserve the dialog's skipConfirm preference when SettingsTab edits other fields.
-                    merged.skipConfirm = sceneSetupSettings_.load().skipConfirm;
+                if (receiveTab_) {
                     receiveTab_->setSceneSetupConfig(merged);
                 }
-                if (runtimeOptions_.persistedSettingsEnabled) {
-                    sceneSetupSettings_.save(merged);
-                }
-            });
-    connect(receiveTab_, &ReceiveTab::sceneSetupConfigChanged, this,
-            [this](const receiver::SceneSetupConfig &cfg) {
-                if (runtimeOptions_.persistedSettingsEnabled) {
-                    sceneSetupSettings_.save(cfg);
-                }
+                saveSceneSetupSettings();
             });
     connect(settingsTab_, &SettingsTab::copyLuaNamesRequested, this, [this]() {
-        if (receiveTab_ == nullptr || settingsTab_ == nullptr) return;
-        const int copied = receiveTab_->copyLuaSenderNamesToClipboard();
-        if (copied > 0) {
+        if (receiveTab_ == nullptr || settingsTab_ == nullptr) {
+            return;
+        }
+        const int count = receiveTab_->copyLuaSenderNamesToClipboard();
+        if (count > 0) {
             settingsTab_->showLuaCopyFeedback(
-                QStringLiteral("Copied %1 Spout sender name%2 to clipboard.")
-                    .arg(copied)
-                    .arg(copied == 1 ? "" : "s"));
+                QStringLiteral("Copied %1 Spout source name%2 to clipboard.")
+                    .arg(count)
+                    .arg(count == 1 ? QString() : QStringLiteral("s")));
         } else {
-            settingsTab_->showLuaCopyFeedback(
-                QStringLiteral("No configured receive cards with a valid link to copy."));
+            settingsTab_->showLuaCopyFeedback(QStringLiteral("No valid Receive cards to copy."));
         }
     });
-    tabs->addTab(settingsTab_, QStringLiteral("Settings"));
-    setCentralWidget(tabs);
-    resize(980, 720);
-    setMinimumSize(760, 520);
+    connect(settingsTab_, &SettingsTab::codecProbeRequested, this,
+            [this]() { runCodecCompatibilityCheck(/*force=*/true); });
+    mainTabs_->addTab(settingsTab_, QStringLiteral("Settings"));
 
+    mainTabs_->setCurrentIndex(0);
+    connect(mainTabs_, &QTabWidget::currentChanged, this, [this](int index) {
+        if (tabSyncInProgress_) {
+            return;
+        }
+        QWidget *w = mainTabs_->widget(index);
+        if (w == newSenderPlaceholder_) {
+            addSenderTab(/*explicitSlot=*/-1, /*switchToNew=*/true);
+            return;
+        }
+        if (auto *sendTab = qobject_cast<SendTab *>(w)) {
+            lastFocusedSendSlot_ = sendTab->slot();
+        }
+        updateActionStates();
+    });
+
+    outerLayout->addWidget(mainTabs_, 1);
+
+    // Footer status strip + UpdateChecker.
+    auto *footerBar = new QHBoxLayout();
+    footerBar->setContentsMargins(10, 4, 10, 4);
+    updateStatusLabel_ = new QLabel(central);
+    updateStatusLabel_->setObjectName(QStringLiteral("updateStatusLabel"));
+    updateStatusLabel_->setStyleSheet(QStringLiteral("color: %1; font-size: 11px;").arg(COLOR_TEXT_DIM));
+    updateStatusLabel_->setOpenExternalLinks(true);
+    footerBar->addWidget(updateStatusLabel_);
+    footerBar->addStretch(1);
+    outerLayout->addLayout(footerBar);
+
+    if (runtimeOptions_.systemIntegrationsEnabled && !isTestExecutable()) {
+        const QString cacheDir =
+            QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
+        const QString cachePath = QDir(cacheDir).filePath(QStringLiteral("update-check.json"));
+        auto *checker = new UpdateChecker(APP_VERSION_TEXT, cachePath, this);
+        auto refreshUpdateStatus = [this, checker]() {
+            if (!updateStatusLabel_) {
+                return;
+            }
+            const UpdateResult res = checker->result();
+            if (res.status == UpdateStatus::Available && !res.version.isEmpty()) {
+                updateStatusLabel_->setText(
+                    QStringLiteral("<a href=\"%1\" style=\"color:#00c2ff;\">Update available: %2</a>")
+                        .arg(QString::fromLatin1(ReleasesUrl), res.version));
+            } else if (res.status == UpdateStatus::UpToDate) {
+                updateStatusLabel_->setText(
+                    QStringLiteral("Up to date (%1)").arg(APP_VERSION_TEXT));
+            }
+        };
+        connect(checker, &UpdateChecker::statusChanged, this, refreshUpdateStatus);
+        checker->checkForUpdates();
+    }
+
+    setCentralWidget(central);
 }
 
-void MainWindow::setupTrayIcon() {
+void MainWindow::setupKeyboardShortcuts()
+{
+    for (int i = 0; i < 9; ++i) {
+        auto *shortcut = new QShortcut(QKeySequence(Qt::CTRL | (Qt::Key_1 + i)), this);
+        shortcut->setContext(Qt::WindowShortcut);
+        connect(shortcut, &QShortcut::activated, this, [this, i]() {
+            if (mainTabs_ == nullptr) {
+                return;
+            }
+            int realIndex = 0;
+            for (int tabIdx = 0; tabIdx < mainTabs_->count(); ++tabIdx) {
+                if (mainTabs_->widget(tabIdx) == newSenderPlaceholder_) {
+                    continue;
+                }
+                if (realIndex == i) {
+                    mainTabs_->setCurrentIndex(tabIdx);
+                    return;
+                }
+                ++realIndex;
+            }
+        });
+        tabShortcuts_.push_back(shortcut);
+    }
+}
+
+void MainWindow::setupTrayIcon()
+{
     if (!QSystemTrayIcon::isSystemTrayAvailable()) {
         spdlog::warn("[UI] System tray unavailable; disabling Minimize To Tray On Close");
-        minimizeToTrayOnClose_ = false;
         if (minimizeToTrayOnCloseAction_) {
-            QSignalBlocker blocker(minimizeToTrayOnCloseAction_);
-            minimizeToTrayOnCloseAction_->setChecked(false);
             minimizeToTrayOnCloseAction_->setEnabled(false);
-            minimizeToTrayOnCloseAction_->setToolTip("System tray is unavailable on this system");
+            minimizeToTrayOnCloseAction_->setChecked(false);
+            minimizeToTrayOnCloseAction_->setToolTip(
+                QStringLiteral("System tray is unavailable on this system"));
         }
         return;
     }
 
     trayIcon_ = new QSystemTrayIcon(this);
-    trayBaseIcon_ = QIcon(":/icons/spout-put.png");
+    trayBaseIcon_ = QIcon(QStringLiteral(":/icons/spout-put.png"));
     if (trayBaseIcon_.isNull()) {
-        trayBaseIcon_ = QIcon(":/icons/spout-put.ico");
+        trayBaseIcon_ = QIcon(QStringLiteral(":/icons/spout-put.ico"));
     }
     if (trayBaseIcon_.isNull()) {
         trayBaseIcon_ = windowIcon();
@@ -3067,69 +960,84 @@ void MainWindow::setupTrayIcon() {
     trayIcon_->setToolTip(APP_TRAY_IDLE);
 
     trayMenu_ = new QMenu(this);
-
-    showHideAction_ = trayMenu_->addAction("Hide");
+    showHideAction_ = trayMenu_->addAction(QStringLiteral("Hide"));
     connect(showHideAction_, &QAction::triggered, this, [this]() {
         if (isVisible()) {
             hide();
-            showHideAction_->setText("Show");
+            showHideAction_->setText(QStringLiteral("Show"));
         } else {
-            show();
+            showNormal();
             raise();
             activateWindow();
-            showHideAction_->setText("Hide");
+            showHideAction_->setText(QStringLiteral("Hide"));
         }
     });
 
     trayMenu_->addSeparator();
+    goLiveAction_ = trayMenu_->addAction(QStringLiteral("Go Live"));
+    connect(goLiveAction_, &QAction::triggered, this, [this]() {
+        if (SendTab *tab = activeOrLastSendTab()) {
+            tab->triggerGoLiveOrStop();
+        }
+    });
 
-    goLiveAction_ = trayMenu_->addAction("Go Live");
-    goLiveAction_->setEnabled(false);
-    connect(goLiveAction_, &QAction::triggered, this, &MainWindow::onGoLiveClicked);
+    stopAllSendersTrayAction_ = trayMenu_->addAction(QStringLiteral("Stop All Senders"));
+    connect(stopAllSendersTrayAction_, &QAction::triggered, this, &MainWindow::stopAllSenders);
 
-    copyShareLinkTrayAction_ = trayMenu_->addAction("Copy Share Link");
-    copyShareLinkTrayAction_->setEnabled(false);
+    copyShareLinkTrayAction_ = trayMenu_->addAction(QStringLiteral("Copy Share Link"));
     connect(copyShareLinkTrayAction_, &QAction::triggered, this, [this]() {
-        if (!confirmShareWhileLive()) {
-            return;
+        if (SendTab *tab = activeOrLastSendTab()) {
+            tab->copyShareLink();
         }
-        const QString shareLink = candidateShareLink();
-        if (shareLink.isEmpty()) {
-            return;
-        }
-        QGuiApplication::clipboard()->setText(shareLink);
-        lastCopiedShareLink_ = shareLink;
-        updateShareLinkState();
-        updateStatus("Share link copied to clipboard", "ready");
     });
 
-    openShareLinkTrayAction_ = trayMenu_->addAction("Open Share Link");
-    openShareLinkTrayAction_->setEnabled(false);
+    openShareLinkTrayAction_ = trayMenu_->addAction(QStringLiteral("Open Share Link"));
     connect(openShareLinkTrayAction_, &QAction::triggered, this, [this]() {
-        if (!confirmShareWhileLive()) {
-            return;
+        if (SendTab *tab = activeOrLastSendTab()) {
+            if (!tab->confirmShareWhileLive()) {
+                return;
+            }
+            const QString link = tab->candidateShareLink();
+            if (!link.isEmpty()) {
+                QDesktopServices::openUrl(QUrl(link));
+            }
         }
-        openClipboardCollabLink();
     });
 
     trayMenu_->addSeparator();
-
-    auto *quitAction = trayMenu_->addAction("Quit");
-    connect(quitAction, &QAction::triggered, this, [this]() {
-        requestQuit();
-    });
+    auto *quitAction = trayMenu_->addAction(QStringLiteral("Quit"));
+    connect(quitAction, &QAction::triggered, this, &MainWindow::requestQuit);
 
     trayIcon_->setContextMenu(trayMenu_);
     connect(trayIcon_, &QSystemTrayIcon::activated, this, &MainWindow::onTrayIconActivated);
     trayIcon_->show();
     if (!trayIcon_->isVisible()) {
-        spdlog::warn("[UI] Tray icon failed to become visible after setup");
+        spdlog::warn("[UI] Tray icon failed to show");
     }
-    updateTrayLiveIndicator(false);
 }
 
-void MainWindow::applyDarkTheme() {
-    QString styleSheet = QString(R"(
+void MainWindow::onTrayIconActivated(QSystemTrayIcon::ActivationReason reason)
+{
+    if (reason == QSystemTrayIcon::DoubleClick || reason == QSystemTrayIcon::Trigger) {
+        if (isVisible() && !isMinimized()) {
+            hide();
+            if (showHideAction_) {
+                showHideAction_->setText(QStringLiteral("Show"));
+            }
+        } else {
+            showNormal();
+            raise();
+            activateWindow();
+            if (showHideAction_) {
+                showHideAction_->setText(QStringLiteral("Hide"));
+            }
+        }
+    }
+}
+
+void MainWindow::applyDarkTheme()
+{
+    const QString styleSheet = QString(R"(
         QMainWindow, QWidget {
             background-color: %1;
             color: %2;
@@ -3340,2994 +1248,946 @@ void MainWindow::applyDarkTheme() {
         COLOR_ACCENT_HOVER,
         COLOR_ACCENT_TEXT);
 
-    qApp->setStyleSheet(styleSheet);
-}
-
-void MainWindow::onWindowSelected(const QString &windowId) {
-    selectedWindowId_ = windowId;
-    const bool hasSelection = !windowId.isEmpty();
-    refreshSelectedWindowPreview();
-    updateGoLiveButton();
-    if (hasSelection) {
-        const QString sourceMode = sourceModeSelect_ ? sourceModeSelect_->currentData().toString() : QString("window");
-        updateStatus(
-            sourceMode == "spout"
-                ? "Ready to capture Spout2 sender"
-                : (sourceMode == "camera"
-                    ? "Ready to capture camera"
-                    : "Ready to go live"),
-            "ready");
+    if (qApp) {
+        qApp->setStyleSheet(styleSheet);
     } else {
-        const QString sourceMode = sourceModeSelect_ ? sourceModeSelect_->currentData().toString() : QString("window");
-        updateStatus(
-            sourceMode == "spout"
-                ? "Select a Spout2 sender"
-                : (sourceMode == "camera"
-                    ? "Select a camera"
-                    : "Select a window to capture"),
-            "idle");
+        setStyleSheet(styleSheet);
     }
 }
 
-void MainWindow::onRefreshWindows() {
-    if (windowListWidget_) {
-        windowListWidget_->requestThumbnailRefresh();
-    }
-    refreshWindowList();
-    refreshMicrophoneDevices();
-    refreshSelectedWindowPreview();
-}
-
-void MainWindow::onAutoRefreshWindows() {
-    refreshWindowList();
-}
-
-void MainWindow::refreshWindowList() {
-    if (core_) {
-        const QString sourceMode = sourceModeSelect_ ? sourceModeSelect_->currentData().toString() : QString("window");
-        if (sourceMode == "spout") {
-            windowListWidget_->setSpoutModeEnabled(true);
-            windowListWidget_->setCameraModeEnabled(false);
-            windowListWidget_->setHeaderText("Select Spout2 Sender:");
-            windowListWidget_->setEmptyText(
-                "No Spout2 senders detected. Enable Spout output in the avatar app, keep it running, then Refresh.");
-            auto senders = core_->listSpoutSenders();
-            windowListWidget_->setWindowList(senders);
-            if (selectedWindowId_.isEmpty()) {
-                updateStatus(senders.empty() ? "Waiting for Spout2 sender" : "Select a Spout2 sender", "idle");
-            }
-        } else if (sourceMode == "camera") {
-            windowListWidget_->setSpoutModeEnabled(false);
-            windowListWidget_->setCameraModeEnabled(true);
-            windowListWidget_->setHeaderText("Select Camera / Webcam:");
-            windowListWidget_->setEmptyText(
-                "No cameras detected. Connect a camera, allow desktop camera access in Windows Settings, then Refresh.");
-            auto cameras = core_->listCameras();
-            windowListWidget_->setWindowList(cameras);
-            if (selectedWindowId_.isEmpty()) {
-                updateStatus(cameras.empty() ? "Waiting for camera" : "Select a camera", "idle");
-            }
-        } else {
-            windowListWidget_->setSpoutModeEnabled(false);
-            windowListWidget_->setCameraModeEnabled(false);
-            windowListWidget_->setHeaderText("Select Game/Window:");
-            windowListWidget_->setEmptyText("No windows detected. Launch a game and click Refresh.");
-            auto windows = core_->listWindows();
-            windowListWidget_->setWindowList(windows);
-            if (selectedWindowId_.isEmpty()) {
-                updateStatus(windows.empty() ? "Waiting for window" : "Select a window to capture", "idle");
-            }
-        }
-    }
-}
-
-void MainWindow::refreshMicrophoneDevices(const QString &preferredDeviceId) {
-    if (!microphoneDeviceSelect_) {
-        return;
-    }
-
-    const QString preferred = preferredDeviceId.isNull()
-        ? (microphoneDeviceSelect_->count() ? microphoneDeviceSelect_->currentData().toString() : QString("none"))
-        : preferredDeviceId;
-    QSignalBlocker blocker(microphoneDeviceSelect_);
-    microphoneDeviceSelect_->clear();
-    microphoneDeviceSelect_->addItem("No microphone", QVariant(QString("none")));
-    microphoneDeviceSelect_->addItem("Windows default microphone/input", QVariant(QString()));
-    microphoneDeviceSelect_->setItemData(
-        1,
-        "Uses the current Windows default input device at the moment capture starts.",
-        Qt::ToolTipRole);
-
-    if (core_) {
-        const auto devices = core_->listAudioInputDevices();
-        for (const auto &device : devices) {
-            const int index = microphoneDeviceSelect_->count();
-            microphoneDeviceSelect_->addItem(audioDeviceLabel(device), QVariant(QString::fromStdString(device.id)));
-            QString tooltip = QString::fromStdString(device.name);
-            if (device.sampleRate > 0 && device.channels > 0) {
-                tooltip += QString("\nNative format: %1 Hz, %2 channel(s)")
-                    .arg(device.sampleRate)
-                    .arg(device.channels);
-                if (device.bitsPerSample > 0) {
-                    tooltip += QString(", %1-bit %2")
-                        .arg(device.validBitsPerSample > 0
-                            ? device.validBitsPerSample
-                            : device.bitsPerSample)
-                        .arg(device.floatingPoint ? "float" : "PCM");
-                    if (device.validBitsPerSample > 0 &&
-                        device.validBitsPerSample != device.bitsPerSample) {
-                        tooltip += QString(" in a %1-bit container")
-                            .arg(device.bitsPerSample);
-                    }
-                }
-                tooltip += ".";
-                if (device.sampleRate != 48000 ||
-                    device.channels != 2 ||
-                    device.bitsPerSample != 32 ||
-                    !device.floatingPoint) {
-                    tooltip += "\nSpout Put will convert this input to 48 kHz for mixing and Opus encoding.";
-                }
-            }
-            microphoneDeviceSelect_->setItemData(index, tooltip, Qt::ToolTipRole);
-        }
-    }
-
-    const int preferredIndex = microphoneDeviceSelect_->findData(preferred);
-    microphoneDeviceSelect_->setCurrentIndex(preferredIndex >= 0 ? preferredIndex : 0);
-    // Refresh blocks combo signals. A disconnected selected device can now
-    // resolve to None, so also clear the routing state instead of accidentally
-    // opening the Windows default mic behind a "No microphone" label.
-    if (microphoneDeviceSelect_->currentData().toString() == "none") {
-        if (includeMicrophoneCheck_) includeMicrophoneCheck_->setChecked(false);
-        if (audioSourceSelect_ && audioSourceSelect_->currentData().toString() == "default-microphone")
-            audioSourceSelect_->setCurrentIndex(audioSourceSelect_->findData("none"));
-        if (microphoneMuteButton_) microphoneMuteButton_->setEnabled(false);
-    }
-}
-
-bool MainWindow::alphaWorkflowEffectiveForSelectedCodec() const {
-    if (!alphaWorkflowCheck_ || !alphaWorkflowCheck_->isChecked()) {
-        return false;
-    }
-    const versus::video::VideoCodec selectedCodec = codecFromUiValue(
-        codecSelect_ ? codecSelect_->currentData().toString() : QString("h264"));
-    return codecSupportsAlphaWorkflow(selectedCodec);
-}
-
-versus::video::EncoderConfig MainWindow::buildEncoderConfigFromUi(
-    int width,
-    int height,
-    int fps,
-    int bitrate) const {
-    versus::video::EncoderConfig config;
-    config.codec = codecFromUiValue(
-        codecSelect_ ? codecSelect_->currentData().toString() : QString("h264"));
-    config.enableAlpha = alphaWorkflowEffectiveForSelectedCodec();
-    config.width = width;
-    config.height = height;
-    config.frameRate = fps > 0 ? fps : versus::defaults::VideoFps;
-    config.bitrate = bitrate > 0 ? bitrate : versus::defaults::VideoBitrateKbps;
-    config.minBitrate = std::max(500, config.bitrate / 2);
-    config.maxBitrate = config.bitrate;
-    config.gopSize = config.frameRate;
-    config.ffmpegPath = ffmpegPathInput_
-        ? ffmpegPathInput_->text().trimmed().toStdString()
-        : std::string();
-    config.ffmpegOptions = ffmpegOptionsInput_
-        ? ffmpegOptionsInput_->text().toStdString()
-        : std::string();
-    config.alphaBackgroundMode = alphaBackgroundModeFromUiValue(
-        alphaBackgroundModeSelect_
-            ? alphaBackgroundModeSelect_->currentData().toString()
-            : QString("none"));
-    config.alphaBackgroundRed = static_cast<uint8_t>(
-        std::clamp(alphaBackgroundColor_.red(), 0, 255));
-    config.alphaBackgroundGreen = static_cast<uint8_t>(
-        std::clamp(alphaBackgroundColor_.green(), 0, 255));
-    config.alphaBackgroundBlue = static_cast<uint8_t>(
-        std::clamp(alphaBackgroundColor_.blue(), 0, 255));
-    config.alphaPacking = alphaPackingFromUiValue(
-        alphaPackingSelect_
-            ? alphaPackingSelect_->currentData().toString()
-            : QString("none"));
-
-    if (config.enableAlpha && !codecSupportsAlphaWorkflow(config.codec)) {
-        config.enableAlpha = false;
-    }
-    if (config.enableAlpha) {
-        config.alphaBackgroundMode = versus::video::AlphaBackgroundMode::None;
-    }
-    // Packing is separate and NOT cleared by the alpha clamp above. Packed mode and
-    // dual-track VP9 alpha are mutually exclusive: packing carries alpha as pixels,
-    // and primaryVideoEncoderConfig clears enableAlpha only on its copy, so a packed
-    // primary would otherwise get a redundant alpha track. The background fill must
-    // be cleared too: compositeAlphaBackground() runs when alphaBackgroundMode !=
-    // None and enableAlpha is false, forcing every pixel opaque and destroying the
-    // packed transparency. Cleared on the built config only, never the persisted
-    // setting, so the user's choice returns when packing is off.
-    if (config.alphaPacking != versus::video::AlphaPacking::None) {
-        config.enableAlpha = false;
-        config.alphaBackgroundMode = versus::video::AlphaBackgroundMode::None;
-    }
-
-    const QString encoderMode = encoderSelect_
-        ? encoderSelect_->currentData().toString()
-        : QString("auto");
-    if (encoderMode == "nvenc") {
-        config.preferredHardware = versus::video::HardwareEncoder::NVENC;
-        config.explicitEncoderSelection = true;
-    } else if (encoderMode == "ffmpeg_nvenc") {
-        config.preferredHardware = versus::video::HardwareEncoder::NVENC;
-        config.explicitEncoderSelection = true;
-        config.forceFfmpegNvenc = true;
-    } else if (encoderMode == "qsv") {
-        config.preferredHardware = versus::video::HardwareEncoder::QuickSync;
-        config.explicitEncoderSelection = true;
-    } else if (encoderMode == "amf") {
-        config.preferredHardware = versus::video::HardwareEncoder::AMF;
-        config.explicitEncoderSelection = true;
-    } else if (encoderMode == "software") {
-        config.preferredHardware = versus::video::HardwareEncoder::None;
-        config.explicitEncoderSelection = true;
-    } else {
-        config.preferredHardware = versus::video::HardwareEncoder::NVENC;
-        config.explicitEncoderSelection = false;
-    }
-    if (outputSelect_ && outputSelect_->currentData().toString() != "vdo") {
-        config.codec = versus::video::VideoCodec::H264;
-        config.enableAlpha = false;
-        config.bFrames = 0;
-    }
-    return config;
-}
-
-versus::app::StartOptions MainWindow::buildStartOptionsFromUi() const {
-    const QString streamTargetRaw = streamIdInput_
-        ? streamIdInput_->text().trimmed()
-        : QString();
-    const ParsedStreamTarget parsedTarget = parseStreamTargetInput(streamTargetRaw);
-    QString resolvedStreamId = parsedTarget.streamId;
-    if (resolvedStreamId.isEmpty()) {
-        resolvedStreamId = streamTargetRaw;
-    }
-    if (!resolvedStreamId.isEmpty()) {
-        resolvedStreamId = share::sanitizeStreamId(resolvedStreamId);
-    }
-
-    const QString roomText = roomInput_ ? roomInput_->text().trimmed() : QString();
-    const QString passwordText = passwordInput_ ? passwordInput_->text().trimmed() : QString();
-
-    versus::app::StartOptions options;
-    options.output = outputConfigFromUi();
-    options.streamId = resolvedStreamId.toStdString();
-    options.room = roomText.isEmpty() ? parsedTarget.room.toStdString() : roomText.toStdString();
-    options.password = passwordText.isEmpty() ? parsedTarget.password.toStdString() : passwordText.toStdString();
-    options.label = labelInput_ ? labelInput_->text().toStdString() : std::string();
-    options.maxViewers = viewerLimitSpin_ ? viewerLimitSpin_->value() : 10;
-    options.roomModeLqEnabled = roomModeLqPreference_;
-    options.iceMode = iceModeFromUiValue(
-        iceModeSelect_ ? iceModeSelect_->currentData().toString() : QString("all"));
-    options.remoteControlEnabled = remoteControlCheck_ ? remoteControlCheck_->isChecked() : false;
-    options.remoteControlToken = remoteControlTokenInput_
-        ? remoteControlTokenInput_->text().trimmed().toStdString()
-        : std::string();
-    if (options.output.protocol != output::Protocol::VdoNinja) {
-        options.room.clear(); options.streamId.clear(); options.password.clear();
-        options.remoteControlEnabled = false; options.remoteControlToken.clear();
-        options.roomModeLqEnabled = false;
-    }
-    return options;
-}
-
-void MainWindow::onGoLiveClicked() {
-    if (!core_) {
-        return;
-    }
-
-    const bool startPending = startFuture_.isValid() && !startFuture_.isFinished();
-    const bool stopPending = stopFuture_.isValid() && !stopFuture_.isFinished();
-    if (startInProgress_ || stopInProgress_ || startPending || stopPending) {
-        return;
-    }
-
-    if (isLive_) {
-        stopInProgress_ = true;
-        forceQuitEnabled_ = false;
-        const quint64 stopOpId = ++stopOpId_;
-        reconnectNoticeActive_ = false;
-        updateStatus("Stopping...", "connecting");
-        if (goLiveButton_) {
-            goLiveButton_->setEnabled(false);
-        }
-        updateGoLiveButton();
-        if (stopWatchdogTimer_) {
-            stopWatchdogTimer_->start();
-        }
-        if (diagnosticsTimer_) {
-            diagnosticsTimer_->stop();
-        }
-        if (recordDiagnosticsJson_) {
-            writeDiagnosticsJsonSnapshot("stream-stopping");
-        }
-
-        QPointer<MainWindow> self(this);
-        auto *core = core_;
-        stopFuture_ = QtConcurrent::run([self, core, stopOpId]() {
-            core->stopLive();
-            core->stopCapture();
-
-            if (!self) {
-                return;
-            }
-            QMetaObject::invokeMethod(self, [self, stopOpId]() {
-                if (!self) {
-                    return;
-                }
-                if (stopOpId != self->stopOpId_) {
-                    return;
-                }
-                if (self->stopWatchdogTimer_) {
-                    self->stopWatchdogTimer_->stop();
-                }
-
-                self->isLive_ = false;
-                self->stopInProgress_ = false;
-                self->forceQuitEnabled_ = false;
-                if (self->statsTimer_) {
-                    self->statsTimer_->stop();
-                }
-                if (self->diagnosticsTimer_) {
-                    self->diagnosticsTimer_->stop();
-                }
-                self->activeDiagnosticsJsonPath_.clear();
-                if (self->previewTimer_) {
-                    self->previewTimer_->start();
-                }
-
-                self->updateStatus("Stopped", "idle");
-                self->updateShareLinkState();
-                if (self->statsPanel_) {
-                    self->statsPanel_->setVisible(false);
-                    self->statsPanel_->clear();
-                }
-                self->resetOperatorHealthUi();
-                if (self->encoderStatusLabel_) {
-                    self->encoderStatusLabel_->setText("Active Encoder: (not streaming)");
-                    self->encoderStatusLabel_->setStyleSheet(
-                        QString("color: %1; font-size: 11px;").arg(COLOR_TEXT_DIM));
-                }
-
-                if (self->trayIcon_) {
-                    self->updateTrayLiveIndicator(false);
-                }
-
-                if (self->windowListWidget_) {
-                    self->windowListWidget_->setAutoRefreshEnabled(true);
-                }
-                self->setConfigControlsEnabled(true);
-                self->refreshSelectedWindowPreview();
-                if (self->goLiveButton_) {
-                    self->goLiveButton_->setEnabled(!self->selectedWindowId_.isEmpty());
-                }
-                self->updateGoLiveButton();
-                self->maybeQuitAfterPendingOperations();
-            }, Qt::QueuedConnection);
-        });
-    } else {
-        const QString sourceModeValue = sourceModeSelect_
-            ? sourceModeSelect_->currentData().toString()
-            : QString("window");
-        const bool cameraMode = sourceModeValue == "camera";
-        const QComboBox *activeResolutionSelect =
-            cameraMode && cameraResolutionSelect_
-                ? cameraResolutionSelect_
-                : resolutionSelect_;
-        const QComboBox *activeFpsSelect =
-            cameraMode && cameraFpsSelect_
-                ? cameraFpsSelect_
-                : fpsSelect_;
-        const QString resolutionText = canonicalResolution(activeResolutionSelect
-            ? (cameraMode ? activeResolutionSelect->currentData().toString() : activeResolutionSelect->currentText())
-            : QString("1920x1080"));
-        if (resolutionText.isEmpty()) {
-            updateStatus("Enter an even resolution: width 160–3840, height 90–2160 (for example 2560x1440).", "error");
-            if (resolutionSelect_) resolutionSelect_->setFocus();
-            return;
-        }
-        const QStringList parts = resolutionText.split('x');
-        const int width = parts.size() > 0 ? parts[0].toInt() : 1920;
-        const int height = parts.size() > 1 ? parts[1].toInt() : 1080;
-        const int fps = activeFpsSelect
-            ? activeFpsSelect->currentData().toInt()
-            : (cameraMode ? 30 : 60);
-        const int bitrate = selectedBitrateKbps();
-
-        versus::video::EncoderConfig config =
-            buildEncoderConfigFromUi(width, height, fps, bitrate);
-        if (!config.enableAlpha &&
-            config.alphaBackgroundMode != versus::video::AlphaBackgroundMode::None &&
-            config.codec == versus::video::VideoCodec::VP9) {
-            spdlog::info("[UI] VP9 selected with alpha background mode; true alpha track is disabled");
-        }
-
-        const QString encoderMode = encoderSelect_->currentData().toString();
-        const QString codecValue = codecSelect_ ? codecSelect_->currentData().toString() : QString("h264");
-        const QString audioSourceValue = audioSourceSelect_
-            ? audioSourceSelect_->currentData().toString()
-            : QString("selected-window");
-        const bool includeMicrophone = includeMicrophoneCheck_ ? includeMicrophoneCheck_->isChecked() : false;
-        const QString microphoneDeviceId = microphoneDeviceSelect_
-            ? microphoneDeviceSelect_->currentData().toString()
-            : QString();
-        const float primaryAudioGain =
-            static_cast<float>(primaryAudioGainSpin_ ? primaryAudioGainSpin_->value() : 100) / 100.0f;
-        const float microphoneAudioGain =
-            static_cast<float>(microphoneAudioGainSpin_ ? microphoneAudioGainSpin_->value() : 100) / 100.0f;
-        const bool audioLimiterEnabled = audioLimiterCheck_ ? audioLimiterCheck_->isChecked() : true;
-        const int audioBitrateKbps = audioBitrateSpin_ ? audioBitrateSpin_->value() : versus::defaults::AudioBitrateKbps;
-        const int audioChannels = audioChannelsSelect_ ? audioChannelsSelect_->currentData().toInt() : 2;
-        const bool externalOutput = outputSelect_->currentData().toString() != "vdo";
-        const bool muxedOutput = (outputSelect_->currentData().toString() == "srt" || outputSelect_->currentData().toString() == "udp" || outputSelect_->currentData().toString() == "rist") || (outputSelect_->currentData().toString() == "rtmp" || outputSelect_->currentData().toString().startsWith("rtsp"));
-        const bool pcmAudio = !externalOutput && audioCodecSelect_->currentData().toString() == "pcm";
-        const bool audioRed = !externalOutput && audioRedCheck_->isChecked() && !pcmAudio;
-        const std::string selectedWindowId = selectedWindowId_.toStdString();
-        // The effective bitrate is logged next to the configured one so a
-        // support log shows what was actually sent rather than what was typed.
-        const QString alphaPackingValue = alphaPackingSelect_
-            ? alphaPackingSelect_->currentData().toString()
-            : QString("none");
-        spdlog::info(
-            "[UI] Applying encoder config: {}x{} @{}fps bitrate={}kbps configuredBitrate={}kbps mode={} codec={} "
-            "alpha={} alphaBackground={} alphaPacking={}",
-            config.width,
-            config.height,
-            config.frameRate,
-            config.bitrate,
-            requestedBitrateKbps(),
-            encoderMode.toStdString(),
-            codecValue.toStdString(),
-            config.enableAlpha,
-            static_cast<int>(config.alphaBackgroundMode),
-            alphaPackingValue.toStdString());
-
-        const bool requiresFfmpeg =
-            muxedOutput || versus::video::detail::requiresExternalFfmpeg(config) || config.enableAlpha;
-
-        const QString streamTargetRaw = externalOutput ? QString() : streamIdInput_->text().trimmed();
-        const ParsedStreamTarget parsedTarget = parseStreamTargetInput(streamTargetRaw);
-        if (!streamTargetRaw.isEmpty() && !parsedTarget.valid) {
-            updateStatus("Invalid stream target URL", "error");
-            return;
-        }
-
-        QString resolvedStreamId = parsedTarget.streamId;
-        if (resolvedStreamId.isEmpty()) {
-            resolvedStreamId = streamTargetRaw;
-        }
-        if (!resolvedStreamId.isEmpty()) {
-            resolvedStreamId = share::sanitizeStreamId(resolvedStreamId);
-        }
-
-        versus::app::StartOptions options = buildStartOptionsFromUi();
-        const auto outputError = output::validateConfig(options.output);
-        if (!outputError.empty()) { updateStatus(QString::fromStdString(outputError), "error"); return; }
-
-        if (parsedTarget.isUrl) {
-            streamIdInput_->setText(resolvedStreamId);
-            if (roomInput_ && roomInput_->text().trimmed().isEmpty() && !parsedTarget.room.isEmpty()) {
-                roomInput_->setText(parsedTarget.room);
-            }
-            if (passwordInput_ && passwordInput_->text().trimmed().isEmpty() && !parsedTarget.password.isEmpty()) {
-                passwordInput_->setText(parsedTarget.password);
-            }
-        } else if (!resolvedStreamId.isEmpty() && streamIdInput_->text() != resolvedStreamId) {
-            // A plain id is shown the way it will be sent, so what the operator sees is what goes live.
-            streamIdInput_->setText(resolvedStreamId);
-        }
-
-        reconnectNoticeActive_ = false;
-        startInProgress_ = true;
-        forceQuitEnabled_ = false;
-        const quint64 startOpId = ++startOpId_;
-        updateStatus("Starting...", "connecting");
-        setConfigControlsEnabled(false);
-        if (previewTimer_) {
-            previewTimer_->stop();
-        }
-        if (goLiveButton_) {
-            goLiveButton_->setEnabled(false);
-        }
-        updateGoLiveButton();
-
-        QPointer<MainWindow> self(this);
-        auto *core = core_;
-        startFuture_ = QtConcurrent::run([self,
-                                           core,
-                                           startOpId,
-                                           selectedWindowId,
-                                           sourceModeValue,
-                                           config,
-                                           options,
-                                           encoderMode,
-                                           audioSourceValue,
-                                           includeMicrophone,
-                                           microphoneDeviceId,
-                                           primaryAudioGain,
-                                           microphoneAudioGain,
-                                           audioLimiterEnabled,
-                                           audioBitrateKbps,
-                                           audioChannels,
-                                           pcmAudio,
-                                           audioRed,
-                                           requiresFfmpeg]() {
-            bool started = false;
-            QString failureStatus;
-            const auto cleanupFailedStartup = [core]() {
-                try {
-                    core->stopLive();
-                    core->stopCapture();
-                } catch (const std::exception &cleanupError) {
-                    spdlog::warn("[UI] Go Live failure cleanup failed: {}", cleanupError.what());
-                } catch (...) {
-                    spdlog::warn("[UI] Go Live failure cleanup failed with unknown exception");
-                }
-            };
-
-            try {
-                // Preflight belongs on the startup worker too: a custom FFmpeg
-                // can time out, or wait behind an in-flight settings probe.
-                if (requiresFfmpeg) {
-                    const auto info = versus::video::VideoEncoder::probeFfmpeg(config.ffmpegPath);
-                    if (!info.resolved || !info.error.empty()) {
-                        failureStatus = QString("FFmpeg unavailable: %1. Choose a working FFmpeg path or repair the bundled installation.")
-                            .arg(QString::fromStdString(info.error));
-                    } else if (info.bundled && (info.gplEnabled || info.nonfreeEnabled)) {
-                        failureStatus = "Bundled FFmpeg rejected (GPL/nonfree flags). Repair the installation.";
-                    } else if ((config.codec == versus::video::VideoCodec::VP9 ||
-                                (config.enableAlpha && config.codec == versus::video::VideoCodec::H264)) &&
-                               !info.hasLibvpxVp9) {
-                        failureStatus = "FFmpeg lacks libvpx-vp9. Choose a compatible FFmpeg for the VP9/alpha workflow.";
-                    }
-                }
-                if (failureStatus.isEmpty()) {
-                    const auto sourceMode = videoSourceModeFromUiValue(sourceModeValue);
-                    core->setSelectedWindow(selectedWindowId);
-                    core->setVideoSourceMode(sourceMode);
-                    core->setVideoConfig(config);
-                    core->setAudioSourceMode(audioSourceModeFromUiValue(audioSourceValue));
-                    core->setIncludeMicrophone(includeMicrophone);
-                    core->setMicrophoneDeviceId(microphoneDeviceId.toStdString());
-                    core->setAudioMixConfig(primaryAudioGain, microphoneAudioGain, audioLimiterEnabled);
-
-                    if (!core->setAudioEncodingConfig(audioBitrateKbps, audioChannels, pcmAudio, audioRed)) {
-                        failureStatus = audioChannels == 6 && pcmAudio
-                            ? "Six-channel audio requires Opus. Select Opus to start."
-                            : "Failed to apply audio encoding settings";
-                    } else if (!core->startCapture(sourceMode, selectedWindowId)) {
-                        const std::string detail = core->lastCaptureError();
-                        failureStatus = detail.empty()
-                            ? QStringLiteral("Failed to start capture")
-                            : QString::fromStdString(detail);
-                    } else {
-                        if (!core->goLive(options)) {
-                            failureStatus = "Failed to connect";
-                            cleanupFailedStartup();
-                        } else {
-                            started = true;
-                        }
-                    }
-                }
-            } catch (const std::exception &e) {
-                spdlog::error("[UI] Go Live startup failed with exception: {}", e.what());
-                failureStatus = "Startup failed; see log";
-                cleanupFailedStartup();
-            } catch (...) {
-                spdlog::error("[UI] Go Live startup failed with unknown exception");
-                failureStatus = "Startup failed; see log";
-                cleanupFailedStartup();
-            }
-
-            if (!self) {
-                return;
-            }
-            QMetaObject::invokeMethod(self, [self, startOpId, started, failureStatus]() {
-                if (!self) {
-                    return;
-                }
-                if (startOpId != self->startOpId_) {
-                    return;
-                }
-
-                const bool stopAfterStart = self->stopAfterPendingStart_;
-                self->stopAfterPendingStart_ = false;
-                self->startInProgress_ = false;
-                self->forceQuitEnabled_ = false;
-                if (!started) {
-                    self->isLive_ = false;
-                    if (self->diagnosticsTimer_) {
-                        self->diagnosticsTimer_->stop();
-                    }
-                    if (self->recordDiagnosticsJson_) {
-                        self->writeDiagnosticsJsonSnapshot("stream-start-failed", /*startNewSession=*/true);
-                    }
-                    self->activeDiagnosticsJsonPath_.clear();
-                    self->updateStatus(failureStatus.isEmpty() ? "Failed to start stream" : failureStatus, "error");
-                    self->setConfigControlsEnabled(true);
-                    if (self->previewTimer_) {
-                        self->previewTimer_->start();
-                    }
-                    if (self->windowListWidget_) {
-                        self->windowListWidget_->setAutoRefreshEnabled(true);
-                    }
-                    self->refreshSelectedWindowPreview();
-                    self->updateGoLiveButton();
-                    self->maybeQuitAfterPendingOperations();
-                    return;
-                }
-
-                self->isLive_ = true;
-                self->reconnectNoticeActive_ = false;
-                if (self->statsTimer_) {
-                    self->statsTimer_->start();
-                }
-                if (self->recordDiagnosticsJson_) {
-                    self->writeDiagnosticsJsonSnapshot("stream-started", /*startNewSession=*/true);
-                    if (self->diagnosticsTimer_) {
-                        self->diagnosticsTimer_->start();
-                    }
-                }
-                if (self->previewTimer_) {
-                    self->previewTimer_->stop();
-                }
-                self->setConfigControlsEnabled(false);
-
-                self->updateStatus(self->core_->isExternalOutput() ? "Connecting to output..." : "LIVE",
-                    self->core_->isExternalOutput() ? "connecting" : "live");
-                self->refreshPublisherCameraPreview();
-
-                self->updateShareLinkState();
-
-                if (self->statsPanel_) {
-                    self->statsPanel_->setVisible(true);
-                }
-
-                if (self->trayIcon_) {
-                    self->updateTrayLiveIndicator(true);
-                }
-
-                const QString activeEncoder = QString::fromStdString(self->core_->getVideoEncoderName());
-                const QString activeText = activeEncoder.isEmpty() ? "Unknown" : activeEncoder;
-                const QString requestedEncoder = QString::fromStdString(
-                    self->core_->getRequestedVideoEncoderMode());
-                const QString encoderCategory = QString::fromStdString(
-                    self->core_->getVideoEncoderCategory());
-                const QString fallbackReason = QString::fromStdString(
-                    self->core_->getVideoEncoderFallbackReason());
-                if (self->encoderStatusLabel_) {
-                    QString statusText = QString("Requested Encoder: %1 | Active Encoder: %2 (%3)")
-                        .arg(requestedEncoder, activeText, encoderCategory);
-                    if (!fallbackReason.isEmpty()) {
-                        statusText += QString(" | Fallback: %1").arg(fallbackReason);
-                    }
-                    self->encoderStatusLabel_->setText(statusText);
-                }
-
-                const bool fallbackActive = !fallbackReason.isEmpty();
-
-                if (self->encoderStatusLabel_) {
-                    if (fallbackActive) {
-                        self->encoderStatusLabel_->setStyleSheet(
-                            QString("color: %1; font-size: 11px; font-weight: bold;").arg(COLOR_YELLOW));
-                        if (!self->core_->isExternalOutput()) self->updateStatus("LIVE (fallback encoder)", "live");
-                    } else {
-                        self->encoderStatusLabel_->setStyleSheet(
-                            QString("color: %1; font-size: 11px;").arg(COLOR_TEXT_DIM));
-                    }
-                }
-
-                if (self->windowListWidget_) {
-                    self->windowListWidget_->setAutoRefreshEnabled(false);
-                }
-                self->updateGoLiveButton();
-                if (stopAfterStart) {
-                    QTimer::singleShot(0, self, [self]() {
-                        if (!self) {
-                            return;
-                        }
-                        if (self->startFuture_.isValid()) {
-                            self->startFuture_.waitForFinished();
-                        }
-                        self->requestStop();
-                    });
-                } else {
-                    self->maybeQuitAfterPendingOperations();
-                }
-            }, Qt::QueuedConnection);
-        });
-    }
-
-    updateGoLiveButton();
-}
-
-void MainWindow::updateGoLiveButton() {
-    if (!goLiveButton_) {
-        return;
-    }
-
-    if (startInProgress_) {
-        goLiveButton_->setText("STARTING...");
-        goLiveButton_->setAccessibleName("Starting stream");
-        goLiveButton_->setAccessibleDescription("Spout Put is starting the stream.");
-        goLiveButton_->setToolTip("Starting the stream...");
-        goLiveButton_->setEnabled(false);
-        goLiveButton_->setStyleSheet(QString(
-            "QPushButton:disabled { background-color: %1; color: %2; border: 1px solid #ffd47a; "
-            "font-size: 14px; font-weight: bold; }")
-            .arg(COLOR_YELLOW, COLOR_ACCENT_TEXT));
-        if (goLiveAction_) {
-            goLiveAction_->setText("Starting...");
-            goLiveAction_->setEnabled(false);
-        }
-        if (goLiveMenuAction_) {
-            goLiveMenuAction_->setText("Starting...");
-            goLiveMenuAction_->setEnabled(false);
-        }
-        return;
-    }
-
-    if (stopInProgress_) {
-        goLiveButton_->setText("STOPPING...");
-        goLiveButton_->setAccessibleName("Stopping stream");
-        goLiveButton_->setAccessibleDescription("Spout Put is stopping the stream.");
-        goLiveButton_->setToolTip("Stopping the stream...");
-        goLiveButton_->setEnabled(false);
-        goLiveButton_->setStyleSheet(QString(
-            "QPushButton:disabled { background-color: %1; color: %2; border: 1px solid #ffd47a; "
-            "font-size: 14px; font-weight: bold; }")
-            .arg(COLOR_YELLOW, COLOR_ACCENT_TEXT));
-        if (goLiveAction_) {
-            goLiveAction_->setText("Stopping...");
-            goLiveAction_->setEnabled(false);
-        }
-        if (goLiveMenuAction_) {
-            goLiveMenuAction_->setText("Stopping...");
-            goLiveMenuAction_->setEnabled(false);
-        }
-        return;
-    }
-
-    if (isLive_) {
-        goLiveButton_->setText("STOP");
-        goLiveButton_->setAccessibleName("Stop streaming");
-        goLiveButton_->setAccessibleDescription("Stop the active stream.");
-        goLiveButton_->setToolTip("Stop streaming");
-        goLiveButton_->setEnabled(true);
-        goLiveButton_->setStyleSheet(QString(
-            "QPushButton { background-color: %1; color: %2; border: 1px solid #ff8991; "
-            "font-size: 14px; font-weight: bold; }"
-            "QPushButton:hover:enabled { background-color: #ff7a84; }"
-            "QPushButton:focus { border: 2px solid %2; }"
-        ).arg(COLOR_RED, COLOR_ACCENT_TEXT));
-        if (goLiveAction_) {
-            goLiveAction_->setText("Stop");
-            goLiveAction_->setEnabled(true);
-        }
-        if (goLiveMenuAction_) {
-            goLiveMenuAction_->setText("Stop");
-            goLiveMenuAction_->setEnabled(true);
-        }
-    } else {
-        const bool sourceSelected = !selectedWindowId_.isEmpty();
-        goLiveButton_->setText(sourceSelected ? "GO LIVE" : "SELECT A SOURCE");
-        goLiveButton_->setAccessibleName(sourceSelected ? "Go live" : "Go live unavailable");
-        goLiveButton_->setAccessibleDescription(
-            sourceSelected
-                ? QStringLiteral("Start streaming the selected source.")
-                : QStringLiteral("Select a video source above before going live."));
-        goLiveButton_->setToolTip(
-            sourceSelected
-                ? QStringLiteral("Start streaming the selected source")
-                : QStringLiteral("Select a video source above before going live"));
-        goLiveButton_->setEnabled(sourceSelected);
-        goLiveButton_->setStyleSheet(QString());
-        if (goLiveAction_) {
-            goLiveAction_->setText("Go Live");
-            goLiveAction_->setEnabled(sourceSelected);
-        }
-        if (goLiveMenuAction_) {
-            goLiveMenuAction_->setText("Go Live");
-            goLiveMenuAction_->setEnabled(sourceSelected);
-            goLiveMenuAction_->setStatusTip(
-                sourceSelected
-                    ? QStringLiteral("Start streaming the selected source")
-                    : QStringLiteral("Select a source before going live"));
-        }
-    }
-}
-
-void MainWindow::updateStatus(const QString &text, const QString &statusClass) {
-    if (!statusLabel_) {
-        return;
-    }
-    const bool changed = statusLabel_->text() != text;
-    statusLabel_->setText(text);
-
-    QString color;
-    if (statusClass == "live") {
-        color = COLOR_ACCENT;
-    } else if (statusClass == "error") {
-        color = COLOR_RED;
-    } else if (statusClass == "connecting") {
-        color = COLOR_YELLOW;
-    } else {
-        color = COLOR_TEXT_DIM;
-    }
-
-    statusLabel_->setStyleSheet(QString("color: %1; font-weight: %2;")
-        .arg(color, statusClass == "live" ? "bold" : "normal"));
-    if (changed && statusLabel_->isVisible()) {
-        // Alert plays the Windows system sound even without a screen reader.
-        // Announce status changes without turning routine UI/background updates
-        // into audible system alerts.
-#if QT_VERSION >= QT_VERSION_CHECK(6, 8, 0)
-        QAccessibleAnnouncementEvent event(statusLabel_, text);
-#else
-        QAccessibleEvent event(statusLabel_, QAccessible::NameChanged);
-#endif
-        QAccessible::updateAccessibility(&event);
-    }
-}
-
-void MainWindow::updateStats(const StreamStats &stats) {
-    statsPanel_->updateStats(stats);
-}
-
-void MainWindow::onTrayIconActivated(QSystemTrayIcon::ActivationReason reason) {
-    if (reason == QSystemTrayIcon::Trigger || reason == QSystemTrayIcon::DoubleClick) {
-        if (isVisible()) {
-            hide();
-            if (showHideAction_) {
-                showHideAction_->setText("Show");
-            }
-        } else {
-            show();
-            raise();
-            activateWindow();
-            if (showHideAction_) {
-                showHideAction_->setText("Hide");
-            }
-        }
-    }
-}
-
-void MainWindow::onStatsTimer() {
-    if (core_ && isLive_ && !stopInProgress_) {
-        StreamStats stats;
-        const auto metrics = core_->getStreamMetrics();
-        const auto health = core_->getConnectionHealth();
-        stats.videoBitrate = metrics.videoBitrateKbps > 0.0 ? metrics.videoBitrateKbps : selectedBitrateKbps();
-        stats.audioBitrate = metrics.audioBitrateKbps > 0.0 ? metrics.audioBitrateKbps : 0.0;
-        if (core_->isExternalOutput()) {
-            const auto state = core_->getOutputStatus();
-            updateStatus(QString::fromStdString(state.message), state.state == output::State::Live ? "live" :
-                state.state == output::State::Error ? "error" : "connecting");
-            const auto protocol = outputConfigFromUi().protocol;
-            if (protocol == output::Protocol::Srt || protocol == output::Protocol::Udp || protocol == output::Protocol::Rist || protocol == output::Protocol::Rtmp || output::isRtsp(protocol)) {
-                stats.audioBitrateIsTarget = audioSourceSelect_->currentData().toString() != "none" || includeMicrophoneCheck_->isChecked();
-                stats.audioBitrate = stats.audioBitrateIsTarget ? aacBitrateSpin_->value() : 0;
-            }
-        }
-        stats.frameRate = metrics.frameRate > 0.0 ? metrics.frameRate : fpsSelect_->currentData().toInt();
-        stats.width = metrics.width;
-        stats.height = metrics.height;
-
-        std::string activeCodec = metrics.codec;
-        if (activeCodec.empty()) {
-            activeCodec = "H.264";
-        }
-        stats.codec = activeCodec;
-        std::string encoderName = metrics.encoder;
-        if (encoderName.empty()) {
-            stats.encoder = core_->isHardwareVideoEncoder() ? "Hardware" : "Software";
-        } else {
-            stats.encoder = encoderName;
-        }
-        stats.rtt = metrics.roundTripTimeMs;
-
-        if (encoderStatusLabel_) {
-            const QString requestedEncoder = QString::fromStdString(
-                core_->getRequestedVideoEncoderMode());
-            const QString activeEncoder = encoderName.empty()
-                ? QStringLiteral("Unknown")
-                : QString::fromStdString(encoderName);
-            const QString encoderCategory = QString::fromStdString(
-                core_->getVideoEncoderCategory());
-            const QString fallbackReason = QString::fromStdString(
-                core_->getVideoEncoderFallbackReason());
-            QString statusText = QString("Requested Encoder: %1 | Active Encoder: %2 (%3)")
-                .arg(requestedEncoder, activeEncoder, encoderCategory);
-            if (!fallbackReason.isEmpty()) {
-                statusText += QString(" | Fallback: %1").arg(fallbackReason);
-            }
-            encoderStatusLabel_->setText(statusText);
-            encoderStatusLabel_->setStyleSheet(fallbackReason.isEmpty()
-                ? QString("color: %1; font-size: 11px;").arg(COLOR_TEXT_DIM)
-                : QString("color: %1; font-size: 11px; font-weight: bold;").arg(COLOR_YELLOW));
-        }
-
-        updateStats(stats);
-        updateOperatorHealthUi(health);
-        if (primaryAudioSourceLabel_) {
-            primaryAudioSourceLabel_->setText(audioSourceSummaryText());
-        }
-        if (microphoneAudioSourceLabel_) {
-            microphoneAudioSourceLabel_->setText(microphoneSourceSummaryText());
-        }
-
-        updateAudioMeter(audioMeter_, audioLevelLabel_, core_->getAudioLevelRms(), core_->getAudioPeak());
-        updateAudioMeter(
-            primaryAudioMeter_,
-            primaryAudioLevelLabel_,
-            core_->getPrimaryAudioLevelRms(),
-            core_->getPrimaryAudioPeak());
-        const bool includeMic = includeMicrophoneCheck_ && includeMicrophoneCheck_->isChecked();
-        const QString sourceMode =
-            audioSourceSelect_ ? audioSourceSelect_->currentData().toString() : QString();
-        float micRms = 0.0f;
-        float micPeak = 0.0f;
-        if (micFeedsPrimarySource(sourceMode, includeMic)) {
-            // The microphone is routed as the primary track (default-microphone, or
-            // "none" with Include microphone); the additional meter is silent by
-            // design, so mirror the primary so the mic row is not dead.
-            micRms = core_->getPrimaryAudioLevelRms();
-            micPeak = core_->getPrimaryAudioPeak();
-        } else if (includeMic) {
-            micRms = core_->getAdditionalAudioLevelRms();
-            micPeak = core_->getAdditionalAudioPeak();
-        }
-        updateAudioMeter(microphoneAudioMeter_, microphoneAudioLevelLabel_, micRms, micPeak);
-        refreshPublisherCameraPreview();
-    } else {
-        resetOperatorHealthUi();
-    }
-}
-
-void MainWindow::onBitratePresetChanged(int) {
-    const bool custom = bitrateSelect_->currentData().toInt() <= 0;
-    customBitrateSpin_->setEnabled(custom);
-    setFormRowVisible(encodingForm_, customBitrateSpin_, custom);
-    // Keep the effective bitrate visible at the moment the preset changes: a
-    // value that is scaled on the way to the encoder but never reported is how
-    // an upload cap gets overshot without anyone noticing.
-    if (packedBitrateAutoScaleActive()) {
-        spdlog::info(
-            "[UI] Packed bitrate auto-scale active: configured {} kbps sends {} kbps",
-            requestedBitrateKbps(),
-            selectedBitrateKbps());
-    }
-    if (!isLive_) {
-        refreshLiveTweaks();
-    }
-}
-
-
-
-output::Config MainWindow::outputConfigFromUi() const {
-    output::Config config;
-    if (!outputSelect_) return config;
-    config.protocol = output::parseProtocol(outputSelect_->currentData().toString().toStdString());
-    config.url = outputUrlInput_->text().trimmed().toStdString();
-    const auto secret = outputSecretInput_->text().toStdString();
-    if (config.protocol == output::Protocol::Whip) config.bearerToken = secret;
-    if (config.protocol == output::Protocol::Rtmp) config.streamKey = secret;
-    if (config.protocol == output::Protocol::Srt) config.passphrase = secret;
-    config.streamId = outputStreamIdInput_->text().toStdString();
-    config.latencyMs = outputLatencySpin_->value();
-    config.aacBitrateKbps = aacBitrateSpin_->value();
-    return config;
-}
-
-void MainWindow::switchOutputProtocol() {
-    if (switchingOutput_) return;
-    switchingOutput_ = true;
-    if (previousOutput_ != "vdo") {
-        auto old = outputConfigFromUi();
-        old.protocol = output::parseProtocol(previousOutput_.toStdString());
-        old.bearerToken.clear(); old.streamKey.clear(); old.passphrase.clear();
-        const auto secret = outputSecretInput_->text().toStdString();
-        if (previousOutput_ == "whip") old.bearerToken = secret;
-        if (previousOutput_ == "rtmp") old.streamKey = secret;
-        if (previousOutput_ == "srt") old.passphrase = secret;
-        outputProfiles_.insert(previousOutput_, old);
-    }
-    previousOutput_ = outputSelect_->currentData().toString();
-    const auto config = outputProfiles_.value(previousOutput_);
-    outputUrlInput_->setText(QString::fromStdString(config.url));
-    outputSecretInput_->setText(QString::fromStdString(previousOutput_ == "whip" ? config.bearerToken :
-        previousOutput_ == "srt" ? config.passphrase : config.streamKey));
-    if (outputSecretRevealButton_) outputSecretRevealButton_->setChecked(false);
-    outputSecretInput_->setEchoMode(QLineEdit::Password);
-    outputStreamIdInput_->setText(QString::fromStdString(config.streamId));
-    outputLatencySpin_->setValue(config.latencyMs);
-    aacBitrateSpin_->setValue(config.aacBitrateKbps);
-    switchingOutput_ = false;
-    updateOutputControls();
-    syncCodecUiState();
-    // The effective codec just changed: an external output forces H.264, so presets the combo's
-    // codec used to allow are now out of reach.
-    updateResolutionGating();
-    savePersistedSettings();
-}
-
-void MainWindow::updateOutputControls() {
-    if (!outputSelect_ || !audioCodecSelect_ || switchingOutput_) return;
-    const QString protocol = outputSelect_->currentData().toString();
-    const bool vdo = protocol == "vdo", srt = protocol == "srt", whip = protocol == "whip", rtsp = protocol.startsWith("rtsp");
-    vdoTargetPanel_->setVisible(vdo);
-    setFormRowVisible(advancedForm_, outputPanel_, !vdo);
-    outputSummaryLabel_->setVisible(!vdo);
-    outputSummaryLabel_->setText(QString::fromStdString(output::destinationLabel(outputConfigFromUi())));
-    // The "Presets" subtitle stays the preset instruction; the destination is
-    // already named by outputSummaryLabel_ and the output controls.
-    for (QWidget *field : std::initializer_list<QWidget *>{roomInput_, labelInput_, viewerLimitSpin_, roomModeLqCheck_,
-             remoteControlCheck_, remoteControlTokenInput_, codecSelect_, alphaWorkflowCheck_})
-        setFormRowVisible(advancedForm_, field, vdo);
-    setFormRowVisible(advancedForm_, iceModeSelect_, vdo || whip);
-    iceModeSelect_->setToolTip(whip
-        ? "WHIP uses the ICE servers advertised by its endpoint. Relay Only requires an advertised TURN server."
-        : "Auto allows host, STUN/direct, and TURN relay candidates. ICE selects the working path automatically.");
-    setFormRowVisible(outputForm_, outputStreamIdInput_, srt);
-    setFormRowVisible(outputForm_, outputLatencySpin_, srt || protocol == "rist");
-    const QString latencyLabel = protocol == "rist" ? "RIST recovery buffer" : "SRT latency";
-    if (auto *label = qobject_cast<QLabel*>(outputForm_->labelForField(outputLatencySpin_))) label->setText(latencyLabel);
-    outputLatencySpin_->setAccessibleName(latencyLabel);
-    setFormRowVisible(outputForm_, outputSecretInput_->parentWidget() == this ? static_cast<QWidget*>(outputSecretInput_) : outputSecretInput_->parentWidget(), !rtsp && protocol != "file" && protocol != "udp" && protocol != "rist");
-    outputSecretLabel_->setText(whip ? "Bearer token" : srt ? "Passphrase" : "Stream key");
-    outputSecretInput_->setAccessibleName(whip ? "WHIP bearer token" : srt ? "SRT passphrase" : "RTMP stream key");
-    outputSecretInput_->setPlaceholderText("Optional");
-    outputUrlInput_->setPlaceholderText(whip ? "https://server.example/live/whip" :
-        protocol == "udp" ? "udp://receiver.example:5000" : protocol == "rist" ? "rist://receiver.example:8194" :
-        srt ? "srt://server.example:8890" : rtsp ? "rtsp://server.example:8554/live" : "rtmps://server.example/live");
-    outputUrlInput_->setToolTip(rtsp ? "Publishing URL from your RTSP server. Optional authentication: rtsp://user:password@host:8554/live. The VRChat viewing URL may be different." : "Publishing URL supplied by your streaming server.");
-    outputHelp_->setText(protocol == "udp" ? "H.264/AAC MPEG-TS for OBS or VLC on a trusted LAN. Start a UDP receiver first. No delivery acknowledgement or loss recovery."
-        : protocol == "rist" ? "H.264/AAC MPEG-TS using RIST Main profile. Start a RIST receiver first. Latency sets the packet recovery buffer. This output is unencrypted; use a trusted link or VPN."
-        : rtsp ? "H.264 video and 48 kHz AAC audio. Requires an RTSP publishing server. TCP is recommended for VRChat; use the server's rtspt:// viewing link in an AVPro player. RTMP services can also provide a separate VRChat viewing link."
-        : whip ? "H.264 video and 48 kHz Opus audio. Enter the complete WHIP publishing endpoint."
-        : srt ? "H.264 video and 48 kHz AAC audio. Caller mode connects to a listening receiver. Higher latency allows more time to recover lost packets."
-        : "H.264 video and 48 kHz AAC audio. Enter a server URL and stream key, or paste the complete publishing URL. RTMPS encrypts the connection.");
-    updateAudioEncodingControls();
-    if (!isLive_) resetOperatorHealthUi();
-}
-
-void MainWindow::updateAudioEncodingControls() {
-    if (!audioCodecSelect_ || !audioRedCheck_) return;
-    const auto protocol = outputSelect_ ? outputSelect_->currentData().toString() : QString("vdo");
-    const bool vdo = protocol == "vdo", aac = protocol == "srt" || protocol == "udp" || protocol == "rist" || protocol == "rtmp" || protocol.startsWith("rtsp");
-    const bool multichannel = audioChannelsSelect_->currentData().toInt() == 6;
-    // Six-channel mode is Opus only: grey out PCM like RED, and fall back to Opus
-    // if PCM was selected. The index change re-enters this slot with the new state.
-    if (auto *codecModel = qobject_cast<QStandardItemModel *>(audioCodecSelect_->model())) {
-        if (auto *pcmItem = codecModel->item(audioCodecSelect_->findData("pcm"))) {
-            pcmItem->setEnabled(!multichannel);
-        }
-    }
-    if (multichannel && audioCodecSelect_->currentData().toString() == "pcm") {
-        audioCodecSelect_->setCurrentIndex(std::max(0, audioCodecSelect_->findData("opus")));
-        return;
-    }
-    const bool pcm = vdo && audioCodecSelect_->currentData().toString() == "pcm";
-    setFormRowVisible(audioEncodingForm_, audioCodecSelect_, vdo);
-    setFormRowVisible(audioEncodingForm_, audioRedCheck_, vdo);
-    setFormRowVisible(audioEncodingForm_, audioBitrateSpin_, !aac);
-    setFormRowVisible(audioEncodingForm_, aacBitrateSpin_, aac);
-    const bool enabled = audioCodecSelect_->isEnabled();
-    audioBitrateSpin_->setEnabled(enabled && !pcm);
-    audioRedCheck_->setEnabled(enabled && !pcm && !multichannel);
-    const bool mono = audioChannelsSelect_->currentData().toInt() == 1;
-    audioEncodingNote_->setText(multichannel
-        ? QString(aac ? "Six-channel AAC. Check that your destination accepts six channels."
-                      : "Six-channel Opus keeps the selected bitrate and adds a second, lower-bitrate stereo fallback stream (target/4, clamped to 32-96 kbps), so the two streams add up on the wire. PCM and RED are unavailable in this mode.")
-        : aac ? QString("48 kHz AAC. Default: 128 kbps stereo. Changes apply on the next stream.") : pcm
-        ? (mono ? "16-bit PCM: 48 kHz mono, 768 kbps before network overhead. "
-                : "16-bit PCM: 32 kHz stereo, 1,024 kbps before network overhead. ") +
-            QString("Use the generated viewer link in Chrome. Other viewers may use Opus instead. RED is available with Opus.")
-        : (audioBitrateSpin_->value() < 32
-            ? QString("Very low bitrates reduce fidelity and may collapse stereo. Use mono or increase the bitrate. Changes apply on the next stream.")
-            : QString("Default: 128 kbps stereo. Changes apply on the next stream.")));
-}
-
-void MainWindow::syncRoomModeLqUiState() {
-    if (!roomModeLqCheck_) {
-        return;
-    }
-
-    const bool available =
-        codecSelect_ &&
-        codecSelect_->currentData().toString() == QStringLiteral("h264");
-    {
-        QSignalBlocker blocker(roomModeLqCheck_);
-        roomModeLqCheck_->setChecked(available && roomModeLqPreference_);
-    }
-    roomModeLqCheck_->setEnabled(configControlsEnabled_ && available);
-
-    if (roomModeLqAvailabilityLabel_) {
-        roomModeLqAvailabilityLabel_->setVisible(!available);
-    }
-}
-
-void MainWindow::syncCodecUiState() {
-    syncRoomModeLqUiState();
-    if (!encoderSelect_ || !codecSelect_) {
-        return;
-    }
-
-    const bool externalOutput = outputSelect_ && outputSelect_->currentData().toString() != "vdo";
-    const bool muxedOutput = outputSelect_ && ((outputSelect_->currentData().toString() == "srt" || outputSelect_->currentData().toString() == "udp" || outputSelect_->currentData().toString() == "rist") || (outputSelect_->currentData().toString() == "rtmp" || outputSelect_->currentData().toString().startsWith("rtsp")));
-    const versus::video::VideoCodec selectedCodec = externalOutput ? versus::video::VideoCodec::H264 : codecFromUiValue(codecSelect_->currentData().toString());
-    const bool usesExternalFfmpeg = codecUsesExternalFfmpeg(selectedCodec);
-    const QString mode = encoderSelect_->currentData().toString();
-    // `requested` is what the checkbox says; `enabled` is what will actually
-    // run. Packing wins, and the two are kept apart on purpose: the checkbox
-    // stays ticked (and disabled) so clearing packing restores the user's
-    // choice, while every statement that the workflow has an effect - ffmpeg
-    // included - must follow `enabled`.
-    const bool alphaWorkflowRequested = alphaWorkflowEffectiveForSelectedCodec();
-    const bool packingSelected = alphaPackingSelected();
-    const bool alphaWorkflowEnabled = alphaWorkflowRequested && !packingSelected;
-    const bool enableFfmpegFields = muxedOutput || mode == "ffmpeg_nvenc" || mode == "qsv" ||
-        mode == "amf" || usesExternalFfmpeg || alphaWorkflowEnabled;
-    if (ffmpegPathInput_) {
-        ffmpegPathInput_->setEnabled(configControlsEnabled_ && enableFfmpegFields);
-    }
-    if (ffmpegOptionsInput_) {
-        ffmpegOptionsInput_->setEnabled(configControlsEnabled_ && enableFfmpegFields);
-    }
-
-    const bool supportsAlpha = codecSupportsAlphaWorkflow(selectedCodec);
-    if (alphaPackingSelect_) {
-        // Packing never forces a codec, so it stays selectable for every codec
-        // and encoder choice; only the config controls as a whole gate it.
-        alphaPackingSelect_->setEnabled(configControlsEnabled_);
-        alphaPackingSelect_->setToolTip(alphaPackingTooltipFor(alphaWorkflowRequested));
-    }
-    if (packedBitrateAutoScaleCheck_) {
-        packedBitrateAutoScaleCheck_->setEnabled(configControlsEnabled_ && packingSelected);
-    }
-    if (packedAlphaShoulderClampCheck_) {
-        // Deliberately exempt from configControlsEnabled_: it only updates a
-        // constant-buffer integer in GpuAlphaPacker, so operators can A/B test
-        // it live while streaming in packed mode.
-        packedAlphaShoulderClampCheck_->setEnabled(packingSelected);
-    }
-    if (sendPacingCheck_) {
-        // One codec rule: sendPacingSupported is what WebRtcClient's chain gate
-        // consults, so toggle and install cannot disagree. VP9 is refused there
-        // (no packetizer); no second `!= VP9` copy (VP8 divergence).
-        const bool pacingSupported = versus::webrtc::sendPacingSupported(selectedCodec);
-        {
-            // A disabled toggle must not still read as on: on VP9 the checkbox
-            // goes unchecked even when the operator asked for pacing, while
-            // sendPacingPreference_ keeps the choice for a codec that can pace.
-            QSignalBlocker blocker(sendPacingCheck_);
-            sendPacingCheck_->setChecked(pacingSupported && sendPacingPreference_);
-        }
-        // Pacing is exempt from the config-controls lock: it is live-settable by
-        // design (the pacer installs into the running chain), unlike codec/resolution.
-        sendPacingCheck_->setEnabled(pacingSupported);
-        sendPacingCheck_->setToolTip(pacingSupported
-            ? sendPacingTooltip()
-            : sendPacingUnsupportedTooltip());
-    }
-    if (sendPacingQueueSpin_) {
-        // Same rule as the toggle it sits beside, and for the same reason: the
-        // bound is meaningless while no chain is paced, and it must stay settable
-        // for the whole live session, when the trade actually matters.
-        const bool pacingSupported =
-            versus::webrtc::sendPacingSupported(selectedCodec);
-        sendPacingQueueSpin_->setEnabled(pacingSupported);
-        sendPacingQueueSpin_->setToolTip(pacingSupported
-            ? sendPacingQueueTooltip()
-            : sendPacingUnsupportedTooltip());
-    }
-    if (alphaWorkflowCheck_) {
-        // Packing and the dual-track workflow cannot both run, so the checkbox
-        // is unreachable while packing is on rather than silently ignored.
-        alphaWorkflowCheck_->setEnabled(
-            configControlsEnabled_ && supportsAlpha && !packingSelected);
-        alphaWorkflowCheck_->setText(alphaWorkflowTextFor(selectedCodec));
-        alphaWorkflowCheck_->setToolTip(packingSelected
-            ? packedModeAlphaWorkflowTooltip()
-            : alphaWorkflowTooltipFor(selectedCodec));
-    }
-    if (alphaBackgroundModeSelect_) {
-        alphaBackgroundModeSelect_->setEnabled(
-            configControlsEnabled_ && !alphaWorkflowEnabled && !packingSelected);
-        alphaBackgroundModeSelect_->setToolTip(packingSelected
-            ? packedModeAlphaBackgroundTooltip()
-            : (alphaWorkflowEnabled
-                ? "Alpha-preserving encode is enabled, so Spout Put keeps the source alpha instead of compositing a background."
-                : "Composites transparent BGRA/Spout2 pixels over a solid color before encoding. Use chroma background with H.264/NVENC when true VP9 alpha is too CPU-heavy."));
-    }
-    if (alphaBackgroundColorButton_) {
-        const bool backgroundEnabled = alphaBackgroundModeSelect_ &&
-            alphaBackgroundModeSelect_->currentData().toString() != "none" &&
-            !alphaWorkflowEnabled &&
-            !packingSelected;
-        alphaBackgroundColorButton_->setEnabled(
-            configControlsEnabled_ && backgroundEnabled);
-        alphaBackgroundColorButton_->setToolTip(packingSelected
-            ? packedModeBackgroundColorTooltip()
-            : alphaBackgroundColorTooltip());
-    }
-
-    if (codecSelect_) {
-        codecSelect_->setToolTip(codecTooltipFor(selectedCodec));
-    }
-    if (codecNote_) {
-        // `selectedCodec` is the effective codec, so the warning stays hidden when
-        // an external output protocol forces H.264 regardless of the dropdown.
-        codecNote_->setVisible(selectedCodec == versus::video::VideoCodec::H265);
-    }
-    refreshFfmpegStatus();
-}
-
-void MainWindow::updateResolutionGating()
+SendTab *MainWindow::createSendTabForSlot(int slot, bool loadSettings)
 {
-    if (resolutionSelect_ == nullptr) {
-        return;
-    }
+    SendTab::Dependencies deps;
+    deps.slot = slot;
+    deps.persistedSettingsEnabled = runtimeOptions_.persistedSettingsEnabled;
+    deps.systemIntegrationsEnabled = runtimeOptions_.systemIntegrationsEnabled;
+    deps.sources = isTestExecutable() ? nullptr : sources_.get();
+    deps.supervisor = senderSupervisor_.get();
+    deps.testCore = (slot == 0) ? testCore_ : nullptr;
+    deps.destinationValidator = [this](int s, const QString &key) {
+        return validateUniqueDestination(s, key);
+    };
 
-    // The packed frame is what the encoder is handed: doubling belongs to the geometry helper, and
-    // the limit itself comes from versus::video::packedGeometryLimits so 4096 is written once.
-    const bool packed = alphaPackingSelected();
-    // An external output (SRT/RTMP/WHIP/RTSP) is encoded as H.264 whatever the codec combo says, the
-    // same effective codec syncCodecUiState() uses. Reading the combo directly here greyed presets for
-    // a codec that was not going to run, and left 4K selectable under a forced H.264 output.
-    const bool externalOutput =
-        outputSelect_ != nullptr && outputSelect_->currentData().toString() != QStringLiteral("vdo");
-    const versus::video::VideoCodec codec =
-        externalOutput ? versus::video::VideoCodec::H264
-                       : codecFromUiValue(codecSelect_ != nullptr
-                                              ? codecSelect_->currentData().toString()
-                                              : QStringLiteral("h264"));
-    auto *model = qobject_cast<QStandardItemModel *>(resolutionSelect_->model());
-    if (model == nullptr) {
-        return;
-    }
-
-    bool anyBlocked = false;
-    for (int index = 0; index < resolutionSelect_->count(); ++index) {
-        const QString preset = resolutionSelect_->itemData(index).toString();
-        const int separator = preset.indexOf(QLatin1Char('x'));
-        const int width = separator > 0 ? preset.left(separator).toInt() : 0;
-        const int height = separator > 0 ? preset.mid(separator + 1).toInt() : 0;
-        const int packedWidth = packed ? width * 2 : width;
-        const bool fits = width > 0 && height > 0 &&
-                          versus::video::packedGeometryFitsEncoder(packedWidth, height, codec);
-        if (QStandardItem *item = model->item(index)) {
-            item->setEnabled(fits);
-            item->setToolTip(
-                fits ? QString()
-                     : QStringLiteral("A packed %1x%2 frame exceeds the %3 limit for this codec. "
-                                      "Lower the resolution, turn alpha packing off, or switch to "
-                                      "HEVC/AV1.")
-                           .arg(packedWidth)
-                           .arg(height)
-                           .arg(QStringLiteral("%1x%2")
-                                    .arg(versus::video::packedGeometryLimits(codec).maxWidth)
-                                    .arg(versus::video::packedGeometryLimits(codec).maxHeight)));
-        }
-        anyBlocked = anyBlocked || !fits;
-    }
-
-    // A selection that became invalid is forced to the highest preset that still fits: leaving it
-    // selected would let the encoder refuse the frame at Go Live with no explanation in the UI.
-    const int current = resolutionSelect_->currentIndex();
-    if (current < 0 || !model->item(current)->isEnabled()) {
-        const QString fallback = QStringLiteral("1920x1080");
-        const int fallbackIndex = resolutionSelect_->findData(fallback);
-        if (fallbackIndex >= 0 && model->item(fallbackIndex)->isEnabled()) {
-            resolutionSelect_->setCurrentIndex(fallbackIndex);
-        } else {
-            for (int index = 0; index < resolutionSelect_->count(); ++index) {
-                if (model->item(index)->isEnabled()) {
-                    resolutionSelect_->setCurrentIndex(index);
-                    break;
-                }
-            }
-        }
-    }
-
-    if (resolutionGatingLabel_ != nullptr) {
-        resolutionGatingLabel_->setVisible(anyBlocked);
-    }
-}
-void MainWindow::updateAlphaBackgroundColorButton() {
-    if (!alphaBackgroundColorButton_) {
-        return;
-    }
-    const QString hex = colorToHex(alphaBackgroundColor_);
-    const QString textColor = readableTextColor(alphaBackgroundColor_);
-    alphaBackgroundColorButton_->setText(hex);
-    alphaBackgroundColorButton_->setStyleSheet(QString(
-        "QPushButton { background-color: %1; color: %2; border: 1px solid #2a4158; border-radius: 6px; font-weight: 700; }"
-        "QPushButton:focus { border: 2px solid %2; }"
-        "QPushButton:disabled { background-color: #172330; color: #6f849a; }")
-        .arg(hex, textColor));
-}
-
-void MainWindow::chooseAlphaBackgroundColor() {
-    const QColor chosen = QColorDialog::getColor(alphaBackgroundColor_, this, "Choose Alpha Background Color");
-    if (!chosen.isValid()) {
-        return;
-    }
-    alphaBackgroundColor_ = chosen;
-    updateAlphaBackgroundColorButton();
-    updateResolutionGating();
-    savePersistedSettings();
-}
-
-void MainWindow::refreshFfmpegStatus() {
-    if (!ffmpegStatusLabel_) {
-        return;
-    }
-    ++ffmpegProbeRevision_;
-    ffmpegProbeRequested_ = false;
-    if (ffmpegProbeTimer_) {
-        ffmpegProbeTimer_->stop();
-    }
-    const bool externalOutput = outputSelect_ && outputSelect_->currentData().toString() != "vdo";
-    const bool muxedOutput = outputSelect_ && ((outputSelect_->currentData().toString() == "srt" || outputSelect_->currentData().toString() == "udp" || outputSelect_->currentData().toString() == "rist") || (outputSelect_->currentData().toString() == "rtmp" || outputSelect_->currentData().toString().startsWith("rtsp")));
-    // Packing carries alpha as pixels and needs no dual-track encoder, so it
-    // must not make ffmpeg a requirement on the alpha workflow's account.
-    const bool alphaWorkflowSelected =
-        alphaWorkflowEffectiveForSelectedCodec() && !alphaPackingSelected();
-    const auto selectedCodec = codecSelect_ && !externalOutput
-        ? codecFromUiValue(codecSelect_->currentData().toString())
-        : versus::video::VideoCodec::H264;
-    const bool needsFfmpeg =
-        codecSelect_ &&
-        (muxedOutput || codecUsesExternalFfmpeg(selectedCodec) ||
-         (encoderSelect_ && (encoderSelect_->currentData().toString() == "ffmpeg_nvenc" ||
-                             encoderSelect_->currentData().toString() == "qsv")) ||
-         alphaWorkflowSelected);
-    if (!needsFfmpeg) {
-        ffmpegStatusLabel_->setText("Needed for VP9/AV1/H.265, FFmpeg NVENC, Intel Quick Sync, or OBS alpha.");
-        ffmpegStatusLabel_->setStyleSheet(QString("color: %1; font-size: 11px;").arg(COLOR_TEXT_DIM));
-        return;
-    }
-    ffmpegStatusLabel_->setText("Checking ffmpeg.exe...");
-    ffmpegStatusLabel_->setStyleSheet(QString("color: %1; font-size: 11px;").arg(COLOR_TEXT_DIM));
-    ffmpegProbeRequested_ = true;
-    if (!ffmpegProbeTimer_) {
-        ffmpegProbeTimer_ = new QTimer(this);
-        ffmpegProbeTimer_->setSingleShot(true);
-        ffmpegProbeTimer_->setInterval(200);
-        connect(ffmpegProbeTimer_, &QTimer::timeout, this, &MainWindow::startFfmpegStatusProbe);
-    }
-    // Debounce typing and allow only one probe per window at a time.
-    ffmpegProbeTimer_->start();
-}
-
-void MainWindow::startFfmpegStatusProbe() {
-    if (!ffmpegProbeRequested_ || ffmpegProbeWatcher_) {
-        return;
-    }
-    ffmpegProbeRequested_ = false;
-    const quint64 revision = ffmpegProbeRevision_;
-    const std::string path = ffmpegPathInput_ ? ffmpegPathInput_->text().trimmed().toStdString() : std::string();
-    auto *watcher = new QFutureWatcher<versus::video::FfmpegProbeInfo>(this);
-    ffmpegProbeWatcher_ = watcher;
-    connect(watcher, &QFutureWatcher<versus::video::FfmpegProbeInfo>::finished, this, [this, watcher, revision]() {
-        const auto info = watcher->result();
-        ffmpegProbeWatcher_ = nullptr;
-        watcher->deleteLater();
-        if (revision == ffmpegProbeRevision_) {
-            showFfmpegStatus(info);
-        }
-        if (ffmpegProbeRequested_ && !ffmpegProbeTimer_->isActive()) {
-            startFfmpegStatusProbe();
-        }
+    auto *tab = new SendTab(deps, mainTabs_);
+    connect(tab, &SendTab::stateChanged, this, [this](int) {
+        updateSenderTabVisuals();
+        updateSenderStatusStrip();
+        updateActionStates();
+        updateTrayLiveIndicator();
     });
-    // No window is captured by the worker. Closing it safely discards delivery.
-    watcher->setFuture(QtConcurrent::run([path]() {
-        try {
-            return versus::video::VideoEncoder::probeFfmpeg(path);
-        } catch (const std::exception &error) {
-            versus::video::FfmpegProbeInfo info;
-            info.error = error.what();
-            return info;
-        } catch (...) {
-            versus::video::FfmpegProbeInfo info;
-            info.error = "Unexpected FFmpeg probe failure";
-            return info;
-        }
-    }));
-}
-
-void MainWindow::showFfmpegStatus(const versus::video::FfmpegProbeInfo &info) {
-    const bool alphaWorkflowSelected =
-        alphaWorkflowEffectiveForSelectedCodec() && !alphaPackingSelected();
-    const auto selectedCodec = codecSelect_
-        ? codecFromUiValue(codecSelect_->currentData().toString())
-        : versus::video::VideoCodec::H264;
-    if (!info.error.empty()) {
-        ffmpegStatusLabel_->setText(QString("FFmpeg unavailable: %1. Choose a working FFmpeg path or repair the bundled installation.")
-            .arg(QString::fromStdString(info.error)));
-        ffmpegStatusLabel_->setStyleSheet(QString("color: %1; font-size: 11px; font-weight: 600;").arg(COLOR_YELLOW));
-        return;
-    }
-    if (!info.resolved) {
-        ffmpegStatusLabel_->setText("ffmpeg.exe not found. Use the bundled FFmpeg or a compatible custom path for the selected codec/workflow.");
-        ffmpegStatusLabel_->setStyleSheet(QString("color: %1; font-size: 11px; font-weight: 600;").arg(COLOR_YELLOW));
-        return;
-    }
-    const bool selectedVp9 = selectedCodec == versus::video::VideoCodec::VP9;
-    const bool needsLibvpxVp9 = selectedVp9 ||
-        (alphaWorkflowSelected && selectedCodec == versus::video::VideoCodec::H264);
-    const QString source = info.userOverride
-        ? QStringLiteral("custom")
-        : (info.bundled ? QStringLiteral("bundled") : QStringLiteral("development"));
-    QString status = QString("Using %1 FFmpeg: %2").arg(source, QString::fromStdString(info.path));
-    if (!info.version.empty()) {
-        status += QString("\n%1").arg(QString::fromStdString(info.version));
-    }
-    if (info.gplEnabled || info.nonfreeEnabled) {
-        status += "\nWarning: GPL/nonfree flags detected.";
-        ffmpegStatusLabel_->setStyleSheet(QString("color: %1; font-size: 11px; font-weight: 600;").arg(COLOR_YELLOW));
-        ffmpegStatusLabel_->setText(status);
-        return;
-    }
-    if (needsLibvpxVp9 && !info.hasLibvpxVp9) {
-        status += "\nMissing libvpx-vp9; VP9 alpha will not start.";
-        ffmpegStatusLabel_->setStyleSheet(QString("color: %1; font-size: 11px; font-weight: 600;").arg(COLOR_YELLOW));
-        ffmpegStatusLabel_->setText(status);
-        return;
-    }
-    if (needsLibvpxVp9) {
-        status += alphaWorkflowSelected
-            ? "\nlibvpx-vp9 available; the alpha mask is CPU encoded."
-            : "\nlibvpx-vp9 available.";
-    }
-    ffmpegStatusLabel_->setText(status);
-    ffmpegStatusLabel_->setStyleSheet(QString("color: %1; font-size: 11px;").arg(COLOR_TEXT_DIM));
-}
-
-int MainWindow::requestedBitrateKbps() const {
-    const int presetValue = bitrateSelect_ ? bitrateSelect_->currentData().toInt() : 0;
-    if (presetValue > 0) {
-        return presetValue;
-    }
-    return customBitrateSpin_ ? customBitrateSpin_->value() : 12000;
-}
-
-// Whether the UI currently requests any packed layout at all. This gates the
-// controls that packing makes inert; it is deliberately not the same question
-// as packedBitrateAutoScaleActive(), which asks for the one mode the 1.5x scale
-// is calibrated for.
-bool MainWindow::alphaPackingSelected() const {
-    return alphaPackingSelect_ &&
-        alphaPackingFromUiValue(alphaPackingSelect_->currentData().toString()) !=
-            versus::video::AlphaPacking::None;
-}
-
-bool MainWindow::packedBitrateAutoScaleActive() const {
-    return packedBitrateAutoScaleCheck_ &&
-        packedBitrateAutoScaleCheck_->isChecked() &&
-        alphaPackingSelect_ &&
-        alphaPackingFromUiValue(alphaPackingSelect_->currentData().toString()) ==
-            versus::video::AlphaPacking::SideBySideHorizontal;
-}
-
-int MainWindow::selectedBitrateKbps() const {
-    const int requested = requestedBitrateKbps();
-
-    if (!packedBitrateAutoScaleActive()) {
-        return requested;
-    }
-
-    // 1.5x restores comparable per-pixel quality for the roughly doubled pixel
-    // count. It is never allowed to become silent: the scaled value is clamped
-    // to the range the custom bitrate field accepts, and a clamp is logged,
-    // because a silently scaled value is exactly how an upload cap is overshot.
-    // The custom bitrate spin box stays authoritative as the pre-scale value.
-    const int minimum = customBitrateSpin_ ? customBitrateSpin_->minimum() : 500;
-    const int maximum = customBitrateSpin_ ? customBitrateSpin_->maximum() : 50000;
-    const long long scaledTarget = static_cast<long long>(requested) * 3 / 2;
-    const int scaled = static_cast<int>(std::clamp(
-        scaledTarget,
-        static_cast<long long>(minimum),
-        static_cast<long long>(maximum)));
-    if (scaled != scaledTarget) {
-        spdlog::warn(
-            "[UI] Packed bitrate auto-scale clamped {} kbps (1.5x of {} kbps) to {} kbps, the range the custom "
-            "bitrate field accepts ({}..{})",
-            scaledTarget,
-            requested,
-            scaled,
-            minimum,
-            maximum);
-    }
-    return scaled;
-}
-
-QString MainWindow::audioSourceSummaryText() const {
-    if (!audioSourceSelect_) {
-        return QStringLiteral("Primary: -");
-    }
-    const QString text = audioSourceSelect_->currentText().trimmed();
-    const QString mode = audioSourceSelect_->currentData().toString();
-    const bool includeMic = includeMicrophoneCheck_ && includeMicrophoneCheck_->isChecked();
-    if (mode == "none") {
-        if (includeMic) return QStringLiteral("Primary: Microphone/input");
-        return QStringLiteral("Primary: No audio");
-    }
-    if (mode == "default-microphone") return QStringLiteral("Primary: Microphone/input");
-    const int gain = primaryAudioGainSpin_ ? primaryAudioGainSpin_->value() : 100;
-    return QStringLiteral("Primary: %1 (%2%)").arg(text.isEmpty() ? QStringLiteral("-") : text).arg(gain);
-}
-
-QString MainWindow::microphoneSourceSummaryText() const {
-    if (microphoneMuteButton_ && microphoneMuteButton_->isEnabled() && microphoneMuteButton_->isChecked()) return "Mic/input: Muted";
-    const QString primarySource = audioSourceSelect_ ? audioSourceSelect_->currentData().toString() : QString();
-    if (primarySource == QStringLiteral("default-microphone")) {
-        return QStringLiteral("Mic/input: Primary source");
-    }
-    if (!includeMicrophoneCheck_ || !includeMicrophoneCheck_->isChecked()) {
-        return QStringLiteral("Mic/input: Off");
-    }
-    const QString text = microphoneDeviceSelect_ ? microphoneDeviceSelect_->currentText().trimmed() : QString();
-    const int gain = microphoneAudioGainSpin_ ? microphoneAudioGainSpin_->value() : 100;
-    return QStringLiteral("Mic/input: %1 (%2%)")
-        .arg(text.isEmpty() ? QStringLiteral("Windows default") : text)
-        .arg(gain);
-}
-
-void MainWindow::updateAudioMeter(QProgressBar *meter, QLabel *label, float rms, float peak) {
-    if (!meter || !label) {
-        return;
-    }
-
-    double db = (rms > 1.0e-6f) ? (20.0 * std::log10(static_cast<double>(rms))) : -90.0;
-    db = std::clamp(db, -90.0, 0.0);
-    int meterPct = static_cast<int>(std::round(((db + 60.0) / 60.0) * 100.0));
-    meterPct = std::clamp(meterPct, 0, 100);
-    meterPct = std::max(meterPct, static_cast<int>(std::round(std::clamp(peak, 0.0f, 1.0f) * 100.0f)));
-    meter->setValue(meterPct);
-
-    if (db <= -89.0) {
-        label->setText("-inf dB");
-    } else {
-        label->setText(QString("%1 dB").arg(db, 0, 'f', 1));
-    }
-
-    QString meterColor = COLOR_ACCENT;
-    if (meterPct >= 85) {
-        meterColor = COLOR_RED;
-    } else if (meterPct >= 65) {
-        meterColor = COLOR_YELLOW;
-    }
-    meter->setStyleSheet(QString(
-        "QProgressBar { border: 1px solid #2f4254; border-radius: 4px; background: #0d1620; }"
-        "QProgressBar::chunk { background-color: %1; border-radius: 3px; }").arg(meterColor));
-}
-
-void MainWindow::refreshMuteButtons() {
-    if (!primaryMuteButton_ || !microphoneMuteButton_) {
-        return;
-    }
-    const QString primaryMode =
-        audioSourceSelect_ ? audioSourceSelect_->currentData().toString() : QStringLiteral("none");
-    const bool primaryActive = primaryMode != QStringLiteral("none") &&
-        primaryMode != QStringLiteral("default-microphone");
-    const bool micActive = microphoneDeviceSelect_ &&
-        microphoneDeviceSelect_->currentData().toString() != QStringLiteral("none");
-    const bool show = isLive_;
-
-    const QString liveStyle = QStringLiteral(
-        "QPushButton { background-color: %1; color: %2; border: none; border-radius: 4px; "
-        "padding: 3px 8px; font-weight: 600; }").arg(COLOR_ACCENT, COLOR_ACCENT_TEXT);
-    const QString mutedStyle = QStringLiteral(
-        "QPushButton { background-color: %1; color: %2; border: none; border-radius: 4px; "
-        "padding: 3px 8px; font-weight: 600; }").arg(COLOR_RED, COLOR_TEXT);
-
-    const bool primaryMuted = primaryMuteButton_->isChecked();
-    primaryMuteButton_->setVisible(show && primaryActive);
-    primaryMuteButton_->setEnabled(show && primaryActive);
-    primaryMuteButton_->setText(primaryMuted ? QStringLiteral("Unmute") : QStringLiteral("Mute"));
-    primaryMuteButton_->setStyleSheet(primaryMuted ? mutedStyle : liveStyle);
-    primaryMuteButton_->setAccessibleName(primaryMuted ? QStringLiteral("Unmute primary audio")
-                                                       : QStringLiteral("Mute primary audio"));
-
-    const bool micMuted = microphoneMuteButton_->isChecked();
-    microphoneMuteButton_->setVisible(show && micActive);
-    microphoneMuteButton_->setEnabled(show && micActive);
-    microphoneMuteButton_->setText(micMuted ? QStringLiteral("Unmute") : QStringLiteral("Mute"));
-    microphoneMuteButton_->setStyleSheet(micMuted ? mutedStyle : liveStyle);
-    microphoneMuteButton_->setAccessibleName(micMuted ? QStringLiteral("Unmute microphone")
-                                                      : QStringLiteral("Mute microphone"));
-
-    if (muteHeaderLabel_) muteHeaderLabel_->setVisible(show && (primaryActive || micActive));
-}
-
-void MainWindow::refreshLiveTweaks() {
-    if (!liveBitrateSpin_ || !liveBitrateCurrentLabel_) {
-        return;
-    }
-    const int current = selectedBitrateKbps();
-    liveBitrateSpin_->setEnabled(isLive_);
-    if (liveBitrateApplyButton_) {
-        liveBitrateApplyButton_->setEnabled(isLive_);
-    }
-    {
-        const QSignalBlocker blocker(liveBitrateSpin_);
-        liveBitrateSpin_->setValue(current);
-    }
-    liveBitrateCurrentLabel_->setText(
-        QStringLiteral("%1 kbps").arg(current));
-}
-
-void MainWindow::applyLiveBitrate(int kbps) {
-    if (!isLive_ || kbps <= 0) {
-        return;
-    }
-    if (core_ && !core_->setRuntimeVideoBitrate(kbps)) {
-        updateStatus("Live bitrate change was rejected by the encoder.", "error");
-        return;
-    }
-    if (liveBitrateCurrentLabel_) {
-        liveBitrateCurrentLabel_->setText(
-            QStringLiteral("%1 kbps").arg(kbps));
-    }
-    updateStatus(QStringLiteral("Video bitrate set to %1 kbps").arg(kbps), "ready");
-}
-
-void MainWindow::resetOperatorHealthUi() {
-    if (connectionHealthLabel_) {
-        connectionHealthLabel_->setText(outputSelect_ && outputSelect_->currentData().toString() != "vdo"
-            ? QString::fromStdString(output::destinationLabel(outputConfigFromUi())) + " | Not publishing"
-            : QStringLiteral("ICE: - | Selected path: - | Peers: 0"));
-        connectionHealthLabel_->setStyleSheet(QString("color: %1;").arg(COLOR_TEXT_DIM));
-    }
-    if (connectionMediaLabel_) {
-        connectionMediaLabel_->setText("Codec: - | FPS: - | Resolution: - | Bitrate: -");
-        connectionMediaLabel_->setStyleSheet(QString("color: %1;").arg(COLOR_TEXT_DIM));
-    }
-    if (systemResourceLabel_) {
-        systemResourceLabel_->setText("System: CPU - | RAM -");
-        systemResourceLabel_->setStyleSheet(QString("color: %1;").arg(COLOR_TEXT_DIM));
-    }
-    if (connectionIssueLabel_) {
-        connectionIssueLabel_->setText("Drops/encode/video/audio send: 0/0/0/0 | Last disconnect: none");
-        connectionIssueLabel_->setStyleSheet(QString("color: %1;").arg(COLOR_TEXT_DIM));
-    }
-
-    if (primaryAudioSourceLabel_) {
-        primaryAudioSourceLabel_->setText(audioSourceSummaryText());
-    }
-    if (microphoneAudioSourceLabel_) {
-        microphoneAudioSourceLabel_->setText(microphoneSourceSummaryText());
-    }
-
-    updateAudioMeter(audioMeter_, audioLevelLabel_, 0.0f, 0.0f);
-    updateAudioMeter(primaryAudioMeter_, primaryAudioLevelLabel_, 0.0f, 0.0f);
-    updateAudioMeter(microphoneAudioMeter_, microphoneAudioLevelLabel_, 0.0f, 0.0f);
-}
-
-void MainWindow::updateOperatorHealthUi(const versus::app::ConnectionHealth &health) {
-    const QString iceMode = QString::fromStdString(health.iceMode.empty() ? std::string("-") : health.iceMode);
-    const QString candidatePath = QString::fromStdString(
-        health.candidatePath.empty() ? std::string("-") : health.candidatePath);
-
-    if (connectionHealthLabel_) {
-        connectionHealthLabel_->setText(QString("ICE: %1 | Selected path: %2 | Peers: %3 (%4 HQ / %5 LQ, V%6/A%7)")
-            .arg(iceMode)
-            .arg(candidatePath)
-            .arg(health.peerCount)
-            .arg(health.hqPeerCount)
-            .arg(health.lqPeerCount)
-            .arg(health.activeVideoPeers)
-            .arg(health.activeAudioPeers));
-        const bool relayPath = candidatePath.contains("Relay", Qt::CaseInsensitive);
-        connectionHealthLabel_->setStyleSheet(QString("color: %1;").arg(relayPath ? COLOR_YELLOW : COLOR_TEXT_DIM));
-    }
-
-    if (connectionMediaLabel_) {
-        const QString codec = QString::fromStdString(health.codec.empty() ? std::string("-") : health.codec);
-        const QString resolution = (health.width > 0 && health.height > 0)
-            ? QString("%1x%2").arg(health.width).arg(health.height)
-            : QStringLiteral("-");
-        connectionMediaLabel_->setText(QString("Codec: %1 | FPS: %2 | Sent: %3 | Bitrate: %4 kbps video / %5 kbps audio")
-            .arg(codec)
-            .arg(health.frameRate, 0, 'f', 1)
-            .arg(resolution)
-            .arg(health.videoBitrateKbps, 0, 'f', 0)
-            .arg(health.audioBitrateKbps, 0, 'f', 0));
-        connectionMediaLabel_->setStyleSheet(QString("color: %1;").arg(COLOR_TEXT_DIM));
-    }
-
-    if (systemResourceLabel_) {
-        systemResourceLabel_->setText(QString("System: CPU %1 | RAM %2")
-            .arg(percentText(health.systemCpuPercent))
-            .arg(percentText(health.systemMemoryPercent)));
-        systemResourceLabel_->setStyleSheet(
-            QString("color: %1;").arg(systemResourceColor(health.systemCpuPercent, health.systemMemoryPercent)));
-    }
-
-    if (connectionIssueLabel_) {
-        const QString lastDisconnect = health.lastPeerDisconnectReason.empty()
-            ? QStringLiteral("none")
-            : QString::fromStdString(health.lastPeerDisconnectReason);
-        QString issueText = QString("Drops/encode/video/audio send: %1 (%2/s, %3 of them stalled) / %4 / %5 / %6 | Last disconnect: %7")
-            .arg(static_cast<qulonglong>(health.videoFramesDropped))
-            .arg(health.droppedFrameRate, 0, 'f', 1)
-            .arg(static_cast<qulonglong>(health.videoFramesDroppedExpiredSlot))
-            .arg(static_cast<qulonglong>(health.videoEncodeFailures + health.videoEncodeTimeouts))
-            .arg(static_cast<qulonglong>(health.videoSendFailures))
-            .arg(static_cast<qulonglong>(health.audioSendFailures))
-            .arg(lastDisconnect);
-        if (health.sendPacingActive) {
-            // Only the EFFECT earns a line. Pacing requested on a codec that
-            // cannot pace it (VP9) would otherwise print "Pacer: 0 B queued,
-            // 0 unpaced", which reads as pacing on and healthy when nothing is
-            // paced at all.
-            issueText += QString(" | Pacer: %1 B queued, %2 unpaced")
-                .arg(static_cast<qulonglong>(health.pacerQueuedBytes))
-                .arg(static_cast<qulonglong>(health.pacerOverflowPackets));
-            if (health.pacerSendFailures > 0) {
-                // Separate from videoSendFailures: with pacing on, a failed release
-                // inside the pacer is counted here; videoSendFailures only sees an
-                // exception escaping an outgoing call.
-                issueText += QString(", %1 send failures")
-                    .arg(static_cast<qulonglong>(health.pacerSendFailures));
-            }
-        }
-        connectionIssueLabel_->setText(issueText);
-        // Colour answers "is the pacer healthy NOW", so use quantities that can
-        // return to zero. pacerOverflowPackets is cumulative and would latch yellow
-        // for the transport after one keyframe burst; it is a diagnosability signal,
-        // not loss. Queue depth and failed sends are current.
-        const bool pacerReleasedUnpaced = health.sendPacingActive
-            && (health.pacerQueuedBytes > 0 || health.pacerSendFailures > 0);
-        const bool hasFailures = health.videoFramesDropped > 0 ||
-                                 health.videoEncodeFailures > 0 ||
-                                 health.videoEncodeTimeouts > 0 ||
-                                 health.videoSendFailures > 0 ||
-                                 health.audioSendFailures > 0 ||
-                                 pacerReleasedUnpaced;
-        connectionIssueLabel_->setStyleSheet(QString("color: %1;").arg(hasFailures ? COLOR_YELLOW : COLOR_TEXT_DIM));
-    }
-    if (core_ && core_->isExternalOutput()) {
-        const auto status = core_->getOutputStatus();
-        const auto config = outputConfigFromUi();
-        if (connectionHealthLabel_) connectionHealthLabel_->setText(QString::fromStdString(output::destinationLabel(config)) +
-            QString(" | Reconnects: %1 | Queued: %2 KiB").arg(status.reconnects).arg(status.queuedBytes / 1024));
-        if (connectionMediaLabel_) {
-            const bool aac = config.protocol != output::Protocol::Whip;
-            const bool audioEnabled = audioSourceSelect_->currentData().toString() != "none" || includeMicrophoneCheck_->isChecked();
-            connectionMediaLabel_->setText(QString("H.264 | %1x%2 | %3 fps | %4%5")
-                .arg(health.width).arg(health.height).arg(health.frameRate, 0, 'f', 1)
-                .arg(audioEnabled ? (aac ? "AAC audio" : "Opus audio") : "No audio")
-                .arg(audioEnabled && aac ? QString(" (%1 kbps target)").arg(config.aacBitrateKbps) : QString()));
-        }
-    }
-}
-
-void MainWindow::setConfigControlsEnabled(bool enabled) {
-    configControlsEnabled_ = enabled;
-    for (QWidget *field : std::initializer_list<QWidget *>{outputSelect_, outputUrlInput_, outputSecretInput_,
-            outputSecretRevealButton_, outputStreamIdInput_, outputLatencySpin_, aacBitrateSpin_})
-        if (field) field->setEnabled(enabled);
-    if (!enabled && outputSecretRevealButton_) outputSecretRevealButton_->setChecked(false);
-
-    if (resetDefaultsAction_) {
-        resetDefaultsAction_->setEnabled(enabled && runtimeOptions_.persistedSettingsEnabled);
-    }
-
-    if (windowListWidget_) {
-        windowListWidget_->setEnabled(enabled);
-    }
-    if (sourceModeSelect_) {
-        sourceModeSelect_->setEnabled(enabled);
-    }
-    if (cameraResolutionSelect_) {
-        cameraResolutionSelect_->setEnabled(enabled);
-    }
-    if (cameraFpsSelect_) {
-        cameraFpsSelect_->setEnabled(enabled);
-    }
-    if (streamIdInput_) {
-        streamIdInput_->setEnabled(enabled);
-    }
-    if (passwordInput_) {
-        passwordInput_->setEnabled(enabled);
-    }
-    setSensitiveRevealEnabled(passwordInput_, passwordRevealButton_, enabled, "password");
-    for (CollapsibleSection *section : {roomSection_, audioSection_, encodingSection_, advancedSection_}) {
-        if (section) section->setEnabled(enabled);
-    }
-
-    if (roomInput_) {
-        roomInput_->setEnabled(enabled);
-    }
-    if (labelInput_) {
-        labelInput_->setEnabled(enabled);
-    }
-    if (resolutionSelect_) {
-        resolutionSelect_->setEnabled(enabled);
-    }
-    if (fpsSelect_) {
-        fpsSelect_->setEnabled(enabled);
-    }
-    if (bitrateSelect_) {
-        bitrateSelect_->setEnabled(enabled);
-    }
-    if (customBitrateSpin_) {
-        const bool customBitrateSelected = bitrateSelect_ && bitrateSelect_->currentData().toInt() <= 0;
-        customBitrateSpin_->setEnabled(enabled && customBitrateSelected);
-    }
-    if (viewerLimitSpin_) {
-        viewerLimitSpin_->setEnabled(enabled);
-    }
-    if (iceModeSelect_) {
-        iceModeSelect_->setEnabled(enabled);
-    }
-    if (audioSourceSelect_) {
-        audioSourceSelect_->setEnabled(enabled);
-    }
-    if (audioBitrateSpin_) {
-        audioBitrateSpin_->setEnabled(enabled);
-    }
-    if (audioChannelsSelect_) {
-        audioChannelsSelect_->setEnabled(enabled);
-    }
-    if (audioCodecSelect_) audioCodecSelect_->setEnabled(enabled);
-    updateAudioEncodingControls();
-    if (includeMicrophoneCheck_) {
-        includeMicrophoneCheck_->setEnabled(enabled);
-    }
-    if (microphoneDeviceSelect_) {
-        microphoneDeviceSelect_->setEnabled(enabled);
-    }
-    if (primaryAudioGainSpin_) {
-        primaryAudioGainSpin_->setEnabled(enabled);
-    }
-    if (microphoneAudioGainSpin_) {
-        microphoneAudioGainSpin_->setEnabled(enabled);
-    }
-    if (audioLimiterCheck_) {
-        audioLimiterCheck_->setEnabled(enabled);
-    }
-    if (remoteControlCheck_) {
-        remoteControlCheck_->setEnabled(enabled);
-    }
-    if (remoteControlTokenInput_) {
-        const bool remoteControlEnabled = remoteControlCheck_ && remoteControlCheck_->isChecked();
-        remoteControlTokenInput_->setEnabled(enabled && remoteControlEnabled);
-        setSensitiveRevealEnabled(
-            remoteControlTokenInput_,
-            remoteControlTokenRevealButton_,
-            enabled && remoteControlEnabled,
-            "control token");
-    }
-    if (encoderSelect_) {
-        encoderSelect_->setEnabled(enabled);
-    }
-    if (codecSelect_) {
-        codecSelect_->setEnabled(enabled);
-    }
-    for (auto *slotButton : connectionPresetSlots_) {
-        if (slotButton) slotButton->setEnabled(enabled);
-    }
-    if (connectionPresetSave_) connectionPresetSave_->setEnabled(enabled);
-    if (connectionPresetAddSlots_) connectionPresetAddSlots_->setEnabled(enabled);
-    for (auto *chip : qualityPresetChips_) {
-        if (chip) chip->setEnabled(enabled);
-    }
-    if (qualityPresetSave_) qualityPresetSave_->setEnabled(enabled);
-    if (qualityPresetAddSlots_) qualityPresetAddSlots_->setEnabled(enabled);
-    if (qualityPresetReset_ && !enabled) qualityPresetReset_->setEnabled(false);
-
-    if (enabled) {
-        onBitratePresetChanged(bitrateSelect_ ? bitrateSelect_->currentIndex() : 0);
-    }
-    refreshMuteButtons();
-    refreshLiveTweaks();
-    syncCodecUiState();
-}
-
-void MainWindow::updateTrayLiveIndicator(bool live) {
-    if (!trayIcon_) {
-        return;
-    }
-
-    trayIcon_->setToolTip(live ? APP_TRAY_LIVE : APP_TRAY_IDLE);
-    trayIcon_->setIcon(makeTrayLiveIcon(trayBaseIcon_, live));
-}
-
-void MainWindow::refreshSelectedWindowPreview() {
-    if (!previewLabel_) {
-        return;
-    }
-
-    const QString sourceMode = sourceModeSelect_ ? sourceModeSelect_->currentData().toString() : QString("window");
-    if (selectedWindowId_.isEmpty()) {
-        previewLabel_->setPixmap(QPixmap());
-        previewLabel_->setText(
-            sourceMode == "spout"
-                ? "Select a Spout2 sender"
-                : (sourceMode == "camera"
-                    ? "Select a camera / webcam"
-                    : "Select a window to see live preview"));
-        return;
-    }
-
-    if (sourceMode == "camera") {
-        previewLabel_->setPixmap(QPixmap());
-        QString cameraName = windowListWidget_
-            ? windowListWidget_->selectedWindowName()
-            : QString();
-        if (cameraName.isEmpty()) {
-            cameraName = QStringLiteral("Selected camera");
-        }
-
-        QStringList lines;
-        lines << "Camera selected" << cameraName;
-        if (cameraResolutionSelect_ && cameraFpsSelect_) {
-            lines << QString("Requested mode: %1 at %2 fps")
-                .arg(cameraResolutionSelect_->currentData().toString())
-                .arg(cameraFpsSelect_->currentData().toInt());
-        }
-        const QString microphoneName = microphoneDeviceSelect_
-            ? microphoneDeviceSelect_->currentText().trimmed()
-            : QString();
-        lines << QString("Microphone: %1").arg(
-            microphoneName.isEmpty() ? QStringLiteral("Windows default") : microphoneName);
-
-        const QString audioMode = audioSourceSelect_
-            ? audioSourceSelect_->currentData().toString()
-            : QStringLiteral("default-microphone");
-        if (audioMode == "default-microphone") {
-            lines << "Selected microphone/input will be the primary audio";
-        } else if (audioMode == "none") {
-            lines << (includeMicrophoneCheck_ && includeMicrophoneCheck_->isChecked()
-                ? "Selected microphone/input will be sent" : "Audio is disabled");
-        } else if (includeMicrophoneCheck_ && includeMicrophoneCheck_->isChecked()) {
-            lines << "Selected microphone/input will be mixed with the primary audio";
-        } else {
-            lines << "Select a microphone/input above to add microphone audio";
-        }
-
-        if (core_) {
-            const auto sourceHealth = core_->getSourceHealth();
-            if (sourceHealth.mode == versus::app::VideoSourceMode::Camera &&
-                QString::fromStdString(sourceHealth.sourceId) == selectedWindowId_ &&
-                sourceHealth.hasFrame) {
-                lines << QString("Last capture: %1x%2")
-                    .arg(sourceHealth.width)
-                    .arg(sourceHealth.height);
-            }
-        }
-        lines << "Camera opens when streaming starts";
-        previewLabel_->setText(lines.join('\n'));
-        return;
-    }
-
-    if (sourceMode == "spout") {
-        previewLabel_->setPixmap(QPixmap());
-        QStringList lines;
-        lines << "Spout2 sender selected" << selectedWindowId_;
-        if (core_) {
-            const auto senders = core_->listSpoutSenders();
-            const auto match = std::find_if(senders.begin(), senders.end(), [this](const auto &sender) {
-                return QString::fromStdString(sender.id) == selectedWindowId_;
-            });
-            if (match != senders.end() && match->width > 0 && match->height > 0) {
-                lines << QString("%1x%2").arg(match->width).arg(match->height);
-            }
-            const auto sourceHealth = core_->getSourceHealth();
-            if (sourceHealth.mode == versus::app::VideoSourceMode::Spout &&
-                QString::fromStdString(sourceHealth.sourceId) == selectedWindowId_ &&
-                sourceHealth.hasFrame) {
-                if (sourceHealth.alphaDetected) {
-                    lines << "Transparency detected";
-                } else if (sourceHealth.greenBackgroundLikely) {
-                    lines << "Green background detected";
-                } else if (sourceHealth.sampledFrames > 0 && sourceHealth.bgra) {
-                    lines << "No transparency detected";
-                } else if (sourceHealth.sampledFrames > 0) {
-                    lines << "Source format does not expose alpha";
-                }
-                if (sourceHealth.largeSource) {
-                    lines << "Large source may lower FPS";
-                }
-                if (sourceHealth.resizeCount > 0) {
-                    lines << QString("Sender resized %1 time%2")
-                        .arg(static_cast<qulonglong>(sourceHealth.resizeCount))
-                        .arg(sourceHealth.resizeCount == 1 ? "" : "s");
-                }
-            } else if (isLive_) {
-                lines << "Checking source alpha...";
-            }
-        }
-
-        const bool vp9Selected = codecSelect_ && codecSelect_->currentData().toString() == "vp9";
-        // Packing is the plugin-free transparency path, so while it is on the
-        // preview must not claim that true alpha needs the VDO.Ninja OBS plugin.
-        const bool alphaEnabled =
-            alphaWorkflowEffectiveForSelectedCodec() && !alphaPackingSelected();
-        const bool chromaBackground =
-            alphaBackgroundModeSelect_ &&
-            alphaBackgroundModeSelect_->currentData().toString() == "chroma" &&
-            !alphaEnabled;
-        lines << (vp9Selected && alphaEnabled
-            ? "True alpha requires VDO.Ninja OBS plugin"
-            : (chromaBackground
-                ? QString("Chroma output over %1").arg(colorToHex(alphaBackgroundColor_))
-                : "For transparency: VP9 alpha or chroma background"));
-        lines << "Video only; choose audio separately";
-        lines << "Output uses selected stream resolution";
-        previewLabel_->setText(lines.join('\n'));
-        return;
-    }
-
-    QPixmap preview = versus::video::WindowCapture::captureWindowThumbnail(
-        selectedWindowId_.toStdString(), 420, 220);
-    if (preview.isNull()) {
-        previewLabel_->setPixmap(QPixmap());
-        previewLabel_->setText("Preview unavailable for this window");
-        return;
-    }
-
-    previewLabel_->setText(QString());
-    QSize targetSize = previewLabel_->contentsRect().size();
-    if (!targetSize.isValid() || targetSize.isEmpty()) {
-        targetSize = previewLabel_->size();
-    }
-    if (!targetSize.isValid() || targetSize.isEmpty()) {
-        targetSize = QSize(420, 220);
-    }
-    previewLabel_->setPixmap(preview.scaled(
-        targetSize,
-        Qt::KeepAspectRatio,
-        Qt::SmoothTransformation));
-}
-
-void MainWindow::refreshPublisherCameraPreview() {
-    if (!previewLabel_ || !core_ || !isLive_ || !sourceModeSelect_ ||
-        sourceModeSelect_->currentData().toString() != QStringLiteral("camera")) {
-        return;
-    }
-
-    const auto frame = core_->getPublisherPreviewFrame();
-    if (!frame || frame->data.empty() || frame->width <= 0 || frame->height <= 0) {
-        previewLabel_->setPixmap(QPixmap());
-        previewLabel_->setText("Waiting for live camera preview...");
-        return;
-    }
-
-    QImage image;
-    if (frame->format == versus::video::CapturedFrame::Format::BGRA &&
-        frame->stride >= frame->width * 4 &&
-        frame->data.size() >=
-            static_cast<size_t>(frame->stride) * static_cast<size_t>(frame->height)) {
-        image = QImage(
-                    frame->data.data(),
-                    frame->width,
-                    frame->height,
-                    frame->stride,
-                    QImage::Format_ARGB32)
-                    .copy();
-    } else if (frame->format == versus::video::CapturedFrame::Format::Gray &&
-               frame->stride >= frame->width &&
-               frame->data.size() >=
-                   static_cast<size_t>(frame->stride) * static_cast<size_t>(frame->height)) {
-        image = QImage(
-                    frame->data.data(),
-                    frame->width,
-                    frame->height,
-                    frame->stride,
-                    QImage::Format_Grayscale8)
-                    .copy();
-    }
-
-    if (image.isNull()) {
-        previewLabel_->setPixmap(QPixmap());
-        previewLabel_->setText("Live camera preview is unavailable for this pixel format");
-        return;
-    }
-
-    QSize targetSize = previewLabel_->contentsRect().size();
-    if (!targetSize.isValid() || targetSize.isEmpty()) {
-        targetSize = previewLabel_->size();
-    }
-    if (!targetSize.isValid() || targetSize.isEmpty()) {
-        targetSize = QSize(420, 220);
-    }
-
-    previewLabel_->setText(QString());
-    previewLabel_->setPixmap(QPixmap::fromImage(image).scaled(
-        targetSize,
-        Qt::KeepAspectRatio,
-        Qt::SmoothTransformation));
-}
-
-void MainWindow::buildConnectionPresetBar(QVBoxLayout *layout)
-{
-    connectionPresetBar_ = new QWidget(this);
-    connectionPresetBar_->setObjectName("connectionPresetBar");
-    auto *outer = new QVBoxLayout(connectionPresetBar_);
-    outer->setContentsMargins(0, 0, 0, 0);
-    outer->setSpacing(4);
-
-    auto *grid = new QGridLayout();
-    grid->setSpacing(4);
-    for (int i = 0; i < presets::kMaxConnectionSlots; ++i) {
-        auto *button = new QPushButton(connectionPresetBar_);
-        button->setObjectName(QStringLiteral("connectionPresetSlot") + QString::number(i));
-        button->setMinimumHeight(28);
-        button->setCursor(Qt::PointingHandCursor);
-        button->setContextMenuPolicy(Qt::CustomContextMenu);
-        connect(button, &QPushButton::clicked, this, [this, i]() {
-            if (configControlsEnabled_) applyConnectionPreset(i);
-        });
-        connect(button, &QWidget::customContextMenuRequested, this,
-                [this, i, button](const QPoint &position) {
-            if (!configControlsEnabled_) return;
-            QSettings settings = presets::uiSettings();
-            const int count = presets::slotCount(settings, presets::StoreKind::Connection);
-            if (i >= count) return;
-            const auto preset = presets::loadConnection(settings, i);
-            QMenu menu(this);
-            menu.addAction(QStringLiteral("Rename…"), this, [this, i, preset]() {
-                bool ok = false;
-                const QString current = preset ? preset->name : QString();
-                const QString name = QInputDialog::getText(this, QStringLiteral("Rename preset"),
-                                                           QStringLiteral("Preset name"),
-                                                           QLineEdit::Normal, current, &ok);
-                if (!ok || name.trimmed().isEmpty()) return;
-                QSettings settings = presets::uiSettings();
-                auto updated = presets::loadConnection(settings, i);
-                if (!updated) return;
-                updated->name = name.trimmed();
-                presets::saveConnection(settings, i, *updated);
-                refreshConnectionPresetBar();
-            });
-            if (preset) {
-                menu.addAction(QStringLiteral("Overwrite with current fields"), this,
-                               [this, i, preset]() {
-                    QSettings settings = presets::uiSettings();
-                    if (presets::loadConnection(settings, i)) {
-                        saveConnectionPresetAs(i, preset->name);
-                    }
-                });
-                menu.addAction(QStringLiteral("Clear"), this, [this, i]() {
-                    if (QMessageBox::question(this, QStringLiteral("Clear preset"),
-                                              QStringLiteral("Clear this preset slot?")) !=
-                        QMessageBox::Yes) {
-                        return;
-                    }
-                    clearConnectionPreset(i);
-                });
-            }
-            QSettings trailing = presets::uiSettings();
-            const int slotCount = presets::slotCount(trailing, presets::StoreKind::Connection);
-            if (slotCount > presets::kDefaultConnectionSlots &&
-                !presets::loadConnection(trailing, slotCount - 1).has_value()) {
-                menu.addAction(QStringLiteral("Remove empty slots"), this,
-                               [this]() { removeEmptyTrailingSlots(); });
-            }
-            menu.exec(button->mapToGlobal(position));
-        });
-        grid->addWidget(button, i / 6, i % 6);
-        connectionPresetSlots_.append(button);
-    }
-    outer->addLayout(grid);
-
-    auto *actions = new QHBoxLayout();
-    connectionPresetSave_ = new QPushButton(QStringLiteral("Save preset…"), connectionPresetBar_);
-    connectionPresetSave_->setObjectName("connectionPresetSave");
-    connectionPresetSave_->setCursor(Qt::PointingHandCursor);
-    connect(connectionPresetSave_, &QPushButton::clicked, this, [this]() {
-        const int target = chooseSaveSlot(presets::StoreKind::Connection);
-        if (target < 0) {
-            QMessageBox::information(
-                this, QStringLiteral("Save preset"),
-                QStringLiteral("Every preset slot is full. Right-click a slot to overwrite it."));
+    connect(tab, &SendTab::statusChanged, this, [this](int, const QString &, const QString &) {
+        updateSenderStatusStrip();
+    });
+    connect(tab, &SendTab::shareLinkStateChanged, this, [this](int) { updateActionStates(); });
+    connect(tab, &SendTab::titleContextChanged, this, [this](int) {
+        updateSenderTabVisuals();
+        updateSenderStatusStrip();
+    });
+    connect(tab, &SendTab::presetsChanged, this, [this, tab]() {
+        if (tabSyncInProgress_) {
             return;
         }
-        saveConnectionPreset(target);
-    });
-    actions->addWidget(connectionPresetSave_);
-
-    connectionPresetAddSlots_ = new QPushButton(QStringLiteral("Add slots"), connectionPresetBar_);
-    connectionPresetAddSlots_->setObjectName("connectionPresetAddSlots");
-    connectionPresetAddSlots_->setCursor(Qt::PointingHandCursor);
-    connect(connectionPresetAddSlots_, &QPushButton::clicked, this, [this]() {
-        QSettings settings = presets::uiSettings();
-        presets::growSlots(settings, presets::StoreKind::Connection);
-        refreshConnectionPresetBar();
-    });
-    actions->addWidget(connectionPresetAddSlots_);
-    actions->addStretch(1);
-    outer->addLayout(actions);
-
-    layout->addWidget(connectionPresetBar_);
-
-    for (int i = 0; i < 9; ++i) {
-        auto *shortcut = new QShortcut(QKeySequence(QStringLiteral("Ctrl+%1").arg(i + 1)), this);
-        connect(shortcut, &QShortcut::activated, this, [this, i]() {
-            if (!configControlsEnabled_) return;
-            QSettings shortcutSettings = presets::uiSettings();
-            if (i >= presets::slotCount(shortcutSettings, presets::StoreKind::Connection)) {
-                return;
+        tabSyncInProgress_ = true;
+        for (SendTab *other : senderTabs_) {
+            if (other != nullptr && other != tab) {
+                other->refreshPresetsFromStore();
             }
-            applyConnectionPreset(i);
-        });
+        }
+        tabSyncInProgress_ = false;
+        updateMinimumWindowWidth();
+    });
+
+    if (loadSettings) {
+        tab->loadPersistedSettings();
     }
+    return tab;
 }
 
-void MainWindow::refreshConnectionPresetBar()
+void MainWindow::insertSendTabSorted(SendTab *tab, bool switchToNew)
 {
-    if (!connectionPresetBar_) return;
+    const QSignalBlocker blocker(mainTabs_);
+    tabSyncInProgress_ = true;
 
-    QSettings settings = presets::uiSettings();
-    const int count = presets::slotCount(settings, presets::StoreKind::Connection);
-
-    std::optional<presets::ConnectionPreset> activePreset;
-    if (activeConnectionSlot_ >= 0) {
-        activePreset = presets::loadConnection(settings, activeConnectionSlot_);
+    // Insert among sender tabs ordered by slot ascending, before "+ New sender" / Receive / Settings.
+    int insertPos = 0;
+    while (insertPos < senderTabs_.size() && senderTabs_[insertPos]->slot() < tab->slot()) {
+        ++insertPos;
     }
-    std::optional<presets::QualitySettings> overrideValues;
-    QString overrideName;
-    if (activeQualityOverride_ >= 0) {
-        if (const auto overridePreset = presets::loadQuality(settings, activeQualityOverride_)) {
-            overrideValues = overridePreset->quality;
-            overrideName = overridePreset->name;
+    senderTabs_.insert(insertPos, tab);
+    mainTabs_->insertTab(insertPos, tab, QStringLiteral("Send %1").arg(tab->slot() + 1));
+
+    // Hide "+ New sender" once kMaxSenderTabs is reached.
+    if (senderTabs_.size() >= kMaxSenderTabs) {
+        const int plusIdx = mainTabs_->indexOf(newSenderPlaceholder_);
+        if (plusIdx >= 0) {
+            mainTabs_->removeTab(plusIdx);
         }
     }
-    const presets::ChipState activeState =
-        presets::chipState(activePreset, activeQualityOverride_, currentIdentity(),
-                           currentQuality(), overrideValues, overrideName);
 
-    bool allFilled = true;
-    for (int i = 0; i < connectionPresetSlots_.size(); ++i) {
-        auto *button = connectionPresetSlots_[i];
-        const bool visible = i < count;
-        button->setVisible(visible);
-        if (!visible) continue;
+    tabSyncInProgress_ = false;
 
-        const auto preset = presets::loadConnection(settings, i);
-        if (!preset) {
-            button->setText(QStringLiteral("Empty"));
-            button->setToolTip(QStringLiteral("Save a preset into this slot"));
-            button->setProperty("presetActive", false);
-            allFilled = false;
-        } else {
-            QString label = preset->name;
-            if (i == activeConnectionSlot_ && activeState.identityDirty) label += QStringLiteral(" *");
-            if (label.size() > 18) label = label.left(17) + QChar(0x2026);
-            button->setText(label);
-            button->setToolTip(QStringLiteral("%1\nroom: %2\npassword: %3\n%4")
-                                   .arg(preset->name, preset->identity.room,
-                                        presets::maskedPassword(preset->identity.password),
-                                        presets::presetSummary(*preset)));
-            button->setProperty("presetActive", i == activeConnectionSlot_);
-        }
-        button->style()->unpolish(button);
-        button->style()->polish(button);
-        button->setEnabled(configControlsEnabled_);
+    if (switchToNew) {
+        mainTabs_->setCurrentWidget(tab);
+        lastFocusedSendSlot_ = tab->slot();
     }
 
-    if (connectionPresetAddSlots_) {
-        connectionPresetAddSlots_->setVisible(allFilled &&
-                                              count < presets::kMaxConnectionSlots);
-        connectionPresetAddSlots_->setEnabled(configControlsEnabled_);
-    }
-    if (connectionPresetSave_) connectionPresetSave_->setEnabled(configControlsEnabled_);
+    updateSenderTabVisuals();
+    updateSenderStatusStrip();
+    updateGpuLoadWarningBanner();
+    updateMinimumWindowWidth();
+    updateActionStates();
+    persistOpenSenderSlots();
 }
 
-presets::IdentitySettings MainWindow::currentIdentity() const
+int MainWindow::firstAvailableSenderSlot() const
 {
-    presets::IdentitySettings identity;
-    identity.stream = streamIdInput_ ? streamIdInput_->text().trimmed() : QString();
-    identity.room = roomInput_ ? roomInput_->text().trimmed() : QString();
-    identity.password = passwordInput_ ? passwordInput_->text() : QString();
-    identity.label = labelInput_ ? labelInput_->text() : QString();
-    identity.audioSource = audioSourceSelect_ ? audioSourceSelect_->currentData().toString()
-                                              : QStringLiteral("selected-window");
-    identity.includeMicrophone = includeMicrophoneCheck_ && includeMicrophoneCheck_->isChecked();
-    identity.microphoneDeviceId =
-        microphoneDeviceSelect_ ? microphoneDeviceSelect_->currentData().toString() : QString();
-    return identity;
-}
-
-presets::QualitySettings MainWindow::currentQuality() const
-{
-    presets::QualitySettings quality;
-    quality.resolution = resolutionSelect_ ? resolutionSelect_->currentText().trimmed()
-                                           : quality.resolution;
-    quality.fps = fpsSelect_ ? fpsSelect_->currentData().toInt() : quality.fps;
-    quality.bitratePresetKbps =
-        bitrateSelect_ ? bitrateSelect_->currentData().toInt() : quality.bitratePresetKbps;
-    quality.customBitrateKbps =
-        customBitrateSpin_ ? customBitrateSpin_->value() : quality.customBitrateKbps;
-    quality.encoderMode = encoderSelect_ ? encoderSelect_->currentData().toString()
-                                         : quality.encoderMode;
-    return quality;
-}
-
-void MainWindow::applyIdentityToUi(const presets::IdentitySettings &identity)
-{
-    if (streamIdInput_) streamIdInput_->setText(sanitizeStreamTargetForUi(identity.stream));
-    if (roomInput_) roomInput_->setText(identity.room);
-    if (passwordInput_) {
-        passwordInput_->setText(identity.password);
-        if (passwordRevealButton_) passwordRevealButton_->setChecked(false);
-        passwordInput_->setEchoMode(QLineEdit::Password);
-    }
-    if (labelInput_) labelInput_->setText(identity.label);
-    if (audioSourceSelect_) {
-        const int index = audioSourceSelect_->findData(identity.audioSource);
-        if (index >= 0) audioSourceSelect_->setCurrentIndex(index);
-    }
-    if (includeMicrophoneCheck_) includeMicrophoneCheck_->setChecked(identity.includeMicrophone);
-    if (microphoneDeviceSelect_ && !identity.microphoneDeviceId.isEmpty()) {
-        const int index = microphoneDeviceSelect_->findData(identity.microphoneDeviceId);
-        if (index >= 0) microphoneDeviceSelect_->setCurrentIndex(index);
-    }
-}
-
-void MainWindow::applyQualityToUi(const presets::QualitySettings &quality)
-{
-    if (resolutionSelect_ != nullptr) {
-        // Preset-only combo: apply the preset through its data, and fall back to a compatible one
-        // when a quality preset names a size the current codec/packing cannot pack.
-        const QString preset = resolutionPresetFor(quality.resolution);
-        const int index = preset.isEmpty() ? -1 : resolutionSelect_->findData(preset);
-        if (index >= 0) {
-            resolutionSelect_->setCurrentIndex(index);
-        } else {
-            // A saved quality can name a size the preset combo cannot represent (a legacy or a
-            // hand-edited file). Leaving the combo where it was showed one resolution while the
-            // applied quality named another; fall back to 1920x1080, the same fallback the load
-            // path persists at main_window.cpp:1107, so the UI never disagrees with the preset.
-            resolutionSelect_->setCurrentIndex(
-                std::max(0, resolutionSelect_->findData(QStringLiteral("1920x1080"))));
-        }
-        updateResolutionGating();
-    }
-    if (fpsSelect_) {
-        const int index = fpsSelect_->findData(quality.fps);
-        if (index >= 0) fpsSelect_->setCurrentIndex(index);
-    }
-    if (bitrateSelect_) {
-        int index = bitrateSelect_->findData(quality.bitratePresetKbps);
-        if (index < 0) index = bitrateSelect_->findData(-1);
-        if (index >= 0) bitrateSelect_->setCurrentIndex(index);
-    }
-    if (customBitrateSpin_) customBitrateSpin_->setValue(quality.customBitrateKbps);
-    if (encoderSelect_) {
-        const int index = encoderSelect_->findData(quality.encoderMode);
-        if (index >= 0) encoderSelect_->setCurrentIndex(index);
-    }
-}
-
-void MainWindow::persistActivePresetSlots()
-{
-    QSettings settings = presets::uiSettings();
-    settings.setValue(QStringLiteral("ui/activeConnectionPreset"), activeConnectionSlot_);
-    settings.setValue(QStringLiteral("ui/activeQualityOverride"), activeQualityOverride_);
-    settings.sync();
-}
-
-void MainWindow::applyConnectionPreset(int slot)
-{
-    QSettings settings = presets::uiSettings();
-    const auto preset = presets::loadConnection(settings, slot);
-    if (!preset) return;
-
-    applyIdentityToUi(preset->identity);
-
-    std::optional<presets::QualitySettings> overrideValues;
-    if (activeQualityOverride_ >= 0) {
-        if (const auto overridePreset = presets::loadQuality(settings, activeQualityOverride_)) {
-            overrideValues = overridePreset->quality;
+    for (int slot = 0; slot < kMaxSenderTabs; ++slot) {
+        if (sendTabForSlot(slot) == nullptr) {
+            return slot;
         }
     }
-    const bool keepOverride = overrideValues.has_value() &&
-                              !presets::qualityEquals(*overrideValues, preset->quality);
-    if (!keepOverride) activeQualityOverride_ = -1;
-    applyQualityToUi(keepOverride ? *overrideValues : preset->quality);
-
-    activeConnectionSlot_ = slot;
-    persistActivePresetSlots();
-    savePersistedSettings();
-    refreshConnectionPresetBar();
-}
-
-void MainWindow::saveConnectionPresetAs(int slot, const QString &name)
-{
-    presets::ConnectionPreset preset;
-    preset.name = name;
-    preset.identity = currentIdentity();
-    preset.quality = currentQuality();
-
-    QSettings settings = presets::uiSettings();
-    presets::saveConnection(settings, slot, preset);
-    activeConnectionSlot_ = slot;
-    persistActivePresetSlots();
-    refreshConnectionPresetBar();
-}
-
-void MainWindow::saveConnectionPreset(int slot)
-{
-    presets::ConnectionPreset current;
-    current.name = QString();
-    current.identity = currentIdentity();
-    current.quality = currentQuality();
-
-    QString defaultName = current.identity.room;
-    if (defaultName.isEmpty()) defaultName = current.identity.stream;
-    if (defaultName.isEmpty()) defaultName = QStringLiteral("Preset %1").arg(slot + 1);
-
-    bool ok = false;
-    const QString name = QInputDialog::getText(
-        this, QStringLiteral("Save preset"),
-        QStringLiteral("Preset name\n%1").arg(presets::saveDialogSummary(current)),
-        QLineEdit::Normal, defaultName, &ok);
-    if (!ok || name.trimmed().isEmpty()) return;
-
-    QSettings settings = presets::uiSettings();
-    if (presets::loadConnection(settings, slot).has_value()) {
-        if (QMessageBox::question(this, QStringLiteral("Overwrite preset"),
-                                  QStringLiteral("Overwrite the preset in this slot?")) !=
-            QMessageBox::Yes) {
-            const int newSlot = chooseSaveSlot(presets::StoreKind::Connection);
-            if (newSlot < 0) {
-                QMessageBox::information(
-                    this, QStringLiteral("Save preset"),
-                    QStringLiteral("Every preset slot is full. Right-click a slot to overwrite it."));
-                return;
-            }
-            saveConnectionPresetAs(newSlot, name.trimmed());
-            return;
-        }
-    }
-    saveConnectionPresetAs(slot, name.trimmed());
-}
-
-int MainWindow::chooseSaveSlot(presets::StoreKind kind)
-{
-    QSettings settings = presets::uiSettings();
-    const int count = presets::slotCount(settings, kind);
-    for (int i = 0; i < count; ++i) {
-        const bool occupied = kind == presets::StoreKind::Connection
-                                  ? presets::loadConnection(settings, i).has_value()
-                                  : presets::loadQuality(settings, i).has_value();
-        if (!occupied) return i;
-    }
-    const int oldCount = presets::slotCount(settings, kind);
-    if (presets::growSlots(settings, kind)) return oldCount;
     return -1;
 }
 
-void MainWindow::clearConnectionPreset(int slot)
+SendTab *MainWindow::addSenderTab(int explicitSlot, bool switchToNew)
 {
-    QSettings settings = presets::uiSettings();
-    presets::clearSlot(settings, presets::StoreKind::Connection, slot);
-    if (activeConnectionSlot_ == slot) {
-        activeConnectionSlot_ = -1;
-        persistActivePresetSlots();
+    if (senderTabs_.size() >= kMaxSenderTabs) {
+        return nullptr;
     }
-    refreshConnectionPresetBar();
+    const int slot = (explicitSlot >= 0 && explicitSlot < kMaxSenderTabs && !sendTabForSlot(explicitSlot))
+                         ? explicitSlot
+                         : firstAvailableSenderSlot();
+    if (slot < 0) {
+        return nullptr;
+    }
+    SendTab *tab = createSendTabForSlot(slot, /*loadSettings=*/true);
+    insertSendTabSorted(tab, switchToNew);
+    return tab;
 }
 
-void MainWindow::removeEmptyTrailingSlots()
+bool MainWindow::closeSenderTab(int slot, bool promptIfLive)
 {
-    QSettings settings = presets::uiSettings();
-    int count = presets::slotCount(settings, presets::StoreKind::Connection);
-    while (count > presets::kDefaultConnectionSlots &&
-           !presets::loadConnection(settings, count - 1).has_value()) {
-        --count;
-        presets::setSlotCount(settings, presets::StoreKind::Connection, count);
+    if (slot == 0 && senderTabs_.size() <= 1) {
+        return false;
     }
-    if (activeConnectionSlot_ >= count) {
-        activeConnectionSlot_ = -1;
-        persistActivePresetSlots();
+    SendTab *target = sendTabForSlot(slot);
+    if (target == nullptr || senderTabs_.size() <= 1) {
+        return false;
     }
-    refreshConnectionPresetBar();
+    // Primary slot 0 cannot be closed while other tabs are open? Wait: plan says "close button on Send 2+ only",
+    // so slot == 0 never gets a close button. Guard here too.
+    if (slot == 0) {
+        return false;
+    }
+
+    if (promptIfLive && target->isLiveOrTransitioning()) {
+        const auto reply = QMessageBox::question(
+            this,
+            QStringLiteral("Close Live Sender Tab?"),
+            QStringLiteral("Send %1 is currently active. Stop its worker and close the tab? "
+                           "Saved settings for this slot will be kept.")
+                .arg(slot + 1),
+            QMessageBox::Yes | QMessageBox::No,
+            QMessageBox::No);
+        if (reply != QMessageBox::Yes) {
+            return false;
+        }
+    }
+
+    target->savePersistedSettings();
+    if (senderSupervisor_) {
+        senderSupervisor_->stop(slot);
+    } else if (target->isLiveOrTransitioning()) {
+        target->requestStop();
+    }
+
+    const int tabIdx = mainTabs_->indexOf(target);
+    tabSyncInProgress_ = true;
+    {
+        const QSignalBlocker blocker(mainTabs_);
+        if (tabIdx >= 0) {
+            mainTabs_->removeTab(tabIdx);
+        }
+        senderTabs_.removeOne(target);
+        if (senderTabs_.size() < kMaxSenderTabs && mainTabs_->indexOf(newSenderPlaceholder_) < 0) {
+            const int receiveIdx = mainTabs_->indexOf(receiveTab_);
+            if (receiveIdx >= 0) {
+                mainTabs_->insertTab(receiveIdx, newSenderPlaceholder_, QStringLiteral("+ New sender"));
+            }
+        }
+        if (lastFocusedSendSlot_ == slot && !senderTabs_.isEmpty()) {
+            lastFocusedSendSlot_ = senderTabs_.first()->slot();
+        }
+    }
+    tabSyncInProgress_ = false;
+    target->deleteLater();
+
+    if (mainTabs_->currentWidget() == nullptr || mainTabs_->currentWidget() == newSenderPlaceholder_) {
+        if (!senderTabs_.isEmpty()) {
+            mainTabs_->setCurrentWidget(senderTabs_.first());
+        }
+    }
+
+    updateSenderTabVisuals();
+    updateSenderStatusStrip();
+    updateGpuLoadWarningBanner();
+    updateMinimumWindowWidth();
+    updateActionStates();
+    updateTrayLiveIndicator();
+    persistOpenSenderSlots();
+    return true;
 }
 
-void MainWindow::buildQualityChipRow(QWidget *parent, QFormLayout *form)
+SendTab *MainWindow::primarySendTab() const
 {
-    auto *row = new QWidget(parent);
-    row->setObjectName(QStringLiteral("qualityPresetRow"));
-    auto *rowLayout = new QHBoxLayout(row);
-    rowLayout->setContentsMargins(0, 0, 0, 0);
-    rowLayout->setSpacing(4);
+    if (SendTab *zero = sendTabForSlot(0)) {
+        return zero;
+    }
+    return senderTabs_.isEmpty() ? nullptr : senderTabs_.first();
+}
 
-    for (int i = 0; i < presets::kMaxQualitySlots; ++i) {
-        auto *chip = new QPushButton(row);
-        chip->setObjectName(QStringLiteral("qualityPresetChip") + QString::number(i));
-        chip->setMinimumHeight(26);
-        chip->setCursor(Qt::PointingHandCursor);
-        chip->setContextMenuPolicy(Qt::CustomContextMenu);
-        connect(chip, &QPushButton::clicked, this, [this, i]() {
-            if (configControlsEnabled_) applyQualityPreset(i);
-        });
-        connect(chip, &QWidget::customContextMenuRequested, this,
-                [this, i, chip](const QPoint &position) {
-            if (!configControlsEnabled_) return;
-            QSettings settings = presets::uiSettings();
-            const auto preset = presets::loadQuality(settings, i);
-            QMenu menu(this);
-            menu.addAction(QStringLiteral("Rename…"), this, [this, i, preset]() {
-                bool ok = false;
-                const QString name = QInputDialog::getText(
-                    this, QStringLiteral("Rename quality preset"), QStringLiteral("Preset name"),
-                    QLineEdit::Normal, preset ? preset->name : QString(), &ok);
-                if (!ok || name.trimmed().isEmpty()) return;
-                QSettings settings = presets::uiSettings();
-                auto updated = presets::loadQuality(settings, i);
-                if (!updated) return;
-                updated->name = name.trimmed();
-                presets::saveQuality(settings, i, *updated);
-                refreshQualityPresetChips();
+SendTab *MainWindow::sendTabForSlot(int slot) const
+{
+    for (SendTab *tab : senderTabs_) {
+        if (tab != nullptr && tab->slot() == slot) {
+            return tab;
+        }
+    }
+    return nullptr;
+}
+
+SendTab *MainWindow::activeOrLastSendTab() const
+{
+    if (mainTabs_) {
+        if (auto *current = qobject_cast<SendTab *>(mainTabs_->currentWidget())) {
+            return current;
+        }
+    }
+    if (SendTab *last = sendTabForSlot(lastFocusedSendSlot_)) {
+        return last;
+    }
+    return primarySendTab();
+}
+
+QString MainWindow::validateUniqueDestination(int slot, const QString &destinationKey) const
+{
+    if (destinationKey.isEmpty()) {
+        return {};
+    }
+    for (SendTab *other : senderTabs_) {
+        if (other == nullptr || other->slot() == slot) {
+            continue;
+        }
+        if (!other->isLiveOrTransitioning()) {
+            continue;
+        }
+        if (other->normalizedLiveDestinationKey() == destinationKey) {
+            return QStringLiteral("Destination already live on Send %1.").arg(other->slot() + 1);
+        }
+    }
+    return {};
+}
+
+void MainWindow::updateSenderTabVisuals()
+{
+    if (mainTabs_ == nullptr) {
+        return;
+    }
+    QTabBar *bar = mainTabs_->tabBar();
+    const bool singleTab = (senderTabs_.size() == 1);
+
+    for (SendTab *tab : senderTabs_) {
+        if (tab == nullptr) {
+            continue;
+        }
+        const int idx = mainTabs_->indexOf(tab);
+        if (idx < 0) {
+            continue;
+        }
+
+        const int slot = tab->slot();
+        const QString hint = tab->tabLabelHint();
+        const QString statusClass = tab->currentStatusClass();
+        QString prefix;
+        if (tab->isLive()) {
+            prefix = QStringLiteral("● ");
+        } else if (tab->isRestarting() || statusClass == QStringLiteral("error")) {
+            prefix = QStringLiteral("⚠ ");
+        }
+
+        QString text;
+        if (singleTab && prefix.isEmpty() && hint.isEmpty()) {
+            text = QStringLiteral("Send");
+        } else if (hint.isEmpty()) {
+            text = QStringLiteral("%1Send %2").arg(prefix).arg(slot + 1);
+        } else {
+            text = QStringLiteral("%1Send %2 · %3").arg(prefix).arg(slot + 1).arg(hint);
+        }
+        mainTabs_->setTabText(idx, text);
+
+        // Close button only on Send 2+ tabs (slot > 0).
+        if (bar != nullptr) {
+            if (slot > 0) {
+                QWidget *existing = bar->tabButton(idx, QTabBar::LeftSide);
+                if (existing == nullptr) {
+                    auto *closeBtn = new QToolButton(bar);
+                    closeBtn->setObjectName(QStringLiteral("closeSenderTab_%1").arg(slot));
+                    closeBtn->setText(QStringLiteral("×"));
+                    closeBtn->setToolTip(QStringLiteral("Close Send %1").arg(slot + 1));
+                    closeBtn->setAutoRaise(true);
+                    closeBtn->setFixedSize(16, 16);
+                    closeBtn->setCursor(Qt::PointingHandCursor);
+                    closeBtn->setStyleSheet(QStringLiteral(
+                        "QToolButton { background-color: transparent; border: none; color: #89a2ba; "
+                        "font-weight: 700; padding: 0; }"
+                        "QToolButton:hover { background-color: transparent; color: #ff4d5a; }"));
+                    connect(closeBtn, &QToolButton::clicked, this,
+                            [this, slot]() { closeSenderTab(slot, /*promptIfLive=*/true); });
+                    bar->setTabButton(idx, QTabBar::LeftSide, closeBtn);
+                }
+            } else if (bar->tabButton(idx, QTabBar::LeftSide) != nullptr) {
+                bar->setTabButton(idx, QTabBar::LeftSide, nullptr);
+            }
+        }
+    }
+}
+
+void MainWindow::updateSenderStatusStrip()
+{
+    if (senderStatusLayout_ == nullptr || senderStatusStrip_ == nullptr) {
+        return;
+    }
+
+    QVector<int> activeSlots;
+    activeSlots.reserve(senderTabs_.size());
+    for (SendTab *tab : senderTabs_) {
+        if (tab != nullptr) {
+            activeSlots.push_back(tab->slot());
+        }
+    }
+
+    // Remove closed slots without calling setParent(nullptr), which would promote a live child
+    // into a transient top-level stub window if QEvent::Show is still queued.
+    for (auto it = senderStatusChips_.begin(); it != senderStatusChips_.end();) {
+        if (!activeSlots.contains(it.key())) {
+            QPushButton *chip = it.value();
+            if (chip != nullptr) {
+                senderStatusLayout_->removeWidget(chip);
+                chip->hide();
+                delete chip;
+            }
+            it = senderStatusChips_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+
+    for (int idx = senderStatusLayout_->count() - 1; idx >= 0; --idx) {
+        if (senderStatusLayout_->itemAt(idx)->spacerItem() != nullptr) {
+            delete senderStatusLayout_->takeAt(idx);
+        }
+    }
+
+    int layoutPos = 0;
+    for (SendTab *tab : senderTabs_) {
+        if (tab == nullptr) {
+            continue;
+        }
+        const int slot = tab->slot();
+        QPushButton *chip = senderStatusChips_.value(slot, nullptr);
+        if (chip == nullptr) {
+            chip = new QPushButton(senderStatusStrip_);
+            chip->setObjectName(QStringLiteral("senderStatusChip_%1").arg(slot));
+            chip->setFlat(true);
+            chip->setCursor(Qt::PointingHandCursor);
+            connect(chip, &QPushButton::clicked, this, [this, slot]() {
+                if (SendTab *target = sendTabForSlot(slot)) {
+                    if (mainTabs_) {
+                        mainTabs_->setCurrentWidget(target);
+                    }
+                }
             });
-            if (preset) {
-                menu.addAction(QStringLiteral("Overwrite with current quality"), this,
-                               [this, i, preset]() {
-                    QSettings settings = presets::uiSettings();
-                    if (!presets::loadQuality(settings, i)) return;
-                    presets::saveQuality(settings, i,
-                                         presets::QualityPreset{preset->name, currentQuality()});
-                    refreshQualityPresetChips();
-                    updatePresetProvenance();
-                });
-                menu.addAction(QStringLiteral("Clear"), this, [this, i]() {
-                    if (QMessageBox::question(this, QStringLiteral("Clear quality preset"),
-                                              QStringLiteral("Clear this quality preset?")) !=
-                        QMessageBox::Yes) {
+            senderStatusChips_.insert(slot, chip);
+            senderStatusLayout_->insertWidget(layoutPos, chip);
+        } else if (senderStatusLayout_->indexOf(chip) != layoutPos) {
+            senderStatusLayout_->removeWidget(chip);
+            senderStatusLayout_->insertWidget(layoutPos, chip);
+        }
+        ++layoutPos;
+
+        const QString summary = tab->oneLineStatusSummary();
+        if (chip->text() != summary) {
+            chip->setText(summary);
+        }
+
+        const QString cls = tab->currentStatusClass();
+        const QString border = (cls == QStringLiteral("live"))
+                                   ? COLOR_ACCENT
+                                   : (cls == QStringLiteral("error") ? COLOR_RED : QStringLiteral("#263443"));
+        const QString fg = (cls == QStringLiteral("live"))
+                               ? COLOR_ACCENT
+                               : (cls == QStringLiteral("error") ? COLOR_RED : COLOR_TEXT_DIM);
+        const QString style = QStringLiteral(
+            "QPushButton { background: #101b27; color: %1; border: 1px solid %2; "
+            "border-radius: 4px; padding: 3px 8px; font-size: 11px; }"
+            "QPushButton:hover:enabled { background: #162634; border-color: #eaf4ff; color: #eaf4ff; }")
+                                  .arg(fg, border);
+        if (chip->styleSheet() != style) {
+            chip->setStyleSheet(style);
+        }
+    }
+    senderStatusLayout_->addStretch(1);
+}
+
+void MainWindow::saveWindowGeometry() const
+{
+    if (!runtimeOptions_.persistedSettingsEnabled) {
+        return;
+    }
+    presets::uiSettings().setValue(QStringLiteral("window/geometry"), saveGeometry());
+}
+
+void MainWindow::updateMinimumWindowWidth()
+{
+    int minWidth = 760;
+    for (SendTab *tab : senderTabs_) {
+        if (tab != nullptr) {
+            minWidth = std::max(minWidth, tab->requiredContentWidth() + 16);
+        }
+    }
+    int maxReasonableMinWidth = 1280;
+    if (QScreen *scr = screen() ? screen() : QGuiApplication::primaryScreen()) {
+        const int avail = scr->availableGeometry().width();
+        if (avail > 0) {
+            maxReasonableMinWidth = std::min(maxReasonableMinWidth, std::max(760, avail - 40));
+        }
+    }
+    minWidth = std::min(minWidth, maxReasonableMinWidth);
+    setMinimumSize(minWidth, 520);
+    if (width() < minWidth) {
+        resize(minWidth, height());
+    }
+}
+
+void MainWindow::updateGpuLoadWarningBanner()
+{
+    if (gpuLoadWarningBanner_ != nullptr) {
+        gpuLoadWarningBanner_->setVisible(senderTabs_.size() > kGpuWarningSenderThreshold);
+    }
+}
+
+void MainWindow::updateActionStates()
+{
+    SendTab *active = activeOrLastSendTab();
+    if (goLiveMenuAction_) {
+        goLiveMenuAction_->setText(active ? active->goLiveActionLabel() : QStringLiteral("Go Live"));
+        goLiveMenuAction_->setEnabled(active != nullptr && active->goLiveButtonEnabled());
+    }
+    if (goLiveAction_) {
+        goLiveAction_->setText(active ? active->goLiveActionLabel() : QStringLiteral("Go Live"));
+        goLiveAction_->setEnabled(active != nullptr && active->goLiveButtonEnabled());
+    }
+
+    const int liveCount = liveOrTransitioningSenderCount();
+    const bool enableStopAll = (liveCount >= 2);
+    if (stopAllSendersMenuAction_) {
+        stopAllSendersMenuAction_->setEnabled(enableStopAll);
+    }
+    if (stopAllSendersTrayAction_) {
+        stopAllSendersTrayAction_->setEnabled(enableStopAll);
+    }
+
+    const bool hasLink = active != nullptr && !active->isExternalOutput() &&
+                           !active->candidateShareLink().isEmpty();
+    if (copyShareLinkAction_) {
+        copyShareLinkAction_->setEnabled(hasLink);
+    }
+    if (openShareLinkAction_) {
+        openShareLinkAction_->setEnabled(hasLink);
+    }
+    if (copyShareLinkTrayAction_) {
+        copyShareLinkTrayAction_->setEnabled(hasLink);
+    }
+    if (openShareLinkTrayAction_) {
+        openShareLinkTrayAction_->setEnabled(hasLink);
+    }
+}
+
+void MainWindow::updateTrayLiveIndicator()
+{
+    if (!trayIcon_) {
+        return;
+    }
+    const int liveCount = liveOrTransitioningSenderCount();
+    const bool anyLive = (liveCount > 0);
+    trayIcon_->setIcon(makeTrayLiveIcon(trayBaseIcon_, anyLive));
+    if (liveCount > 1) {
+        trayIcon_->setToolTip(QStringLiteral("%1 - %2 LIVE").arg(APP_BRAND).arg(liveCount));
+    } else if (liveCount == 1) {
+        trayIcon_->setToolTip(APP_TRAY_LIVE);
+    } else {
+        trayIcon_->setToolTip(APP_TRAY_IDLE);
+    }
+}
+
+void MainWindow::persistOpenSenderSlots() const
+{
+    if (!runtimeOptions_.persistedSettingsEnabled) {
+        return;
+    }
+    QStringList openSlotStrings;
+    for (SendTab *tab : senderTabs_) {
+        if (tab != nullptr) {
+            openSlotStrings.append(QString::number(tab->slot()));
+        }
+    }
+    presets::uiSettings().setValue(openSlotsSettingsKey(), openSlotStrings);
+}
+
+QVector<int> MainWindow::loadPersistedOpenSenderSlots() const
+{
+    QVector<int> result;
+    if (!runtimeOptions_.persistedSettingsEnabled) {
+        result.push_back(0);
+        return result;
+    }
+    const QStringList raw = presets::uiSettings().value(openSlotsSettingsKey()).toStringList();
+    for (const QString &item : raw) {
+        bool ok = false;
+        const int slot = item.toInt(&ok);
+        if (ok && slot >= 0 && slot < kMaxSenderTabs && !result.contains(slot)) {
+            result.push_back(slot);
+        }
+    }
+    if (result.isEmpty()) {
+        result.push_back(0);
+    }
+    if (!result.contains(0)) {
+        result.prepend(0);
+    }
+    return result;
+}
+
+bool MainWindow::anySenderLiveOrTransitioning() const
+{
+    for (SendTab *tab : senderTabs_) {
+        if (tab != nullptr && tab->isLiveOrTransitioning()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+int MainWindow::liveOrTransitioningSenderCount() const
+{
+    int count = 0;
+    for (SendTab *tab : senderTabs_) {
+        if (tab != nullptr && tab->isLiveOrTransitioning()) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+void MainWindow::onSenderSlotStateChanged(int slot,
+                                          versus::sender::SenderSlotState state,
+                                          const QString &detail)
+{
+    if (SendTab *tab = sendTabForSlot(slot)) {
+        tab->syncWithSupervisorState(state, detail);
+    }
+    if (recordDiagnosticsJson_ && diagnosticsTimer_) {
+        if (anySenderLiveOrTransitioning() && !diagnosticsTimer_->isActive()) {
+            diagnosticsTimer_->start();
+        } else if (!anySenderLiveOrTransitioning() && diagnosticsTimer_->isActive()) {
+            diagnosticsTimer_->stop();
+        }
+    }
+    updateSenderTabVisuals();
+    updateSenderStatusStrip();
+    updateActionStates();
+    updateTrayLiveIndicator();
+}
+
+void MainWindow::onSenderSlotStatsUpdated(int slot, const versus::sender::SenderWorkerStats &stats)
+{
+    if (SendTab *tab = sendTabForSlot(slot)) {
+        tab->applySupervisorStats(stats);
+    }
+}
+
+void MainWindow::onSenderSlotRuntimeEvent(int slot, const QString &message, bool fatal)
+{
+    if (SendTab *tab = sendTabForSlot(slot)) {
+        tab->handleSupervisorRuntimeEvent(message, fatal);
+    }
+}
+
+QByteArray MainWindow::buildCombinedDiagnosticsJson() const
+{
+    QJsonObject root;
+    if (testCore_ != nullptr) {
+        root = QJsonDocument::fromJson(QByteArray::fromStdString(testCore_->buildDiagnosticsJson()))
+                   .object();
+    } else if (senderSupervisor_) {
+        const QByteArray primaryWorkerJson = senderSupervisor_->lastDiagnosticsJson(0);
+        if (!primaryWorkerJson.isEmpty()) {
+            const QJsonDocument parsed = QJsonDocument::fromJson(primaryWorkerJson);
+            if (parsed.isObject()) {
+                root = parsed.object();
+            }
+        }
+    }
+
+    if (root.isEmpty()) {
+        if (SendTab *primary = primarySendTab()) {
+            root = primary->fallbackDiagnosticsSnapshot();
+        }
+    }
+    if (!root.contains(QStringLiteral("schema"))) {
+        root.insert(QStringLiteral("schema"), QStringLiteral("spout-put-diagnostics-v1"));
+    }
+    root.insert(QStringLiteral("generated_steady_ms"), static_cast<qint64>(steadyNowMs()));
+
+    // Additive senders[] array covering all open sender slots.
+    QHash<int, QJsonObject> workerEntries;
+    if (senderSupervisor_) {
+        const nlohmann::json supervisorArray = senderSupervisor_->senderDiagnostics();
+        if (supervisorArray.is_array()) {
+            const QByteArray raw = QByteArray::fromStdString(supervisorArray.dump());
+            const QJsonArray arr = QJsonDocument::fromJson(raw).array();
+            for (const QJsonValue &val : arr) {
+                const QJsonObject obj = val.toObject();
+                workerEntries.insert(obj.value(QStringLiteral("slot")).toInt(-1), obj);
+            }
+        }
+    }
+
+    QJsonArray senders;
+    for (SendTab *tab : senderTabs_) {
+        if (tab == nullptr) {
+            continue;
+        }
+        const int slot = tab->slot();
+        if (workerEntries.contains(slot)) {
+            senders.append(workerEntries.value(slot));
+        } else {
+            senders.append(tab->fallbackDiagnosticsSnapshot());
+        }
+    }
+    root.insert(QStringLiteral("senders"), senders);
+
+    // Hardware + Receive card diagnostics.
+    const nlohmann::json hwJson = versus::receiver::hardwareReport();
+    root.insert(QStringLiteral("hardware"),
+                QJsonDocument::fromJson(QByteArray::fromStdString(hwJson.dump())).object());
+
+    if (receiveTab_ != nullptr && receiveTab_->supervisor() != nullptr) {
+        const nlohmann::json recvArr = receiveTab_->supervisor()->receiveDiagnostics();
+        root.insert(QStringLiteral("receive"),
+                    QJsonDocument::fromJson(QByteArray::fromStdString(recvArr.dump())).array());
+    } else if (!root.contains(QStringLiteral("receive"))) {
+        root.insert(QStringLiteral("receive"), QJsonArray{});
+    }
+
+    return QJsonDocument(root).toJson(QJsonDocument::Indented);
+}
+
+void MainWindow::refreshPeerTransportsAll()
+{
+    if (senderSupervisor_) {
+        senderSupervisor_->refreshPeerTransportsAll();
+    }
+    if (testCore_ != nullptr) {
+        testCore_->refreshPeerTransportsForLocalControl();
+    }
+}
+
+void MainWindow::initializeCodecCompatibility()
+{
+    if (isTestExecutable()) {
+        return;
+    }
+    bool cacheValid = false;
+    QString cachedFingerprint;
+
+    if (runtimeOptions_.persistedSettingsEnabled) {
+        QSettings settings = presets::uiSettings();
+        cachedFingerprint =
+            settings.value(QStringLiteral("diagnostics/codecCompatibilityFingerprint")).toString();
+        const QString jsonText =
+            settings.value(QStringLiteral("diagnostics/codecCompatibilityJson")).toString();
+        if (!jsonText.isEmpty()) {
+            if (const auto decoded = diag::decodeCodecCompatibilityReportJson(jsonText.toStdString())) {
+                cacheValid = true;
+                applyCodecCompatibilityReport(*decoded, /*persistResult=*/false);
+            }
+        }
+    }
+
+    if (!runtimeOptions_.systemIntegrationsEnabled || isTestExecutable()) {
+        return;
+    }
+
+    const QString currentFingerprint = QString::fromStdString(diag::currentHardwareCodecFingerprint());
+    if (!cacheValid || cachedFingerprint != currentFingerprint) {
+        runCodecCompatibilityCheck(/*force=*/false);
+    }
+}
+
+void MainWindow::runCodecCompatibilityCheck(bool force)
+{
+    (void)force;
+    if (codecProbeProcess_ != nullptr && codecProbeProcess_->state() != QProcess::NotRunning) {
+        return;
+    }
+    if (codecProbeProcess_ == nullptr) {
+        codecProbeProcess_ = new QProcess(this);
+        codecProbeProcess_->setProcessChannelMode(QProcess::SeparateChannels);
+#ifdef _WIN32
+        codecProbeProcess_->setCreateProcessArgumentsModifier([](QProcess::CreateProcessArguments *args) {
+            args->flags |= CREATE_NO_WINDOW;
+        });
+#endif
+        connect(codecProbeProcess_, &QProcess::finished, this,
+                [this](int exitCode, QProcess::ExitStatus exitStatus) {
+                    codecProbeStdoutBuffer_.append(codecProbeProcess_->readAllStandardOutput());
+                    const QString raw = QString::fromUtf8(codecProbeStdoutBuffer_).trimmed();
+                    codecProbeStdoutBuffer_.clear();
+
+                    std::optional<diag::CodecCompatibilityReport> report;
+                    std::string parseError;
+                    if (!raw.isEmpty()) {
+                        report = diag::decodeCodecCompatibilityReportJson(raw.toStdString(),
+                                                                          &parseError);
+                    }
+                    if (!report.has_value()) {
+                        diag::CodecCompatibilityReport failed;
+                        failed.error = parseError.empty()
+                                           ? QStringLiteral("codec probe failed (exit %1)")
+                                                 .arg(exitCode)
+                                                 .toStdString()
+                                           : parseError;
+                        if (exitStatus == QProcess::CrashExit) {
+                            failed.error = "codec probe worker crashed";
+                        }
+                        applyCodecCompatibilityReport(failed, /*persistResult=*/false);
                         return;
                     }
-                    clearQualityPreset(i);
+                    applyCodecCompatibilityReport(*report, /*persistResult=*/true);
                 });
-                menu.addAction(QStringLiteral("Reset to preset quality"), this,
-                               [this]() { resetQualityToPreset(); });
-            }
-            menu.exec(chip->mapToGlobal(position));
-        });
-        rowLayout->addWidget(chip);
-        qualityPresetChips_.append(chip);
+        connect(codecProbeProcess_, &QProcess::errorOccurred, this,
+                [this](QProcess::ProcessError err) {
+                    if (err != QProcess::FailedToStart) {
+                        return;
+                    }
+                    diag::CodecCompatibilityReport failed;
+                    failed.error = "failed to start codec compatibility worker";
+                    applyCodecCompatibilityReport(failed, /*persistResult=*/false);
+                });
     }
 
-    qualityPresetSave_ = new QPushButton(QStringLiteral("Save…"), row);
-    qualityPresetSave_->setObjectName("qualityPresetSave");
-    qualityPresetSave_->setCursor(Qt::PointingHandCursor);
-    connect(qualityPresetSave_, &QPushButton::clicked, this, [this]() {
-        const int target = chooseSaveSlot(presets::StoreKind::Quality);
-        if (target < 0) {
-            QMessageBox::information(
-                this, QStringLiteral("Save quality preset"),
-                QStringLiteral("Every quality slot is full. Right-click a chip to overwrite it."));
-            return;
-        }
-        saveQualityPreset(target);
-    });
-    rowLayout->addWidget(qualityPresetSave_);
+    if (settingsTab_) {
+        settingsTab_->setCodecProbeRunning(true);
+    }
+    codecProbeStdoutBuffer_.clear();
+    codecProbeProcess_->setProgram(QCoreApplication::applicationFilePath());
+    codecProbeProcess_->setArguments({QStringLiteral("--codec-probe")});
+    codecProbeProcess_->start();
+}
 
-    qualityPresetReset_ = new QPushButton(QStringLiteral("Use preset quality"), row);
-    qualityPresetReset_->setObjectName("qualityPresetReset");
-    qualityPresetReset_->setCursor(Qt::PointingHandCursor);
-    connect(qualityPresetReset_, &QPushButton::clicked, this,
-            [this]() { resetQualityToPreset(); });
-    rowLayout->addWidget(qualityPresetReset_);
-
-    qualityPresetAddSlots_ = new QPushButton(QStringLiteral("Add slots"), row);
-    qualityPresetAddSlots_->setObjectName("qualityPresetAddSlots");
-    qualityPresetAddSlots_->setCursor(Qt::PointingHandCursor);
-    connect(qualityPresetAddSlots_, &QPushButton::clicked, this, [this]() {
+void MainWindow::applyCodecCompatibilityReport(const diag::CodecCompatibilityReport &report,
+                                               bool persistResult)
+{
+    codecCompatReport_ = report;
+    if (settingsTab_) {
+        settingsTab_->applyCodecCompatibilityReport(report);
+    }
+    if (receiveTab_) {
+        receiveTab_->setAllowedVideoCodecs(report.allowedDecodeCodecs());
+    }
+    if (persistResult && runtimeOptions_.persistedSettingsEnabled && report.error.empty()) {
         QSettings settings = presets::uiSettings();
-        presets::growSlots(settings, presets::StoreKind::Quality);
-        refreshQualityPresetChips();
-        updatePresetProvenance();
-    });
-    rowLayout->addWidget(qualityPresetAddSlots_);
-    rowLayout->addStretch(1);
-    form->addRow(row);
+        settings.setValue(QStringLiteral("diagnostics/codecCompatibilityFingerprint"),
+                          QString::fromStdString(report.fingerprint));
+        settings.setValue(QStringLiteral("diagnostics/codecCompatibilityJson"),
+                          QString::fromStdString(diag::encodeCodecCompatibilityReportJson(report)));
+    }
 }
 
-void MainWindow::refreshQualityPresetChips()
+void MainWindow::closeEvent(QCloseEvent *event)
 {
-    if (qualityPresetChips_.isEmpty()) return;
-
-    QSettings settings = presets::uiSettings();
-    std::optional<presets::ConnectionPreset> active;
-    if (activeConnectionSlot_ >= 0) {
-        active = presets::loadConnection(settings, activeConnectionSlot_);
-    }
-    std::optional<presets::QualitySettings> overrideValues;
-    QString overrideName;
-    if (activeQualityOverride_ >= 0) {
-        if (const auto overridePreset = presets::loadQuality(settings, activeQualityOverride_)) {
-            overrideValues = overridePreset->quality;
-            overrideName = overridePreset->name;
-        }
-    }
-    const auto state = presets::chipState(active, activeQualityOverride_, currentIdentity(),
-                                          currentQuality(), overrideValues, overrideName);
-    const int count = presets::slotCount(settings, presets::StoreKind::Quality);
-    bool allFilled = true;
-
-    for (int i = 0; i < qualityPresetChips_.size(); ++i) {
-        auto *chip = qualityPresetChips_[i];
-        const bool visible = i < count;
-        chip->setVisible(visible);
-        if (!visible) continue;
-        const auto preset = presets::loadQuality(settings, i);
-        if (!preset) {
-            allFilled = false;
-            chip->setText(QStringLiteral("Empty"));
-            chip->setToolTip(QStringLiteral("Save a quality preset into this slot"));
-            chip->setProperty("presetActive", false);
-        } else {
-            QString label = preset->name;
-            if (i == activeQualityOverride_ && state.qualityDirty) label += QStringLiteral(" *");
-            if (label.size() > 18) label = label.left(17) + QChar(0x2026);
-            chip->setText(label);
-            presets::ConnectionPreset summary;
-            summary.name = preset->name;
-            summary.quality = preset->quality;
-            chip->setToolTip(QStringLiteral("%1\n%2").arg(preset->name,
-                                                          presets::saveDialogSummary(summary)));
-            chip->setProperty("presetActive", i == activeQualityOverride_);
-        }
-        chip->style()->unpolish(chip);
-        chip->style()->polish(chip);
-        chip->setEnabled(configControlsEnabled_);
-    }
-
-    if (qualityPresetAddSlots_) {
-        qualityPresetAddSlots_->setVisible(allFilled && count < presets::kMaxQualitySlots);
-        qualityPresetAddSlots_->setEnabled(configControlsEnabled_);
-    }
-    if (qualityPresetSave_) qualityPresetSave_->setEnabled(configControlsEnabled_);
-    if (qualityPresetReset_) {
-        qualityPresetReset_->setEnabled(configControlsEnabled_ && activeConnectionSlot_ >= 0 &&
-                                        (activeQualityOverride_ >= 0 || state.qualityDirty));
-    }
-}
-
-void MainWindow::applyQualityPreset(int slot)
-{
-    QSettings settings = presets::uiSettings();
-    const auto preset = presets::loadQuality(settings, slot);
-    if (!preset) return;
-
-    applyQualityToUi(preset->quality);
-    // A stored encoder that no longer exists falls back to auto instead of leaving a
-    // stale selection; the chip then reads dirty, which is the visible signal.
-    if (encoderSelect_ && encoderSelect_->currentData().toString() != preset->quality.encoderMode) {
-        const int autoIndex = encoderSelect_->findData(QStringLiteral("auto"));
-        if (autoIndex >= 0) encoderSelect_->setCurrentIndex(autoIndex);
-    }
-
-    activeQualityOverride_ = slot;
-    persistActivePresetSlots();
-    savePersistedSettings();
-    refreshQualityPresetChips();
-    updatePresetProvenance();
-}
-
-void MainWindow::saveQualityPresetAs(int slot, const QString &name)
-{
-    QSettings settings = presets::uiSettings();
-    presets::saveQuality(settings, slot, presets::QualityPreset{name, currentQuality()});
-    activeQualityOverride_ = slot;
-    persistActivePresetSlots();
-    refreshQualityPresetChips();
-    updatePresetProvenance();
-}
-
-void MainWindow::saveQualityPreset(int slot)
-{
-    presets::ConnectionPreset summary;
-    summary.identity = currentIdentity();
-    summary.quality = currentQuality();
-
-    bool ok = false;
-    const QString name = QInputDialog::getText(
-        this, QStringLiteral("Save quality preset"),
-        QStringLiteral("Preset name\n%1").arg(presets::saveDialogSummary(summary)),
-        QLineEdit::Normal, QStringLiteral("Preset %1").arg(slot + 1), &ok);
-    if (!ok || name.trimmed().isEmpty()) return;
-
-    QSettings settings = presets::uiSettings();
-    if (presets::loadQuality(settings, slot).has_value()) {
-        if (QMessageBox::question(this, QStringLiteral("Overwrite quality preset"),
-                                  QStringLiteral("Overwrite the quality preset in this slot?")) !=
-            QMessageBox::Yes) {
-            const int newSlot = chooseSaveSlot(presets::StoreKind::Quality);
-            if (newSlot < 0) {
-                QMessageBox::information(
-                    this, QStringLiteral("Save quality preset"),
-                    QStringLiteral("Every quality slot is full. Right-click a chip to overwrite it."));
-                return;
-            }
-            saveQualityPresetAs(newSlot, name.trimmed());
-            return;
-        }
-    }
-    saveQualityPresetAs(slot, name.trimmed());
-}
-
-void MainWindow::clearQualityPreset(int slot)
-{
-    QSettings settings = presets::uiSettings();
-    presets::clearSlot(settings, presets::StoreKind::Quality, slot);
-    if (activeQualityOverride_ == slot) {
-        activeQualityOverride_ = -1;
-        persistActivePresetSlots();
-    }
-    refreshQualityPresetChips();
-    updatePresetProvenance();
-}
-
-void MainWindow::resetQualityToPreset()
-{
-    activeQualityOverride_ = -1;
-    QSettings settings = presets::uiSettings();
-    if (activeConnectionSlot_ >= 0) {
-        if (const auto preset = presets::loadConnection(settings, activeConnectionSlot_)) {
-            applyQualityToUi(preset->quality);
-        }
-    }
-    persistActivePresetSlots();
-    savePersistedSettings();
-    refreshQualityPresetChips();
-    updatePresetProvenance();
-}
-
-void MainWindow::ensureQualityDefaults()
-{
-    struct DefaultQuality {
-        const char *name;
-        const char *resolution;
-        int fps;
-        int kbps;
-    };
-    static const DefaultQuality defaults[presets::kQualitySlots] = {
-        {"Full-screen collab", "1920x1080", 60, 12000},
-        {"Avatar overlay", "1280x720", 30, 2500},
-        {"Balanced", "1920x1080", 30, 6000},
-    };
-
-    QSettings settings = presets::uiSettings();
-    for (int i = 0; i < presets::kQualitySlots; ++i) {
-        if (presets::loadQuality(settings, i).has_value()) continue;
-        presets::QualityPreset preset;
-        preset.name = QString::fromLatin1(defaults[i].name);
-        preset.quality.resolution = QString::fromLatin1(defaults[i].resolution);
-        preset.quality.fps = defaults[i].fps;
-        preset.quality.bitratePresetKbps = defaults[i].kbps;
-        presets::saveQuality(settings, i, preset);
-    }
-}
-
-void MainWindow::updatePresetProvenance()
-{
-    QSettings settings = presets::uiSettings();
-    std::optional<presets::ConnectionPreset> active;
-    if (activeConnectionSlot_ >= 0) {
-        active = presets::loadConnection(settings, activeConnectionSlot_);
-    }
-    std::optional<presets::QualitySettings> overrideValues;
-    QString overrideName;
-    if (activeQualityOverride_ >= 0) {
-        if (const auto overridePreset = presets::loadQuality(settings, activeQualityOverride_)) {
-            overrideValues = overridePreset->quality;
-            overrideName = overridePreset->name;
-        }
-    }
-    const auto state = presets::chipState(active, activeQualityOverride_, currentIdentity(),
-                                          currentQuality(), overrideValues, overrideName);
-
-    if (goingLiveAsLabel_) {
-        QString target = roomInput_ ? roomInput_->text().trimmed() : QString();
-        if (target.isEmpty() && streamIdInput_) target = streamIdInput_->text().trimmed();
-        goingLiveAsLabel_->setText(presets::goingLiveText(state, target));
-    }
-
-    if (active && activeConnectionSlot_ >= 0 &&
-        activeConnectionSlot_ < connectionPresetSlots_.size()) {
-        auto *button = connectionPresetSlots_[activeConnectionSlot_];
-        QString label = active->name;
-        if (state.identityDirty) label += QStringLiteral(" *");
-        if (label.size() > 18) label = label.left(17) + QChar(0x2026);
-        button->setText(label);
-        button->setProperty("presetActive", true);
-        button->style()->unpolish(button);
-        button->style()->polish(button);
-    }
-
-    refreshQualityPresetChips();
-}
-
-bool MainWindow::micFeedsPrimarySource(const QString &audioSourceMode, bool includeMicrophone)
-{
-    if (audioSourceMode == QStringLiteral("default-microphone")) return true;
-    return audioSourceMode == QStringLiteral("none") && includeMicrophone;
-}
-
-bool MainWindow::confirmShareWhileLive()
-{
-    if (!isLive_) return true;
-    return QMessageBox::warning(
-               this, QStringLiteral("Share link while live"),
-               QStringLiteral("You are live. Revealing a stream link on screen or in your "
-                              "clipboard can expose the stream to anyone who can see it.\n\n"
-                              "Continue?"),
-               QMessageBox::Yes | QMessageBox::No, QMessageBox::No) == QMessageBox::Yes;
-}
-
-QString MainWindow::candidateShareLink() const
-{
-    if (core_) {
-        const QString live = QString::fromStdString(core_->getShareLink());
-        if (!live.isEmpty()) return live;
-    }
-
-    share::Link link = share::parseLink(streamIdInput_ ? streamIdInput_->text() : QString());
-    if (!link.valid) return {};
-    if (link.room.isEmpty() && roomInput_) link.room = roomInput_->text().trimmed();
-    if (link.password.isEmpty() && passwordInput_) link.password = passwordInput_->text();
-
-    share::AudioParams audio;
-    audio.channels = audioChannelsSelect_ ? audioChannelsSelect_->currentData().toInt() : 2;
-    if (audio.channels != 1 && audio.channels != 2 && audio.channels != 6) audio.channels = 2;
-    audio.pcm = audio.channels != 6 && audioCodecSelect_ &&
-                audioCodecSelect_->currentData().toString() == QStringLiteral("pcm");
-    audio.red = audio.channels != 6 && !audio.pcm && audioRedCheck_ && audioRedCheck_->isChecked();
-    return share::viewerUrlFor(link, audio);
-}
-
-void MainWindow::updateShareLinkState()
-{
-    if (shareSection_) shareSection_->setVisible(!isLive_);
-    if (shareLiveHint_) shareLiveHint_->setVisible(isLive_);
-    const QString candidate = candidateShareLink();
-
-    if (shareLabel_) {
-        if (candidate.isEmpty()) {
-            shareLabel_->clear();
-            shareLabel_->hide();
-        } else {
-            const QString escaped = candidate.toHtmlEscaped();
-            shareLabel_->setTextFormat(Qt::RichText);
-            shareLabel_->setTextInteractionFlags(Qt::TextBrowserInteraction);
-            shareLabel_->setOpenExternalLinks(true);
-            shareLabel_->setText(
-                QStringLiteral("<a href=\"%1\" style=\"color: %2; text-decoration: underline;\">%1</a>")
-                    .arg(escaped, COLOR_ACCENT));
-            shareLabel_->show();
-        }
-    }
-
-    const bool stale = !lastCopiedShareLink_.isEmpty() && !candidate.isEmpty() &&
-                       candidate != lastCopiedShareLink_;
-    if (shareStaleWarning_) {
-        shareStaleWarning_->setText(
-            QStringLiteral("Link changed since you copied it — copy again"));
-        shareStaleWarning_->setVisible(stale);
-    }
-
-    const bool hasCandidate = !candidate.isEmpty();
-    if (copyShareLinkButton_) copyShareLinkButton_->setEnabled(hasCandidate);
-    if (openShareLinkButton_) openShareLinkButton_->setEnabled(true);
-    if (copyShareLinkAction_) copyShareLinkAction_->setEnabled(hasCandidate);
-    if (copyShareLinkTrayAction_) copyShareLinkTrayAction_->setEnabled(hasCandidate);
-    if (openShareLinkAction_) openShareLinkAction_->setEnabled(true);
-    if (openShareLinkTrayAction_) openShareLinkTrayAction_->setEnabled(true);
-}
-
-void MainWindow::openClipboardCollabLink()
-{
-    const auto result = share::pushUrlFromLink(QGuiApplication::clipboard()->text());
-    if (!result.url.isEmpty()) {
-        QDesktopServices::openUrl(QUrl(result.url));
-        if (shareLinkNotice_) shareLinkNotice_->hide();
-        updateStatus(QStringLiteral("Opened a new sender link for this room"), "ready");
-        return;
-    }
-
-    if (shareLinkNotice_) {
-        shareLinkNotice_->setText(result.error);
-        shareLinkNotice_->show();
-        QTimer::singleShot(5000, this, [this]() {
-            if (shareLinkNotice_) shareLinkNotice_->hide();
-        });
-    }
-}
-
-void MainWindow::saveReceiveSettings()
-{
-    if (receiveTab_ == nullptr || !runtimeOptions_.persistedSettingsEnabled) {
-        // --temporary-settings must leave the user's saved receive cards exactly as they were.
-        return;
-    }
-    receiveTab_->saveToSettings(&receiveSettings_);
-}
-
-void MainWindow::saveSceneSetupSettings()
-{
-    if (settingsTab_ == nullptr || !runtimeOptions_.persistedSettingsEnabled) {
-        return;
-    }
-    sceneSetupSettings_.save(settingsTab_->config());
-}
-
-void MainWindow::stopReceiveWorkers() {
-    if (receiveTab_ != nullptr) {
-        receiveTab_->deactivateAll();
-    }
-}
-
-void MainWindow::closeEvent(QCloseEvent *event) {
-    savePersistedSettings();
+    saveWindowGeometry();
     saveReceiveSettings();
+    saveSceneSetupSettings();
+    for (SendTab *tab : senderTabs_) {
+        if (tab) {
+            tab->savePersistedSettings();
+        }
+    }
 
-    if (!runtimeOptions_.systemIntegrationsEnabled) {
-        // No tray configured: this close really is the end of the app.
+    if (allowWindowClose_) {
+        stopAllSenders();
         stopReceiveWorkers();
         QMainWindow::closeEvent(event);
         return;
     }
 
-    if (!quitRequested_ && minimizeToTrayOnClose_) {
+    if (minimizeToTrayOnClose_ && runtimeOptions_.systemIntegrationsEnabled) {
         if (!trayIcon_ && QSystemTrayIcon::isSystemTrayAvailable()) {
             setupTrayIcon();
         }
-
         if (trayIcon_ && !trayIcon_->isVisible()) {
             trayIcon_->show();
         }
-
-        if (!trayIcon_ || !trayIcon_->isVisible()) {
+        if (trayIcon_ && trayIcon_->isVisible()) {
+            hide();
+            if (showHideAction_) {
+                showHideAction_->setText(QStringLiteral("Show"));
+            }
             event->ignore();
-            show();
-            raise();
-            activateWindow();
-            updateStatus("System tray unavailable. App remains open.", "error");
-            spdlog::warn("[UI] Close-to-tray requested but tray icon is unavailable; keeping window visible");
-            return;
-        }
-
-        event->ignore();
-        hide();
-        if (showHideAction_) {
-            showHideAction_->setText("Show");
-        }
-        return;
-    }
-
-    if (hasPendingAsyncOperation() && !forceQuitRequested_) {
-        quitRequested_ = true;
-        if (forceQuitEnabled_ || quitAfterPendingOps_) {
-            forceQuitRequested_ = true;
-            qApp->setProperty("force_exit_without_shutdown", true);
-        } else {
-            quitAfterPendingOps_ = true;
-            event->ignore();
-            updateStatus("Waiting for the current stream operation to finish. Close again to force quit.", "connecting");
             return;
         }
     }
 
-    // Reaching here means the window is really going away: the workers stop now, and the
-    // supervisor publishes each card's clear frame while it reports Stopped.
+    stopAllSenders();
     stopReceiveWorkers();
     QMainWindow::closeEvent(event);
+}
+
+// ---------------------------------------------------------------------------
+// Forwarding helpers for MainWindowTestAccess compatibility on slot 0
+// ---------------------------------------------------------------------------
+
+versus::video::EncoderConfig MainWindow::buildEncoderConfigFromUi(
+    int width, int height, int fps, int bitrate) const
+{
+    if (SendTab *tab = primarySendTab()) {
+        return tab->buildEncoderConfigFromUi(width, height, fps, bitrate);
+    }
+    return {};
+}
+
+versus::app::StartOptions MainWindow::buildStartOptionsFromUi() const
+{
+    if (SendTab *tab = primarySendTab()) {
+        return tab->buildStartOptionsFromUi();
+    }
+    return {};
+}
+
+void MainWindow::setConfigControlsEnabled(bool enabled)
+{
+    if (SendTab *tab = primarySendTab()) {
+        tab->setConfigControlsEnabled(enabled);
+    }
+}
+
+void MainWindow::syncCodecUiState()
+{
+    if (SendTab *tab = primarySendTab()) {
+        tab->syncCodecUiState();
+    }
+}
+
+void MainWindow::applyQualityPreset(int presetSlot)
+{
+    if (SendTab *tab = primarySendTab()) {
+        tab->applyQualityPreset(presetSlot);
+    }
+}
+
+void MainWindow::applyConnectionPreset(int presetSlot)
+{
+    if (SendTab *tab = primarySendTab()) {
+        tab->applyConnectionPreset(presetSlot);
+    }
+}
+
+void MainWindow::saveConnectionPresetAs(int presetSlot, const QString &name)
+{
+    if (SendTab *tab = primarySendTab()) {
+        tab->saveConnectionPresetAs(presetSlot, name);
+    }
+}
+
+void MainWindow::saveQualityPresetAs(int presetSlot, const QString &name)
+{
+    if (SendTab *tab = primarySendTab()) {
+        tab->saveQualityPresetAs(presetSlot, name);
+    }
+}
+
+void MainWindow::resetQualityToPreset()
+{
+    if (SendTab *tab = primarySendTab()) {
+        tab->resetQualityToPreset();
+    }
+}
+
+void MainWindow::removeEmptyTrailingSlots()
+{
+    if (SendTab *tab = primarySendTab()) {
+        tab->removeEmptyTrailingSlots();
+    }
+}
+
+void MainWindow::applyQualityToUi(const presets::QualitySettings &quality)
+{
+    if (SendTab *tab = primarySendTab()) {
+        tab->applyQualityToUi(quality);
+    }
+}
+
+void MainWindow::updateShareLinkState()
+{
+    if (SendTab *tab = primarySendTab()) {
+        tab->updateShareLinkState();
+    }
+}
+
+void MainWindow::updateOperatorHealthUi(const versus::app::ConnectionHealth &health)
+{
+    if (SendTab *tab = primarySendTab()) {
+        tab->updateOperatorHealthUi(health);
+    }
+}
+
+void MainWindow::applyLiveBitrate(int kbps)
+{
+    if (SendTab *tab = primarySendTab()) {
+        tab->applyLiveBitrate(kbps);
+    }
+}
+
+void MainWindow::refreshMuteButtons()
+{
+    if (SendTab *tab = primarySendTab()) {
+        tab->refreshMuteButtons();
+    }
+}
+
+void MainWindow::refreshLiveTweaks()
+{
+    if (SendTab *tab = primarySendTab()) {
+        tab->refreshLiveTweaks();
+    }
+}
+
+int MainWindow::selectedBitrateKbps() const
+{
+    if (SendTab *tab = primarySendTab()) {
+        return tab->selectedBitrateKbps();
+    }
+    return 0;
+}
+
+int MainWindow::chooseSaveSlot(presets::StoreKind kind)
+{
+    if (SendTab *tab = primarySendTab()) {
+        return tab->chooseSaveSlot(kind);
+    }
+    return 0;
 }
 
 }  // namespace versus::ui

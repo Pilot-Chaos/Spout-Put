@@ -73,6 +73,8 @@ struct ReceiveCardConfig {
     // packed-sbs-v1 announcement (the shipped 0.2.82). Off by default; the worker never guesses a
     // layout from geometry.
     bool senderPacksSbs = false;
+    // Optional hardware-decode allowlist (from Compatibility Check). Empty probes live in worker.
+    std::vector<std::string> allowedVideoCodecs;
 };
 
 // Owns one child process per active card and translates its JSON-lines events into card state.

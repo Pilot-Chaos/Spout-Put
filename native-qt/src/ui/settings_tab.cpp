@@ -1,6 +1,7 @@
 #include "versus/ui/settings_tab.h"
 
 #include <QCheckBox>
+#include <QColor>
 #include <QCoreApplication>
 #include <QDesktopServices>
 #include <QDir>
@@ -8,6 +9,7 @@
 #include <QFormLayout>
 #include <QGroupBox>
 #include <QHBoxLayout>
+#include <QHeaderView>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMetaObject>
@@ -16,6 +18,8 @@
 #include <QScrollArea>
 #include <QSignalBlocker>
 #include <QSpinBox>
+#include <QTableWidget>
+#include <QTableWidgetItem>
 #include <QThread>
 #include <QUrl>
 #include <QVBoxLayout>
@@ -237,6 +241,64 @@ SettingsTab::SettingsTab(QWidget *parent)
     luaLayout->addLayout(luaButtonRow);
 
     layout->addWidget(luaCard_);
+
+    // --------------------------------------------------- Hardware Codec Compatibility --
+    codecCompatGroup_ = new QGroupBox(QStringLiteral("Hardware Codec Compatibility"), content);
+    codecCompatGroup_->setObjectName(QStringLiteral("codecCompatGroup"));
+    auto *compatLayout = new QVBoxLayout(codecCompatGroup_);
+    compatLayout->setSpacing(8);
+
+    codecCompatSummary_ = new QLabel(
+        QStringLiteral("Not checked yet. Click Run Compatibility Check to test hardware encode "
+                       "and decode across H.264, HEVC, and AV1."),
+        codecCompatGroup_);
+    codecCompatSummary_->setObjectName(QStringLiteral("codecCompatSummary"));
+    codecCompatSummary_->setWordWrap(true);
+    codecCompatSummary_->setStyleSheet(QString::fromLatin1(kStatusDimStyle));
+    compatLayout->addWidget(codecCompatSummary_);
+
+    codecCompatTable_ = new QTableWidget(3, 3, codecCompatGroup_);
+    codecCompatTable_->setObjectName(QStringLiteral("codecCompatTable"));
+    codecCompatTable_->setStyleSheet(QStringLiteral(
+        "QTableWidget { background-color: #101b27; color: #eaf4ff; border: 1px solid #50667b; "
+        "border-radius: 4px; gridline-color: #2c3d4d; }"
+        "QHeaderView::section { background-color: #0e1822; color: #89a2ba; "
+        "border: 1px solid #2c3d4d; padding: 4px 6px; font-weight: 600; }"));
+    codecCompatTable_->setHorizontalHeaderLabels(
+        {QStringLiteral("Codec"), QStringLiteral("HW Encode"), QStringLiteral("HW Decode")});
+    codecCompatTable_->verticalHeader()->setVisible(false);
+    codecCompatTable_->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
+    codecCompatTable_->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
+    codecCompatTable_->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Stretch);
+    codecCompatTable_->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    codecCompatTable_->setSelectionMode(QAbstractItemView::NoSelection);
+    codecCompatTable_->setFocusPolicy(Qt::NoFocus);
+    codecCompatTable_->setFixedHeight(124);
+
+    const QStringList defaultLabels = {
+        QStringLiteral("H.264"),
+        QStringLiteral("HEVC (H.265)"),
+        QStringLiteral("AV1"),
+    };
+    for (int row = 0; row < defaultLabels.size(); ++row) {
+        auto *codecItem = new QTableWidgetItem(defaultLabels[row]);
+        auto *encItem = new QTableWidgetItem(QStringLiteral("Pending"));
+        auto *decItem = new QTableWidgetItem(QStringLiteral("Pending"));
+        codecCompatTable_->setItem(row, 0, codecItem);
+        codecCompatTable_->setItem(row, 1, encItem);
+        codecCompatTable_->setItem(row, 2, decItem);
+    }
+    compatLayout->addWidget(codecCompatTable_);
+
+    auto *compatButtonRow = new QHBoxLayout();
+    compatButtonRow->setSpacing(8);
+    codecCompatRunButton_ = new QPushButton(QStringLiteral("Run Compatibility Check"), codecCompatGroup_);
+    codecCompatRunButton_->setObjectName(QStringLiteral("codecCompatRunButton"));
+    compatButtonRow->addWidget(codecCompatRunButton_);
+    compatButtonRow->addStretch(1);
+    compatLayout->addLayout(compatButtonRow);
+
+    layout->addWidget(codecCompatGroup_);
     layout->addStretch(1);
 
     scrollArea->setWidget(content);
@@ -283,6 +345,8 @@ SettingsTab::SettingsTab(QWidget *parent)
             [this]() { emit copyLuaNamesRequested(); });
     connect(luaOpenFolderButton_, &QPushButton::clicked, this,
             [this]() { openLuaScriptFolder(); });
+    connect(codecCompatRunButton_, &QPushButton::clicked, this,
+            [this]() { emit codecProbeRequested(); });
 
     syncCardEnabledStates();
 }
@@ -447,6 +511,106 @@ void SettingsTab::openLuaScriptFolder()
     QDesktopServices::openUrl(QUrl::fromLocalFile(folder));
     luaFeedbackLabel_->setStyleSheet(QString::fromLatin1(kStatusOkStyle));
     luaFeedbackLabel_->setText(QStringLiteral("Opened %1").arg(QDir::toNativeSeparators(folder)));
+}
+
+void SettingsTab::setCodecProbeRunning(bool running)
+{
+    codecProbeRunning_ = running;
+    if (codecCompatRunButton_) {
+        codecCompatRunButton_->setEnabled(!running);
+        codecCompatRunButton_->setText(running ? QStringLiteral("Checking Codecs...")
+                                             : QStringLiteral("Run Compatibility Check"));
+    }
+    if (running && codecCompatSummary_) {
+        codecCompatSummary_->setStyleSheet(QString::fromLatin1(kStatusDimStyle));
+        codecCompatSummary_->setText(QStringLiteral("Testing hardware encode & decode..."));
+    }
+}
+
+void SettingsTab::applyCodecCompatibilityReport(const diag::CodecCompatibilityReport &report)
+{
+    setCodecProbeRunning(false);
+
+    if (codecCompatSummary_) {
+        if (!report.error.empty()) {
+            codecCompatSummary_->setStyleSheet(QString::fromLatin1(kStatusErrStyle));
+            codecCompatSummary_->setText(QString::fromStdString(report.error));
+        } else {
+            const QString gpu = report.gpuDevice.empty()
+                                    ? QStringLiteral("Unknown GPU")
+                                    : QString::fromStdString(report.gpuDevice);
+            const QString driver = report.gpuDriver.empty()
+                                       ? QStringLiteral("unknown driver")
+                                       : QString::fromStdString(report.gpuDriver);
+            const QString checked = report.checkedAtUtc.empty()
+                                        ? QStringLiteral("just now")
+                                        : QString::fromStdString(report.checkedAtUtc);
+            codecCompatSummary_->setStyleSheet(QString::fromLatin1(kStatusOkStyle));
+            codecCompatSummary_->setText(
+                QStringLiteral("%1 (driver %2) · Checked %3").arg(gpu, driver, checked));
+        }
+    }
+
+    if (!codecCompatTable_) {
+        return;
+    }
+
+    auto findEntry = [&](const char *key) -> const diag::CodecProbeEntry * {
+        for (const auto &entry : report.entries) {
+            if (entry.codec == key) {
+                return &entry;
+            }
+        }
+        return nullptr;
+    };
+
+    const struct {
+        const char *key;
+        const char *label;
+    } rows[] = {
+        {"H264", "H.264"},
+        {"H265", "HEVC (H.265)"},
+        {"AV1", "AV1"},
+    };
+
+    for (int row = 0; row < 3; ++row) {
+        const auto *entry = findEntry(rows[row].key);
+        codecCompatTable_->item(row, 0)->setText(QString::fromLatin1(rows[row].label));
+
+        auto *encItem = codecCompatTable_->item(row, 1);
+        auto *decItem = codecCompatTable_->item(row, 2);
+        if (!entry) {
+            encItem->setText(QStringLiteral("Not tested"));
+            encItem->setForeground(QColor(QStringLiteral("#89a2ba")));
+            decItem->setText(QStringLiteral("Not tested"));
+            decItem->setForeground(QColor(QStringLiteral("#89a2ba")));
+            continue;
+        }
+
+        if (entry->hwEncode) {
+            const QString backend = QString::fromStdString(entry->encodeBackend);
+            encItem->setText(backend.isEmpty() ? QStringLiteral("Yes")
+                                               : QStringLiteral("Yes (%1)").arg(backend));
+            encItem->setForeground(QColor(QStringLiteral("#00c2ff")));
+        } else {
+            const QString note = QString::fromStdString(entry->encodeNote);
+            encItem->setText(note.isEmpty() ? QStringLiteral("No")
+                                            : QStringLiteral("No (%1)").arg(note));
+            encItem->setForeground(QColor(QStringLiteral("#ff4d5a")));
+        }
+
+        if (entry->hwDecode) {
+            const QString backend = QString::fromStdString(entry->decodeBackend);
+            decItem->setText(backend.isEmpty() ? QStringLiteral("Yes")
+                                               : QStringLiteral("Yes (%1)").arg(backend));
+            decItem->setForeground(QColor(QStringLiteral("#00c2ff")));
+        } else {
+            const QString note = QString::fromStdString(entry->decodeNote);
+            decItem->setText(note.isEmpty() ? QStringLiteral("No")
+                                            : QStringLiteral("No (%1)").arg(note));
+            decItem->setForeground(QColor(QStringLiteral("#ff4d5a")));
+        }
+    }
 }
 
 }  // namespace versus::ui
