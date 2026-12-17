@@ -31,8 +31,9 @@ It pairs GPU-assisted capture and encoding with direct PC-to-PC streaming (via V
 
 ---
 
-## What's New in v0.3 *(In Beta Preparation)*
+## What's New in v0.3 
 
+* **Major Performance & Efficiency Gains:** In 30-minute live-load benchmarks (OBS + Warudo + VTube Studio + Twitch), 5 simultaneous streams through the built-in Spout Receiver used 22% less CPU and 412 MB less RAM than OBS alone needed for 4 browser sources (~2× lower per-stream cost), while senders held 60 fps at 3840×1080 SBS (≤0.02% drops) with 6.5×–7.8× less CPU than upstream Game Capture 0.2.68. Verified stable in a 2-hour soak (0.94% median system CPU across 3 senders, 3 multi-codec receivers, and UI, with flat memory and zero handle/thread leaks).
 * **Built-in Spout Receiver (`Receive` tab):** Receive up to 8 partner VDO.Ninja streams by default (expandable to 16) directly inside Spout Put with hardware video decoding, transparent GPU unpacking (ready for `Spout2 Capture`), smooth jitter buffering with per-partner overrides, individual partner volume/mute controls, automatic reconnect if a partner drops, and support for both `0.3` and `0.2.x` avatar links.
 * **One-Click OBS Studio & Streamlabs Desktop Scene Setup (`Settings` tab):** Connect to **OBS Studio** or **Streamlabs Desktop** to add pinned `Spout2 Capture` sources in one click without touching your active scene or existing layout. Connections are loopback-only by default; the **Allow non-loopback (LAN) connections to OBS/Streamlabs** opt-in is only for OBS or Streamlabs on another PC (LAN mode sends the Streamlabs token without TLS). If you prefer not to let Spout Put control OBS, use the bundled static Lua script ([`receiver/obs/setup-receiver-spout.lua`](receiver/obs/setup-receiver-spout.lua)) instead.
 * **Multistream Sender Tabs (`+ New sender`):** Send up to **8 separate feeds** from one window (for example, your VTuber avatar on one tab and an art app or game window on another), each with its own live status badge.
@@ -41,11 +42,11 @@ It pairs GPU-assisted capture and encoding with direct PC-to-PC streaming (via V
 
 ---
 
-## Preview
+## Preview 
 
 https://github.com/user-attachments/assets/ddf04c5e-14fd-4adb-90f5-930a5236b853
 
-*3D model owned by [PixiMeat](https://www.twitch.tv/pixi_meat). Thanks for all your help during development and testing!*
+*3D model owned by [PixiMeat](https://www.twitch.tv/pixi_meat). Thanks for all your help during development and testing!* ~ *Clip from previous version, to be replaced* ~
 
 <table>
   <tr>
