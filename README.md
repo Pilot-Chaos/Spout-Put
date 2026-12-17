@@ -75,7 +75,7 @@ https://github.com/user-attachments/assets/ddf04c5e-14fd-4adb-90f5-930a5236b853
 
 ## Download & Quick Start
 
-**Release `v0.3.0` *(In Beta Preparation — links activate on release)*:** [All Release Assets](https://github.com/Pilot-Chaos/Spout-Put/releases/latest) · [Complete Release Kit `.zip`](https://github.com/Pilot-Chaos/Spout-Put/releases/download/v0.3.0/00-spout-put-0.3.0-release-kit.zip) *(recommended)* · [Windows Installer (`spout-put-0.3.0-setup.exe`)](https://github.com/Pilot-Chaos/Spout-Put/releases/download/v0.3.0/spout-put-0.3.0-setup.exe) · [Portable (`spout-put-0.3.0-portable.exe`)](https://github.com/Pilot-Chaos/Spout-Put/releases/download/v0.3.0/spout-put-0.3.0-portable.exe)
+**Release `v0.3.0`:** [All Release Assets](https://github.com/Pilot-Chaos/Spout-Put/releases/latest) · [Complete Release Kit `.zip`](https://github.com/Pilot-Chaos/Spout-Put/releases/download/v0.3.0/00-spout-put-0.3.0-release-kit.zip) *(recommended)* · [Windows Installer (`spout-put-0.3.0-setup.exe`)](https://github.com/Pilot-Chaos/Spout-Put/releases/download/v0.3.0/spout-put-0.3.0-setup.exe) · [Portable (`spout-put-0.3.0-portable.exe`)](https://github.com/Pilot-Chaos/Spout-Put/releases/download/v0.3.0/spout-put-0.3.0-portable.exe)
 
 > [!NOTE]
 > **Download Verification & Privacy:** Always download directly from the official [GitHub Releases](https://github.com/Pilot-Chaos/Spout-Put/releases/latest) page (you can also verify the SHA-256 checksum listed on the release, or [build from source](#building-from-source-compatibility--contributing)). Newly signed releases may still trigger an initial Windows SmartScreen prompt until reputation builds. See the [Privacy Policy](PRIVACY.md) for details on network requests and local data.
